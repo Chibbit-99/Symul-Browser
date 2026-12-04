@@ -14,6 +14,7 @@ use super::{
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
+    content_deck,
     find_bar::{self, FindBar},
     link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
@@ -176,9 +177,7 @@ impl Tabs {
             },
         )?);
         let find_bar = FindBar::build()?;
-        let deck = panel_create(None)?;
-        deck.set_id(CONTENT_DECK);
-        deck.set_to_fill_layout()?;
+        let deck = content_deck::build(CONTENT_DECK)?;
 
         let column = window.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -401,6 +400,7 @@ impl Tabs {
         }
         let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
         let deck = window.view_for_id(CONTENT_DECK)?.as_panel()?;
+        let deck_layout = content_deck::layout(&deck)?;
         let id = self.model.borrow_mut().open_tab("")?;
         let mut button_delegate = TabButton::new(Rc::downgrade(self), id);
         let button = label_button_create(
@@ -432,7 +432,7 @@ impl Tabs {
             site_receipt: SiteReceipt::default(),
         });
         strip.add_child_view(Some(&mut View::from(&button)));
-        deck.add_child_view(Some(&mut View::from(&view)));
+        content_deck::mount(&deck, &deck_layout, &view);
         self.present(window, true);
         Some(())
     }

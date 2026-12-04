@@ -131,6 +131,12 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
+            "/symul-content-deck-one": (
+                b"<!doctype html><title>Content Deck One</title><style>html{background:#1d7358}</style>"
+            ),
+            "/symul-content-deck-two": (
+                b"<!doctype html><title>Content Deck Two</title><style>html{background:#29689d}</style>"
+            ),
             "/symul-site-path-only-marker": (
                 b"<!doctype html><title>Host One Loading</title><style>"
                 b"button{position:fixed;top:12px;left:16px;width:130px;height:56px}</style>"
@@ -1638,3 +1644,78 @@ wait_title 'Session Queried Root Ready'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated Session Links exact site-root fixture'
 echo 'Native Add site at 320px made no request; only explicit Open loaded the exact eligible site root in another tab.'
+
+# Verify that one already-mounted browser fills the entire managed deck while
+# the native window and existing controls change size.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-content-deck-one" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Content Deck One$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+xdotool mousemove --window "$window" 155 265
+
+deck_paint() {
+  local width="$1" fixture="$2" min_top="$3" max_top="$4" sample top span previous="" stable=0
+  for _ in {1..45}; do
+    if sample="$(python3 "$(dirname "$0")/linux-deck-paint.py" "$window" "$width" "$fixture" 2>"$scratch/deck-paint.log")"; then
+      read -r top span <<< "$sample"
+      if (( top < min_top || top > max_top )); then stable=0
+      elif [[ "$sample" == "$previous" ]]; then stable=$((stable + 1))
+      else stable=1; previous="$sample"; fi
+      if (( stable >= 3 )); then printf '%s\n' "$sample"; return 0; fi
+    else stable=0; fi
+    sleep 0.15
+  done
+  cat "$scratch/deck-paint.log" >&2
+  printf 'The real fixture page did not fill the %spx managed deck.\n' "$width" >&2
+  return 1
+}
+deck_wide="$(deck_paint 1000 one 0 220)"
+read -r deck_top deck_height <<< "$deck_wide"
+xdotool key --clearmodifiers alt+f
+deck_menu="$(deck_paint 1000 one "$((deck_top + 24))" 220)"
+read -r menu_top menu_height <<< "$deck_menu"
+(( menu_top >= deck_top + 24 && menu_top + menu_height == deck_top + deck_height ))
+xdotool key --clearmodifiers Escape
+[[ "$(deck_paint 1000 one "$deck_top" "$deck_top")" == "$deck_wide" ]]
+xdotool key --clearmodifiers ctrl+f
+deck_find="$(deck_paint 1000 one "$((deck_top + 18))" 220)"
+read -r find_top find_height <<< "$deck_find"
+(( find_top >= deck_top + 18 && find_top + find_height == deck_top + deck_height ))
+xdotool key --clearmodifiers Escape
+[[ "$(deck_paint 1000 one "$deck_top" "$deck_top")" == "$deck_wide" ]]
+
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-content-deck-two"
+wait_title 'Content Deck Two'
+[[ "$(deck_paint 1000 two "$deck_top" "$deck_top")" == "$deck_wide" ]]
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Content Deck One'
+[[ "$(deck_paint 1000 one "$deck_top" "$deck_top")" == "$deck_wide" ]]
+
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+deck_narrow="$(deck_paint 320 one 0 220)"
+read -r narrow_top _narrow_height <<< "$deck_narrow"
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Content Deck Two'
+[[ "$(deck_paint 320 two "$narrow_top" "$narrow_top")" == "$deck_narrow" ]]
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+[[ "$(deck_paint 1000 two "$deck_top" "$deck_top")" == "$deck_wide" ]]
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Content Deck One'
+[[ "$(deck_paint 1000 one "$deck_top" "$deck_top")" == "$deck_wide" ]]
+[[ "$(grep -cF 'GET /symul-content-deck-one HTTP/' "$scratch/fixture.log")" == 1 ]]
+[[ "$(grep -cF 'GET /symul-content-deck-two HTTP/' "$scratch/fixture.log")" == 1 ]]
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated full-size managed web deck'
+echo "The active native page filled the whole deck after resize, Menu, Find, switching, and close without reloading."
