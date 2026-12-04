@@ -13,6 +13,7 @@ use super::{
     APP_NAME, PageClient, PageViewStyle,
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
+    blocked_attachment::{self, BlockedAttachment},
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     content_deck,
     find_bar::{self, FindBar},
@@ -144,6 +145,7 @@ pub(super) struct Tabs {
     closed_pages: RefCell<ClosedPages>,
     status_tab: Cell<Option<TabId>>,
     page_status: RefCell<PageStatus>,
+    blocked_attachment: BlockedAttachment,
     strip_width: Cell<u32>,
     destroyed: Cell<bool>,
 }
@@ -203,6 +205,7 @@ impl Tabs {
         find_bar.attach(window);
         *self.find_bar.borrow_mut() = Some(find_bar);
         page_status::attach(window)?;
+        blocked_attachment::attach(window)?;
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
         column.set_flex_for_view(Some(&mut deck_view), 1);
@@ -849,6 +852,7 @@ impl Tabs {
     }
 
     fn request_tab_close(&self, window: &Window) {
+        self.clear_attachment_notice(Some(window));
         self.dismiss_history(false);
         let Some(id) = self.model.borrow().view(u32::MAX).active else {
             return;
@@ -1050,6 +1054,49 @@ impl Tabs {
         reopen_address(&owned)
     }
 
+    pub(super) fn attachment_handler(self: &Rc<Self>, id: TabId) -> DownloadHandler {
+        self.blocked_attachment.handler(Rc::downgrade(self), id)
+    }
+
+    pub(super) fn attachment_owner(&self, id: TabId) -> Option<(Browser, u64)> {
+        if self.destroyed.get()
+            || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(id)
+            || self.tab_closes.try_borrow().ok()?.contains_key(&id)
+        {
+            return None;
+        }
+        let native_view = self
+            .views
+            .try_borrow()
+            .ok()?
+            .iter()
+            .find(|tab| tab.id == id)?
+            .view
+            .clone();
+        Some((native_view.browser()?, self.link_generation.get()))
+    }
+
+    pub(super) fn refresh_attachment_notice(&self, window: &Window) {
+        let Ok(model) = self.model.try_borrow() else {
+            self.clear_attachment_notice(Some(window));
+            return;
+        };
+        let active = model.view(u32::MAX).active;
+        drop(model);
+        let Ok(status) = self.page_status.try_borrow() else {
+            self.clear_attachment_notice(Some(window));
+            return;
+        };
+        let failed = status.visible();
+        drop(status);
+        self.blocked_attachment
+            .render(window, active, self.link_generation.get(), failed);
+    }
+
+    pub(super) fn clear_attachment_notice(&self, window: Option<&Window>) {
+        self.blocked_attachment.clear(window);
+    }
+
     pub(super) fn observe_switcher_site(
         &self,
         id: TabId,
@@ -1074,6 +1121,8 @@ impl Tabs {
         }
         if self.is_active(id) && !matches!(&event, SiteEvent::End(..)) {
             self.dismiss_history(false);
+            let window = navigation::window_for_browser(Some(browser));
+            self.clear_attachment_notice(window.as_ref());
         }
         let observation = event.read(browser);
         let change = {
@@ -1121,6 +1170,7 @@ impl Tabs {
         };
         if let Some(window) = navigation::window_for_browser(Some(browser)) {
             page_status::show(&window, visible);
+            self.refresh_attachment_notice(&window);
         }
     }
 
@@ -1207,6 +1257,7 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        self.clear_attachment_notice(None);
         let history = self.history.borrow_mut().take();
         if let Some(history) = history {
             history.retire();
@@ -1237,6 +1288,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.clear_attachment_notice(Some(window));
             self.dismiss_history(false);
             self.advance_link_generation();
             let loading = views

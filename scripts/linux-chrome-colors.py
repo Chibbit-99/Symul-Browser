@@ -6,8 +6,8 @@ import hashlib
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|find-case-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted", "attachment-visible", "attachment-hidden"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|find-case-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted|attachment-visible|attachment-hidden")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -163,6 +163,12 @@ try:
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
         print(sorted(counts(184, 14, 52, 18).items()))
+        raise SystemExit(0)
+    if theme in ("attachment-visible", "attachment-hidden"):
+        ink = counts(width.value - 48, 72, 14, 106)[0x263b59]
+        if (theme == "attachment-visible" and ink < 300) or (theme == "attachment-hidden" and ink != 0):
+            raise SystemExit("fixed native attachment notice did not match expected visibility")
+        print("attachment notice paint verified")
         raise SystemExit(0)
     if theme in ("failure", "neutral"):
         # Look only at a narrow left-edge slice of the owned native fixture.
