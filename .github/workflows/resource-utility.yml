@@ -1,0 +1,22 @@
+name: Linux resource utility self-test
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/linux-resource-baseline.py'
+      - 'docs/linux-resource-baseline.md'
+      - '.github/workflows/resource-utility.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  self-test:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 scripts/linux-resource-baseline.py --self-test
