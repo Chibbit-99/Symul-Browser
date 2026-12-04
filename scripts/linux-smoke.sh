@@ -21,12 +21,35 @@ export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
 python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import socket
 import sys
+import time
+
+release_stop = Path(sys.argv[1]).with_name("release-stop-image")
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/symul-held-image":
+            print("Held image request entered.", flush=True)
+            deadline = time.monotonic() + 60
+            while not release_stop.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not release_stop.exists():
+                self.send_error(503)
+                return
+            body = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # An explicit browser Stop may close this connection.
+            return
         if self.path == "/symul-redirect":
             self.send_response(302)
             self.send_header("Location", "/symul-second")
@@ -34,10 +57,16 @@ class Fixture(BaseHTTPRequestHandler):
             return
         pages = {
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
+            "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
+            "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
         body = pages.get(self.path)
+        extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
+        if self.path in extra:
+            index = extra[self.path]
+            body = f"<!doctype html><title>Symul Extra Tab {index}</title><h1>Synthetic tab {index}</h1>".encode("ascii")
         if body is None:
             self.send_error(404)
             return
@@ -48,7 +77,10 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+# Reserving an unlistened loopback port makes the fixture refuse connections.
+with socket.socket(socket.AF_INET) as refusal, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    refusal.bind(("127.0.0.1", 0))
+    Path(sys.argv[1]).with_name("refused.port").write_text(str(refusal.getsockname()[1]), encoding="ascii")
     Path(sys.argv[1]).write_text(str(server.server_port), encoding="ascii")
     server.serve_forever()
 PY
@@ -61,7 +93,7 @@ port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
 # Scope the locked CEF library ahead of libc only in the browser process tree.
 [[ -f "$2" && "$2" == /*/libcef.so ]]
-env LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..120}; do
@@ -76,6 +108,20 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
 grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
+xdotool mousemove --window "$window" 350 170
+wait_palette() {
+  local theme="$1" sample
+  for _ in {1..50}; do
+    if sample="$(python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" "$theme" 2>&1)"; then
+      printf '%s\n' "$sample"
+      return 0
+    fi
+    sleep 0.20
+  done
+  printf 'Native %s paint did not settle: %s\n' "$theme" "$sample" >&2
+  return 1
+}
+wait_palette light
 timeout 5 xdotool windowactivate --sync "$window"
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-redirect"
@@ -96,6 +142,35 @@ done
 [[ "$navigated" == yes ]] || { echo "The address field did not navigate to the redirected local fixture." >&2; exit 1; }
 grep -F '"GET /symul-redirect HTTP/' "$scratch/fixture.log"
 grep -F '"GET /symul-second HTTP/' "$scratch/fixture.log"
+menu_metrics() { python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" menu-metrics; }
+menu_baseline() {
+  local measured ignored_light ignored_dark
+  for _ in {1..50}; do
+    if measured="$(menu_metrics 2>"$scratch/menu-metrics.log")"; then
+      read -r menu_origin ignored_light ignored_dark <<< "$measured"
+      return 0
+    fi
+    sleep 0.15
+  done
+  cat "$scratch/menu-metrics.log" >&2
+  return 1
+}
+wait_menu() {
+  local mode="$1" last="not yet painted" current light dark
+  for _ in {1..50}; do
+    if last="$(menu_metrics 2>"$scratch/menu-metrics.log")"; then
+      read -r current light dark <<< "$last"
+      case "$mode" in
+        menu-light) (( current >= menu_origin + 24 && light >= 60 )) && return 0 ;;
+        menu-dark) (( current >= menu_origin + 24 && dark >= 60 )) && return 0 ;;
+        menu-hidden) (( current >= menu_origin - 2 && current <= menu_origin + 2 )) && return 0 ;;
+      esac
+    fi
+    sleep 0.15
+  done
+  printf 'The menu did not reach %s: origin/light/dark=%s, baseline=%s\n' "$mode" "$last" "$menu_origin" >&2
+  return 1
+}
 wait_title() {
   local title="$1"
   for _ in {1..60}; do
@@ -122,9 +197,18 @@ done
 (( after_reload > before_reload )) || { echo "Reload did not request the current local page again." >&2; exit 1; }
 wait_title 'Local Navigation Ready'
 
-# Keep both CEF BrowserViews live. Neither switch should reload a page.
-xdotool key --clearmodifiers ctrl+t
+# Keyboard dismissal restores the Menu trigger; Space reopens from that focus.
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+xdotool key --clearmodifiers space
+wait_menu menu-light
+xdotool key --clearmodifiers space
 wait_title 'Symul | Start'
+echo "The native menu restored keyboard focus and opened a real tab."
+# Keep both CEF BrowserViews live. Neither switch should reload a page.
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-third"
 xdotool key --clearmodifiers Return
@@ -148,15 +232,362 @@ wait_title 'Local Fixture Ready'
 xdotool mousemove --window "$window" 128 23 click 1
 wait_title 'Local Navigation Ready'
 echo "Two real Symul tabs retained independent page and history state."
+
+# Search live titles in Symul's native in-window switcher. Typing and dismissing
+# never navigates a fixture; Enter deliberately activates the selected tab.
+switcher_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "no such fixture title"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers Escape
+wait_title 'Local Navigation Ready'
+
+# The visible summary control also opens the search, on the same native XID.
+xdotool mousemove --window "$window" 100 65 click 1
+xdotool type --clearmodifiers "Second Live Tab Ready"
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers Return
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$switcher_requests" ]] || {
+  echo "Opening the native switcher or moving between tabs reloaded a fixture." >&2
+  exit 1
+}
+echo "Native in-window title search selected an existing tab without touching page data."
+# Close the active second tab without closing the native window.
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Second Live Tab Ready'
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Tab Tab space
+xdotool type --clearmodifiers "Local Navigation Ready"
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Fixture Ready'
+xdotool mousemove --window "$window" 128 23 click 1
+wait_title 'Local Navigation Ready'
+echo "Ctrl+W closed only the active tab; the survivor retained its navigation history."
+
+# Opening again proves the real browser close callback released the preview slot.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+open_extra_fixture() {
+  local index="$1"
+  xdotool key --clearmodifiers ctrl+l ctrl+a
+  xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-extra-$index"
+  xdotool key --clearmodifiers Return
+  wait_title "Symul Extra Tab $index"
+}
+open_extra_fixture 2
+for index in 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+t
+  wait_title 'Symul | Start'
+  open_extra_fixture "$index"
+done
+# At the preview limit, another Ctrl+T must not add a seventh page.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul Extra Tab 6'
+cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+for index in 2 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "Symul Extra Tab $index"
+done
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+
+width_now() { xdotool getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}'; }
+xdotool windowsize "$window" 320 590
+for _ in {1..40}; do
+  width="$(width_now)"
+  [[ "$width" =~ ^[0-9]+$ ]] && (( width >= 300 && width < 332 )) && break
+  sleep 0.15
+done
+[[ "$width" =~ ^[0-9]+$ ]] && (( width >= 300 && width < 332 )) || {
+  echo "The native window did not reach the summary-only test width: $width" >&2
+  exit 1
+}
+xdotool mousemove --window "$window" 110 64 click 1
+xdotool type --clearmodifiers "Symul Extra Tab 6"
+xdotool key --clearmodifiers Return
+wait_title 'Symul Extra Tab 6'
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+# The Menu trigger fits beside the title/count control at this physical width.
+menu_baseline
+xdotool mousemove --window "$window" 253 64 click 1
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Local Navigation Ready'
+xdotool windowsize "$window" 1000 720
+for _ in {1..40}; do
+  width="$(width_now)"
+  [[ "$width" =~ ^[0-9]+$ ]] && (( width >= 900 )) && break
+  sleep 0.15
+done
+[[ "$width" =~ ^[0-9]+$ ]] && (( width >= 900 )) || {
+  echo "The native window did not widen again: $width" >&2
+  exit 1
+}
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]] || {
+  echo "Cycling or finding a hidden live tab reloaded a fixture." >&2
+  exit 1
+}
+echo "Six real Symul tabs cycled in order and remained searchable in the narrow window."
+# Home loads the built-in Start document in the current tab, without allocating
+# a seventh tab or contacting the fixture server. A second click on Start is a
+# no-op so Back should reach the pre-Home page directly.
+home_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool mousemove --window "$window" 292 23 click 1
+wait_title 'Symul | Start'
+xdotool mousemove --window "$window" 292 23 click 1
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul Extra Tab 2'
+for index in 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "Symul Extra Tab $index"
+done
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul | Start'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$home_requests" ]] || {
+  echo "Home reloaded an HTTP fixture or disturbed another live tab." >&2
+  exit 1
+}
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Navigation Ready'
+echo "Native Home opened offline Start without adding a tab; Back restored the preceding page."
+# Return to two live tabs, preserving the original native-window close test.
+for index in 6 5 4 3; do
+  xdotool key --clearmodifiers ctrl+shift+a
+  xdotool type --clearmodifiers "Symul Extra Tab $index"
+  xdotool key --clearmodifiers Return
+  wait_title "Symul Extra Tab $index"
+  xdotool key --clearmodifiers ctrl+w
+  wait_title "Symul Extra Tab $((index-1))"
+done
+wait_browser_exit() {
+  local method="$1"
+  for _ in {1..80}; do
+    if ! kill -0 "$browser_pid" 2>/dev/null; then
+      wait "$browser_pid"
+      browser_pid=''
+      echo "Symul opened a real local CEF page and closed normally under Xvfb ($method)."
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "Symul did not close normally: $method" >&2
+  return 1
+}
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
-for _ in {1..80}; do
-  if ! kill -0 "$browser_pid" 2>/dev/null; then
-    wait "$browser_pid"
-    browser_pid=''
-    echo "Symul opened a real local CEF page and closed normally under Xvfb."
-    exit 0
+wait_browser_exit 'native window with two tabs'
+
+# Start a second disposable session to test the last-tab policy separately.
+env SYMUL_CHROME_THEME=dark LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --onlyvisible --name 'Symul.*Local Fixture Ready' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
+xdotool mousemove --window "$window" 350 170
+wait_palette dark
+colors="$(dirname "$0")/linux-chrome-colors.py"
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+python3 "$colors" "$window" neutral
+refusal="$(cat "$scratch/refused.port")"
+[[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$refusal/symul-refused"
+xdotool key --clearmodifiers Return
+found_failure=''
+for _ in {1..60}; do
+  if python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1; then
+    found_failure=yes
+    break
   fi
   sleep 0.25
 done
-echo "Symul did not close normally after the window close event." >&2
-exit 1
+[[ "$found_failure" == yes ]] || {
+  cat "$scratch/status-check.log" >&2
+  echo "No visible native page-load failure for the refused main-frame fixture." >&2
+  exit 1
+}
+cat "$scratch/status-check.log"
+# Chromium can retry a refused page immediately and after a delay. A confirmed
+# current error should not flicker away when the same request is canceled.
+for _ in {1..28}; do
+  sleep 0.25
+  python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1 || {
+    cat "$scratch/status-check.log" >&2
+    echo "The confirmed failure notice vanished during same-page retries." >&2
+    exit 1
+  }
+done
+echo "The confirmed native failure notice survived automatic same-page retries."
+recover_before="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-smoke"
+xdotool key --clearmodifiers Return
+recovered=''
+for _ in {1..60}; do
+  requests="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
+  if (( requests > recover_before )) && python3 "$colors" "$window" neutral >"$scratch/status-check.log" 2>&1; then
+    recovered=yes
+    break
+  fi
+  sleep 0.25
+done
+[[ "$recovered" == yes ]] || { echo "The next real page did not clear the native failure notice." >&2; exit 1; }
+wait_title 'Local Fixture Ready'
+cat "$scratch/status-check.log"
+echo "Native failure status appeared for a refused loopback page and cleared on real recovery."
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-find"
+xdotool key --clearmodifiers Return
+wait_title 'Find Fixture Ready'
+last_metrics='no frame sampled'
+sample_find() {
+  local metrics
+  if ! metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    return 1
+  fi
+  last_metrics="$metrics"
+  read -r current painted marker control row_details <<< "$metrics"
+}
+fail_find() {
+  printf '%s\nLast synthetic sample [top, painted, active row, nonmatch painted, RGB:pixels:span:lines for four rows]: %s\n' "$1" "$last_metrics" >&2
+  if [[ -s "$scratch/find-metrics.log" ]]; then tail -c 500 "$scratch/find-metrics.log" >&2; fi
+  exit 1
+}
+ready=''
+for _ in {1..50}; do
+  if sample_find && (( painted == 0 && marker == 0 && control == 0 )); then
+    ready=yes; origin="$current"; baseline_details="$row_details"; break
+  fi
+  sleep 0.20
+done
+[[ "$ready" == yes ]] || fail_find "The unhighlighted synthetic fixture did not settle."
+xdotool mousemove --window "$window" 360 360 click 1
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-dark
+xdotool key --clearmodifiers Tab space
+xdotool type --clearmodifiers amber
+stable_find() {
+  local expected="$1" matches=0 previous=""
+  for _ in {1..60}; do
+    if sample_find && (( current >= origin + 18 && painted == 3 && control == 0 )) &&
+      [[ "$expected" == any || "$marker" == "$expected" ]]; then
+      if [[ "$marker" == "$previous" ]]; then
+        matches=$((matches + 1))
+      else
+        matches=1; previous="$marker"
+      fi
+      (( matches >= 5 )) && return 0
+    else
+      matches=0
+    fi
+    sleep 0.20
+  done
+  return 1
+}
+stable_find any || fail_find "Find did not reveal in-window controls and highlight all three matches only."
+if (( marker == 0 )); then
+  # A native initial Find may paint all occurrences before choosing one.
+  # Prime the selection, then prove both directions with separate keypresses.
+  xdotool key --clearmodifiers Return
+  stable_find 1 || fail_find "Find highlighted all rows but did not select the first match."
+fi
+first="$marker"
+next=$((first % 3 + 1))
+xdotool key --clearmodifiers Return
+stable_find "$next" || fail_find "Enter did not select the next active match."
+xdotool key --clearmodifiers shift+Return
+stable_find "$first" || fail_find "Shift+Enter did not restore the original active match."
+xdotool key --clearmodifiers Escape
+cleared=''
+for _ in {1..60}; do
+  if sample_find && (( current == origin && painted == 0 && marker == 0 && control == 0 )) &&
+    [[ "$row_details" == "$baseline_details" ]]; then
+    cleared=yes; break
+  fi
+  sleep 0.20
+done
+[[ "$cleared" == yes ]] || fail_find "Escape did not dismiss Find and clear all real highlights."
+wait_title 'Find Fixture Ready'
+echo "Native Find painted real matches, stepped forward/back, and cleared without replacing the page."
+# Observe an actual loading subresource while leaving the main document committed.
+button_pixels() { python3 "$colors" "$window" load-button; }
+reload_pixels="$(button_pixels)"
+wait_button_pixels() {
+  local relation="$1" previous="" same=0 sample
+  for _ in {1..60}; do
+    if sample="$(button_pixels)"; then
+      if [[ "$relation" == reload && "$sample" == "$reload_pixels" ]] ||
+         [[ "$relation" == stop && "$sample" != "$reload_pixels" ]]; then
+        if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
+        else same=1; previous="$sample"; fi
+        (( same >= 3 )) && return 0
+      else same=0; fi
+    fi
+    sleep 0.15
+  done
+  echo "The active tab never displayed the expected $relation button." >&2
+  return 1
+}
+held_hits() { awk '/Held image request entered\./ {n++} END {print n+0}' "$scratch/fixture.log"; }
+page_hits() { awk '/GET \/symul-stop HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+wait_held_hits() {
+  local expected="$1"
+  for _ in {1..60}; do
+    (( $(held_hits) >= expected )) && return 0
+    sleep 0.15
+  done
+  echo "The fixture did not start the expected held request." >&2
+  return 1
+}
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-stop"
+xdotool key --clearmodifiers Return
+wait_title 'Held Resource Ready'
+wait_held_hits 1
+wait_button_pixels stop
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+wait_button_pixels reload
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Held Resource Ready'
+wait_button_pixels stop
+xdotool mousemove --window "$window" 210 23 click 1
+xdotool mousemove --window "$window" 350 170
+wait_button_pixels reload
+[[ ! -e "$scratch/release-stop-image" && "$(page_hits)" == 1 ]]
+python3 "$colors" "$window" neutral
+xdotool mousemove --window "$window" 210 23 click 1
+xdotool mousemove --window "$window" 350 170
+wait_held_hits 2
+wait_button_pixels stop
+[[ "$(page_hits)" == 2 ]]
+: >"$scratch/release-stop-image"
+wait_button_pixels reload
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul | Start'
+echo "Native Stop canceled the active held load and a separate Reload fetched it again."
+timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
+wait_browser_exit 'Ctrl+W on the last tab'

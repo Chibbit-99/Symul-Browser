@@ -12,6 +12,7 @@ from pathlib import Path
 import platform
 import re
 import secrets
+import socket
 import stat
 from statistics import median
 import subprocess
@@ -357,6 +358,61 @@ def method_summary(records, tabs):
     }
 
 
+def check_loopback_only():
+    if {name for _, name in socket.if_nameindex()} != {"lo"}:
+        raise RuntimeError("strict baseline needs a network namespace with loopback only")
+
+
+def delegated_parent(path):
+    if platform.system() != "Linux" or os.geteuid() == 0:
+        raise RuntimeError("live measurement needs an unprivileged Linux process")
+    if path is None:
+        raise RuntimeError("supply a writable delegated cgroup-v2 parent")
+    path = path.resolve(strict=True)
+    if path == CGROOT or not within(path, CGROOT):
+        raise RuntimeError("supply an unprivileged delegated cgroup below /sys/fs/cgroup")
+    if not (CGROOT / "cgroup.controllers").is_file():
+        raise RuntimeError("cgroup v2 is required; no RSS or session-only fallback")
+    return path
+
+
+def probe_cgroup(parent):
+    """Check containment and readable PSS for a synthetic child, not CEF."""
+    parent = delegated_parent(parent)
+    with own_group(parent) as group:
+        child = subprocess.Popen(
+            [
+                sys.executable, "-c", JOIN_AND_EXEC, str(group / "cgroup.procs"),
+                sys.executable, "-c", "import time; time.sleep(30)",
+            ],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            until(
+                lambda: child.pid in members(group), 3,
+                "could not migrate a same-user synthetic child into the delegated group",
+            )
+            proc = Path(f"/proc/{child.pid}/smaps_rollup")
+            pss_kib(proc.read_text())
+        finally:
+            stop(child)
+        until(lambda: not members(group), 3, "synthetic child did not leave the group")
+    print(json.dumps({
+        "delegated_cgroup_v2": True,
+        "synthetic_child_pss_readable": True,
+        "cef_pss": "UNVERIFIED",
+    }))
+
+
+def logical_build_bytes(binary, runtime, app_digest, cef_digest):
+    return {
+        "app_binary_bytes": binary.stat().st_size,
+        "app_binary_sha256": app_digest,
+        "cef_runtime": regular_bytes(runtime),
+        "libcef_sha256": cef_digest,
+    }
+
+
 def worker(args, root):
     # xvfb-run must provide a private, authenticated X server inside this scratch root.
     auth = Path(os.environ["XAUTHORITY"])
@@ -402,12 +458,9 @@ def worker(args, root):
             "sample_count": SAMPLE_COUNT,
             "sample_interval_seconds": SAMPLE_INTERVAL,
         },
-        "logical_build_bytes": {
-            "app_binary_bytes": args.binary.stat().st_size,
-            "app_binary_sha256": app_digest,
-            "cef_runtime": regular_bytes(args.runtime),
-            "libcef_sha256": cef_digest,
-        },
+        "logical_build_bytes": logical_build_bytes(
+            args.binary, args.runtime, app_digest, cef_digest,
+        ),
         "one_tab": one,
         "two_tabs": two,
         "difference_of_condition_median_pss_kib": (
@@ -418,15 +471,8 @@ def worker(args, root):
 
 
 def run(args):
-    if platform.system() != "Linux":
-        raise RuntimeError("this baseline needs Linux cgroup-v2 and smaps_rollup")
     args.binary = args.binary.resolve(strict=True)
     args.runtime = args.runtime.resolve(strict=True)
-    args.cgroup_parent = args.cgroup_parent.resolve(strict=True)
-    if args.cgroup_parent == CGROOT or not within(args.cgroup_parent, CGROOT):
-        raise RuntimeError("supply an unprivileged delegated cgroup below /sys/fs/cgroup")
-    if not (CGROOT / "cgroup.controllers").is_file():
-        raise RuntimeError("cgroup v2 is required; no RSS or session-only fallback")
     if not args.binary.is_file() or not os.access(args.binary, os.X_OK):
         raise RuntimeError("binary must be the trusted executable from the named locked build")
     library = args.runtime / "libcef.so"
@@ -439,6 +485,24 @@ def run(args):
         raise RuntimeError("supply the exact extracted CEF runtime directory, separate from the app")
     if not re.fullmatch(r"[0-9a-f]{40}", args.revision) or not 1 <= args.trials <= 10:
         raise ValueError("revision must be a full Git SHA and trials must be 1 through 10")
+    if args.bytes_only:
+        if args._worker:
+            raise ValueError("bytes-only must not use the native worker")
+        print(json.dumps({
+            "kind": "logical-build-bytes-only",
+            "revision_declared": args.revision,
+            "build_kind_declared": args.build_kind,
+            "cef_id_declared": args.cef_id,
+            "logical_build_bytes": logical_build_bytes(
+                args.binary, args.runtime, digest(args.binary), digest(library),
+            ),
+            "live_profile_bytes": None,
+            "proportional_memory": None,
+        }, indent=2))
+        return
+    args.cgroup_parent = delegated_parent(args.cgroup_parent)
+    if args.require_loopback_only:
+        check_loopback_only()
     if args._worker:
         worker(args, Path(args._worker))
         return
@@ -452,6 +516,7 @@ def run(args):
                 str(args.runtime), "--cgroup-parent", str(args.cgroup_parent),
                 "--revision", args.revision, "--build-kind", args.build_kind,
                 "--cef-id", args.cef_id, "--trials", str(args.trials), "--_worker", str(root),
+                *(["--require-loopback-only"] if args.require_loopback_only else []),
             ],
             check=True, env=env,
         )
@@ -526,6 +591,39 @@ class BaselineTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "no RSS fallback"):
                 stable_sample(Path("/test"), browser)
 
+    def test_strict_loopback_preflight_refuses_other_interfaces(self):
+        with patch.object(socket, "if_nameindex", return_value=[(1, "lo")]):
+            check_loopback_only()
+        with patch.object(socket, "if_nameindex", return_value=[(1, "lo"), (2, "eth0")]):
+            with self.assertRaisesRegex(RuntimeError, "loopback only"):
+                check_loopback_only()
+
+    def test_static_bytes_mode_never_uses_a_cgroup_or_launches_a_process(self):
+        module = sys.modules[__name__]
+        args = SimpleNamespace(
+            binary=Path("/test/symul"), runtime=Path("/test/cef"),
+            revision="a" * 40, build_kind="debug", cef_id="locked fixture",
+            trials=5, bytes_only=True, _worker=None,
+        )
+        expected = {"app_binary_bytes": 4, "cef_runtime": {"bytes": 10, "files": 2}}
+        with (
+            patch.object(Path, "resolve", lambda self, strict=False: self),
+            patch.object(Path, "is_file", return_value=True),
+            patch.object(Path, "is_symlink", return_value=False),
+            patch.object(Path, "is_dir", return_value=True),
+            patch.object(os, "access", return_value=True),
+            patch.object(module, "digest", return_value="digest-fixture"),
+            patch.object(module, "logical_build_bytes", return_value=expected),
+            patch.object(module, "delegated_parent", side_effect=AssertionError("no cgroup")),
+            patch.object(subprocess, "run", side_effect=AssertionError("no child")),
+            patch("builtins.print") as output,
+        ):
+            run(args)
+        result = json.loads(output.call_args.args[0])
+        self.assertEqual(result["logical_build_bytes"], expected)
+        self.assertIsNone(result["proportional_memory"])
+        self.assertIsNone(result["live_profile_bytes"])
+
     def test_fixture_bodies_are_local_static_html(self):
         self.assertEqual(set(PAGES), {"/symul-smoke", "/symul-second", "/symul-third"})
         for body in PAGES.values():
@@ -538,10 +636,24 @@ def main():
     if sys.argv[1:] == ["--self-test"]:
         unittest.main(argv=[sys.argv[0]])
         return
-    parser = argparse.ArgumentParser(description=__doc__)
+    if len(sys.argv) == 3 and sys.argv[1] == "--probe-cgroup":
+        try:
+            probe_cgroup(Path(sys.argv[2]))
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise SystemExit(f"cgroup probe invalid: {exc}") from exc
+        return
+    parser = argparse.ArgumentParser(
+        description=__doc__,
+        epilog="Run --self-test or --probe-cgroup DELEGATED_PATH for isolated preflight.",
+    )
     parser.add_argument("binary", type=Path)
     parser.add_argument("runtime", type=Path)
-    parser.add_argument("--cgroup-parent", required=True, type=Path)
+    parser.add_argument("--cgroup-parent", type=Path)
+    parser.add_argument("--bytes-only", action="store_true", help="no process launch or memory claim")
+    parser.add_argument(
+        "--require-loopback-only", action="store_true",
+        help="fail if any non-loopback interface is visible",
+    )
     parser.add_argument("--revision", required=True)
     parser.add_argument("--build-kind", required=True, choices=["debug", "release"])
     parser.add_argument("--cef-id", required=True)

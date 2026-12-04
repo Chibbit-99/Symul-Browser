@@ -1,6 +1,7 @@
 //! Native controls for the visible Symul browser tab.
 
 use cef::*;
+use symul::launch;
 use url::Url;
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
@@ -9,6 +10,7 @@ const BACK: i32 = 103;
 const FORWARD: i32 = 104;
 const RELOAD: i32 = 105;
 pub(super) const FOCUS_ADDRESS: i32 = 106;
+const HOME: i32 = 107;
 
 const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
@@ -36,11 +38,16 @@ pub(super) fn toolbar(window: &Window) -> Option<Panel> {
         ..BoxLayoutSettings::default()
     }))?;
 
-    for (id, title) in [(BACK, "Back"), (FORWARD, "Forward"), (RELOAD, "Reload")] {
+    for (id, title) in [
+        (BACK, "Back"),
+        (FORWARD, "Forward"),
+        (RELOAD, LoadAction::Reload.label()),
+        (HOME, "Home"),
+    ] {
         let mut delegate = NavigationButton::new();
         let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
         button.set_id(id);
-        button.set_enabled(i32::from(id == RELOAD));
+        button.set_enabled(0);
         toolbar.add_child_view(Some(&mut View::from(&button)));
     }
     let mut field = View::from(&address);
@@ -55,12 +62,17 @@ pub(super) fn synchronize(window: &Window) {
     let Some(field) = address_field(window) else {
         return;
     };
-    if let Some(browser) = content_view(window).and_then(|view| view.browser()) {
+    if let Some(browser) = active_browser(window) {
         sync_address(&field, &browser);
-        sync_buttons(window, browser.can_go_back(), browser.can_go_forward());
+        sync_buttons(
+            window,
+            browser.can_go_back(),
+            browser.can_go_forward(),
+            Some(browser.is_loading() != 0),
+        );
     } else {
         set_address(&field, "");
-        sync_buttons(window, 0, 0);
+        sync_buttons(window, 0, 0, None);
     }
 }
 
@@ -94,9 +106,18 @@ pub(super) fn address_changed(
 }
 
 pub(super) fn loading_changed(browser: Option<&mut Browser>, can_back: i32, can_forward: i32) {
-    if let Some(window) = window_for_browser(browser) {
-        sync_buttons(&window, can_back, can_forward);
-    }
+    let Some(browser) = browser else {
+        return;
+    };
+    let id = browser.identifier();
+    let Some(window) = window_for_browser(Some(browser)) else {
+        return;
+    };
+    let Some(active) = active_browser(&window).filter(|active| active.identifier() == id) else {
+        return;
+    };
+    let loading = active.is_loading() != 0;
+    sync_buttons(&window, can_back, can_forward, Some(loading));
 }
 
 pub(super) fn window_for_browser(browser: Option<&mut Browser>) -> Option<Window> {
@@ -111,12 +132,81 @@ fn content_view(window: &Window) -> Option<BrowserView> {
     window.view_for_id(ACTIVE_VIEW_ID)?.as_browser_view()
 }
 
-fn sync_buttons(window: &Window, can_back: i32, can_forward: i32) {
-    for (id, enabled) in [(BACK, can_back), (FORWARD, can_forward)] {
+fn active_browser(window: &Window) -> Option<Browser> {
+    content_view(window)?
+        .browser()
+        .filter(|browser| browser.is_valid() != 0)
+}
+
+fn sync_buttons(window: &Window, can_back: i32, can_forward: i32, loading: Option<bool>) {
+    for (id, enabled) in [
+        (BACK, can_back),
+        (FORWARD, can_forward),
+        (HOME, i32::from(loading.is_some())),
+    ] {
         if let Some(button) = window.view_for_id(id) {
             button.set_enabled(enabled);
         }
     }
+    if let Some(button) = window
+        .view_for_id(RELOAD)
+        .and_then(|view| view.as_button())
+        .and_then(|button| button.as_label_button())
+    {
+        let action = LoadAction::for_loading(loading.unwrap_or(false));
+        let shown = CefString::from(&button.text()).to_string();
+        if shown != action.label() {
+            button.set_text(Some(&CefString::from(action.label())));
+        }
+        button.set_enabled(i32::from(loading.is_some()));
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum LoadAction {
+    Reload,
+    Stop,
+}
+
+impl LoadAction {
+    fn for_loading(is_loading: bool) -> Self {
+        if is_loading {
+            return Self::Stop;
+        }
+        Self::Reload
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Reload => "Reload",
+            Self::Stop => "Stop",
+        }
+    }
+
+    fn for_press(is_loading: bool, shown: &str) -> Option<Self> {
+        let current = Self::for_loading(is_loading);
+        // If CEF changed state since the label was presented, refresh the label
+        // instead of interpreting a stale Stop click as an unexpected Reload.
+        (shown == current.label()).then_some(current)
+    }
+}
+
+fn press_load_button(button: &Button, browser: &Browser) -> bool {
+    let Some(label) = button.as_label_button() else {
+        return false;
+    };
+    let loading = browser.is_loading() != 0;
+    let shown = CefString::from(&label.text()).to_string();
+    match LoadAction::for_press(loading, &shown) {
+        Some(LoadAction::Reload) => browser.reload(),
+        Some(LoadAction::Stop) => browser.stop_load(),
+        None => {
+            let current = LoadAction::for_loading(loading);
+            label.set_text(Some(&CefString::from(current.label())));
+            return false;
+        }
+    }
+    true
 }
 
 fn set_address(field: &Textfield, url: &str) {
@@ -179,10 +269,24 @@ wrap_button_delegate! {
             let Some(window) = button.window() else { return };
             let Some(webview) = content_view(&window) else { return };
             let Some(browser) = webview.browser() else { return };
+            if browser.is_valid() == 0 {
+                return;
+            }
             match button.id() {
                 BACK if browser.can_go_back() != 0 => browser.go_back(),
                 FORWARD if browser.can_go_forward() != 0 => browser.go_forward(),
-                RELOAD => browser.reload(),
+                RELOAD => {
+                    if !press_load_button(button, &browser) {
+                        return;
+                    }
+                }
+                HOME => {
+                    let Some(frame) = browser.main_frame() else { return };
+                    let current = CefString::from(&frame.url()).to_string();
+                    if let Some(destination) = launch::home_destination(Some(&current)) {
+                        frame.load_url(Some(&CefString::from(destination)));
+                    }
+                }
                 _ => return,
             }
             webview.request_focus();
@@ -240,6 +344,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn load_button_revalidates_the_visible_intent_before_dispatch() {
+        assert_eq!(LoadAction::for_loading(false).label(), "Reload");
+        assert_eq!(LoadAction::for_loading(true).label(), "Stop");
+        let reload = LoadAction::for_press(false, "Reload");
+        assert_eq!(reload, Some(LoadAction::Reload));
+        assert_eq!(LoadAction::for_press(true, "Stop"), Some(LoadAction::Stop));
+        assert_eq!(LoadAction::for_press(false, "Stop"), None);
+        assert_eq!(LoadAction::for_press(true, "Reload"), None);
+        assert_eq!(LoadAction::for_press(true, ""), None);
+    }
+
+    #[test]
     fn explicit_http_and_safe_bare_hosts_are_navigable() {
         for (typed, expected) in [
             (
@@ -260,6 +376,7 @@ mod tests {
             "javascript:alert(1)",
             "file:///tmp/sample",
             "data:text/html,example",
+            launch::start_page(),
             "//example.test",
             "https://name:secret@example.test/",
             "help",

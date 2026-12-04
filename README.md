@@ -4,7 +4,11 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Where things stand
 
-The first native milestone passed on Ubuntu 22.04: Symul opened a local fixture in a real CEF window and closed normally with the sandbox configuration unchanged. This is a developer preview, not an installer. Windows needs its own native entry point and launch test.
+The Ubuntu 22.04 developer preview has native Back, Forward, Reload/Stop, offline Home, Find in Page, and six user-opened live tabs. The [combined Ubuntu smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47317038587) verified the narrow tab switcher at 320 pixels, Find in both directions, Home and Back, and a native notice that clears when a failed page recovers. [Ubuntu also verified](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47317226048) that Stop halts an active load without reloading, while a separate Reload fetches again. Profiles are disposable in this preview; there is no installer, user-profile migration or release.
+
+Use Ctrl+L to edit the address, Ctrl+T to open a tab, Ctrl+Tab to cycle, Ctrl+Shift+A to search live tabs by title, and Ctrl+W to close the active tab. The title-and-count button also opens tab search. Ctrl+F opens Find in Page; Enter and Shift+Enter move through matches, and Escape closes it. Symul defaults to a light tab strip. The developer-only `SYMUL_CHROME_THEME=dark` switches the tab strip, not the address field or site content.
+
+An [experimental Windows x64 client DLL](https://github.com/Chibbit-99/Symul-Browser/pull/19) builds and exports the expected entry point. It has not been loaded or launched. Windows bootstrap, sandbox, and native smoke remain separate gates.
 
 See [Linux development and launch](docs/linux-development.md) for the tested setup and [migration verification](docs/migration-verification-matrix.md) for which feature batches have independent evidence.
 

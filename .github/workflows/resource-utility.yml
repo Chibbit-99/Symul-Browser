@@ -20,3 +20,34 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 scripts/linux-resource-baseline.py --self-test
+
+  build-bytes:
+    name: One-time static byte measurement
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/linux-resource-baseline'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      MEASURED_SOURCE: 064330fa217018c5ee431c8bc51ddda679f61547
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify that the browser source is unchanged
+        run: |
+          git merge-base --is-ancestor "$MEASURED_SOURCE" HEAD
+          git diff --exit-code "$MEASURED_SOURCE" HEAD -- Cargo.lock Cargo.toml build.rs src crates
+          printf 'CEF_PATH=%s/symul-cef-bytes\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sha256sum Cargo.lock
+      - name: Compile the locked developer release profile
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustc +stable --version -v
+          cargo +stable build --release --locked --bin symul --features desktop
+      - name: Count exact bytes without launching anything
+        run: |
+          mapfile -t candidates < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#candidates[@]}" == 1 ]]
+          runtime="$(dirname "${candidates[0]}")"
+          python3 scripts/linux-resource-baseline.py target/release/symul "$runtime" \
+            --revision "$MEASURED_SOURCE" --build-kind release --cef-id '158.0.0+158.0.6' --bytes-only

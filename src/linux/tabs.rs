@@ -2,20 +2,68 @@
 
 use std::{
     cell::{Cell, RefCell},
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
 
 use cef::*;
-use symul_chrome::{Chrome, FocusRequest, TabId};
+use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
 
-use super::{APP_NAME, PageClient, PageViewStyle, navigation};
+use super::{
+    APP_NAME, PageClient, PageViewStyle,
+    app_menu::{self, Action as MenuAction, AppMenu},
+    appearance::ChromeAppearance,
+    find_bar::{self, FindBar},
+    navigation,
+    page_status::{self, PageStatus},
+    tab_switcher::{self, Picker},
+};
 
-const MAX_TABS: usize = 2;
+const MAX_TABS: usize = 6;
+const STRIP_PADDING: i32 = 8;
+const STRIP_GAP: i32 = 6;
+const CHIP_WIDTH: i32 = 106;
+// Chrome::view reserves 152 px for the summary and uses 112 px per
+// projected chip. Translate the measured native width into that system.
+const MODEL_SUMMARY_WIDTH: u32 = 152;
+const NATIVE_SUMMARY_WIDTH: u32 =
+    (tab_switcher::SUMMARY_WIDTH + app_menu::MENU_WIDTH + STRIP_GAP + 2 * STRIP_PADDING) as u32;
+
+fn strip_model_width(client_width: u32) -> u32 {
+    client_width.saturating_sub(NATIVE_SUMMARY_WIDTH - MODEL_SUMMARY_WIDTH)
+}
+
+fn client_width(window: &Window) -> u32 {
+    let width = window.client_area_bounds_in_screen().width;
+    u32::try_from(if width > 0 {
+        width
+    } else {
+        window.size().width
+    })
+    .unwrap_or(0)
+}
+
+fn next_tab(model: &Chrome) -> Option<TabId> {
+    // The full logical order is independent of the currently fitted chips.
+    let strip = model.view(u32::MAX);
+    let tabs = strip.visible_tabs;
+    if tabs.len() < 2 {
+        return None;
+    }
+    let active = tabs.iter().position(|tab| Some(tab.id()) == strip.active)?;
+    Some(tabs[(active + 1) % tabs.len()].id())
+}
 const TAB_STRIP: i32 = 110;
 const CONTENT_DECK: i32 = 111;
 const NEW_TAB: i32 = 112;
 const CYCLE_TAB: i32 = 113;
+const CLOSE_TAB: i32 = 114;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TabClose {
+    Requested,
+    Ready,
+}
 
 struct LiveView {
     id: TabId,
@@ -25,9 +73,17 @@ struct LiveView {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    appearance: ChromeAppearance,
     model: RefCell<Chrome>,
+    picker: RefCell<Option<Picker>>,
+    app_menu: RefCell<Option<AppMenu>>,
+    find_bar: RefCell<Option<FindBar>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
+    tab_closes: RefCell<HashMap<TabId, TabClose>>,
+    status_tab: Cell<Option<TabId>>,
+    page_status: RefCell<PageStatus>,
+    strip_width: Cell<u32>,
     destroyed: Cell<bool>,
 }
 
@@ -38,16 +94,19 @@ impl Tabs {
         strip.set_id(TAB_STRIP);
         strip.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 6,
+            between_child_spacing: STRIP_GAP,
             inside_border_insets: Insets {
                 top: 3,
-                left: 8,
+                left: STRIP_PADDING,
                 bottom: 3,
-                right: 8,
+                right: STRIP_PADDING,
             },
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
+        let menu = AppMenu::build(Rc::downgrade(self), self.appearance)?;
+        let find_bar = FindBar::build()?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
         deck.set_to_fill_layout()?;
@@ -59,33 +118,58 @@ impl Tabs {
         }))?;
         window.add_child_view(Some(&mut View::from(&navigation)));
         window.add_child_view(Some(&mut View::from(&strip)));
+        picker.attach(window, &strip);
+        *self.picker.borrow_mut() = Some(picker);
+        menu.attach(window, &strip);
+        *self.app_menu.borrow_mut() = Some(menu);
+        find_bar.attach(window);
+        *self.find_bar.borrow_mut() = Some(find_bar);
+        page_status::attach(window)?;
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
         column.set_flex_for_view(Some(&mut deck_view), 1);
         window.set_accelerator(NEW_TAB, 84, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_TAB, 9, 0, 1, 0, 1);
+        window.set_accelerator(CLOSE_TAB, 87, 0, 1, 0, 1);
 
         self.open(window, initial_address)
     }
 
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
+            app_menu::OPEN_MENU => {
+                self.app_menu_action(window, MenuAction::Toggle);
+                true
+            }
+            app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
+            find_bar::OPEN_FIND => {
+                if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
+                    return false;
+                }
+                if let Some(menu) = self.menu() {
+                    menu.close(window, true);
+                }
+                self.find_bar().is_some_and(|bar| bar.open(window))
+            }
+            tab_switcher::TOGGLE => {
+                self.toggle_switcher(window);
+                true
+            }
             NEW_TAB => {
                 if let Ok(address) = symul::launch::destination([] as [&str; 0]) {
                     let _ = self.open(window, &address);
                 }
                 true
             }
+            CLOSE_TAB => {
+                self.dismiss_menu(window);
+                self.dismiss_find(window);
+                self.dismiss_switcher(window);
+                self.request_tab_close(window);
+                true
+            }
             CYCLE_TAB => {
-                let alternate = {
-                    let model = self.model.borrow();
-                    let strip = model.view(u32::MAX);
-                    strip
-                        .visible_tabs
-                        .iter()
-                        .find(|tab| Some(tab.id()) != strip.active)
-                        .map(symul_chrome::Tab::id)
-                };
+                let alternate = next_tab(&self.model.borrow());
                 if let Some(alternate) = alternate {
                     self.activate(window, alternate);
                 }
@@ -95,8 +179,72 @@ impl Tabs {
         }
     }
 
+    fn menu(&self) -> Option<AppMenu> {
+        self.app_menu.borrow().clone()
+    }
+
+    pub(super) fn dismiss_menu(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.close(window, false);
+        }
+    }
+
+    fn can_open_tab(&self) -> bool {
+        !self.destroyed.get()
+            && self.views.borrow().len() < MAX_TABS
+            && self.browsers.borrow().len() < MAX_TABS
+    }
+
+    pub(super) fn app_menu_action(self: &Rc<Self>, window: &Window, action: MenuAction) {
+        if self.destroyed.get() {
+            return;
+        }
+        let Some(menu) = self.menu() else {
+            return;
+        };
+        if action == MenuAction::Toggle {
+            if !menu.close(window, true) {
+                self.dismiss_find(window);
+                self.dismiss_switcher(window);
+                menu.open(window, self.can_open_tab());
+            }
+            return;
+        }
+        if !menu.close(window, true) {
+            return;
+        }
+        let command = match action {
+            MenuAction::Toggle => return,
+            MenuAction::NewTab => NEW_TAB,
+            MenuAction::Find => find_bar::OPEN_FIND,
+            MenuAction::TabSwitcher => tab_switcher::TOGGLE,
+        };
+        self.on_accelerator(window, command);
+    }
+
+    fn find_bar(&self) -> Option<FindBar> {
+        self.find_bar.borrow().clone()
+    }
+
+    pub(super) fn dismiss_find(&self, window: &Window) {
+        if let Some(bar) = self.find_bar() {
+            bar.dismiss(window, false);
+        }
+    }
+
+    pub(super) fn find_handler(&self) -> Option<FindHandler> {
+        self.find_bar().map(|bar| bar.handler())
+    }
+
+    pub(super) fn find_document_changed(&self, browser: &mut Browser) {
+        if let Some(bar) = self.find_bar() {
+            bar.document_changed(browser);
+        }
+    }
+
     fn open(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
-        if self.destroyed.get() || self.views.borrow().len() >= MAX_TABS {
+        self.dismiss_menu(window);
+        if !self.can_open_tab() {
             return None;
         }
         let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
@@ -123,6 +271,7 @@ impl Tabs {
             self.model.borrow_mut().close_tab(id);
             return None;
         };
+        self.dismiss_find(window);
         self.views.borrow_mut().push(LiveView {
             id,
             button: button.clone(),
@@ -138,14 +287,234 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_menu(window);
+        let was_active = self.is_active(id);
         let activated = self.model.borrow_mut().activate_tab(id);
         if activated {
+            if !was_active {
+                self.dismiss_find(window);
+            }
             self.present(window, true);
         }
     }
 
+    pub(super) fn toggle_switcher(&self, window: &Window) {
+        if self.destroyed.get() {
+            return;
+        }
+        self.dismiss_menu(window);
+        let Some(picker) = self.picker.borrow().clone() else {
+            return;
+        };
+        if self.model.borrow().switcher_view().is_some() {
+            self.switcher_key(window, SwitcherKey::Cancel);
+            return;
+        }
+        self.dismiss_find(window);
+        self.model.borrow_mut().open_switcher();
+        picker.reset_query();
+        self.render_switcher(window);
+        let focus = self.model.borrow_mut().take_focus_request();
+        if focus == Some(FocusRequest::SwitcherSearch) {
+            picker.focus_search();
+        }
+    }
+
+    pub(super) fn update_switcher_query(&self, window: &Window, query: &str) {
+        let changed = {
+            let mut model = self.model.borrow_mut();
+            model
+                .switcher_view()
+                .is_some_and(|view| view.query != query)
+                && model.set_switcher_query(query)
+        };
+        if changed {
+            self.render_switcher(window);
+        }
+    }
+
+    pub(super) fn switcher_key(&self, window: &Window, key: SwitcherKey) -> bool {
+        if !matches!(
+            key,
+            SwitcherKey::Previous | SwitcherKey::Next | SwitcherKey::Confirm | SwitcherKey::Cancel
+        ) {
+            return false;
+        }
+        let handled = {
+            let mut model = self.model.borrow_mut();
+            if model.switcher_view().is_none() {
+                return false;
+            }
+            model.switcher_key(key)
+        };
+        if handled {
+            if matches!(key, SwitcherKey::Confirm | SwitcherKey::Cancel) {
+                self.present(window, true);
+            } else {
+                self.render_switcher(window);
+            }
+        }
+        // Absorb picker keys even with no matches, without navigating the page.
+        true
+    }
+
+    pub(super) fn choose_switcher_result(&self, window: &Window, id: TabId) {
+        let valid = self
+            .model
+            .borrow()
+            .switcher_view()
+            .is_some_and(|view| view.results.iter().any(|tab| tab.id() == id));
+        if valid {
+            self.activate(window, id);
+        }
+    }
+
+    fn dismiss_switcher(&self, window: &Window) {
+        let closed = {
+            let mut model = self.model.borrow_mut();
+            let closed = model.switcher_key(SwitcherKey::Cancel);
+            if closed {
+                let _ = model.take_focus_request();
+            }
+            closed
+        };
+        if closed {
+            self.render_switcher(window);
+        }
+    }
+
+    fn render_switcher(&self, window: &Window) {
+        let picker = self.picker.borrow().clone();
+        if let Some(picker) = picker {
+            let projection = tab_switcher::project(&self.model.borrow());
+            picker.render(window, &projection, self.appearance);
+        }
+    }
+
+    fn request_tab_close(&self, window: &Window) {
+        let Some(id) = self.model.borrow().view(u32::MAX).active else {
+            return;
+        };
+        let (live_tabs, host) = {
+            let tabs = self.views.borrow();
+            let host = tabs
+                .iter()
+                .find(|tab| tab.id == id)
+                .and_then(|tab| tab.view.browser())
+                .and_then(|browser| browser.host());
+            (tabs.len(), host)
+        };
+        if live_tabs == 1 {
+            // The last tab follows the usual window-close path, including
+            // any beforeunload dialog and the existing CEF shutdown gate.
+            window.close();
+        } else if let Some(host) = host {
+            let previous = self.tab_closes.borrow().get(&id).copied();
+            if previous != Some(TabClose::Ready) {
+                self.tab_closes.borrow_mut().insert(id, TabClose::Requested);
+                // A cancelled beforeunload never calls DoClose. It is safe
+                // to repeat this normal request if the user presses Ctrl+W again.
+                host.close_browser(0);
+            }
+        }
+    }
+
+    /// An Alloy DoClose is the browser's permission to continue after
+    /// beforeunload. Default handling would close the entire native window.
+    pub(super) fn allow_tab_teardown(self: &Rc<Self>, id: TabId) -> bool {
+        let previous = self.tab_closes.borrow().get(&id).copied();
+        match previous {
+            Some(TabClose::Ready) => true,
+            Some(TabClose::Requested) => {
+                self.tab_closes.borrow_mut().insert(id, TabClose::Ready);
+                let mut task = FinishTabClose::new(Rc::downgrade(self), id);
+                if post_task(ThreadId::UI, Some(&mut task)) != 0 {
+                    true
+                } else {
+                    // If the UI thread is shutting down, let CEF take its
+                    // standard close path rather than leaving a partial close.
+                    self.tab_closes.borrow_mut().remove(&id);
+                    false
+                }
+            }
+            None => false,
+        }
+    }
+
+    fn finish_tab_close(&self, id: TabId) {
+        if self.destroyed.get() || self.tab_closes.borrow().get(&id) != Some(&TabClose::Ready) {
+            return;
+        }
+        let window = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.window());
+        let Some(window) = window else { return };
+        let strip = window
+            .view_for_id(TAB_STRIP)
+            .and_then(|view| view.as_panel());
+        let deck = window
+            .view_for_id(CONTENT_DECK)
+            .and_then(|view| view.as_panel());
+        let (Some(strip), Some(deck)) = (strip, deck) else {
+            // An already dismantling native layout must finish via its host.
+            window.close();
+            return;
+        };
+        let tab = {
+            let mut views = self.views.borrow_mut();
+            let Some(index) = views.iter().position(|tab| tab.id == id) else {
+                return;
+            };
+            views.remove(index)
+        };
+        if self.is_active(id) {
+            self.dismiss_find(&window);
+        }
+        self.model.borrow_mut().close_tab(id);
+        tab.view.set_id(0);
+        tab.view.set_visible(0);
+        strip.remove_child_view(Some(&mut View::from(&tab.button)));
+        deck.remove_child_view(Some(&mut View::from(&tab.view)));
+        self.present(&window, true);
+        // Dropping the detached BrowserView releases its native host and CEF
+        // then reports OnBeforeClose. Do not destroy it on the DoClose stack.
+        drop(tab);
+    }
+
     pub(super) fn is_active(&self, id: TabId) -> bool {
         self.model.borrow().view(u32::MAX).active == Some(id)
+    }
+
+    pub(super) fn observe_page_status(
+        &self,
+        id: TabId,
+        browser: Option<&mut Browser>,
+        observe: impl FnOnce(&mut PageStatus, &Browser),
+    ) {
+        let Some(browser) = browser else { return };
+        if self.destroyed.get() || self.status_tab.get() != Some(id) || !self.is_active(id) {
+            return;
+        }
+        let owner = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.browser());
+        if !owner.is_some_and(|owner| owner.identifier() == browser.identifier()) {
+            return;
+        }
+        let visible = {
+            let mut status = self.page_status.borrow_mut();
+            observe(&mut status, browser);
+            status.visible()
+        };
+        if let Some(window) = navigation::window_for_browser(Some(browser)) {
+            page_status::show(&window, visible);
+        }
     }
 
     pub(super) fn title_changed(&self, id: TabId, title: &str, window: Option<&Window>) {
@@ -167,7 +536,19 @@ impl Tabs {
         self.browsers.borrow_mut().insert(id);
     }
 
-    pub(super) fn browser_closed(&self, id: TabId, window: Option<&Window>) -> bool {
+    pub(super) fn browser_closed(
+        &self,
+        id: TabId,
+        browser: Option<i32>,
+        window: Option<&Window>,
+    ) -> bool {
+        if let (Some(bar), Some(browser)) = (self.find_bar(), browser) {
+            bar.browser_closed(browser, window);
+        }
+        if let Some(window) = window {
+            self.dismiss_menu(window);
+        }
+        let tab_teardown = self.tab_closes.borrow_mut().remove(&id) == Some(TabClose::Ready);
         self.browsers.borrow_mut().remove(&id);
         self.model.borrow_mut().close_tab(id);
         let removed = {
@@ -180,6 +561,7 @@ impl Tabs {
         drop(removed);
         let empty = self.browsers.borrow().is_empty() && self.views.borrow().is_empty();
         if !empty
+            && !tab_teardown
             && !self.destroyed.get()
             && let Some(window) = window
         {
@@ -189,6 +571,9 @@ impl Tabs {
     }
 
     pub(super) fn can_close_window(&self) -> bool {
+        // A genuine host-window close supersedes every individual-tab intent.
+        // Any already queued tab tasks will see that their intent is gone.
+        self.tab_closes.borrow_mut().clear();
         let hosts: Vec<_> = self
             .views
             .borrow()
@@ -206,6 +591,15 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        self.status_tab.set(None);
+        self.page_status.borrow_mut().reset(false);
+        self.tab_closes.borrow_mut().clear();
+        let menu = self.app_menu.borrow_mut().take();
+        drop(menu); // the destroyed CEF window has already revoked its accelerators
+        let picker = self.picker.borrow_mut().take();
+        drop(picker);
+        let find_bar = self.find_bar.borrow_mut().take();
+        drop(find_bar);
         let views = std::mem::take(&mut *self.views.borrow_mut());
         drop(views);
         self.browsers.borrow().is_empty()
@@ -219,6 +613,15 @@ impl Tabs {
             .iter()
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
+        if self.status_tab.replace(active) != active {
+            let loading = views
+                .iter()
+                .find(|(id, _)| Some(*id) == active)
+                .and_then(|(_, view)| view.browser())
+                .is_some_and(|browser| browser.is_loading() != 0);
+            self.page_status.borrow_mut().reset(loading);
+            page_status::show(window, false);
+        }
         for (id, view) in &views {
             if Some(*id) != active {
                 view.set_id(0);
@@ -242,15 +645,32 @@ impl Tabs {
                         view.request_focus();
                     }
                 }
+                Some(FocusRequest::TabSummary) => {
+                    let picker = self.picker.borrow().clone();
+                    if let Some(picker) = picker {
+                        picker.focus_summary();
+                    }
+                }
                 _ => {}
             }
         }
     }
 
+    pub(super) fn window_resized(&self, window: &Window) {
+        if !self.destroyed.get()
+            && self.strip_width.get() != client_width(window)
+            && window.view_for_id(TAB_STRIP).is_some()
+        {
+            self.update_labels(window);
+        }
+    }
+
     fn update_labels(&self, window: &Window) {
-        let (caption, labels) = {
+        let width = client_width(window);
+        self.strip_width.set(width);
+        let (active, caption, labels) = {
             let model = self.model.borrow();
-            let strip = model.view(u32::MAX);
+            let strip = model.view(strip_model_width(width));
             let caption = strip.active.map_or_else(
                 || APP_NAME.to_owned(),
                 |_| format!("{APP_NAME} | {}", strip.active_title),
@@ -259,18 +679,24 @@ impl Tabs {
                 .visible_tabs
                 .iter()
                 .map(|tab| {
-                    let text: String = tab.title().chars().take(28).collect();
+                    let text: String = tab.title().chars().take(12).collect();
                     let marker = if Some(tab.id()) == strip.active {
                         "◆ "
                     } else {
                         ""
                     };
-                    (tab.id(), format!("{marker}{text}"))
+                    (tab.id(), format!("{marker}{text}"), tab.title().to_owned())
                 })
                 .collect();
-            (caption, labels)
+            (strip.active, caption, labels)
         };
         window.set_title(Some(&CefString::from(caption.as_str())));
+        let tab_strip = window
+            .view_for_id(TAB_STRIP)
+            .and_then(|view| view.as_panel());
+        if let Some(tab_strip) = tab_strip {
+            self.appearance.apply_tab_strip(&tab_strip);
+        }
         let buttons: Vec<_> = self
             .views
             .borrow()
@@ -278,11 +704,17 @@ impl Tabs {
             .map(|tab| (tab.id, tab.button.clone()))
             .collect();
         for (id, button) in buttons {
-            if let Some((_, label)) = labels.iter().find(|(tab, _)| *tab == id) {
-                button.set_text(Some(&CefString::from(label.as_str())));
-                button.set_accessible_name(Some(&CefString::from(label.as_str())));
+            let label = labels.iter().find(|(tab, _, _)| *tab == id);
+            if (button.is_visible() != 0) != label.is_some() {
+                button.set_visible(i32::from(label.is_some()));
+            }
+            if let Some((_, compact, full)) = label {
+                button.set_text(Some(&CefString::from(compact.as_str())));
+                button.set_accessible_name(Some(&CefString::from(full.as_str())));
+                self.appearance.apply_tab(&button, Some(id) == active);
             }
         }
+        self.render_switcher(window);
     }
 }
 
@@ -294,7 +726,7 @@ wrap_button_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 174, height: 30 }
+            Size { width: CHIP_WIDTH, height: 30 }
         }
     }
 
@@ -305,6 +737,70 @@ wrap_button_delegate! {
             {
                 tabs.activate(&window, self.id);
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct FinishTabClose {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_tab_close(self.id);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_strip_uses_real_summary_padding_and_chip_width() {
+        let mut model = Chrome::default();
+        let ids: Vec<_> = (1..=MAX_TABS)
+            .map(|number| model.open_tab(&format!("Fixture {number}")).unwrap())
+            .collect();
+        for (client_width, expected) in [
+            (300, 0),
+            (320, 0),
+            (407, 0),
+            (408, 1),
+            (519, 1),
+            (520, 2),
+            (967, 5),
+            (968, 6),
+            (1000, 6),
+        ] {
+            let view = model.view(strip_model_width(client_width));
+            assert_eq!(view.visible_tabs.len(), expected);
+            assert_eq!(view.active, ids.last().copied());
+            if expected > 0 {
+                assert!(
+                    view.visible_tabs
+                        .iter()
+                        .any(|tab| Some(tab.id()) == view.active)
+                );
+            }
+        }
+        assert_eq!(CHIP_WIDTH + STRIP_GAP, 112);
+    }
+
+    #[test]
+    fn ctrl_tab_follows_all_six_in_stable_order_despite_a_hidden_strip() {
+        let mut model = Chrome::default();
+        let ids: Vec<_> = (1..=MAX_TABS)
+            .map(|number| model.open_tab(&format!("Fixture {number}")).unwrap())
+            .collect();
+        assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
+        for expected in ids {
+            assert_eq!(next_tab(&model), Some(expected));
+            assert!(model.activate_tab(expected));
         }
     }
 }

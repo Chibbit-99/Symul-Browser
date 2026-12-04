@@ -1,0 +1,187 @@
+//! Native browser actions, kept in the single trusted window.
+
+use std::rc::Weak;
+
+use cef::*;
+
+use super::{appearance::ChromeAppearance, tabs::Tabs};
+
+pub(super) const OPEN_MENU: i32 = 141;
+pub(super) const CLOSE_MENU: i32 = 142;
+pub(super) const MENU_WIDTH: i32 = 70;
+const TRIGGER_ID: i32 = 143;
+const PANEL_ID: i32 = 144;
+const NEW_TAB_ID: i32 = 145;
+const FIND_ID: i32 = 146;
+const SWITCHER_ID: i32 = 147;
+const KEY_F: i32 = 70;
+const KEY_ESCAPE: i32 = 27;
+const BUTTON_HEIGHT: i32 = 30;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Action {
+    Toggle,
+    NewTab,
+    Find,
+    TabSwitcher,
+}
+
+#[derive(Clone)]
+pub(super) struct AppMenu {
+    trigger: LabelButton,
+    panel: Panel,
+    items: [LabelButton; 3],
+    appearance: ChromeAppearance,
+}
+
+impl AppMenu {
+    pub(super) fn build(tabs: Weak<Tabs>, appearance: ChromeAppearance) -> Option<Self> {
+        let trigger = button(
+            &tabs,
+            Action::Toggle,
+            TRIGGER_ID,
+            "Menu",
+            "Browser menu (Alt+F)",
+            MENU_WIDTH,
+        )?;
+        let panel = panel_create(None)?;
+        panel.set_id(PANEL_ID);
+        panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_insets: Insets {
+                top: 3,
+                left: 8,
+                bottom: 3,
+                right: 8,
+            },
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let items = [
+            button(
+                &tabs,
+                Action::NewTab,
+                NEW_TAB_ID,
+                "New tab",
+                "New tab (Ctrl+T)",
+                82,
+            )?,
+            button(
+                &tabs,
+                Action::Find,
+                FIND_ID,
+                "Find in page",
+                "Find in page (Ctrl+F)",
+                100,
+            )?,
+            button(
+                &tabs,
+                Action::TabSwitcher,
+                SWITCHER_ID,
+                "Tab switcher",
+                "Tab switcher (Ctrl+Shift+A)",
+                104,
+            )?,
+        ];
+        for item in &items {
+            panel.add_child_view(Some(&mut View::from(item)));
+        }
+        panel.set_visible(0);
+        Some(Self {
+            trigger,
+            panel,
+            items,
+            appearance,
+        })
+    }
+
+    pub(super) fn attach(&self, window: &Window, strip: &Panel) {
+        strip.add_child_view(Some(&mut View::from(&self.trigger)));
+        window.add_child_view(Some(&mut View::from(&self.panel)));
+        window.set_accelerator(OPEN_MENU, KEY_F, 0, 0, 1, 1);
+        self.paint();
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_visible() != 0
+    }
+
+    pub(super) fn open(&self, window: &Window, can_open_tab: bool) {
+        self.items[0].set_enabled(i32::from(can_open_tab));
+        self.panel.set_visible(1);
+        window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
+        self.paint();
+        window.layout();
+        // Focus the first available command; Tab and Shift+Tab use CEF Views.
+        self.items[usize::from(!can_open_tab)].request_focus();
+    }
+
+    pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        // Also revoke any stale registration when the panel is already hidden.
+        window.remove_accelerator(CLOSE_MENU);
+        if !self.is_open() {
+            return false;
+        }
+        self.panel.set_visible(0);
+        self.paint();
+        window.layout();
+        if restore_focus {
+            self.trigger.request_focus();
+        }
+        true
+    }
+
+    fn paint(&self) {
+        self.appearance.apply_tab(&self.trigger, self.is_open());
+        self.appearance.apply_tab_strip(&self.panel);
+        for item in &self.items {
+            self.appearance.apply_tab(item, false);
+        }
+    }
+}
+
+fn button(
+    tabs: &Weak<Tabs>,
+    action: Action,
+    id: i32,
+    title: &str,
+    accessible_name: &str,
+    width: i32,
+) -> Option<LabelButton> {
+    let mut delegate = MenuButton::new(tabs.clone(), action, width);
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
+    button.set_id(id);
+    button.set_accessible_name(Some(&CefString::from(accessible_name)));
+    button.set_focusable(1);
+    Some(button)
+}
+
+wrap_button_delegate! {
+    struct MenuButton {
+        tabs: Weak<Tabs>,
+        action: Action,
+        width: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.width, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && button.is_enabled() != 0
+                && let Some(window) = button.window()
+                && (self.action == Action::Toggle
+                    || window
+                        .view_for_id(PANEL_ID)
+                        .is_some_and(|panel| panel.is_visible() != 0))
+            {
+                tabs.app_menu_action(&window, self.action);
+            }
+        }
+    }
+}
