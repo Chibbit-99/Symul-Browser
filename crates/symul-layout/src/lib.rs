@@ -3,6 +3,7 @@
 use std::str::FromStr;
 
 pub mod divider;
+pub mod split_pair;
 
 /// A nonempty rectangle with finite coordinates and representable dimensions.
 #[derive(Clone, Copy, Debug, PartialEq)]
