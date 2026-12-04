@@ -405,6 +405,28 @@ xdotool key --clearmodifiers ctrl+shift+a
 xdotool type --clearmodifiers "Local Navigation Ready"
 xdotool key --clearmodifiers Return
 wait_title 'Local Navigation Ready'
+# Physical keyboard: at six tabs the first enabled Menu command is Find.
+# The fourth enabled command changes only this tab bar and preserves focus.
+menu_baseline
+wait_palette narrow-tab-light
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Tab Tab Tab space
+wait_palette narrow-tab-dark
+wait_menu menu-light
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers space
+wait_palette narrow-tab-light
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+xdotool key --clearmodifiers space
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Local Navigation Ready'
+echo "Native tab appearance toggled both ways at 320px, retained keyboard focus, and did not recolor the web fixture."
+
 # The Menu trigger fits beside the title/count control at this physical width.
 menu_baseline
 xdotool mousemove --window "$window" 253 64 click 1
