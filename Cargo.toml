@@ -1,0 +1,16 @@
+[package]
+name = "symul"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["desktop"]
+desktop = ["dep:cef", "dep:tempfile"]
+
+[dependencies]
+url = "2.5"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+cef = { version = "=158.0.0", default-features = false, features = ["sandbox"], optional = true }
+tempfile = { version = "3", optional = true }
