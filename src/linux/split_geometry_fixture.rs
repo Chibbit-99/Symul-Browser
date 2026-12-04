@@ -561,7 +561,11 @@ fn press(tabs: &Tabs, button: &Button) {
     let result = gate(tabs, button, port);
     eprintln!(
         "Split fixture: native Apply gate {}.",
-        if result.is_some() { "passed" } else { "rejected" },
+        if result.is_some() {
+            "passed"
+        } else {
+            "rejected"
+        },
     );
     PHASE.with(|mode| {
         let Phase::Primary(mut phase) = mode.get() else {
