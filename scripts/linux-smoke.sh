@@ -310,6 +310,17 @@ wait_title 'Local Fixture Ready'
 xdotool mousemove --window "$window" 128 23 click 1
 wait_title 'Local Navigation Ready'
 echo "Ctrl+W closed only the active tab; the survivor retained its navigation history."
+closed_page_before="$(grep -cF '"GET /symul-third HTTP/' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+shift+t
+wait_title 'Second Live Tab Ready'
+closed_page_after="$(grep -cF '"GET /symul-third HTTP/' "$scratch/fixture.log")"
+(( closed_page_after == closed_page_before + 1 )) || {
+  echo "Reopen did not fetch the last deliberately closed URL exactly once." >&2
+  exit 1
+}
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Local Navigation Ready'
+echo "Ctrl+Shift+T reopened the last confirmed individual URL in a fresh tab."
 
 # Opening again proves the real browser close callback released the preview slot.
 xdotool key --clearmodifiers ctrl+t
@@ -331,6 +342,8 @@ done
 xdotool key --clearmodifiers ctrl+t
 wait_title 'Symul Extra Tab 6'
 cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+shift+t
+wait_title 'Symul Extra Tab 6'
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Local Navigation Ready'
 for index in 2 3 4 5 6; do
@@ -514,6 +527,10 @@ done
 [[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
 xdotool mousemove --window "$window" 350 170
 wait_palette dark
+reopen_fresh_hits="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+shift+t
+wait_title 'Local Fixture Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$reopen_fresh_hits" ]]
 colors="$(dirname "$0")/linux-chrome-colors.py"
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
