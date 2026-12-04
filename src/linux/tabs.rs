@@ -1270,7 +1270,10 @@ mod tests {
         let c = model.open_tab("C").unwrap();
         assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
         let at = |model: &Chrome, index| tab_at_slot(model.view(u32::MAX).visible_tabs, index);
-        assert_eq!([at(&model, 0), at(&model, 1), at(&model, 2)], [Some(a), Some(b), Some(c)]);
+        assert_eq!(
+            [at(&model, 0), at(&model, 1), at(&model, 2)],
+            [Some(a), Some(b), Some(c)]
+        );
         assert_eq!(at(&model, 5), None);
         assert!(model.move_active_tab(TabMove::Earlier));
         assert_eq!(model.view(u32::MAX).active, Some(c));

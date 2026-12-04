@@ -693,7 +693,10 @@ mod tests {
         for (index, key) in (KEY_ONE..=KEY_SIX).enumerate() {
             let mut event = shortcut_event(key);
             event.modifiers = ctrl;
-            assert_eq!(page_shortcut(&event, false), Some(Shortcut::SelectTab(index)));
+            assert_eq!(
+                page_shortcut(&event, false),
+                Some(Shortcut::SelectTab(index))
+            );
             assert_eq!(page_shortcut(&event, true), None);
             event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
             assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
@@ -707,7 +710,11 @@ mod tests {
                 assert_eq!(page_shortcut(&event, false), None);
             }
             event.modifiers = ctrl;
-            for kind in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+            for kind in [
+                KeyEventType::KEYDOWN,
+                KeyEventType::KEYUP,
+                KeyEventType::CHAR,
+            ] {
                 event.type_ = kind;
                 assert_eq!(page_shortcut(&event, false), None);
             }
