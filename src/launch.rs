@@ -1,16 +1,104 @@
-use std::{error::Error, ffi::OsStr, fmt};
+use std::{error::Error, ffi::OsStr, fmt, sync::OnceLock};
 
 use url::Url;
 
 const START_OPTION: &str = "--start-url";
 
-const WELCOME: &str = concat!(
-    "data:text/html;charset=utf-8,",
-    "%3C!doctype%20html%3E%3Chtml%20lang%3Den%3E%3Cmeta%20charset%3Dutf-8%3E",
-    "%3Cmeta%20name%3Dviewport%20content%3D%22width%3Ddevice-width%22%3E",
-    "%3Ctitle%3EStart%3C%2Ftitle%3E%3Ch1%3ESymul%3C%2Fh1%3E",
-    "%3Cp%3EA%20small%20start%20for%20a%20new%20browser.%3C%2Fp%3E",
-);
+const START_PREFIX: &str = "data:text/html;charset=utf-8,";
+const WELCOME_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy"
+        content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+  <title>Start</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --canvas: #f8f7fc;
+      --text: #252138;
+      --muted: #5d566f;
+      --accent: #4c3898;
+      --key: #ece9f6;
+      --line: #d8d2e7;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --canvas: #1a1825;
+        --text: #f3effe;
+        --muted: #c1b9d5;
+        --accent: #c8b7ff;
+        --key: #302a43;
+        --line: #50485f;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      background: var(--canvas);
+      color: var(--text);
+      font: 1rem/1.55 system-ui, sans-serif;
+    }
+    main {
+      width: min(100%, 34rem);
+      margin: auto;
+      padding: clamp(1rem, 5vw, 2.5rem);
+    }
+    header { text-align: center; }
+    .eyebrow { margin: 0; color: var(--accent); font-weight: 600; }
+    h1 { margin: 0; font-size: clamp(2.25rem, 9vw, 3.5rem); line-height: 1.2; }
+    header p:last-child { margin: .65rem 0 0; color: var(--muted); }
+    section { margin-block-start: 2rem; }
+    h2 { margin: 0; font-size: 1rem; }
+    dl { margin: .5rem 0 0; }
+    dl div {
+      display: flex;
+      justify-content: space-between;
+      align-items: baseline;
+      flex-wrap: wrap;
+      gap: .25rem .75rem;
+      padding-block: .45rem;
+      border-block-end: 1px solid var(--line);
+    }
+    dt { color: var(--muted); }
+    dd { margin: 0; }
+    kbd {
+      display: inline-block;
+      padding-inline: .35rem;
+      border: 1px solid var(--line);
+      border-radius: .3rem;
+      background: var(--key);
+      color: var(--text);
+      font: .875rem/1.5 system-ui, sans-serif;
+      white-space: nowrap;
+    }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <p class="eyebrow">Start</p>
+      <h1>Symul</h1>
+      <p>Enter a web address in the address bar above.</p>
+    </header>
+    <section aria-labelledby="shortcuts">
+      <h2 id="shortcuts">Browser shortcuts</h2>
+      <dl>
+        <div><dt>Focus the address bar</dt><dd><kbd>Ctrl + L</kbd></dd></div>
+        <div><dt>Open the browser menu</dt><dd><kbd>Alt + F</kbd></dd></div>
+        <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
+        <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
+        <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
+      </dl>
+    </section>
+  </main>
+</body>
+</html>"#;
+
+static WELCOME_ADDRESS: OnceLock<String> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchError {
@@ -33,7 +121,22 @@ impl Error for LaunchError {}
 
 /// The built-in offline destination for launch and the native Home control.
 pub fn start_page() -> &'static str {
-    WELCOME
+    WELCOME_ADDRESS.get_or_init(|| data_address(WELCOME_HTML))
+}
+
+fn data_address(document: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut address = String::from(START_PREFIX);
+    for byte in document.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            address.push(char::from(byte));
+        } else {
+            address.push('%');
+            address.push(char::from(HEX[usize::from(byte >> 4)]));
+            address.push(char::from(HEX[usize::from(byte & 0xf)]));
+        }
+    }
+    address
 }
 
 /// A Home action needs a live frame and never uses its URL as the destination.
@@ -98,6 +201,28 @@ mod tests {
         // The built-in destination does not relax validation of external input.
         let typed = format!("--start-url={}", start_page());
         assert_eq!(destination([typed]), Err(LaunchError::InvalidAddress));
+    }
+
+    #[test]
+    fn built_in_address_is_canonically_escaped_and_renders_static_shortcut_hints() {
+        let address = start_page();
+        assert_eq!(Url::parse(address).unwrap().as_str(), address);
+        assert!(address.starts_with(START_PREFIX));
+        assert!(!address.contains(['#', '?', ' ', '\n']));
+        assert!(address.contains("%3Ctitle%3EStart%3C%2Ftitle%3E"));
+        assert!(address.contains("Browser%20shortcuts"));
+        assert!(
+            address.len() < 8 * 1024,
+            "keep the built-in URL within the native main-frame observation bound"
+        );
+        assert_eq!(
+            data_address("a b+c#?/%"),
+            format!("{START_PREFIX}a%20b%2Bc%23%3F%2F%25")
+        );
+        assert!(WELCOME_HTML.contains("default-src 'none'"));
+        for absent in ["<script", "<form", "<button", "<a ", "src=", "url("] {
+            assert!(!WELCOME_HTML.contains(absent), "{absent}");
+        }
     }
 
     #[test]
