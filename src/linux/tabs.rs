@@ -221,7 +221,9 @@ impl Tabs {
             .find(|tab| tab.id == id)
             .and_then(|tab| tab.view.window());
         let Some(window) = window else { return };
-        let strip = window.view_for_id(TAB_STRIP).and_then(|view| view.as_panel());
+        let strip = window
+            .view_for_id(TAB_STRIP)
+            .and_then(|view| view.as_panel());
         let deck = window
             .view_for_id(CONTENT_DECK)
             .and_then(|view| view.as_panel());
