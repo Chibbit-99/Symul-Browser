@@ -2,3 +2,4 @@
 
 pub mod launch;
 pub mod library_session;
+pub mod search;
