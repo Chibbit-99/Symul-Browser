@@ -38,7 +38,7 @@ struct Row {
 pub(super) fn project(model: &Chrome, sound_muted: Option<bool>) -> Projection {
     let chrome = model.view(u32::MAX);
     let (caption, summary_name) =
-        tab_audio::summary(&chrome.active_title, chrome.tab_count, sound_muted);
+        tab_audio::summary(chrome.active_title, chrome.tab_count, sound_muted);
     let switcher = model.switcher_view();
     let expanded = switcher.is_some();
     let rows = switcher.map_or_else(Vec::new, |view| {

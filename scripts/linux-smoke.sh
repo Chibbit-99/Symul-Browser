@@ -20,7 +20,9 @@ trap cleanup EXIT
 export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
-python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
+# Keep the body and the staging-file bound tied to one ASCII-only fixture.
+alloy_payload='Symul disposable Alloy attachment fixture.'
+python3 -u - "$scratch/fixture.port" "$alloy_payload" >"$scratch/fixture.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
@@ -56,7 +58,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == "/symul-alloy-default-attachment":
-            body = b"Symul disposable Alloy attachment fixture.\n"
+            body = (sys.argv[2] + "\n").encode("ascii")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Disposition", 'attachment; filename="symul-alloy-default-proof.txt"')
@@ -231,6 +233,86 @@ wait_menu() {
     sleep 0.15
   done
   printf 'The menu did not reach %s: origin/light/dark=%s, baseline=%s\n' "$mode" "$last" "$menu_origin" >&2
+  return 1
+}
+# Capture a bounded strip of the owned Xvfb fixture. The rightmost probe
+# follows the blank web edge even when the six-row live picker is tall.
+recent_paint() {
+  python3 - "$window" "$(width_now)" "$menu_origin" <<'PY'
+import collections
+import ctypes
+import os
+import sys
+
+window, width, origin = map(int, sys.argv[1:])
+if not os.environ.get("DISPLAY") or not 300 <= width <= 332 or not 44 <= origin < 160:
+    raise SystemExit("recent picker probe needs the narrow Xvfb window")
+
+x = ctypes.CDLL("libX11.so.6")
+pointer, xid, integer, unsigned = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ctypes.c_char_p], pointer
+x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [pointer], integer
+x.XGetImage.argtypes = [pointer, xid, integer, integer, unsigned, unsigned, xid, integer]
+x.XGetImage.restype = pointer
+x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], xid
+x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("could not open the dedicated display")
+
+def samples(left, top, w, h):
+    image = x.XGetImage(display, window, left, top, w, h, xid(-1), 2)
+    if not image:
+        raise SystemExit("could not read the owned Symul fixture")
+    try:
+        return [[x.XGetPixel(image, a, b) & 0xffffff for a in range(w)] for b in range(h)]
+    finally:
+        x.XDestroyImage(image)
+
+try:
+    stripe = samples(width - 24, origin, 4, 280)
+    viewport = next((n for n in range(len(stripe) - 11)
+                     if all(pixel == 0xffffff for row in stripe[n:n+12] for pixel in row)), None)
+    if viewport is None:
+        raise SystemExit("white fixture edge did not paint")
+
+    # Sample well inside the first candidate, avoiding the panel border.
+    # Count high-contrast glyph pixels against the modal row background.
+    candidate = samples(52, origin + 45, width - 104, 16)
+    colors = collections.Counter(pixel for row in candidate for pixel in row)
+    background, _ = colors.most_common(1)[0]
+
+    def distant(color):
+        return max(abs(((color >> sh) & 255) - ((background >> sh) & 255))
+                   for sh in (0, 8, 16)) >= 40
+
+    ink = sum(count for color, count in colors.items() if distant(color))
+    print(viewport, ink)
+finally:
+    x.XCloseDisplay(display)
+PY
+}
+wait_recent_paint() {
+  local mode="$1" last="not painted" height ink stable=0
+  for _ in {1..40}; do
+    if last="$(recent_paint 2>"$scratch/recent-paint.log")"; then
+      read -r height ink <<< "$last"
+      case "$mode" in
+        full-live) (( height >= 185 )) && stable=$((stable + 1)) || stable=0 ;;
+        fresh-live) (( height >= 63 && height <= 86 )) && stable=$((stable + 1)) || stable=0 ;;
+        two-recent) (( height >= 82 && height <= 116 && ink >= 32 )) &&
+          stable=$((stable + 1)) || stable=0 ;;
+        empty-recent) (( height >= 33 && height <= 55 )) && stable=$((stable + 1)) || stable=0 ;;
+        *) return 1 ;;
+      esac
+      (( stable >= 2 )) && return 0
+    else
+      stable=0
+    fi
+    sleep 0.15
+  done
+  printf 'Recent fixture did not paint %s: edge/glyph pixels=%s\n' "$mode" "$last" >&2
+  cat "$scratch/recent-paint.log" >&2
   return 1
 }
 wait_title() {
@@ -473,6 +555,56 @@ xdotool type --clearmodifiers "Local Navigation Ready"
 xdotool key --clearmodifiers Return
 wait_title 'Local Navigation Ready'
 echo "The narrow Menu closed only the active tab and the confirmed page reopened in the same window."
+# Put a disposable Start tab in the slot left by a real, confirmed close.
+# The cap check then leaves all six original live tabs in their prior order.
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Symul Extra Tab 6"
+xdotool key --clearmodifiers Return
+wait_title 'Symul Extra Tab 6'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 5'
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Symul Extra Tab 5'
+
+capped_recent_total="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+capped_recent_exact="$(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log")"
+menu_baseline
+xdotool key --clearmodifiers ctrl+shift+a
+wait_recent_paint full-live
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_recent_paint two-recent
+# The first visible recent row is Extra 6. At cap its native button is
+# disabled: clicking it cannot close the panel or navigate any fixture.
+xdotool mousemove --window "$window" 150 "$((menu_origin + 54))" click 1
+wait_recent_paint two-recent
+wait_title 'Symul Extra Tab 5'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$capped_recent_total" ]]
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Start"
+xdotool key --clearmodifiers Return
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 5'
+# Offline Start is not captured. Reopen the retained first recent entry
+# using the picker itself, not the newest-only keyboard shortcut.
+menu_baseline
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab space
+wait_recent_paint two-recent
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_title 'Symul Extra Tab 6'
+(( $(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log") == capped_recent_exact + 1 ))
+(( $(grep -cF 'GET /symul-' "$scratch/fixture.log") == capped_recent_total + 1 ))
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+echo "At narrow width, a painted capped Recently closed list did not open a new tab; freeing a Start slot preserved its exact entry."
 other_tab_requests() { grep -Ec 'GET /symul-(extra-[2-6]|third) HTTP/' "$scratch/fixture.log"; }
 narrow_other_before="$(other_tab_requests)"
 xdotool mousemove --window "$window" 244 23 click 1
@@ -697,6 +829,23 @@ reopen_fresh_hits="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 xdotool key --clearmodifiers ctrl+shift+t
 wait_title 'Local Fixture Ready'
 [[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$reopen_fresh_hits" ]]
+# A separate new process shows a genuine empty Recent view, not merely an
+# inert reopen command: distinguish its compact header from one live row.
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+menu_baseline
+xdotool key --clearmodifiers ctrl+shift+a
+wait_recent_paint fresh-live
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_recent_paint empty-recent
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Local Fixture Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$reopen_fresh_hits" ]]
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+echo "A fresh process painted an empty Recently closed picker at narrow width and made no navigation."
 colors="$(dirname "$0")/linux-chrome-colors.py"
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
@@ -893,16 +1042,59 @@ mkdir -p "$download_destination" "$download_case"/{config,data,cache,state,run,t
 chmod 700 "$download_case/run"
 printf '%s\n' 'XDG_DOWNLOAD_DIR="$HOME/Downloads"' >"$download_case/config/user-dirs.dirs"
 
-assert_no_default_download() {
-  local artifact
-  artifact="$(find "$download_destination" -mindepth 1 -print -quit)"
-  if [[ -z "$artifact" ]]; then
-    artifact="$(find "$download_case" -ignore_readdir_race \
+alloy_payload_bytes=$((${#alloy_payload} + 1))
+alloy_staging_deadline=0
+alloy_observed_staging=''
+alloy_staging_lstat_race=''
+alloy_staging_present=0
+
+check_alloy_download_artifacts() {
+  local phase="$1" artifact basename metadata mode bytes links unexpected
+  local LC_ALL=C
+  alloy_staging_present=0
+  # Use lstat (stat without -L). No directories, links, hardlinks, named
+  # results or other artifacts are exempt inside the isolated Downloads.
+  for artifact in "$download_destination"/* "$download_destination"/.[!.]* "$download_destination"/..?*; do
+    [[ -e "$artifact" || -L "$artifact" ]] || continue
+    basename="${artifact##*/}"
+    if [[ "$phase" != observing || ! "$basename" =~ ^\.org\.chromium\.Chromium\.[A-Za-z0-9]{6}$ ]] ||
+       (( SECONDS >= alloy_staging_deadline )); then
+      printf 'Unexpected Alloy download artifact in %s phase: %s\n' "$phase" "$artifact" >&2
+      return 1
+    fi
+    if ! metadata="$(stat --printf='%f %s %h' -- "$artifact" 2>/dev/null)"; then
+      # A candidate that races out is not a verified staging sample. It
+      # cannot count toward the required stable-empty observations either.
+      if [[ ! -e "$artifact" && ! -L "$artifact" ]]; then
+        alloy_staging_lstat_race=yes
+        alloy_staging_present=1
+        continue
+      fi
+      printf 'Could not inspect an Alloy staging path: %s\n' "$artifact" >&2
+      return 1
+    fi
+    read -r mode bytes links <<< "$metadata"
+    if [[ ! "$mode" =~ ^[0-9a-f]+$ || ! "$bytes" =~ ^[0-9]+$ || "$links" != 1 ]] ||
+       (( (16#$mode & 0170000) != 0100000 || bytes > alloy_payload_bytes )); then
+      printf 'Unexpected type or size for an Alloy staging artifact: %s\n' "$artifact" >&2
+      return 1
+    fi
+    alloy_staging_present=1
+    alloy_observed_staging=yes
+  done
+
+  # The download file implementation can fall back to an ordinary flat
+  # temporary file under TMPDIR. A fallback staging file is not exempt.
+  # Chromium can also create unrelated temporary directories there.
+  unexpected="$(find "$download_case/tmp" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+    ! -type d -name '.org.chromium.Chromium.*' -print -quit)" || return 1
+  if [[ -z "$unexpected" ]]; then
+    unexpected="$(find "$download_case" -ignore_readdir_race \
       \( -iname '*symul-alloy-default-proof*' -o -iname '*.crdownload' \
-        -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)"
+        -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)" || return 1
   fi
-  if [[ -n "$artifact" ]]; then
-    printf 'The attached Alloy fixture produced an unexpected download artifact: %s\n' "$artifact" >&2
+  if [[ -n "$unexpected" ]]; then
+    printf 'Unexpected Alloy named, partial, or out-of-directory output: %s\n' "$unexpected" >&2
     return 1
   fi
 }
@@ -938,17 +1130,18 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
-assert_no_default_download
+check_alloy_download_artifacts strict
 
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 download_height="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == "HEIGHT" { print $2 }')"
 [[ "$download_height" =~ ^[0-9]+$ ]] && (( download_height >= 300 ))
 # The upper half of the web content is a single large attachment link.
+alloy_staging_deadline=$((SECONDS + 10))
 xdotool mousemove --window "$window" 200 "$((download_height / 3))" click 1
 confirmed_attachment=''
 for _ in {1..60}; do
-  assert_no_default_download
+  check_alloy_download_artifacts observing
   if grep -qF 'Alloy fixture attachment headers sent.' "$scratch/fixture.log"; then
     confirmed_attachment=yes
     break
@@ -961,19 +1154,32 @@ done
   exit 1
 }
 
-# Check during a bounded observation window, not after profile teardown alone.
-for _ in {1..20}; do
+# Require repeated empty samples *before* teardown, while the same browser
+# and source window are alive. Seeing any allowed staging resets the count.
+stable_alloy_empty=0
+for _ in {1..50}; do
   kill -0 "$browser_pid" 2>/dev/null
   xdotool getwindowname "$window" | grep -qF 'Alloy Download Fixture Ready'
-  assert_no_default_download
+  check_alloy_download_artifacts observing
+  if (( alloy_staging_present )); then
+    stable_alloy_empty=0
+  else
+    stable_alloy_empty=$((stable_alloy_empty + 1))
+    (( stable_alloy_empty >= 20 )) && break
+  fi
   sleep 0.10
 done
+(( stable_alloy_empty >= 20 )) || {
+  echo "The Alloy download destination did not remain empty while the browser was alive." >&2
+  exit 1
+}
+check_alloy_download_artifacts strict
 # A second real pointer action in the original document proves it still responds.
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
 wait_title 'Alloy Source Still Active'
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
-assert_no_default_download
+check_alloy_download_artifacts strict
 # Native context menu offers one explicit link action without accepting web popups.
 link_target_hits() { awk '/GET \/symul-link-menu-target\?native=1 HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
 script_popup_hits() { awk '/GET \/symul-script-popup HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
@@ -1028,7 +1234,16 @@ xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Script Popup Tried'
 [[ "$(link_target_hits)" == 1 && "$(script_popup_hits)" == 0 ]]
 echo "The native link menu opened one independent tab; web-script popups and dismissal made no target requests."
+check_alloy_download_artifacts strict
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated attached Alloy download fixture'
-assert_no_default_download
-echo "A native click reached the attached Alloy download fixture, retained its source page, and left no observed output."
+check_alloy_download_artifacts strict
+[[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
+if [[ "$alloy_observed_staging" == yes ]]; then
+  echo "Observed bounded Chromium staging; it cleared while the source browser was alive."
+elif [[ "$alloy_staging_lstat_race" == yes ]]; then
+  echo "A staging-shaped path disappeared before verification; no staging file was sampled."
+else
+  echo "No Chromium staging file was sampled during the bounded attachment check."
+fi
+echo "One native attachment request reached the attached Alloy fixture; its source responded and no download output remained."
