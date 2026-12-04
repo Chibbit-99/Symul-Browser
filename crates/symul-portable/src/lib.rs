@@ -2,4 +2,7 @@
 
 //! Portable browser state models. This crate does not talk to the renderer.
 
+pub mod crash_reload;
+pub mod deadline_cadence;
+pub mod tab_controls;
 pub mod tab_drag_state;
