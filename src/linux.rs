@@ -14,6 +14,7 @@ use symul_chrome::TabId;
 
 mod appearance;
 mod navigation;
+mod page_status;
 mod tab_switcher;
 mod tabs;
 
@@ -277,6 +278,56 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(NavigationProgress::new(self.tabs.clone(), self.id))
         }
+
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(NavigationIntent::new(self.tabs.clone(), self.id))
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct NavigationIntent {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            is_redirect: i32,
+        ) -> i32 {
+            page_status::arm_probe(request.as_deref());
+            page_status::probe(format_args!(
+                "raw_before main={} active={}",
+                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+                self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)),
+            ));
+            if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
+                && frame.is_main() != 0
+            {
+                tabs.observe_page_status(self.id, browser, |status, browser| {
+                    let prior = page_status::MainFrame::read(frame);
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    let address = request
+                        .map(|request| CefString::from(&request.url()).to_string())
+                        .unwrap_or_default();
+                    status.before_browse(
+                        is_redirect != 0,
+                        &address,
+                        prior.filter(|prior| current.as_ref() == Some(prior)),
+                    );
+                });
+            }
+            // Observation only. CEF still owns loading and its error page.
+            0
+        }
     }
 }
 
@@ -344,7 +395,19 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
+            if let Some(tabs) = self.tabs.upgrade()
+                && tabs.is_active(self.id)
+            {
+                let mut browser = browser;
+                if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {
+                    tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                        page_status::probe(format_args!(
+                            "reset phase=address confirmed={}",
+                            status.visible()
+                        ));
+                        status.reset(browser.is_loading() != 0);
+                    });
+                }
                 navigation::address_changed(browser, frame, url);
             }
         }
@@ -369,12 +432,74 @@ wrap_load_handler! {
         fn on_loading_state_change(
             &self,
             browser: Option<&mut Browser>,
-            _loading: i32,
+            loading: i32,
             can_back: i32,
             can_forward: i32,
         ) {
-            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
+            if let Some(tabs) = self.tabs.upgrade()
+                && tabs.is_active(self.id)
+            {
+                let mut browser = browser;
+                tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    if loading != 0 {
+                        status.loading_started(current.as_ref());
+                    } else {
+                        status.loading_finished(browser.is_loading() != 0, current);
+                    }
+                });
                 navigation::loading_changed(browser, can_back, can_forward);
+            }
+        }
+
+        fn on_load_start(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if let Some(tabs) = self.tabs.upgrade()
+                && frame.is_some_and(|frame| frame.is_main() != 0)
+            {
+                // OnLoadStart means a commit; this notice is provisional-only.
+                tabs.observe_page_status(self.id, browser, |status, _| {
+                    page_status::probe(format_args!(
+                        "reset phase=commit confirmed={}",
+                        status.visible()
+                    ));
+                    status.reset(true);
+                });
+            }
+        }
+
+        fn on_load_error(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
+        ) {
+            if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
+                && frame.is_main() != 0
+            {
+                tabs.observe_page_status(self.id, browser, |status, browser| {
+                    let reported = page_status::MainFrame::read(frame);
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    let address = failed_url.map(ToString::to_string).unwrap_or_default();
+                    status.failed(
+                        matches!(error_code, Errorcode::ABORTED | Errorcode::NONE),
+                        &address,
+                        reported,
+                        current,
+                    );
+                });
             }
         }
     }

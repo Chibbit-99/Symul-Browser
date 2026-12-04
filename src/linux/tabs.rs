@@ -13,6 +13,7 @@ use super::{
     APP_NAME, PageClient, PageViewStyle,
     appearance::ChromeAppearance,
     navigation,
+    page_status::{self, PageStatus},
     tab_switcher::{self, Picker},
 };
 
@@ -75,6 +76,8 @@ pub(super) struct Tabs {
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
+    status_tab: Cell<Option<TabId>>,
+    page_status: RefCell<PageStatus>,
     strip_width: Cell<u32>,
     destroyed: Cell<bool>,
 }
@@ -110,6 +113,7 @@ impl Tabs {
         window.add_child_view(Some(&mut View::from(&strip)));
         picker.attach(window, &strip);
         *self.picker.borrow_mut() = Some(picker);
+        page_status::attach(window)?;
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
         column.set_flex_for_view(Some(&mut deck_view), 1);
@@ -385,6 +389,37 @@ impl Tabs {
         self.model.borrow().view(u32::MAX).active == Some(id)
     }
 
+    pub(super) fn observe_page_status(
+        &self,
+        id: TabId,
+        browser: Option<&mut Browser>,
+        observe: impl FnOnce(&mut PageStatus, &Browser),
+    ) {
+        let Some(browser) = browser else { return };
+        if self.destroyed.get() || self.status_tab.get() != Some(id) || !self.is_active(id) {
+            page_status::probe(format_args!("skip phase=selected_tab active=false"));
+            return;
+        }
+        let owner = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.browser());
+        if !owner.is_some_and(|owner| owner.identifier() == browser.identifier()) {
+            page_status::probe(format_args!("skip phase=browser_owner match=false"));
+            return;
+        }
+        let visible = {
+            let mut status = self.page_status.borrow_mut();
+            observe(&mut status, browser);
+            status.visible()
+        };
+        if let Some(window) = navigation::window_for_browser(Some(browser)) {
+            page_status::show(&window, visible);
+        }
+    }
+
     pub(super) fn title_changed(&self, id: TabId, title: &str, window: Option<&Window>) {
         let title: String = title
             .chars()
@@ -448,6 +483,8 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        self.status_tab.set(None);
+        self.page_status.borrow_mut().reset(false);
         self.tab_closes.borrow_mut().clear();
         let picker = self.picker.borrow_mut().take();
         drop(picker);
@@ -464,6 +501,16 @@ impl Tabs {
             .iter()
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
+        if self.status_tab.replace(active) != active {
+            let loading = views
+                .iter()
+                .find(|(id, _)| Some(*id) == active)
+                .and_then(|(_, view)| view.browser())
+                .is_some_and(|browser| browser.is_loading() != 0);
+            page_status::probe(format_args!("reset phase=selected_tab changed=true"));
+            self.page_status.borrow_mut().reset(loading);
+            page_status::show(window, false);
+        }
         for (id, view) in &views {
             if Some(*id) != active {
                 view.set_id(0);
