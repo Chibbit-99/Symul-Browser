@@ -331,7 +331,10 @@ mod tests {
     fn only_the_first_item_under_exact_owner_can_show_terminal_cancellation() {
         let owner = owner();
         let waiting = Receipt::Idle.begin(owner, 87);
-        let stale = Owner { generation: 10, ..owner };
+        let stale = Owner {
+            generation: 10,
+            ..owner
+        };
         assert!(waiting.begin(owner, 91) == waiting);
         assert!(waiting.finish(owner, 91, Terminal::DefaultCancellation) == waiting);
         assert!(waiting.finish(stale, 87, Terminal::DefaultCancellation) == waiting);
@@ -350,7 +353,10 @@ mod tests {
         let quiet = idle.begin(owner, 87).finish(owner, 87, Terminal::Other);
         assert!(quiet == Receipt::Quiet(owner));
         assert!(quiet.begin(owner, 91) == quiet);
-        let fresh = Owner { generation: 12, ..owner };
+        let fresh = Owner {
+            generation: 12,
+            ..owner
+        };
         let next = quiet.begin(fresh, 91);
         assert!(next.finish(owner, 87, Terminal::DefaultCancellation) == next);
         assert!(next.finish(fresh, 91, Terminal::DefaultCancellation) == Receipt::Visible(fresh));
