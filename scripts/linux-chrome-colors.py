@@ -2,7 +2,6 @@
 """Check pixels only in Symul's disposable Xvfb fixture window."""
 import collections
 import ctypes
-import hashlib
 import os
 import sys
 
@@ -51,6 +50,68 @@ def counts(left, top, width, height):
     finally:
         x.XDestroyImage(image)
 
+
+# Shared with the fixed-layout synthetic fixture in linux-smoke.sh.
+FIND_GREEN = 0x17ac79
+FIND_ROW_HEIGHT = 56
+MIN_SPAN = 18
+MIN_SCANLINES = 4
+MIN_FILL_PIXELS = 96
+
+
+def find_row_fill(pixel, top, right):
+    """Measure contiguous non-background fill, not the glyph's isolated strokes."""
+    fills = collections.Counter()
+    widths = {}
+    support = collections.Counter()
+    for b in range(top + 4, top + FIND_ROW_HEIGHT - 4):
+        scanned = set()
+        left = 18
+        shade = pixel(left, b)
+        for a in range(left + 1, right + 1):
+            next_shade = pixel(a, b) if a < right else -1
+            if next_shade == shade:
+                continue
+            span = a - left
+            if shade != FIND_GREEN and span >= MIN_SPAN:
+                fills[shade] += span
+                widths[shade] = max(widths.get(shade, 0), span)
+                scanned.add(shade)
+            left, shade = a, next_shade
+        support.update(scanned)
+    if not fills:
+        return (0, 0, 0, 0)
+    shade, count = max(fills.items(), key=lambda row: (
+        support[row[0]] >= MIN_SCANLINES and row[1] >= MIN_FILL_PIXELS,
+        row[1], support[row[0]], widths[row[0]],
+    ))
+    return (shade, count, widths[shade], support[shade])
+
+
+def is_filled(row):
+    _, count, span, lines = row
+    return count >= MIN_FILL_PIXELS and span >= MIN_SPAN and lines >= MIN_SCANLINES
+
+
+def color_distance(first, second):
+    return max(abs(((first >> bit) & 255) - ((second >> bit) & 255)) for bit in (16, 8, 0))
+
+
+def classify_find_rows(rows):
+    filled = sum(is_filled(row) for row in rows[:3])
+    control = int(is_filled(rows[3]))
+    marker = 0
+    if filled == 3 and not control:
+        shades = [row[0] for row in rows[:3]]
+        for i, shade in enumerate(shades):
+            one, two = [shades[j] for j in range(3) if j != i]
+            if (color_distance(one, two) <= 20
+                    and min(color_distance(shade, one), color_distance(shade, two)) >= 32):
+                marker = i + 1
+                break
+    return filled, marker, control
+
+
 try:
     if not x.XGetGeometry(display, window, ctypes.byref(root), ctypes.byref(left),
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
@@ -59,34 +120,27 @@ try:
     if width.value < 420 or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
     if theme == "find-metrics":
-        # Sample only synthetic palette pixels, from the owned local fixture.
-        image = x.XGetImage(display, window, 0, 0, width.value, min(height.value, 390), id_type(-1), 2)
+        # Read only the owned synthetic viewport, never arbitrary page content.
+        image_height = min(height.value, 460)
+        image = x.XGetImage(display, window, 0, 0, width.value, image_height, id_type(-1), 2)
         if not image:
             raise SystemExit("could not read the owned Find fixture")
         try:
             def pixel(a, b):
                 return x.XGetPixel(image, a, b) & 0xffffff
             sample_x = width.value - 55
-            origin = next((b for b in range(40, 210)
-                           if all(pixel(sample_x, b + d) == 0x17ac79 for d in range(10))), None)
+            origin = next((b for b in range(40, min(210, image_height - 9))
+                           if all(pixel(sample_x, b + d) == FIND_GREEN for d in range(10))), None)
             if origin is None:
                 raise SystemExit("the green synthetic Find page hasn't painted")
-            checksum = hashlib.blake2b(digest_size=8)
-            hits = 0
-            active_pixels = []
-            for b in range(origin, min(height.value, 390), 2):
-                for a in range(16, min(width.value - 40, 370), 2):
-                    rgb = pixel(a, b)
-                    if rgb == 0xff9632:
-                        active_pixels.append((a, b))
-                    red, green, blue = rgb >> 16, (rgb >> 8) & 255, rgb & 255
-                    if red >= 190 and green >= 70 and blue <= 140 and red >= green - 8 and red > blue + 50:
-                        checksum.update(f"{a}:{b}:{rgb};".encode("ascii"))
-                        hits += 1
-            active_top = min((b for _, b in active_pixels), default=-1)
-            active_span = (max(a for a, _ in active_pixels) - min(a for a, _ in active_pixels)
-                           if active_pixels else 0)
-            print(origin, hits, checksum.hexdigest(), active_top, active_span)
+            if origin + 4 * FIND_ROW_HEIGHT > image_height:
+                raise SystemExit("the full fixed-layout Find fixture is not visible")
+            rows = [find_row_fill(pixel, origin + i * FIND_ROW_HEIGHT, 170) for i in range(4)]
+            filled, marker, control = classify_find_rows(rows)
+            # Stable bounded tuple for the shell to log only on a failed assertion.
+            details = ",".join(f"{shade:06x}:{count}:{span}:{lines}"
+                               for shade, count, span, lines in rows)
+            print(origin, filled, marker, control, details)
         finally:
             x.XDestroyImage(image)
         raise SystemExit(0)

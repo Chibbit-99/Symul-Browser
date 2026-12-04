@@ -36,7 +36,7 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
-            "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:24px;font:32px sans-serif;color:#101010}p{margin:16px 0}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
+            "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
         }
         body = pages.get(self.path)
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
@@ -303,75 +303,72 @@ xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-find"
 xdotool key --clearmodifiers Return
 wait_title 'Find Fixture Ready'
-metrics=''
+last_metrics='no frame sampled'
+sample_find() {
+  local metrics
+  if ! metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    return 1
+  fi
+  last_metrics="$metrics"
+  read -r current painted marker control row_details <<< "$metrics"
+}
+fail_find() {
+  printf '%s\nLast synthetic sample [top, painted, active row, nonmatch painted, RGB:pixels:span:lines for four rows]: %s\n' "$1" "$last_metrics" >&2
+  if [[ -s "$scratch/find-metrics.log" ]]; then tail -c 500 "$scratch/find-metrics.log" >&2; fi
+  exit 1
+}
+ready=''
 for _ in {1..50}; do
-  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then break; fi
+  if sample_find && (( painted == 0 && marker == 0 && control == 0 )); then
+    ready=yes; origin="$current"; baseline_details="$row_details"; break
+  fi
   sleep 0.20
 done
-[[ -n "$metrics" ]] || { cat "$scratch/find-metrics.log" >&2; exit 1; }
-read -r origin baseline_hits baseline_marker baseline_active baseline_span <<< "$metrics"
-(( baseline_hits == 0 ))
+[[ "$ready" == yes ]] || fail_find "The unhighlighted synthetic fixture did not settle."
 xdotool mousemove --window "$window" 360 360 click 1
 xdotool key --clearmodifiers ctrl+f
 xdotool type --clearmodifiers amber
-stable_find_marker() {
-  local expected="$1" matches=0 current hits shape active span metrics
+stable_find() {
+  local expected="$1" matches=0 previous=""
   for _ in {1..60}; do
-    if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-      read -r current hits shape active span <<< "$metrics"
-      if (( current >= origin + 18 && hits >= 12 && active >= expected - 2 && active <= expected + 2 && span >= 48 )); then
+    if sample_find && (( current >= origin + 18 && painted == 3 && control == 0 )) &&
+      [[ "$expected" == any || "$marker" == "$expected" ]]; then
+      if [[ "$marker" == "$previous" ]]; then
         matches=$((matches + 1))
-        (( matches >= 4 )) && return 0
       else
-        matches=0
+        matches=1; previous="$marker"
       fi
+      (( matches >= 5 )) && return 0
+    else
+      matches=0
     fi
     sleep 0.20
   done
-  echo "The active Find marker never settled on the expected fixture row." >&2
   return 1
 }
-first=''
-for _ in {1..60}; do
-  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape active span <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 && active >= current && span >= 48 )); then first="$active"; break; fi
-  fi
-  sleep 0.20
-done
-[[ -n "$first" ]] || { cat "$scratch/find-metrics.log" >&2; echo "Find did not reveal native controls and real highlights." >&2; exit 1; }
-stable_find_marker "$first"
+stable_find any || fail_find "Find did not reveal in-window controls and highlight all three matches only."
+if (( marker == 0 )); then
+  # A native initial Find may paint all occurrences before choosing one.
+  # Prime the selection, then prove both directions with separate keypresses.
+  xdotool key --clearmodifiers Return
+  stable_find 1 || fail_find "Find highlighted all rows but did not select the first match."
+fi
+first="$marker"
+next=$((first % 3 + 1))
 xdotool key --clearmodifiers Return
-moved=''
-for _ in {1..60}; do
-  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape active span <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 && active >= first + 24 && span >= 48 )); then moved="$active"; break; fi
-  fi
-  sleep 0.20
-done
-[[ -n "$moved" ]] || { echo "Native next did not move the visible match." >&2; exit 1; }
-stable_find_marker "$moved"
+stable_find "$next" || fail_find "Enter did not select the next active match."
 xdotool key --clearmodifiers shift+Return
-back=''
-for _ in {1..60}; do
-  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape active span <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 && active >= first - 4 && active <= first + 4 && span >= 48 )); then back=yes; break; fi
-  fi
-  sleep 0.20
-done
-[[ "$back" == yes ]] || { echo "Native previous did not restore the first active marker." >&2; exit 1; }
+stable_find "$first" || fail_find "Shift+Enter did not restore the original active match."
 xdotool key --clearmodifiers Escape
 cleared=''
 for _ in {1..60}; do
-  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape active span <<< "$metrics"
-    if (( current == origin && hits == 0 )); then cleared=yes; break; fi
+  if sample_find && (( current == origin && painted == 0 && marker == 0 && control == 0 )) &&
+    [[ "$row_details" == "$baseline_details" ]]; then
+    cleared=yes; break
   fi
   sleep 0.20
 done
-[[ "$cleared" == yes ]] || { echo "Escape did not dismiss Find and clear the highlights." >&2; exit 1; }
+[[ "$cleared" == yes ]] || fail_find "Escape did not dismiss Find and clear all real highlights."
 wait_title 'Find Fixture Ready'
 echo "Native Find painted real matches, stepped forward/back, and cleared without replacing the page."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
