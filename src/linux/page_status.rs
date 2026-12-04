@@ -264,14 +264,18 @@ pub(super) fn attach(window: &Window) -> Option<()> {
 }
 
 pub(super) fn show(window: &Window, notice: Option<Notice>) {
-    let Some(view) = window.view_for_id(NOTICE_ID) else { return };
+    let Some(view) = window.view_for_id(NOTICE_ID) else {
+        return;
+    };
     let visible = notice.is_some();
     let visibility_changed = (view.is_visible() != 0) != visible;
     if visibility_changed {
         view.set_visible(i32::from(visible));
     }
     if let Some(notice) = notice
-        && let Some(label) = view.view_for_id(NOTICE_LABEL_ID).and_then(|v| v.as_label_button())
+        && let Some(label) = view
+            .view_for_id(NOTICE_LABEL_ID)
+            .and_then(|v| v.as_label_button())
     {
         let new_label = CefString::from(&label.text()).to_string() != notice.text();
         if new_label {

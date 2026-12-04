@@ -881,7 +881,9 @@ impl Tabs {
         }
         let visibility_changed = {
             let mut tabs = self.views.borrow_mut();
-            let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else { return };
+            let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+                return;
+            };
             let before = tab.renderer_status.failed();
             observe(&mut tab.renderer_status);
             before != tab.renderer_status.failed()

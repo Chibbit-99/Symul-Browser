@@ -28,7 +28,10 @@ impl RecoveryFrame {
         {
             return None;
         }
-        Some(Self { id, address: url.to_string() })
+        Some(Self {
+            id,
+            address: url.to_string(),
+        })
     }
 
     fn read(frame: &Frame) -> Option<Self> {
@@ -107,7 +110,10 @@ mod tests {
         state.finished(frame("wrong", PAGE), 200);
         assert!(state.failed());
         state.committed(frame("primary", PAGE));
-        state.finished(frame("primary", "https://example.test/recovery?exact=2"), 200);
+        state.finished(
+            frame("primary", "https://example.test/recovery?exact=2"),
+            200,
+        );
         assert!(state.failed());
 
         state.committed(frame("primary", PAGE));
