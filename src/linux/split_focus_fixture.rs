@@ -95,9 +95,7 @@ thread_local! {
 }
 
 fn same(left: &View, right: &View) -> bool {
-    left.is_valid() != 0
-        && right.is_valid() != 0
-        && left.is_same(Some(&mut right.clone())) != 0
+    left.is_valid() != 0 && right.is_valid() != 0 && left.is_same(Some(&mut right.clone())) != 0
 }
 
 fn same_browser(left: &Browser, right: &Browser) -> bool {
@@ -187,9 +185,9 @@ impl Identity {
             || !(0..self.window.child_view_count())
                 .filter_map(|index| i32::try_from(index).ok())
                 .any(|index| {
-                    self.window.child_view_at(index).is_some_and(|child| {
-                        same(&child, &View::from(&self.deck))
-                    })
+                    self.window
+                        .child_view_at(index)
+                        .is_some_and(|child| same(&child, &View::from(&self.deck)))
                 })
             || self.deck.child_view_count() != 3
             || !same(&self.deck.child_view_at(0)?, &View::from(&left))
@@ -209,9 +207,7 @@ impl Identity {
         if area.width != WIDTH || area.height <= 0 || a.is_drawn() == 0 {
             return None;
         }
-        let rect = |r: Rect, x, width| {
-            (r.x, r.y, r.width, r.height) == (x, 0, width, area.height)
-        };
+        let rect = |r: Rect, x, width| (r.x, r.y, r.width, r.height) == (x, 0, width, area.height);
         if paired {
             (gutter.is_drawn() != 0
                 && b.is_drawn() != 0
@@ -293,12 +289,7 @@ fn fail(message: &'static str) {
 /// The fixture caller already laid out one visible pane at the measured
 /// 1000px width. Do not hide or disable Apply until the barrier proves the
 /// real legacy focus request moved native focus away from it.
-pub(super) fn start(
-    window: &Window,
-    button: &Button,
-    tabs: Weak<Tabs>,
-    reveal: Reveal,
-) -> bool {
+pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, reveal: Reveal) -> bool {
     if snapshot().is_some() {
         return false;
     }
@@ -347,7 +338,13 @@ pub(super) fn start(
 }
 
 fn barrier(attempt: u64) {
-    let Some((identity, stage @ Stage::Arming { attempt: current, stale_seen })) = snapshot()
+    let Some((
+        identity,
+        stage @ Stage::Arming {
+            attempt: current,
+            stale_seen,
+        },
+    )) = snapshot()
     else {
         return;
     };
@@ -359,7 +356,14 @@ fn barrier(attempt: u64) {
         if attempt == 1
             && current == 2
             && !stale_seen
-            && replace(&identity, stage, Stage::Arming { attempt: current, stale_seen: true })
+            && replace(
+                &identity,
+                stage,
+                Stage::Arming {
+                    attempt: current,
+                    stale_seen: true,
+                },
+            )
         {
             println!("Split focus: cancelled barrier rejected without reveal.");
         } else {
@@ -391,9 +395,7 @@ fn barrier(attempt: u64) {
 }
 
 pub(super) fn exclusive(window: &Window) -> bool {
-    snapshot().is_some_and(|(identity, _)| {
-        same(&View::from(window), &View::from(&identity.window))
-    })
+    snapshot().is_some_and(|(identity, _)| same(&View::from(window), &View::from(&identity.window)))
 }
 
 pub(super) fn participating(id: TabId) -> bool {

@@ -592,7 +592,9 @@ fn reveal_focus_pair(window: &Window, tabs: &Tabs) -> bool {
         }
         let members = tabs.split_fixture_members(window)?;
         let state = PROGRESS.with(|progress| progress.borrow_mut().take())?;
-        if state.next != GATES.len() || identities(window, &members, phase.port)? != state.identities {
+        if state.next != GATES.len()
+            || identities(window, &members, phase.port)? != state.identities
+        {
             return None;
         }
         apply_projection(&state, &members, GATES[GATES.len() - 1])?;
