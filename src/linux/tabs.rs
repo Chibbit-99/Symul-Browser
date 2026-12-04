@@ -384,7 +384,9 @@ impl Tabs {
             (strip.active, caption, labels)
         };
         window.set_title(Some(&CefString::from(caption.as_str())));
-        let tab_strip = window.view_for_id(TAB_STRIP).and_then(|view| view.as_panel());
+        let tab_strip = window
+            .view_for_id(TAB_STRIP)
+            .and_then(|view| view.as_panel());
         if let Some(tab_strip) = tab_strip {
             self.appearance.apply_tab_strip(&tab_strip);
         }
