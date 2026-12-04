@@ -310,7 +310,7 @@ wrap_request_handler! {
                         .as_ref()
                         .and_then(page_status::MainFrame::read);
                     let address = request
-                        .map(|request| request.url().to_string())
+                        .map(|request| CefString::from(&request.url()).to_string())
                         .unwrap_or_default();
                     status.before_browse(
                         is_redirect != 0,

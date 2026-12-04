@@ -17,8 +17,8 @@ impl MainFrame {
         if frame.is_main() == 0 || frame.is_valid() == 0 {
             return None;
         }
-        let id = frame.identifier().to_string();
-        let address = frame.url().to_string();
+        let id = CefString::from(&frame.identifier()).to_string();
+        let address = CefString::from(&frame.url()).to_string();
         (!id.is_empty() && address.len() <= 8 * 1024).then_some(Self { id, address })
     }
 }
@@ -155,7 +155,7 @@ impl PageStatus {
             && matches!(cycle, Cycle::Observing {
                 loading: true,
                 attempt: Some(Attempt { failure: Some(failed), .. }),
-            } if Some(failed) == current);
+            } if current.as_ref() == Some(&failed));
         if still_loading {
             self.cycle = Cycle::Ambiguous;
         }
