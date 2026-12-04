@@ -1014,7 +1014,10 @@ impl Tabs {
         Some(super::split_geometry_fixture::DeckMembers {
             deck,
             active,
-            members: [(first.id, first.view.clone()), (second.id, second.view.clone())],
+            members: [
+                (first.id, first.view.clone()),
+                (second.id, second.view.clone()),
+            ],
         })
     }
 

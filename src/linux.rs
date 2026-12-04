@@ -54,13 +54,12 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination = if history_fixture::prepare_primary()?
-        || split_geometry_fixture::prepare_primary()?
-    {
-        launch::destination([] as [&str; 0])?
-    } else {
-        launch::destination(env::args_os().skip(1))?
-    };
+    let destination =
+        if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
+            launch::destination([] as [&str; 0])?
+        } else {
+            launch::destination(env::args_os().skip(1))?
+        };
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")

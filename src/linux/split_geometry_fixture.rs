@@ -236,7 +236,9 @@ pub(super) fn note_window_destroyed() {
         TRACK_PARENTS.with(|track| track.set(false));
         PROGRESS.with(|state| drop(state.borrow_mut().take()));
         PHASE.with(|state| {
-            if let Phase::Primary(mut phase) = state.get() && phase.attached {
+            if let Phase::Primary(mut phase) = state.get()
+                && phase.attached
+            {
                 phase.closed = true;
                 state.set(Phase::Primary(phase));
             }
@@ -265,7 +267,10 @@ fn committed_fixture(browser: &Browser, expected: &str) -> bool {
     let Some(frame) = browser.main_frame() else {
         return false;
     };
-    let Some(entry) = browser.host().and_then(|host| host.visible_navigation_entry()) else {
+    let Some(entry) = browser
+        .host()
+        .and_then(|host| host.visible_navigation_entry())
+    else {
         return false;
     };
     frame.is_valid() != 0
@@ -417,7 +422,7 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
                 && exact_rect(leading.bounds(), 0, l, bounds.height)
                 && exact_rect(gutter.bounds(), l, gap, bounds.height)
                 && exact_rect(trailing.bounds(), l + gap, r, bounds.height))
-                .then_some(())
+            .then_some(())
         }
         (
             SplitProjection::Single {
@@ -434,7 +439,7 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
                 && gutter.is_drawn() == 0
                 && trailing.is_drawn() == 0
                 && exact_rect(leading.bounds(), 0, gate.width, bounds.height))
-                .then_some(())
+            .then_some(())
         }
         _ => None,
     }
@@ -500,7 +505,9 @@ fn press(tabs: &Tabs, button: &Button) {
     };
     let result = gate(tabs, button, port);
     PHASE.with(|mode| {
-        let Phase::Primary(mut phase) = mode.get() else { return };
+        let Phase::Primary(mut phase) = mode.get() else {
+            return;
+        };
         if phase.closed || phase.verdict != Verdict::Applying {
             return;
         }
