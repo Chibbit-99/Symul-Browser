@@ -15,6 +15,7 @@ use symul_chrome::TabId;
 mod app_menu;
 mod appearance;
 mod closed_pages;
+mod content_deck;
 mod find_bar;
 mod link_menu;
 mod link_shelf;
