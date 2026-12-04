@@ -439,6 +439,40 @@ wait_title 'Local Navigation Ready'
   echo "Native tab cycling, the picker, or the menu reloaded a page." >&2
   exit 1
 }
+# Close via a physical menu click at six tabs and narrow width, not Ctrl+W.
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Symul Extra Tab 6"
+xdotool key --clearmodifiers Return
+wait_title 'Symul Extra Tab 6'
+close_extra_hits_before="$(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log")"
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+# The last 30px-high button row ends 3px above the measured web edge.
+read -r close_menu_edge ignored_light ignored_dark <<< "$(menu_metrics)"
+[[ "$close_menu_edge" =~ ^[0-9]+$ ]] &&
+  (( close_menu_edge >= menu_origin + 54 )) || {
+  echo "The Close tab menu row was not visible at the narrow width." >&2
+  exit 1
+}
+xdotool mousemove --window "$window" 246 "$((close_menu_edge - 18))" click 1
+wait_title 'Symul Extra Tab 5'
+wait_menu menu-hidden
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
+xdotool key --clearmodifiers ctrl+shift+t
+wait_title 'Symul Extra Tab 6'
+close_extra_hits_after="$(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log")"
+(( close_extra_hits_after == close_extra_hits_before + 1 )) || {
+  echo "Reopen did not fetch the menu-closed URL exactly once." >&2
+  exit 1
+}
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+echo "The narrow Menu closed only the active tab and the confirmed page reopened in the same window."
 other_tab_requests() { grep -Ec 'GET /symul-(extra-[2-6]|third) HTTP/' "$scratch/fixture.log"; }
 narrow_other_before="$(other_tab_requests)"
 xdotool mousemove --window "$window" 244 23 click 1

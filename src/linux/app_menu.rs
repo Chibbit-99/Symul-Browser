@@ -16,7 +16,10 @@ const FIND_ID: i32 = 146;
 const SWITCHER_ID: i32 = 147;
 const LINKS_ID: i32 = 148;
 const TAB_BAR_APPEARANCE_ID: i32 = 149;
-const APPEARANCE_WIDTH: i32 = 204;
+const CLOSE_TAB_ID: i32 = 150;
+const APPEARANCE_WIDTH: i32 = 190;
+const CLOSE_TAB_WIDTH: i32 = 84;
+const CLOSE_TAB_NAME: &str = "Close active tab (Ctrl+W)";
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
 const BUTTON_HEIGHT: i32 = 30;
@@ -29,6 +32,7 @@ pub(super) enum Action {
     TabSwitcher,
     Links,
     TabBarAppearance,
+    CloseTab,
 }
 
 #[derive(Clone)]
@@ -38,6 +42,7 @@ pub(super) struct AppMenu {
     rows: [Panel; 2],
     items: [LabelButton; 4],
     tab_bar_appearance: LabelButton,
+    close_tab: LabelButton,
     appearance: ChromeAppearance,
 }
 
@@ -107,8 +112,10 @@ impl AppMenu {
         panel.add_child_view(Some(&mut View::from(&action_row)));
 
         let appearance_row = panel_create(None)?;
+        // 190 + 6 + 84 + 16 padding = 296px, including the Close control.
         appearance_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
+            between_child_spacing: 6,
             inside_border_insets: Insets {
                 bottom: 3,
                 left: 8,
@@ -128,7 +135,17 @@ impl AppMenu {
         )?;
         tab_bar_appearance
             .set_tooltip_text(Some(&CefString::from(appearance.tab_bar_action_name())));
+        let close_tab = button(
+            &tabs,
+            Action::CloseTab,
+            CLOSE_TAB_ID,
+            "Close tab",
+            CLOSE_TAB_NAME,
+            CLOSE_TAB_WIDTH,
+        )?;
+        close_tab.set_tooltip_text(Some(&CefString::from(CLOSE_TAB_NAME)));
         appearance_row.add_child_view(Some(&mut View::from(&tab_bar_appearance)));
+        appearance_row.add_child_view(Some(&mut View::from(&close_tab)));
         panel.add_child_view(Some(&mut View::from(&appearance_row)));
         panel.set_visible(0);
         Some(Self {
@@ -137,6 +154,7 @@ impl AppMenu {
             rows: [action_row, appearance_row],
             items,
             tab_bar_appearance,
+            close_tab,
             appearance,
         })
     }
@@ -199,6 +217,7 @@ impl AppMenu {
             self.appearance.apply_tab(item, false);
         }
         self.appearance.apply_tab(&self.tab_bar_appearance, false);
+        self.appearance.apply_tab(&self.close_tab, false);
     }
 }
 

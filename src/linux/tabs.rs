@@ -308,6 +308,7 @@ impl Tabs {
             MenuAction::Toggle | MenuAction::TabBarAppearance => return,
             MenuAction::NewTab => NEW_TAB,
             MenuAction::Find => find_bar::OPEN_FIND,
+            MenuAction::CloseTab => CLOSE_TAB,
             MenuAction::TabSwitcher => tab_switcher::TOGGLE,
             MenuAction::Links => {
                 if let Some(shelf) = self.shelf() {
