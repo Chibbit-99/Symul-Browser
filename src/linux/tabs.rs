@@ -7,7 +7,7 @@ use std::{
 };
 
 use cef::*;
-use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
+use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId, TabMove};
 
 use super::{
     APP_NAME, PageClient, PageViewStyle,
@@ -26,6 +26,8 @@ const MAX_TABS: usize = 6;
 const STRIP_PADDING: i32 = 8;
 const STRIP_GAP: i32 = 6;
 const CHIP_WIDTH: i32 = 106;
+// Picker::attach and AppMenu::attach install these two children first.
+const FIXED_STRIP_CONTROLS: usize = 2;
 // Chrome::view reserves 152 px for the summary and uses 112 px per
 // projected chip. Translate the measured native width into that system.
 const MODEL_SUMMARY_WIDTH: u32 = 152;
@@ -66,6 +68,14 @@ fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
     };
     Some(tabs[(active + offset) % tabs.len()].id())
 }
+fn chip_at(strip: &Panel, index: i32, chip: &mut View) -> bool {
+    chip.parent_view()
+        .is_some_and(|mut parent| strip.is_same(Some(&mut parent)) != 0)
+        && strip
+            .child_view_at(index)
+            .is_some_and(|child| child.is_same(Some(chip)) != 0)
+}
+
 fn reopen_address(browser: &Browser) -> Option<String> {
     if browser.is_valid() == 0 || browser.is_loading() != 0 {
         return None;
@@ -414,6 +424,87 @@ impl Tabs {
         strip.add_child_view(Some(&mut View::from(&button)));
         deck.add_child_view(Some(&mut View::from(&view)));
         self.present(window, true);
+        Some(())
+    }
+
+    pub(super) fn move_active_tab(
+        &self,
+        window: &Window,
+        id: TabId,
+        direction: TabMove,
+    ) -> Option<()> {
+        if self.destroyed.get()
+            || window.is_closed() != 0
+            || !self.tab_closes.borrow().is_empty()
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return None;
+        }
+        let (from, to, neighbor_id, total) = {
+            let model = self.model.borrow();
+            let ordered = model.view(u32::MAX);
+            if ordered.active != Some(id) || model.switcher_view().is_some() {
+                return None;
+            }
+            let (from, to) = model.active_move_positions(direction)?;
+            (
+                from,
+                to,
+                ordered.visible_tabs.get(to)?.id(),
+                ordered.tab_count,
+            )
+        };
+        {
+            let browsers = self.browsers.borrow();
+            if browsers.len() != total
+                || !browsers.contains(&id)
+                || !browsers.contains(&neighbor_id)
+            {
+                return None;
+            }
+        }
+        let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
+        if strip.child_view_count() != total + FIXED_STRIP_CONTROLS {
+            return None;
+        }
+        let (mut active, mut neighbor) = {
+            let views = self.views.borrow();
+            if views.len() != total {
+                return None;
+            }
+            let active = views.iter().find(|view| view.id == id)?;
+            let neighbor = views.iter().find(|view| view.id == neighbor_id)?;
+            (View::from(&active.button), View::from(&neighbor.button))
+        };
+        let from_child = i32::try_from(from + FIXED_STRIP_CONTROLS).ok()?;
+        let to_child = i32::try_from(to + FIXED_STRIP_CONTROLS).ok()?;
+        if !chip_at(&strip, from_child, &mut active) || !chip_at(&strip, to_child, &mut neighbor) {
+            return None;
+        }
+
+        // Reorder an existing LabelButton, not a BrowserView. Verify both
+        // child identities before publishing a different logical order.
+        strip.reorder_child_view(Some(&mut active), to_child);
+        if !chip_at(&strip, to_child, &mut active) || !chip_at(&strip, from_child, &mut neighbor) {
+            strip.reorder_child_view(Some(&mut active), from_child);
+            return None;
+        }
+        let moved = {
+            let mut model = self.model.borrow_mut();
+            model.view(u32::MAX).active == Some(id)
+                && model.active_move_positions(direction) == Some((from, to))
+                && model.move_active_tab(direction)
+        };
+        if !moved {
+            strip.reorder_child_view(Some(&mut active), from_child);
+            return None;
+        }
+
+        // Do not call present(): the active browser, navigation and focus
+        // are unchanged. Only the native strip and picker projection move.
+        self.update_labels(window);
+        window.layout();
         Some(())
     }
 

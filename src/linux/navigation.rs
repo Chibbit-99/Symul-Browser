@@ -5,7 +5,7 @@ use std::rc::Weak;
 use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul::launch;
-use symul_chrome::TabId;
+use symul_chrome::{TabId, TabMove};
 use url::Url;
 
 use super::{tab_audio, tabs::Tabs};
@@ -20,6 +20,8 @@ const HOME: i32 = 107;
 
 const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
+const KEY_PAGE_UP: i32 = 33;
+const KEY_PAGE_DOWN: i32 = 34;
 const KEY_L: i32 = 76;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
@@ -352,6 +354,7 @@ impl PageNavigation {
 enum Shortcut {
     Run(PageNavigation),
     ToggleAudio,
+    MoveTab(TabMove),
     IgnoreRepeat,
 }
 
@@ -363,32 +366,33 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         });
     }
 
-    const ALT_ONLY_MASK: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
-        | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
-        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+    const ALT: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
+    const CTRL_SHIFT: u32 =
+        EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const KEYBOARD_MODIFIERS: u32 = ALT
+        | CTRL_SHIFT
         | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
         | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
 
     // BrowserView input arrives as RAWKEYDOWN. Leave char and release events
     // alone; accepting both keydown presentations could route one key twice.
-    if editable
-        || event.type_ != KeyEventType::RAWKEYDOWN
-        || event.modifiers & ALT_ONLY_MASK != EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
-    {
+    if editable || event.type_ != KeyEventType::RAWKEYDOWN {
         return None;
     }
 
     // Chromium uses Windows-equivalent key codes on Linux. A matching Alt
     // chord can legitimately be classified as a system key.
-    let navigation = match event.windows_key_code {
-        37 => PageNavigation::Back,
-        39 => PageNavigation::Forward,
-        36 => PageNavigation::Home,
+    let action = match (event.modifiers & KEYBOARD_MODIFIERS, event.windows_key_code) {
+        (ALT, 37) => Shortcut::Run(PageNavigation::Back),
+        (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
+        (ALT, 36) => Shortcut::Run(PageNavigation::Home),
+        (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
+        (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         _ => return None,
     };
     Some(
         if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 {
-            Shortcut::Run(navigation)
+            action
         } else {
             Shortcut::IgnoreRepeat
         },
@@ -439,6 +443,10 @@ wrap_input_handler! {
                     if tab_audio::toggle(&active).is_some() {
                         tabs.refresh_tab_audio(&window);
                     }
+                }
+                Shortcut::MoveTab(direction) => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    let _ = tabs.move_active_tab(&window, self.id, direction);
                 }
                 Shortcut::IgnoreRepeat => {}
             }
@@ -632,6 +640,39 @@ mod tests {
         event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
         for other in [KeyEventType::KEYDOWN, KeyEventType::CHAR] {
             event.type_ = other;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn reorder_uses_only_exact_ctrl_shift_page_keys_and_never_repeats_in_editors() {
+        let mods =
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        for (key, direction) in [
+            (KEY_PAGE_UP, TabMove::Earlier),
+            (KEY_PAGE_DOWN, TabMove::Later),
+        ] {
+            let mut event = shortcut_event(key);
+            event.modifiers = mods;
+            assert_eq!(
+                page_shortcut(&event, false),
+                Some(Shortcut::MoveTab(direction))
+            );
+            assert_eq!(page_shortcut(&event, true), None);
+            event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+            for wrong in [
+                0,
+                EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
+                mods | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+                mods | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+                mods | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+            ] {
+                event.modifiers = wrong;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+            event.modifiers = mods;
+            event.type_ = KeyEventType::KEYUP;
             assert_eq!(page_shortcut(&event, false), None);
         }
     }

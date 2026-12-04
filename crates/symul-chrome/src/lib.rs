@@ -12,6 +12,12 @@ const TAB_ROOM: u32 = 112;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(u64);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TabMove {
+    Earlier,
+    Later,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Tab {
     id: TabId,
@@ -106,6 +112,30 @@ impl Chrome {
         self.active = Some(id);
         self.switcher = None;
         self.focus = Some(FocusRequest::Page(id));
+        true
+    }
+
+    /// The adjacent logical indices for a move. Unlike cycling, moving does
+    /// not wrap and does not depend on which chips fit in the visible strip.
+    pub fn active_move_positions(&self, direction: TabMove) -> Option<(usize, usize)> {
+        let active = self.active?;
+        let current = self.tabs.iter().position(|tab| tab.id == active)?;
+        let destination = match direction {
+            TabMove::Earlier => current.checked_sub(1)?,
+            TabMove::Later => current
+                .checked_add(1)
+                .filter(|index| *index < self.tabs.len())?,
+        };
+        Some((current, destination))
+    }
+
+    /// Swap only the model order. Keep the active identity, pending focus,
+    /// selected switcher identity, and every title attached to the same tab.
+    pub fn move_active_tab(&mut self, direction: TabMove) -> bool {
+        let Some((current, destination)) = self.active_move_positions(direction) else {
+            return false;
+        };
+        self.tabs.swap(current, destination);
         true
     }
 
@@ -292,5 +322,60 @@ impl Chrome {
         if let Some(switcher) = &mut self.switcher {
             switcher.selection = selection;
         }
+    }
+}
+
+#[cfg(test)]
+mod reorder_tests {
+    use super::*;
+
+    fn order(model: &Chrome) -> Vec<TabId> {
+        model
+            .view(u32::MAX)
+            .visible_tabs
+            .iter()
+            .map(|tab| tab.id())
+            .collect()
+    }
+
+    #[test]
+    fn moves_only_the_active_identity_across_its_adjacent_tab() {
+        let mut model = Chrome::default();
+        let ids: Vec<_> = (0..6)
+            .map(|_| model.open_tab("same title").unwrap())
+            .collect();
+        assert!(model.activate_tab(ids[2]));
+        assert!(model.view(0).visible_tabs.is_empty());
+        assert_eq!(model.active_move_positions(TabMove::Earlier), Some((2, 1)));
+        assert!(model.move_active_tab(TabMove::Earlier));
+        assert_eq!(
+            order(&model),
+            [ids[0], ids[2], ids[1], ids[3], ids[4], ids[5]]
+        );
+        assert_eq!(model.view(u32::MAX).active, Some(ids[2]));
+        assert_eq!(model.take_focus_request(), Some(FocusRequest::Page(ids[2])));
+        assert!(model.move_active_tab(TabMove::Later));
+        assert_eq!(order(&model), ids);
+    }
+
+    #[test]
+    fn empty_single_and_outer_tabs_do_not_wrap_or_change_focus() {
+        let mut model = Chrome::default();
+        assert!(!model.move_active_tab(TabMove::Earlier));
+        assert!(!model.move_active_tab(TabMove::Later));
+        let first = model.open_tab("First").unwrap();
+        assert!(!model.move_active_tab(TabMove::Earlier));
+        assert!(!model.move_active_tab(TabMove::Later));
+        let last = model.open_tab("Last").unwrap();
+        assert!(!model.move_active_tab(TabMove::Later));
+        assert!(model.activate_tab(first));
+        model.open_switcher();
+        assert!(!model.move_active_tab(TabMove::Earlier));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(first));
+        assert_eq!(
+            model.take_focus_request(),
+            Some(FocusRequest::SwitcherSearch)
+        );
+        assert_eq!(order(&model), [first, last]);
     }
 }

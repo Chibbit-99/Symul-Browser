@@ -528,6 +528,76 @@ wait_title 'Local Navigation Ready'
   echo "Native tab cycling, the picker, or the menu reloaded a page." >&2
   exit 1
 }
+# Keep six mounted tabs. Moving at an outer edge must not wrap.
+xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers ctrl+shift+Prior
+wait_title 'Local Navigation Ready'
+for index in 2 3 4; do
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "Symul Extra Tab $index"
+done
+# Holding the actual chord should move Extra 4 by just one position.
+xdotool keydown Control_L keydown Shift_L keydown Prior
+sleep 1.2
+xdotool keyup Prior keyup Shift_L keyup Control_L
+wait_title 'Symul Extra Tab 4'
+for expected in 'Symul Extra Tab 3' 'Symul Extra Tab 5' 'Symul Extra Tab 6' \
+  'Local Navigation Ready' 'Symul Extra Tab 2' 'Symul Extra Tab 4'; do
+  if [[ "$expected" == 'Local Navigation Ready' ]]; then
+    xdotool key --clearmodifiers ctrl+shift+Next
+    wait_title 'Symul Extra Tab 6'
+  fi
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "$expected"
+done
+# The picker at 320px must project the same reordered adjacency.
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Down Return
+wait_title 'Symul Extra Tab 3'
+
+wait_order_width() {
+  local target="$1" measured
+  for _ in {1..40}; do
+    measured="$(width_now)"
+    [[ "$measured" =~ ^[0-9]+$ ]] && (( measured >= target - 8 && measured <= target + 8 )) &&
+      return 0
+    sleep 0.15
+  done
+  echo "Native chip reorder test failed to reach width $target (actual $measured)." >&2
+  return 1
+}
+xdotool windowsize "$window" 1000 590
+wait_order_width 1000
+# Fixed Summary and Menu are followed by the real native chips. The third
+# slot was Extra 3 before the move; click both swapped physical positions.
+xdotool mousemove --window "$window" 571 64 click 1
+wait_title 'Symul Extra Tab 4'
+xdotool mousemove --window "$window" 683 64 click 1
+wait_title 'Symul Extra Tab 3'
+xdotool mousemove --window "$window" 571 64 click 1
+wait_title 'Symul Extra Tab 4'
+xdotool key --clearmodifiers ctrl+shift+Next
+wait_title 'Symul Extra Tab 4'
+xdotool mousemove --window "$window" 571 64 click 1
+wait_title 'Symul Extra Tab 3'
+xdotool mousemove --window "$window" 683 64 click 1
+wait_title 'Symul Extra Tab 4'
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
+# Only now intentionally navigate, proving the moved tab kept its Back and
+# Forward entries. Reset the network baseline after that explicit navigation.
+xdotool key --clearmodifiers alt+Left
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers alt+Right
+wait_title 'Symul Extra Tab 4'
+cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool windowsize "$window" 320 590
+wait_order_width 320
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+echo "Native tab reorder matched six-tab cycling, the 320px picker, and wide chip clicks without reloading; history was preserved."
+
 # Close via a physical menu click at six tabs and narrow width, not Ctrl+W.
 xdotool key --clearmodifiers ctrl+shift+a
 xdotool type --clearmodifiers "Symul Extra Tab 6"
