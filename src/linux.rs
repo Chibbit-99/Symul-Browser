@@ -279,6 +279,10 @@ wrap_client! {
             Some(MainViewLifetime::new(self.tabs.clone(), self.id))
         }
 
+        fn input_handler(&self) -> Option<InputHandler> {
+            Some(navigation::shortcut_handler())
+        }
+
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             self.tabs
                 .upgrade()

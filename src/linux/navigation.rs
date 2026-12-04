@@ -1,5 +1,6 @@
 //! Native controls for the visible Symul browser tab.
 
+use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul::launch;
 use url::Url;
@@ -315,6 +316,110 @@ fn press_load_button(button: &Button, browser: &Browser, density: Density) -> bo
     true
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PageNavigation {
+    Back,
+    Forward,
+    Home,
+}
+
+impl PageNavigation {
+    fn run(self, browser: &Browser) -> bool {
+        match self {
+            Self::Back if browser.can_go_back() != 0 => browser.go_back(),
+            Self::Forward if browser.can_go_forward() != 0 => browser.go_forward(),
+            Self::Home => {
+                let Some(frame) = browser.main_frame() else {
+                    return false;
+                };
+                let current = CefString::from(&frame.url()).to_string();
+                if let Some(destination) = launch::home_destination(Some(&current)) {
+                    frame.load_url(Some(&CefString::from(destination)));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+enum Shortcut {
+    Run(PageNavigation),
+    IgnoreRepeat,
+}
+
+fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut> {
+    const ALT_ONLY_MASK: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+
+    // BrowserView input arrives as RAWKEYDOWN. Leave char and release events
+    // alone; accepting both keydown presentations could route one key twice.
+    if editable
+        || event.type_ != KeyEventType::RAWKEYDOWN
+        || event.modifiers & ALT_ONLY_MASK != EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+    {
+        return None;
+    }
+
+    // Chromium uses Windows-equivalent key codes on Linux. A matching Alt
+    // chord can legitimately be classified as a system key.
+    let navigation = match event.windows_key_code {
+        37 => PageNavigation::Back,
+        39 => PageNavigation::Forward,
+        36 => PageNavigation::Home,
+        _ => return None,
+    };
+    Some(if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 {
+        Shortcut::Run(navigation)
+    } else {
+        Shortcut::IgnoreRepeat
+    })
+}
+
+pub(super) fn shortcut_handler() -> InputHandler {
+    PageInput::new()
+}
+
+wrap_input_handler! {
+    struct PageInput {}
+
+    impl InputHandler {
+        fn on_pre_keyboard_event(
+            &self,
+            browser: Option<&mut Browser>,
+            event: Option<&KeyboardInputEvent>,
+            context: Option<&InputEventContext>,
+            _is_keyboard_shortcut: Option<&mut i32>,
+        ) -> i32 {
+            let (Some(browser), Some(event), Some(context)) = (browser, event, context) else {
+                return 0;
+            };
+            let Some(shortcut) = page_shortcut(event, context.focus_on_editable_field != 0) else {
+                return 0;
+            };
+            let identifier = browser.identifier();
+            let Some(window) = window_for_browser(Some(browser)) else {
+                return 0;
+            };
+            let Some(active) = active_browser(&window).filter(|tab| tab.identifier() == identifier)
+            else {
+                return 0;
+            };
+            if let Shortcut::Run(navigation) = shortcut {
+                navigation.run(&active);
+            }
+            // Consume a recognized chord in the active page even if that
+            // direction is unavailable or the key is held. No native text
+            // control is routed through this BrowserView input handler.
+            1
+        }
+    }
+}
+
 fn set_address(field: &Textfield, url: &str) {
     field.set_text(Some(&CefString::from(url)));
 }
@@ -382,22 +487,15 @@ wrap_button_delegate! {
             if browser.is_valid() == 0 {
                 return;
             }
-            match button.id() {
-                BACK if browser.can_go_back() != 0 => browser.go_back(),
-                FORWARD if browser.can_go_forward() != 0 => browser.go_forward(),
-                RELOAD => {
-                    if !press_load_button(button, &browser, Density::for_window(&window)) {
-                        return;
-                    }
-                }
-                HOME => {
-                    let Some(frame) = browser.main_frame() else { return };
-                    let current = CefString::from(&frame.url()).to_string();
-                    if let Some(destination) = launch::home_destination(Some(&current)) {
-                        frame.load_url(Some(&CefString::from(destination)));
-                    }
-                }
-                _ => return,
+            let handled = match button.id() {
+                BACK => PageNavigation::Back.run(&browser),
+                FORWARD => PageNavigation::Forward.run(&browser),
+                RELOAD => press_load_button(button, &browser, Density::for_window(&window)),
+                HOME => PageNavigation::Home.run(&browser),
+                _ => false,
+            };
+            if !handled {
+                return;
             }
             webview.request_focus();
         }
@@ -452,6 +550,61 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn shortcut_event(key: i32) -> KeyboardInputEvent {
+        KeyboardInputEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            modifiers: EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+            windows_key_code: key,
+            ..KeyboardInputEvent::default()
+        }
+    }
+
+    #[test]
+    fn exact_alt_chords_include_system_keys_and_single_press_only() {
+        let mut back = shortcut_event(37);
+        back.is_system_key = 1;
+        assert_eq!(
+            page_shortcut(&back, false),
+            Some(Shortcut::Run(PageNavigation::Back))
+        );
+        assert_eq!(
+            page_shortcut(&shortcut_event(39), false),
+            Some(Shortcut::Run(PageNavigation::Forward))
+        );
+        let mut home = shortcut_event(36);
+        assert_eq!(
+            page_shortcut(&home, false),
+            Some(Shortcut::Run(PageNavigation::Home))
+        );
+        home.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(page_shortcut(&home, false), Some(Shortcut::IgnoreRepeat));
+        home.type_ = KeyEventType::KEYUP;
+        assert_eq!(page_shortcut(&home, false), None);
+    }
+
+    #[test]
+    fn page_shortcuts_leave_editable_text_other_modifiers_and_other_events_alone() {
+        let mut event = shortcut_event(37);
+        assert_eq!(page_shortcut(&event, true), None);
+        assert_eq!(page_shortcut(&shortcut_event(65), false), None);
+        for extra in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+        ] {
+            event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0 | extra;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = 0;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
+        for other in [KeyEventType::KEYDOWN, KeyEventType::CHAR] {
+            event.type_ = other;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
 
     #[test]
     fn load_button_revalidates_the_visible_intent_before_dispatch() {
