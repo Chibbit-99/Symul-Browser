@@ -14,6 +14,7 @@ use super::{
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
     find_bar::{self, FindBar},
+    link_shelf::{self, LinkShelf},
     navigation,
     page_status::{self, PageStatus},
     tab_switcher::{self, Picker},
@@ -88,6 +89,7 @@ pub(super) struct Tabs {
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
     app_menu: RefCell<Option<AppMenu>>,
+    shelf: RefCell<Option<Rc<LinkShelf>>>,
     find_bar: RefCell<Option<FindBar>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
@@ -117,6 +119,21 @@ impl Tabs {
         }))?;
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
         let menu = AppMenu::build(Rc::downgrade(self), self.appearance)?;
+        let owner = Rc::downgrade(self);
+        let restore = Rc::downgrade(self);
+        let shelf = Rc::new(LinkShelf::build(
+            self.appearance,
+            move |window, address| {
+                owner.upgrade().is_some_and(|tabs| {
+                    tabs.can_open_tab() && tabs.open(window, address).is_some()
+                })
+            },
+            move |_| {
+                if let Some(menu) = restore.upgrade().and_then(|tabs| tabs.menu()) {
+                    menu.focus_trigger();
+                }
+            },
+        )?);
         let find_bar = FindBar::build()?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
@@ -133,6 +150,8 @@ impl Tabs {
         *self.picker.borrow_mut() = Some(picker);
         menu.attach(window, &strip);
         *self.app_menu.borrow_mut() = Some(menu);
+        shelf.attach(window);
+        *self.shelf.borrow_mut() = Some(shelf);
         find_bar.attach(window);
         *self.find_bar.borrow_mut() = Some(find_bar);
         page_status::attach(window)?;
@@ -154,6 +173,7 @@ impl Tabs {
                 true
             }
             app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
+            link_shelf::CLOSE_SHELF => self.shelf().is_some_and(|shelf| shelf.close(window, true)),
             find_bar::OPEN_FIND => {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
@@ -161,6 +181,7 @@ impl Tabs {
                 if let Some(menu) = self.menu() {
                     menu.close(window, true);
                 }
+                self.dismiss_shelf(window);
                 self.find_bar().is_some_and(|bar| bar.open(window))
             }
             tab_switcher::TOGGLE => {
@@ -175,6 +196,7 @@ impl Tabs {
             }
             CLOSE_TAB => {
                 self.dismiss_menu(window);
+                self.dismiss_shelf(window);
                 self.dismiss_find(window);
                 self.dismiss_switcher(window);
                 self.request_tab_close(window);
@@ -206,6 +228,16 @@ impl Tabs {
         }
     }
 
+    fn shelf(&self) -> Option<Rc<LinkShelf>> {
+        self.shelf.borrow().clone()
+    }
+
+    pub(super) fn dismiss_shelf(&self, window: &Window) {
+        if let Some(shelf) = self.shelf() {
+            shelf.close(window, false);
+        }
+    }
+
     fn can_open_tab(&self) -> bool {
         !self.destroyed.get()
             && self.views.borrow().len() < MAX_TABS
@@ -221,6 +253,7 @@ impl Tabs {
         };
         if action == MenuAction::Toggle {
             if !menu.close(window, true) {
+                self.dismiss_shelf(window);
                 self.dismiss_find(window);
                 self.dismiss_switcher(window);
                 menu.open(window, self.can_open_tab());
@@ -235,6 +268,12 @@ impl Tabs {
             MenuAction::NewTab => NEW_TAB,
             MenuAction::Find => find_bar::OPEN_FIND,
             MenuAction::TabSwitcher => tab_switcher::TOGGLE,
+            MenuAction::Links => {
+                if let Some(shelf) = self.shelf() {
+                    shelf.open(window);
+                }
+                return;
+            }
         };
         self.on_accelerator(window, command);
     }
@@ -288,6 +327,7 @@ impl Tabs {
             self.model.borrow_mut().close_tab(id);
             return None;
         };
+        self.dismiss_shelf(window);
         self.dismiss_find(window);
         self.views.borrow_mut().push(LiveView {
             id,
@@ -305,6 +345,7 @@ impl Tabs {
             return;
         }
         self.dismiss_menu(window);
+        self.dismiss_shelf(window);
         let was_active = self.is_active(id);
         let activated = self.model.borrow_mut().activate_tab(id);
         if activated {
@@ -320,6 +361,7 @@ impl Tabs {
             return;
         }
         self.dismiss_menu(window);
+        self.dismiss_shelf(window);
         let Some(picker) = self.picker.borrow().clone() else {
             return;
         };
@@ -564,6 +606,7 @@ impl Tabs {
         }
         if let Some(window) = window {
             self.dismiss_menu(window);
+            self.dismiss_shelf(window);
         }
         let tab_teardown = self.tab_closes.borrow_mut().remove(&id) == Some(TabClose::Ready);
         self.browsers.borrow_mut().remove(&id);
@@ -611,6 +654,8 @@ impl Tabs {
         self.status_tab.set(None);
         self.page_status.borrow_mut().reset(false);
         self.tab_closes.borrow_mut().clear();
+        let shelf = self.shelf.borrow_mut().take();
+        drop(shelf);
         let menu = self.app_menu.borrow_mut().take();
         drop(menu); // the destroyed CEF window has already revoked its accelerators
         let picker = self.picker.borrow_mut().take();

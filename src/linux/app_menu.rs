@@ -14,6 +14,7 @@ const PANEL_ID: i32 = 144;
 const NEW_TAB_ID: i32 = 145;
 const FIND_ID: i32 = 146;
 const SWITCHER_ID: i32 = 147;
+const LINKS_ID: i32 = 148;
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
 const BUTTON_HEIGHT: i32 = 30;
@@ -24,13 +25,14 @@ pub(super) enum Action {
     NewTab,
     Find,
     TabSwitcher,
+    Links,
 }
 
 #[derive(Clone)]
 pub(super) struct AppMenu {
     trigger: LabelButton,
     panel: Panel,
-    items: [LabelButton; 3],
+    items: [LabelButton; 4],
     appearance: ChromeAppearance,
 }
 
@@ -58,31 +60,35 @@ impl AppMenu {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        let links = button(&tabs, Action::Links, LINKS_ID, "Links", "Session links", 68)?;
+        links.set_tooltip_text(Some(&CefString::from("Session links")));
+        // Four controls, three gaps and both insets fit the 320px client.
         let items = [
             button(
                 &tabs,
                 Action::NewTab,
                 NEW_TAB_ID,
-                "New tab",
+                "New",
                 "New tab (Ctrl+T)",
-                82,
+                70,
             )?,
             button(
                 &tabs,
                 Action::Find,
                 FIND_ID,
-                "Find in page",
+                "Find",
                 "Find in page (Ctrl+F)",
-                100,
+                66,
             )?,
             button(
                 &tabs,
                 Action::TabSwitcher,
                 SWITCHER_ID,
-                "Tab switcher",
+                "Tabs",
                 "Tab switcher (Ctrl+Shift+A)",
-                104,
+                66,
             )?,
+            links,
         ];
         for item in &items {
             panel.add_child_view(Some(&mut View::from(item)));
@@ -101,6 +107,10 @@ impl AppMenu {
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(OPEN_MENU, KEY_F, 0, 0, 1, 1);
         self.paint();
+    }
+
+    pub(super) fn focus_trigger(&self) {
+        self.trigger.request_focus();
     }
 
     pub(super) fn is_open(&self) -> bool {
