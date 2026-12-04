@@ -23,3 +23,13 @@ path = "src/linux_history_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[dev-dependencies]
+symul-layout = { path = "crates/symul-layout" }
+
+[[test]]
+name = "linux-split-geometry-fixture"
+path = "src/linux_split_geometry_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]

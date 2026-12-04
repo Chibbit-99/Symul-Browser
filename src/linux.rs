@@ -26,6 +26,8 @@ mod link_shelf;
 mod navigation;
 mod page_status;
 mod site_receipt;
+#[cfg(test)]
+pub(super) mod split_geometry_fixture;
 mod tab_audio;
 mod tab_history;
 mod tab_switcher;
@@ -52,11 +54,12 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination = if history_fixture::prepare_primary()? {
-        launch::destination([] as [&str; 0])?
-    } else {
-        launch::destination(env::args_os().skip(1))?
-    };
+    let destination =
+        if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
+            launch::destination([] as [&str; 0])?
+        } else {
+            launch::destination(env::args_os().skip(1))?
+        };
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -183,10 +186,31 @@ wrap_browser_process_handler! {
     }
 }
 
+#[cfg(not(test))]
 wrap_browser_view_delegate! {
     struct PageViewStyle {}
 
     impl ViewDelegate {}
+    impl BrowserViewDelegate {
+        fn browser_runtime_style(&self) -> RuntimeStyle {
+            RuntimeStyle::ALLOY
+        }
+    }
+}
+
+#[cfg(test)]
+wrap_browser_view_delegate! {
+    struct PageViewStyle {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            split_geometry_fixture::page_preferred_size().unwrap_or_default()
+        }
+
+        fn on_parent_view_changed(&self, _view: Option<&mut View>, _added: i32, _parent: Option<&mut View>) {
+            split_geometry_fixture::note_browser_parent_change();
+        }
+    }
     impl BrowserViewDelegate {
         fn browser_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
@@ -221,7 +245,10 @@ wrap_window_delegate! {
             let Some(window) = window else { return };
             let installed = self.tabs.install(window, &self.destination);
             #[cfg(test)]
-            let installed = installed.filter(|_| history_fixture::attach(window, &self.tabs));
+            let installed = installed.filter(|_| {
+                history_fixture::attach(window, &self.tabs)
+                    && split_geometry_fixture::attach(window, &self.tabs)
+            });
             if installed.is_none() {
                 // OnWindowCreated may still be on the native creation stack.
                 // Tear down the window normally on the UI loop before shutdown.
@@ -275,7 +302,10 @@ wrap_window_delegate! {
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
             #[cfg(test)]
-            history_fixture::note_window_destroyed();
+            {
+                history_fixture::note_window_destroyed();
+                split_geometry_fixture::note_window_destroyed();
+            }
             if self.tabs.window_destroyed() {
                 quit_message_loop();
             }

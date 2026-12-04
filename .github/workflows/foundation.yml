@@ -72,3 +72,8 @@ jobs:
           history_json="$(cargo +stable test --locked --features desktop --test linux-history-fixture --no-run --message-format=json)"
           history_test="$(printf '%s\n' "$history_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-history-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-history-fixture.sh "$history_test" "${libraries[0]}"
+          split_json="$(cargo +stable test --locked --features desktop --test linux-split-geometry-fixture --no-run --message-format=json)"
+          split_test="$(printf '%s\n' "$split_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-split-geometry-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          normal_tree="$(cargo +stable tree --locked --edges normal)"
+          if grep -Fq 'symul-layout' <<< "$normal_tree"; then exit 1; fi
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}"
