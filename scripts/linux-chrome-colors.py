@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-light", "menu-dark", "menu-hidden"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-light|menu-dark|menu-hidden")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -116,8 +116,19 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    if width.value < 420 or height.value < 230 or depth.value != 24:
+    minimum_width = 300 if theme.startswith("menu-") else 420
+    if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme.startswith("menu-"):
+        # Left inset of the native action row below both normal chrome rows.
+        sample = counts(3, 91, 4, 19)
+        light, dark = sample[0xf3f2f8], sample[0x181620]
+        matches = light >= 40 if theme == "menu-light" else (
+            dark >= 40 if theme == "menu-dark" else light < 40 and dark < 40
+        )
+        if not matches:
+            raise SystemExit(f"native action row differs from {theme}: light={light}, dark={dark}")
+        raise SystemExit(0)
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
         print(sorted(counts(184, 14, 52, 18).items()))

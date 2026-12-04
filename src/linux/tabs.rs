@@ -11,6 +11,7 @@ use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
 
 use super::{
     APP_NAME, PageClient, PageViewStyle,
+    app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
     find_bar::{self, FindBar},
     navigation,
@@ -25,7 +26,8 @@ const CHIP_WIDTH: i32 = 106;
 // Chrome::view reserves 152 px for the summary and uses 112 px per
 // projected chip. Translate the measured native width into that system.
 const MODEL_SUMMARY_WIDTH: u32 = 152;
-const NATIVE_SUMMARY_WIDTH: u32 = (tab_switcher::SUMMARY_WIDTH + 2 * STRIP_PADDING) as u32;
+const NATIVE_SUMMARY_WIDTH: u32 =
+    (tab_switcher::SUMMARY_WIDTH + app_menu::MENU_WIDTH + STRIP_GAP + 2 * STRIP_PADDING) as u32;
 
 fn strip_model_width(client_width: u32) -> u32 {
     client_width.saturating_sub(NATIVE_SUMMARY_WIDTH - MODEL_SUMMARY_WIDTH)
@@ -74,6 +76,7 @@ pub(super) struct Tabs {
     appearance: ChromeAppearance,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
+    app_menu: RefCell<Option<AppMenu>>,
     find_bar: RefCell<Option<FindBar>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
@@ -102,6 +105,7 @@ impl Tabs {
             ..BoxLayoutSettings::default()
         }))?;
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
+        let menu = AppMenu::build(Rc::downgrade(self), self.appearance)?;
         let find_bar = FindBar::build()?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
@@ -116,6 +120,8 @@ impl Tabs {
         window.add_child_view(Some(&mut View::from(&strip)));
         picker.attach(window, &strip);
         *self.picker.borrow_mut() = Some(picker);
+        menu.attach(window, &strip);
+        *self.app_menu.borrow_mut() = Some(menu);
         find_bar.attach(window);
         *self.find_bar.borrow_mut() = Some(find_bar);
         page_status::attach(window)?;
@@ -131,9 +137,17 @@ impl Tabs {
 
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
+            app_menu::OPEN_MENU => {
+                self.app_menu_action(window, MenuAction::Toggle);
+                true
+            }
+            app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
             find_bar::OPEN_FIND => {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
+                }
+                if let Some(menu) = self.menu() {
+                    menu.close(window, true);
                 }
                 self.find_bar().is_some_and(|bar| bar.open(window))
             }
@@ -148,6 +162,7 @@ impl Tabs {
                 true
             }
             CLOSE_TAB => {
+                self.dismiss_menu(window);
                 self.dismiss_find(window);
                 self.dismiss_switcher(window);
                 self.request_tab_close(window);
@@ -162,6 +177,49 @@ impl Tabs {
             }
             _ => false,
         }
+    }
+
+    fn menu(&self) -> Option<AppMenu> {
+        self.app_menu.borrow().clone()
+    }
+
+    pub(super) fn dismiss_menu(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.close(window, false);
+        }
+    }
+
+    fn can_open_tab(&self) -> bool {
+        !self.destroyed.get()
+            && self.views.borrow().len() < MAX_TABS
+            && self.browsers.borrow().len() < MAX_TABS
+    }
+
+    pub(super) fn app_menu_action(self: &Rc<Self>, window: &Window, action: MenuAction) {
+        if self.destroyed.get() {
+            return;
+        }
+        let Some(menu) = self.menu() else {
+            return;
+        };
+        if action == MenuAction::Toggle {
+            if !menu.close(window, true) {
+                self.dismiss_find(window);
+                self.dismiss_switcher(window);
+                menu.open(window, self.can_open_tab());
+            }
+            return;
+        }
+        if !menu.close(window, true) {
+            return;
+        }
+        let command = match action {
+            MenuAction::Toggle => return,
+            MenuAction::NewTab => NEW_TAB,
+            MenuAction::Find => find_bar::OPEN_FIND,
+            MenuAction::TabSwitcher => tab_switcher::TOGGLE,
+        };
+        self.on_accelerator(window, command);
     }
 
     fn find_bar(&self) -> Option<FindBar> {
@@ -185,10 +243,8 @@ impl Tabs {
     }
 
     fn open(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
-        if self.destroyed.get()
-            || self.views.borrow().len() >= MAX_TABS
-            || self.browsers.borrow().len() >= MAX_TABS
-        {
+        self.dismiss_menu(window);
+        if !self.can_open_tab() {
             return None;
         }
         let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
@@ -231,6 +287,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_menu(window);
         let was_active = self.is_active(id);
         let activated = self.model.borrow_mut().activate_tab(id);
         if activated {
@@ -245,6 +302,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_menu(window);
         let Some(picker) = self.picker.borrow().clone() else {
             return;
         };
@@ -487,6 +545,9 @@ impl Tabs {
         if let (Some(bar), Some(browser)) = (self.find_bar(), browser) {
             bar.browser_closed(browser, window);
         }
+        if let Some(window) = window {
+            self.dismiss_menu(window);
+        }
         let tab_teardown = self.tab_closes.borrow_mut().remove(&id) == Some(TabClose::Ready);
         self.browsers.borrow_mut().remove(&id);
         self.model.borrow_mut().close_tab(id);
@@ -533,6 +594,8 @@ impl Tabs {
         self.status_tab.set(None);
         self.page_status.borrow_mut().reset(false);
         self.tab_closes.borrow_mut().clear();
+        let menu = self.app_menu.borrow_mut().take();
+        drop(menu); // the destroyed CEF window has already revoked its accelerators
         let picker = self.picker.borrow_mut().take();
         drop(picker);
         let find_bar = self.find_bar.borrow_mut().take();
@@ -705,12 +768,13 @@ mod tests {
             .collect();
         for (client_width, expected) in [
             (300, 0),
-            (331, 0),
-            (332, 1),
-            (443, 1),
-            (444, 2),
-            (891, 5),
-            (892, 6),
+            (320, 0),
+            (407, 0),
+            (408, 1),
+            (519, 1),
+            (520, 2),
+            (967, 5),
+            (968, 6),
             (1000, 6),
         ] {
             let view = model.view(strip_model_width(client_width));

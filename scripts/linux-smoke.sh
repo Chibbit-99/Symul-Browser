@@ -142,6 +142,17 @@ done
 [[ "$navigated" == yes ]] || { echo "The address field did not navigate to the redirected local fixture." >&2; exit 1; }
 grep -F '"GET /symul-redirect HTTP/' "$scratch/fixture.log"
 grep -F '"GET /symul-second HTTP/' "$scratch/fixture.log"
+wait_menu() {
+  local mode="$1" last
+  for _ in {1..50}; do
+    if last="$(python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" "$mode" 2>&1)"; then
+      return 0
+    fi
+    sleep 0.15
+  done
+  printf 'The native menu did not reach %s: %s\n' "$mode" "$last" >&2
+  return 1
+}
 wait_title() {
   local title="$1"
   for _ in {1..60}; do
@@ -168,9 +179,18 @@ done
 (( after_reload > before_reload )) || { echo "Reload did not request the current local page again." >&2; exit 1; }
 wait_title 'Local Navigation Ready'
 
-# Keep both CEF BrowserViews live. Neither switch should reload a page.
-xdotool key --clearmodifiers ctrl+t
+# Keyboard dismissal restores the Menu trigger; Space reopens from that focus.
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+xdotool key --clearmodifiers space
+wait_menu menu-light
+xdotool key --clearmodifiers space
 wait_title 'Symul | Start'
+wait_menu menu-hidden
+echo "The native menu restored keyboard focus and opened a real tab."
+# Keep both CEF BrowserViews live. Neither switch should reload a page.
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-third"
 xdotool key --clearmodifiers Return
@@ -221,7 +241,10 @@ echo "Native in-window title search selected an existing tab without touching pa
 # Close the active second tab without closing the native window.
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Second Live Tab Ready'
-xdotool key --clearmodifiers ctrl+shift+a
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Tab Tab space
+wait_menu menu-hidden
 xdotool type --clearmodifiers "Local Navigation Ready"
 wait_title 'Second Live Tab Ready'
 xdotool key --clearmodifiers ctrl+w
@@ -281,6 +304,12 @@ wait_title 'Symul Extra Tab 6'
 xdotool key --clearmodifiers ctrl+shift+a
 xdotool type --clearmodifiers "Local Navigation Ready"
 xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+# The Menu trigger fits beside the title/count control at this physical width.
+xdotool mousemove --window "$window" 253 64 click 1
+wait_menu menu-light
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
 wait_title 'Local Navigation Ready'
 xdotool windowsize "$window" 1000 720
 for _ in {1..40}; do
@@ -436,7 +465,10 @@ for _ in {1..50}; do
 done
 [[ "$ready" == yes ]] || fail_find "The unhighlighted synthetic fixture did not settle."
 xdotool mousemove --window "$window" 360 360 click 1
-xdotool key --clearmodifiers ctrl+f
+xdotool key --clearmodifiers alt+f
+wait_menu menu-dark
+xdotool key --clearmodifiers Tab space
+wait_menu menu-hidden
 xdotool type --clearmodifiers amber
 stable_find() {
   local expected="$1" matches=0 previous=""
