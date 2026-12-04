@@ -2,6 +2,8 @@
 
 //! Local tab state and chrome presentation for Symul. No renderer or I/O.
 
+pub mod appearance;
+
 pub const PRODUCT_NAME: &str = "Symul";
 const UNNAMED_TAB: &str = "Untitled tab";
 const SUMMARY_ROOM: u32 = 152;
