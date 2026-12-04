@@ -27,6 +27,8 @@ jobs:
         run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Validate Rust formatting before compilation
+        run: cargo +stable fmt --all -- --check
       - name: Test the library-only foundation
         run: cargo +stable test --locked --no-default-features
       - name: Install the isolated Linux test dependencies
@@ -35,10 +37,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool xvfb
       - name: Build the native executable
         run: cargo +stable build --locked --bin symul --features desktop
-      - name: Validate formatting and lint
-        run: |
-          cargo +stable fmt --all -- --check
-          cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Validate lint
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
       - name: Run the real browser under Xvfb
         run: |
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
