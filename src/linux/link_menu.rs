@@ -44,7 +44,9 @@ impl Offer {
         if self.0.as_ref().is_none_or(|offer| offer.source.tab != tab) {
             return None;
         }
-        self.0.take().filter(|offer| Some(offer) == current.as_ref())
+        self.0
+            .take()
+            .filter(|offer| Some(offer) == current.as_ref())
     }
 }
 
