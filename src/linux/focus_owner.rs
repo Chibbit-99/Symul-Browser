@@ -87,7 +87,9 @@ fn same_window(left: &Window, right: &Window) -> bool {
 }
 
 fn attached_browser(window: &Window, view: &BrowserView) -> Option<Browser> {
-    if view.is_valid() == 0 || view.is_attached() == 0 || view.runtime_style() != RuntimeStyle::ALLOY
+    if view.is_valid() == 0
+        || view.is_attached() == 0
+        || view.runtime_style() != RuntimeStyle::ALLOY
     {
         return None;
     }
