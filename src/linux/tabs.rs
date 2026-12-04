@@ -905,7 +905,10 @@ impl Tabs {
     }
 
     #[cfg(test)]
-    pub(super) fn history_owner(&self, window: &Window) -> Option<super::tab_history::VerifiedOwner> {
+    pub(super) fn history_owner(
+        &self,
+        window: &Window,
+    ) -> Option<super::tab_history::VerifiedOwner> {
         if self.destroyed.get() {
             return None;
         }

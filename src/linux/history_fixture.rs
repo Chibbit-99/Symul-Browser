@@ -275,8 +275,12 @@ fn matches_fixture(snapshot: &Snapshot) -> bool {
         && beta.title() == Some("History Fixture Beta")
         && alpha.site() == "127.0.0.1"
         && alpha.title() == Some("History Fixture Alpha")
-        && snapshot.filter("fixture current").is_ok_and(|rows| rows.is_empty())
-        && snapshot.filter(URL_ONLY_TOKEN).is_ok_and(|rows| rows.is_empty())
+        && snapshot
+            .filter("fixture current")
+            .is_ok_and(|rows| rows.is_empty())
+        && snapshot
+            .filter(URL_ONLY_TOKEN)
+            .is_ok_and(|rows| rows.is_empty())
 }
 
 #[test]
