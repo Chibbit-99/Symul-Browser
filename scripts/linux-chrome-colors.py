@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -116,9 +116,19 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    minimum_width = 300 if theme == "menu-metrics" else 420
+    minimum_width = 300 if theme == "menu-metrics" or theme.startswith("narrow-tab-") else 420
     if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme.startswith("narrow-tab-"):
+        # At 320px, sample the native strip's outer padding, outside its controls.
+        # A separate plain fixture patch below the open menu must remain white.
+        expected = 0xf3f2f8 if theme == "narrow-tab-light" else 0x181620
+        strip = counts(2, 47, 4, 30)
+        page = counts(width.value - 64, 205, 12, 16)
+        if strip[expected] < 55 or page[0xffffff] < 184:
+            raise SystemExit(f"{theme}: tab strip or fixed web page did not match: {strip}, {page}")
+        print(f"{theme}: native tab strip matched and web fixture stayed white.")
+        raise SystemExit(0)
     if theme == "menu-metrics":
         # Follow the synthetic fixture edge rather than a hardcoded menu Y.
         # Measure the painted native interior above the web-content boundary.

@@ -15,6 +15,8 @@ const NEW_TAB_ID: i32 = 145;
 const FIND_ID: i32 = 146;
 const SWITCHER_ID: i32 = 147;
 const LINKS_ID: i32 = 148;
+const TAB_BAR_APPEARANCE_ID: i32 = 149;
+const APPEARANCE_WIDTH: i32 = 204;
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
 const BUTTON_HEIGHT: i32 = 30;
@@ -26,13 +28,16 @@ pub(super) enum Action {
     Find,
     TabSwitcher,
     Links,
+    TabBarAppearance,
 }
 
 #[derive(Clone)]
 pub(super) struct AppMenu {
     trigger: LabelButton,
     panel: Panel,
+    rows: [Panel; 2],
     items: [LabelButton; 4],
+    tab_bar_appearance: LabelButton,
     appearance: ChromeAppearance,
 }
 
@@ -49,6 +54,12 @@ impl AppMenu {
         let panel = panel_create(None)?;
         panel.set_id(PANEL_ID);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let action_row = panel_create(None)?;
+        action_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: 6,
             inside_border_insets: Insets {
@@ -91,13 +102,41 @@ impl AppMenu {
             links,
         ];
         for item in &items {
-            panel.add_child_view(Some(&mut View::from(item)));
+            action_row.add_child_view(Some(&mut View::from(item)));
         }
+        panel.add_child_view(Some(&mut View::from(&action_row)));
+
+        let appearance_row = panel_create(None)?;
+        appearance_row.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            inside_border_insets: Insets {
+                bottom: 3,
+                left: 8,
+                right: 8,
+                ..Insets::default()
+            },
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let tab_bar_appearance = button(
+            &tabs,
+            Action::TabBarAppearance,
+            TAB_BAR_APPEARANCE_ID,
+            appearance.tab_bar_label(),
+            appearance.tab_bar_action_name(),
+            APPEARANCE_WIDTH,
+        )?;
+        tab_bar_appearance
+            .set_tooltip_text(Some(&CefString::from(appearance.tab_bar_action_name())));
+        appearance_row.add_child_view(Some(&mut View::from(&tab_bar_appearance)));
+        panel.add_child_view(Some(&mut View::from(&appearance_row)));
         panel.set_visible(0);
         Some(Self {
             trigger,
             panel,
+            rows: [action_row, appearance_row],
             items,
+            tab_bar_appearance,
             appearance,
         })
     }
@@ -107,6 +146,14 @@ impl AppMenu {
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(OPEN_MENU, KEY_F, 0, 0, 1, 1);
         self.paint();
+    }
+
+    pub(super) fn set_tab_bar_appearance(&self, appearance: ChromeAppearance) {
+        let name = CefString::from(appearance.tab_bar_action_name());
+        self.tab_bar_appearance
+            .set_text(Some(&CefString::from(appearance.tab_bar_label())));
+        self.tab_bar_appearance.set_accessible_name(Some(&name));
+        self.tab_bar_appearance.set_tooltip_text(Some(&name));
     }
 
     pub(super) fn focus_trigger(&self) {
@@ -145,9 +192,13 @@ impl AppMenu {
     fn paint(&self) {
         self.appearance.apply_tab(&self.trigger, self.is_open());
         self.appearance.apply_tab_strip(&self.panel);
+        for row in &self.rows {
+            self.appearance.apply_tab_strip(row);
+        }
         for item in &self.items {
             self.appearance.apply_tab(item, false);
         }
+        self.appearance.apply_tab(&self.tab_bar_appearance, false);
     }
 }
 

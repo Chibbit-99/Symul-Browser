@@ -109,7 +109,7 @@ struct LiveView {
 
 #[derive(Default)]
 pub(super) struct Tabs {
-    appearance: ChromeAppearance,
+    appearance: Cell<ChromeAppearance>,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
     app_menu: RefCell<Option<AppMenu>>,
@@ -145,11 +145,11 @@ impl Tabs {
             ..BoxLayoutSettings::default()
         }))?;
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
-        let menu = AppMenu::build(Rc::downgrade(self), self.appearance)?;
+        let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
         let owner = Rc::downgrade(self);
         let restore = Rc::downgrade(self);
         let shelf = Rc::new(LinkShelf::build(
-            self.appearance,
+            self.appearance.get(),
             move |window, address| {
                 owner
                     .upgrade()
@@ -292,11 +292,20 @@ impl Tabs {
             }
             return;
         }
+        if action == MenuAction::TabBarAppearance {
+            if menu.is_open() {
+                let next = self.appearance.get().toggled();
+                self.appearance.set(next);
+                menu.set_tab_bar_appearance(next);
+                self.update_labels(window);
+            }
+            return;
+        }
         if !menu.close(window, true) {
             return;
         }
         let command = match action {
-            MenuAction::Toggle => return,
+            MenuAction::Toggle | MenuAction::TabBarAppearance => return,
             MenuAction::NewTab => NEW_TAB,
             MenuAction::Find => find_bar::OPEN_FIND,
             MenuAction::TabSwitcher => tab_switcher::TOGGLE,
@@ -512,7 +521,7 @@ impl Tabs {
         let picker = self.picker.borrow().clone();
         if let Some(picker) = picker {
             let projection = tab_switcher::project(&self.model.borrow());
-            picker.render(window, &projection, self.appearance);
+            picker.render(window, &projection, self.appearance.get());
         }
     }
 
@@ -870,7 +879,7 @@ impl Tabs {
             .view_for_id(TAB_STRIP)
             .and_then(|view| view.as_panel());
         if let Some(tab_strip) = tab_strip {
-            self.appearance.apply_tab_strip(&tab_strip);
+            self.appearance.get().apply_tab_strip(&tab_strip);
         }
         let buttons: Vec<_> = self
             .views
@@ -886,7 +895,7 @@ impl Tabs {
             if let Some((_, compact, full)) = label {
                 button.set_text(Some(&CefString::from(compact.as_str())));
                 button.set_accessible_name(Some(&CefString::from(full.as_str())));
-                self.appearance.apply_tab(&button, Some(id) == active);
+                self.appearance.get().apply_tab(&button, Some(id) == active);
             }
         }
         self.render_switcher(window);
