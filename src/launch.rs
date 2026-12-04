@@ -91,6 +91,7 @@ const WELCOME_HTML: &str = r#"<!doctype html>
         <div><dt>Open the browser menu</dt><dd><kbd>Alt + F</kbd></dd></div>
         <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
         <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
+        <div><dt>Move this tab earlier or later while the page has focus</dt><dd><kbd>Ctrl + Shift + Page Up / Page Down</kbd></dd></div>
         <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
         <div><dt>Mute this page until you navigate</dt><dd><kbd>Ctrl + Shift + M</kbd></dd></div>
       </dl>
@@ -212,6 +213,7 @@ mod tests {
         assert!(!address.contains(['#', '?', ' ', '\n']));
         assert!(address.contains("%3Ctitle%3EStart%3C%2Ftitle%3E"));
         assert!(address.contains("Browser%20shortcuts"));
+        assert!(WELCOME_HTML.contains("Ctrl + Shift + Page Up / Page Down"));
         assert!(
             address.len() < 8 * 1024,
             "keep the built-in URL within the native main-frame observation bound"
