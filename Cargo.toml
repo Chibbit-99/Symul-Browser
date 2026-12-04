@@ -6,11 +6,13 @@ publish = false
 
 [features]
 default = ["desktop"]
-desktop = ["dep:cef", "dep:tempfile"]
+desktop = ["dep:cef", "dep:symul-chrome", "dep:tempfile"]
 
 [dependencies]
 url = "2.5"
+symul-library-model = { path = "crates/symul-library-model" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 cef = { version = "=158.0.0", default-features = false, features = ["sandbox"], optional = true }
+symul-chrome = { path = "crates/symul-chrome", optional = true }
 tempfile = { version = "3", optional = true }

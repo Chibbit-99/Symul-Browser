@@ -1,17 +1,21 @@
 //! Linux CEF host for the first Symul desktop milestone.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     env, io,
     path::{Path, PathBuf},
     ptr,
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use cef::*;
 use symul::launch;
+use symul_chrome::TabId;
 
 mod navigation;
+mod tabs;
+
+use tabs::Tabs;
 
 const APP_NAME: &str = "Symul";
 type StartupError = Rc<Cell<Option<&'static str>>>;
@@ -42,7 +46,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         ..Settings::default()
     };
     let startup_error = StartupError::default();
-    let mut app = SymulApp::new(destination, Rc::clone(&startup_error));
+    let mut app = SymulApp::new(destination, Rc::clone(&startup_error), Rc::default());
     if initialize(
         Some(main_args),
         Some(&settings),
@@ -110,6 +114,7 @@ wrap_app! {
     struct SymulApp {
         destination: String,
         startup_error: StartupError,
+        tabs: Rc<Tabs>,
     }
 
     impl App {
@@ -117,6 +122,7 @@ wrap_app! {
             Some(FirstWindow::new(
                 self.destination.clone(),
                 Rc::clone(&self.startup_error),
+                Rc::clone(&self.tabs),
             ))
         }
 
@@ -136,27 +142,16 @@ wrap_browser_process_handler! {
     struct FirstWindow {
         destination: String,
         startup_error: StartupError,
+        tabs: Rc<Tabs>,
     }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
-            let address = CefString::from(self.destination.as_str());
-            let mut client = PageClient::new();
-            let mut view_delegate = PageViewStyle::new();
-            let webview = browser_view_create(
-                Some(&mut client),
-                Some(&address),
-                Some(&BrowserSettings::default()),
-                None,
-                None,
-                Some(&mut view_delegate),
+            let mut window_delegate = HostWindow::new(
+                self.destination.clone(),
+                Rc::clone(&self.startup_error),
+                Rc::clone(&self.tabs),
             );
-            let Some(webview) = webview else {
-                report_startup_error(&self.startup_error, "Could not create the main web view");
-                return;
-            };
-
-            let mut window_delegate = HostWindow::new(RefCell::new(Some(webview)));
             if window_create_top_level(Some(&mut window_delegate)).is_none() {
                 report_startup_error(&self.startup_error, "Could not create the main window");
             }
@@ -177,7 +172,9 @@ wrap_browser_view_delegate! {
 
 wrap_window_delegate! {
     struct HostWindow {
-        webview: RefCell<Option<BrowserView>>,
+        destination: String,
+        startup_error: StartupError,
+        tabs: Rc<Tabs>,
     }
 
     impl ViewDelegate {
@@ -193,57 +190,61 @@ wrap_window_delegate! {
         }
 
         fn on_window_created(&self, window: Option<&mut Window>) {
-            if let (Some(window), Some(webview)) =
-                (window, self.webview.borrow().as_ref())
-            {
-                window.set_title(Some(&CefString::from(APP_NAME)));
-                if navigation::install(window, webview).is_none() {
-                    eprintln!("Symul: native navigation controls are unavailable");
-                    window.add_child_view(Some(&mut View::from(webview)));
-                }
-                window.show();
-                webview.request_focus();
+            let Some(window) = window else { return };
+            if self.tabs.install(window, &self.destination).is_none() {
+                report_startup_error(&self.startup_error, "Could not prepare the first tab");
+                return;
             }
+            window.show();
         }
 
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
-            i32::from(command == navigation::FOCUS_ADDRESS
-                && window.is_some_and(|window| navigation::focus_address(window)))
+            let Some(window) = window else { return 0 };
+            i32::from(if command == navigation::FOCUS_ADDRESS {
+                navigation::focus_address(window)
+            } else {
+                self.tabs.on_accelerator(window, command)
+            })
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
-            let browser = self.webview.borrow().as_ref().and_then(|view| view.browser());
-            browser
-                .and_then(|browser| browser.host())
-                .map_or(1, |host| host.try_close_browser())
+            i32::from(self.tabs.can_close_window())
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
-            self.webview.borrow_mut().take();
+            if self.tabs.window_destroyed() {
+                quit_message_loop();
+            }
         }
     }
 }
 
 wrap_client! {
-    struct PageClient;
+    struct PageClient {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(MainViewLifetime::new())
+            Some(MainViewLifetime::new(self.tabs.clone(), self.id))
         }
 
         fn display_handler(&self) -> Option<DisplayHandler> {
-            Some(NativeTitle::new())
+            Some(NativeTitle::new(self.tabs.clone(), self.id))
         }
 
         fn load_handler(&self) -> Option<LoadHandler> {
-            Some(NavigationProgress::new())
+            Some(NavigationProgress::new(self.tabs.clone(), self.id))
         }
     }
 }
 
 wrap_life_span_handler! {
-    struct MainViewLifetime;
+    struct MainViewLifetime {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
 
     impl LifeSpanHandler {
         fn on_before_popup(
@@ -265,14 +266,28 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_before_close(&self, _browser: Option<&mut Browser>) {
-            quit_message_loop();
+        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.browser_created(self.id);
+            }
+        }
+
+        fn on_before_close(&self, browser: Option<&mut Browser>) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                let window = navigation::window_for_browser(browser);
+                if tabs.browser_closed(self.id, window.as_ref()) {
+                    quit_message_loop();
+                }
+            }
         }
     }
 }
 
 wrap_display_handler! {
-    struct NativeTitle;
+    struct NativeTitle {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
 
     impl DisplayHandler {
         fn on_address_change(
@@ -281,31 +296,26 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            navigation::address_changed(browser, frame, url);
+            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
+                navigation::address_changed(browser, frame, url);
+            }
         }
 
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
-            let window = browser_view_get_for_browser(browser).and_then(|view| view.window());
-            let Some(window) = window else { return };
-            let subtitle: String = title
-                .map(ToString::to_string)
-                .unwrap_or_default()
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .take(120)
-                .collect();
-            let display = if subtitle.trim().is_empty() {
-                APP_NAME.to_owned()
-            } else {
-                format!("{APP_NAME} | {}", subtitle.trim())
-            };
-            window.set_title(Some(&CefString::from(display.as_str())));
+            if let Some(tabs) = self.tabs.upgrade() {
+                let window = navigation::window_for_browser(browser);
+                let title = title.map(ToString::to_string).unwrap_or_default();
+                tabs.title_changed(self.id, &title, window.as_ref());
+            }
         }
     }
 }
 
 wrap_load_handler! {
-    struct NavigationProgress {}
+    struct NavigationProgress {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
 
     impl LoadHandler {
         fn on_loading_state_change(
@@ -315,7 +325,9 @@ wrap_load_handler! {
             can_back: i32,
             can_forward: i32,
         ) {
-            navigation::loading_changed(browser, can_back, can_forward);
+            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
+                navigation::loading_changed(browser, can_back, can_forward);
+            }
         }
     }
 }

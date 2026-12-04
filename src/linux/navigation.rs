@@ -1,9 +1,9 @@
-//! Native controls for Symul's single browser view.
+//! Native controls for the visible Symul browser tab.
 
 use cef::*;
 use url::Url;
 
-const WEB_VIEW: i32 = 101;
+pub(super) const ACTIVE_VIEW_ID: i32 = 101;
 const ADDRESS: i32 = 102;
 const BACK: i32 = 103;
 const FORWARD: i32 = 104;
@@ -15,7 +15,7 @@ const KEY_ESCAPE: i32 = 27;
 const KEY_L: i32 = 76;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 
-pub(super) fn install(window: &Window, webview: &BrowserView) -> Option<()> {
+pub(super) fn toolbar(window: &Window) -> Option<Panel> {
     let toolbar = panel_create(None)?;
     let mut address_delegate = AddressEditor::new();
     let address = textfield_create(Some(&mut address_delegate))?;
@@ -47,23 +47,21 @@ pub(super) fn install(window: &Window, webview: &BrowserView) -> Option<()> {
     toolbar.add_child_view(Some(&mut field));
     row.set_flex_for_view(Some(&mut field), 1);
 
-    let column = window.set_to_box_layout(Some(&BoxLayoutSettings {
-        horizontal: 0,
-        cross_axis_alignment: AxisAlignment::STRETCH,
-        ..BoxLayoutSettings::default()
-    }))?;
-    window.add_child_view(Some(&mut View::from(&toolbar)));
-    let mut content = View::from(webview);
-    content.set_id(WEB_VIEW);
-    window.add_child_view(Some(&mut content));
-    column.set_flex_for_view(Some(&mut content), 1);
     window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
+    Some(toolbar)
+}
 
-    if let Some(browser) = webview.browser() {
-        sync_address(&address, &browser);
+pub(super) fn synchronize(window: &Window) {
+    let Some(field) = address_field(window) else {
+        return;
+    };
+    if let Some(browser) = content_view(window).and_then(|view| view.browser()) {
+        sync_address(&field, &browser);
         sync_buttons(window, browser.can_go_back(), browser.can_go_forward());
+    } else {
+        set_address(&field, "");
+        sync_buttons(window, 0, 0);
     }
-    Some(())
 }
 
 pub(super) fn focus_address(window: &Window) -> bool {
@@ -101,7 +99,7 @@ pub(super) fn loading_changed(browser: Option<&mut Browser>, can_back: i32, can_
     }
 }
 
-fn window_for_browser(browser: Option<&mut Browser>) -> Option<Window> {
+pub(super) fn window_for_browser(browser: Option<&mut Browser>) -> Option<Window> {
     browser_view_get_for_browser(browser)?.window()
 }
 
@@ -110,7 +108,7 @@ fn address_field(window: &Window) -> Option<Textfield> {
 }
 
 fn content_view(window: &Window) -> Option<BrowserView> {
-    window.view_for_id(WEB_VIEW)?.as_browser_view()
+    window.view_for_id(ACTIVE_VIEW_ID)?.as_browser_view()
 }
 
 fn sync_buttons(window: &Window, can_back: i32, can_forward: i32) {
