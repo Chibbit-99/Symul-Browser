@@ -16,6 +16,7 @@ use super::{
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     content_deck,
     find_bar::{self, FindBar},
+    focus_owner::CycleFocus,
     link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
     navigation,
@@ -261,7 +262,21 @@ impl Tabs {
                 };
                 let alternate = adjacent_tab(&self.model.borrow(), direction);
                 if let Some(alternate) = alternate {
-                    self.activate(window, alternate);
+                    let no_close_pending = self.tab_closes.borrow().is_empty();
+                    let immediate = if command == CYCLE_TAB && no_close_pending {
+                        let target = self
+                            .views
+                            .borrow()
+                            .iter()
+                            .find(|tab| tab.id == alternate)
+                            .map(|tab| tab.view.clone());
+                        target
+                            .as_ref()
+                            .and_then(|view| CycleFocus::prepare(window, view))
+                    } else {
+                        None
+                    };
+                    self.activate_with_focus(window, alternate, immediate);
                 }
                 true
             }
@@ -519,6 +534,10 @@ impl Tabs {
     }
 
     fn activate(&self, window: &Window, id: TabId) {
+        self.activate_with_focus(window, id, None);
+    }
+
+    fn activate_with_focus(&self, window: &Window, id: TabId, immediate: Option<CycleFocus>) {
         if self.destroyed.get() {
             return;
         }
@@ -530,7 +549,17 @@ impl Tabs {
             if !was_active {
                 self.dismiss_find(window);
             }
-            self.present(window, true);
+            if let Some(immediate) = immediate {
+                let page_request =
+                    self.model.borrow_mut().take_focus_request() == Some(FocusRequest::Page(id));
+                self.present(window, false);
+                let safe_target = self.is_active(id) && !self.tab_closes.borrow().contains_key(&id);
+                if page_request && safe_target {
+                    let _ = immediate.request(window);
+                }
+            } else {
+                self.present(window, true);
+            }
         }
     }
 
