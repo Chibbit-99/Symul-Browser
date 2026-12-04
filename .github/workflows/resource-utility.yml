@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/linux-resource-baseline.py'
+      - 'scripts/linux-elf-section-bytes.py'
       - 'docs/linux-resource-baseline.md'
       - '.github/workflows/resource-utility.yml'
 
@@ -19,7 +20,9 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - run: python3 scripts/linux-resource-baseline.py --self-test
+      - run: |
+          python3 scripts/linux-resource-baseline.py --self-test
+          python3 scripts/linux-elf-section-bytes.py --self-test
 
   build-bytes:
     name: One-time static byte measurement
@@ -54,3 +57,5 @@ jobs:
           runtime="$(dirname "${candidates[0]}")"
           python3 scripts/linux-resource-baseline.py "$RUNNER_TEMP/symul-measured-src/target/release/symul" "$runtime" \
             --revision "$MEASURED_SOURCE" --build-kind release --cef-id '158.0.0+158.0.6' --bytes-only
+          printf '%s  %s\n' '734487a56fba9e85ab80a83c31afb69b97edece7fe68fbb528a7fe78dc342b16' "$runtime/libcef.so" | sha256sum --check --status
+          python3 scripts/linux-elf-section-bytes.py "$runtime/libcef.so" --expect-bytes 1493531824
