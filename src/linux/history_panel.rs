@@ -375,7 +375,11 @@ impl Driver {
             label.set_enabled(i32::from(enabled));
             label.set_visible(i32::from(has_multiple));
         }
-        if !self.session.try_borrow().is_ok_and(|session| session.is_some()) {
+        if !self
+            .session
+            .try_borrow()
+            .is_ok_and(|session| session.is_some())
+        {
             self.scrub(ui);
             return false;
         }
@@ -447,7 +451,10 @@ impl Driver {
 
     fn live_controls(&self) -> Option<(&Controls, Window)> {
         if currently_on(ThreadId::UI) == 0
-            || !self.session.try_borrow().is_ok_and(|session| session.is_some())
+            || !self
+                .session
+                .try_borrow()
+                .is_ok_and(|session| session.is_some())
         {
             return None;
         }
@@ -549,7 +556,10 @@ impl Driver {
 
     fn defer_blur(self: &Rc<Self>) {
         if currently_on(ThreadId::UI) == 0
-            || !self.session.try_borrow().is_ok_and(|session| session.is_some())
+            || !self
+                .session
+                .try_borrow()
+                .is_ok_and(|session| session.is_some())
         {
             return;
         }

@@ -308,7 +308,8 @@ impl Tabs {
     }
 
     pub(super) fn dismiss_history(&self, restore_focus: bool) -> bool {
-        self.history().is_some_and(|panel| panel.dismiss(restore_focus))
+        self.history()
+            .is_some_and(|panel| panel.dismiss(restore_focus))
     }
 
     pub(super) fn open_history_from_button(self: &Rc<Self>, window: &Window, button: &Button) {
