@@ -14,7 +14,10 @@ fn a_canonical_site_root_is_preserved_byte_for_byte() {
 
 #[test]
 fn new_capture_rejects_urls_requiring_strip_normalize_or_guess() {
-    let oversized = format!("https://{}.example/", "a".repeat(eligible_site::MAX_URL_BYTES));
+    let oversized = format!(
+        "https://{}.example/",
+        "a".repeat(eligible_site::MAX_URL_BYTES)
+    );
     for input in [
         "https://example.test",
         "https://EXAMPLE.test/",

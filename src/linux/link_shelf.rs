@@ -260,7 +260,14 @@ impl LinkShelf {
         )?;
         let remove = control(&driver, appearance, Action::Remove, REMOVE, "Remove", 82)?;
         // 144 + 82 + 66 + two 6px gaps + two 8px panel insets = 320px.
-        let add_site = control(&driver, appearance, Action::AddSite, ADD_SITE, "Add site", 66)?;
+        let add_site = control(
+            &driver,
+            appearance,
+            Action::AddSite,
+            ADD_SITE,
+            "Add site",
+            66,
+        )?;
         let name = CefString::from("Add the current site root to Session Links");
         add_site.set_accessible_name(Some(&name));
         add_site.set_tooltip_text(Some(&name));
