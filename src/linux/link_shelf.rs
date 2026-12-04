@@ -8,6 +8,8 @@ use url::{Position, Url};
 
 use super::appearance::ChromeAppearance;
 
+mod eligible_site;
+
 pub(super) const CLOSE_SHELF: i32 = 152;
 const PANEL: i32 = 180;
 const INPUT: i32 = 181;
@@ -17,9 +19,10 @@ const PREVIOUS: i32 = 184;
 const NEXT: i32 = 185;
 const OPEN: i32 = 186;
 const REMOVE: i32 = 187;
+const ADD_SITE: i32 = 188;
 const ROW_HEIGHT: i32 = 26;
 const LIMIT: usize = 6;
-const URL_BYTES: usize = 2_048;
+const URL_BYTES: usize = eligible_site::MAX_URL_BYTES;
 const DISPLAY_CHARS: usize = 25;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -33,6 +36,7 @@ enum Status {
     AtCapacity,
     Removed,
     NoRoom,
+    SiteUnavailable,
 }
 
 impl Status {
@@ -46,6 +50,7 @@ impl Status {
             Self::AtCapacity => "Six links max. Remove one first.",
             Self::Removed => "Link removed",
             Self::NoRoom => "No room for a new tab",
+            Self::SiteUnavailable => "Open a loaded site root first",
         }
     }
 }
@@ -59,7 +64,18 @@ struct SessionLinks {
 
 impl SessionLinks {
     fn add(&mut self, raw: &str) -> Status {
-        self.status = match checked_url(raw) {
+        self.add_checked(checked_url(raw))
+    }
+
+    fn add_site(&mut self, observed: Option<&str>) -> Status {
+        let address = observed
+            .and_then(eligible_site::parse)
+            .ok_or(Status::SiteUnavailable);
+        self.add_checked(address)
+    }
+
+    fn add_checked(&mut self, checked: Result<Url, Status>) -> Status {
+        self.status = match checked {
             Err(status) => status,
             Ok(address) => {
                 if let Some(existing) = self.records.iter().position(|url| *url == address) {
@@ -135,17 +151,20 @@ fn display_address(address: &Url) -> String {
 }
 
 type OpenLink = dyn Fn(&Window, &str) -> bool;
+type CaptureSite = dyn Fn(&Window) -> Option<String>;
 type RestoreFocus = dyn Fn(&Window);
 
 struct Driver {
     links: RefCell<SessionLinks>,
     open_link: Box<OpenLink>,
+    capture_site: Box<CaptureSite>,
     restore_menu_focus: Box<RestoreFocus>,
 }
 
 #[derive(Clone, Copy)]
 enum Action {
     Add,
+    AddSite,
     Previous,
     Next,
     Open,
@@ -163,14 +182,17 @@ pub(super) struct LinkShelf {
 impl LinkShelf {
     /// The callbacks should capture only a weak handle to the native owner.
     /// A false open result keeps the shelf open and displays a fixed message.
+    /// The capture callback must only read the verified current native document.
     pub(super) fn build(
         appearance: ChromeAppearance,
         open_link: impl Fn(&Window, &str) -> bool + 'static,
+        capture_site: impl Fn(&Window) -> Option<String> + 'static,
         restore_menu_focus: impl Fn(&Window) + 'static,
     ) -> Option<Self> {
         let driver = Rc::new(Driver {
             links: RefCell::new(SessionLinks::default()),
             open_link: Box::new(open_link),
+            capture_site: Box::new(capture_site),
             restore_menu_focus: Box::new(restore_menu_focus),
         });
         let panel = panel_create(None)?;
@@ -237,8 +259,14 @@ impl LinkShelf {
             144,
         )?;
         let remove = control(&driver, appearance, Action::Remove, REMOVE, "Remove", 82)?;
+        // 144 + 82 + 66 + two 6px gaps + two 8px panel insets = 320px.
+        let add_site = control(&driver, appearance, Action::AddSite, ADD_SITE, "Add site", 66)?;
+        let name = CefString::from("Add the current site root to Session Links");
+        add_site.set_accessible_name(Some(&name));
+        add_site.set_tooltip_text(Some(&name));
         actions.add_child_view(Some(&mut View::from(&open)));
         actions.add_child_view(Some(&mut View::from(&remove)));
+        actions.add_child_view(Some(&mut View::from(&add_site)));
         panel.add_child_view(Some(&mut View::from(&actions)));
         panel.set_visible(0);
 
@@ -375,6 +403,11 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
             if matches!(status, Status::Added | Status::AlreadyAdded) {
                 input.set_text(Some(&CefString::from("")));
             }
+        }
+        Action::AddSite => {
+            // Resolve once at the gesture, never while painting or from the text field.
+            let current = (driver.capture_site)(window);
+            driver.links.borrow_mut().add_site(current.as_deref());
         }
         Action::Previous | Action::Next => {
             driver
@@ -532,6 +565,41 @@ mod tests {
         assert_eq!(shelf.selected, 0);
         assert_eq!(shelf.records.len(), LIMIT);
         assert!(SessionLinks::default().current().is_none());
+    }
+
+    #[test]
+    fn adding_the_current_site_is_separate_and_reuses_duplicate_and_capacity_rules() {
+        let mut shelf = SessionLinks::default();
+        assert_eq!(shelf.add_site(None), Status::SiteUnavailable);
+        assert_eq!(
+            shelf.add_site(Some("https://example.test/private")),
+            Status::SiteUnavailable
+        );
+        assert_eq!(shelf.add_site(Some("https://example.test/")), Status::Added);
+        assert_eq!(
+            shelf.add_site(Some("https://example.test/")),
+            Status::AlreadyAdded
+        );
+        assert_eq!(shelf.records.len(), 1);
+
+        // Only the explicit typed-address flow may still add full URLs.
+        assert_eq!(
+            shelf.add("https://example.test/private?manual=1"),
+            Status::Added
+        );
+        for i in 2..LIMIT {
+            assert_eq!(shelf.add(&format!("https://other.test/{i}")), Status::Added);
+        }
+        assert_eq!(
+            shelf.add_site(Some("https://third.test/")),
+            Status::AtCapacity
+        );
+        assert_eq!(
+            shelf.add_site(Some("https://example.test/")),
+            Status::AlreadyAdded
+        );
+        assert_eq!(shelf.current().unwrap().as_str(), "https://example.test/");
+        assert_eq!(shelf.records.len(), LIMIT);
     }
 
     #[test]

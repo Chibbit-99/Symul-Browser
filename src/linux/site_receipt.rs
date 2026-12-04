@@ -21,6 +21,7 @@ enum Phase {
 #[derive(Default)]
 pub(super) struct Receipt {
     phase: Phase,
+    confirmed: Option<Token>,
 }
 
 pub(super) enum Event<'a> {
@@ -47,9 +48,21 @@ pub(super) enum HostUpdate {
 }
 
 impl Receipt {
+    pub(super) fn matches_current(&self, browser: &Browser) -> bool {
+        let current = browser.main_frame().as_ref().and_then(token);
+        self.matches_token(current.as_ref())
+    }
+
+    fn matches_token(&self, current: Option<&Token>) -> bool {
+        self.confirmed
+            .as_ref()
+            .is_some_and(|value| current == Some(value))
+    }
+
     pub(super) fn observe(&mut self, observed: Observation) -> HostUpdate {
         match observed {
             Observation::Begin(prior, redirected) => {
+                self.confirmed = None;
                 self.phase = match (std::mem::take(&mut self.phase), prior, redirected) {
                     (Phase::Idle, Some(token), false) => Phase::Started(token),
                     _ => Phase::Unattributed,
@@ -57,6 +70,7 @@ impl Receipt {
                 HostUpdate::Clear
             }
             Observation::Commit(current) => {
+                self.confirmed = None;
                 self.phase = match (std::mem::take(&mut self.phase), current) {
                     (Phase::Started(prior), Some(token)) if prior != token => {
                         Phase::Committed(token)
@@ -73,6 +87,7 @@ impl Receipt {
                 {
                     return HostUpdate::Keep;
                 }
+                self.confirmed = None;
                 self.phase = Phase::Idle;
                 HostUpdate::Clear
             }
@@ -80,6 +95,7 @@ impl Receipt {
                 let phase = std::mem::take(&mut self.phase);
                 match (phase, host) {
                     (Phase::Committed(token), Some(host)) if token == current => {
+                        self.confirmed = Some(current);
                         HostUpdate::Confirm(host)
                     }
                     // Don't index a mismatched or failed completion.
@@ -87,6 +103,7 @@ impl Receipt {
                 }
             }
             Observation::Revoke => {
+                self.confirmed = None;
                 self.phase = Phase::Idle;
                 HostUpdate::Clear
             }
@@ -192,6 +209,27 @@ mod tests {
             receipt.observe(Observation::Commit(new)),
             HostUpdate::Clear
         ));
+    }
+
+    #[test]
+    fn explicit_site_capture_requires_the_same_still_confirmed_frame() {
+        let old = "old".to_string();
+        let visible = "visible".to_string();
+        for revoke in [
+            Observation::Begin(Some(visible.clone()), false),
+            Observation::Address(Some(visible.clone())),
+            Observation::Revoke,
+        ] {
+            let mut receipt = Receipt::default();
+            begin(&mut receipt, Some(old.clone()), Some(visible.clone()));
+            assert!(!receipt.matches_token(Some(&visible)));
+            receipt.observe(Observation::End(visible.clone(), prior("host.test")));
+            assert!(receipt.matches_token(Some(&visible)));
+            assert!(!receipt.matches_token(Some(&old)));
+            receipt.observe(revoke);
+            receipt.observe(Observation::End(visible.clone(), prior("host.test")));
+            assert!(!receipt.matches_token(Some(&visible)));
+        }
     }
 
     #[test]
