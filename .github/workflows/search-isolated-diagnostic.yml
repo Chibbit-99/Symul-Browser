@@ -1,0 +1,43 @@
+name: Isolated native search dispatch (diagnostic)
+
+on:
+  push:
+    branches: [dot/isolated-native-search-diagnostic]
+
+permissions:
+  contents: read
+
+jobs:
+  dispatch:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare disposable native test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 iproute2 openbox util-linux xauth xclip xdotool xvfb
+          rustup toolchain install stable --profile minimal
+          CEF_PATH="$RUNNER_TEMP/symul-cef" cargo +stable build --locked --features desktop --bin symul
+      - name: Verify explicit native dispatch with no direct IP egress
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$RUNNER_TEMP/symul-cef" -type f -name libcef.so -print)
+          test "${#libraries[@]}" = 1
+          uid="$(id -u)"
+          gid="$(id -g)"
+          test "$uid" -gt 0
+          outer_net="$(readlink /proc/self/ns/net)"
+          outer_mnt="$(readlink /proc/self/ns/mnt)"
+          timeout 180s sudo /usr/bin/unshare --net --mount --propagation private --fork /bin/bash -c '
+            set -euo pipefail
+            test "$(readlink /proc/self/ns/net)" != "$6"
+            test "$(readlink /proc/self/ns/mnt)" != "$7"
+            mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
+            mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+            install -d -o root -g root -m 1777 /tmp/.X11-unix
+            ip link set lo up
+            exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/setpriv               --reuid "$1" --regid "$2" --clear-groups --inh-caps=-all --ambient-caps=-all               /bin/bash "$3" "$4" "$5" "$6" "$7"
+          ' setup "$uid" "$gid" "$PWD/scripts/linux-search-isolated-smoke.sh" "$PWD/target/debug/symul" "${libraries[0]}" "$outer_net" "$outer_mnt"
