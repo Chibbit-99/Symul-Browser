@@ -17,8 +17,10 @@ const SWITCHER_ID: i32 = 147;
 const LINKS_ID: i32 = 148;
 const TAB_BAR_APPEARANCE_ID: i32 = 149;
 const CLOSE_TAB_ID: i32 = 150;
-const APPEARANCE_WIDTH: i32 = 190;
-const CLOSE_TAB_WIDTH: i32 = 84;
+const HISTORY_ID: i32 = 829;
+const APPEARANCE_WIDTH: i32 = 124;
+const HISTORY_WIDTH: i32 = 75;
+const CLOSE_TAB_WIDTH: i32 = 72;
 const CLOSE_TAB_NAME: &str = "Close active tab (Ctrl+W)";
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
@@ -42,6 +44,7 @@ pub(super) struct AppMenu {
     rows: [Panel; 2],
     items: [LabelButton; 4],
     tab_bar_appearance: LabelButton,
+    history: LabelButton,
     close_tab: LabelButton,
     appearance: ChromeAppearance,
 }
@@ -112,7 +115,8 @@ impl AppMenu {
         panel.add_child_view(Some(&mut View::from(&action_row)));
 
         let appearance_row = panel_create(None)?;
-        // 190 + 6 + 84 + 16 padding = 296px, including the Close control.
+        // 124 + 75 + 72 + two gaps + both insets = 299px.
+        // Keep the tile actions on the existing second row.
         appearance_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: 6,
@@ -135,6 +139,14 @@ impl AppMenu {
         )?;
         tab_bar_appearance
             .set_tooltip_text(Some(&CefString::from(appearance.tab_bar_action_name())));
+        let mut history_delegate = HistoryButton::new(tabs.clone());
+        let history = label_button_create(
+            Some(&mut history_delegate),
+            Some(&CefString::from("History")),
+        )?;
+        history.set_id(HISTORY_ID);
+        history.set_accessible_name(Some(&CefString::from("This tab's history")));
+        history.set_focusable(1);
         let close_tab = button(
             &tabs,
             Action::CloseTab,
@@ -145,6 +157,7 @@ impl AppMenu {
         )?;
         close_tab.set_tooltip_text(Some(&CefString::from(CLOSE_TAB_NAME)));
         appearance_row.add_child_view(Some(&mut View::from(&tab_bar_appearance)));
+        appearance_row.add_child_view(Some(&mut View::from(&history)));
         appearance_row.add_child_view(Some(&mut View::from(&close_tab)));
         panel.add_child_view(Some(&mut View::from(&appearance_row)));
         panel.set_visible(0);
@@ -154,6 +167,7 @@ impl AppMenu {
             rows: [action_row, appearance_row],
             items,
             tab_bar_appearance,
+            history,
             close_tab,
             appearance,
         })
@@ -172,6 +186,10 @@ impl AppMenu {
             .set_text(Some(&CefString::from(appearance.tab_bar_label())));
         self.tab_bar_appearance.set_accessible_name(Some(&name));
         self.tab_bar_appearance.set_tooltip_text(Some(&name));
+    }
+
+    pub(super) fn history_button(&self) -> Button {
+        Button::from(&self.history)
     }
 
     pub(super) fn focus_trigger(&self) {
@@ -217,6 +235,7 @@ impl AppMenu {
             self.appearance.apply_tab(item, false);
         }
         self.appearance.apply_tab(&self.tab_bar_appearance, false);
+        self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
     }
 }
@@ -261,6 +280,28 @@ wrap_button_delegate! {
                         .is_some_and(|panel| panel.is_visible() != 0))
             {
                 tabs.app_menu_action(&window, self.action);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct HistoryButton {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: HISTORY_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.open_history_from_button(&window, button);
             }
         }
     }

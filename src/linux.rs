@@ -20,13 +20,13 @@ mod find_bar;
 mod focus_owner;
 #[cfg(test)]
 pub(super) mod history_fixture;
+mod history_panel;
 mod link_menu;
 mod link_shelf;
 mod navigation;
 mod page_status;
 mod site_receipt;
 mod tab_audio;
-#[cfg(test)]
 mod tab_history;
 mod tab_switcher;
 mod tabs;
@@ -247,6 +247,7 @@ wrap_window_delegate! {
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
             i32::from(if command == navigation::FOCUS_ADDRESS {
+                self.tabs.dismiss_history(false);
                 self.tabs.dismiss_menu(window);
                 self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
@@ -262,7 +263,14 @@ wrap_window_delegate! {
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+            self.tabs.dismiss_history(false);
             i32::from(self.tabs.can_close_window())
+        }
+
+        fn on_window_activation_changed(&self, _window: Option<&mut Window>, active: i32) {
+            if active == 0 {
+                self.tabs.dismiss_history(false);
+            }
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {

@@ -17,11 +17,13 @@ use super::{
     content_deck,
     find_bar::{self, FindBar},
     focus_owner::CycleFocus,
+    history_panel::{self, HistoryPanel},
     link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
     navigation,
     page_status::{self, PageStatus},
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
+    tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
 };
 
@@ -132,6 +134,7 @@ pub(super) struct Tabs {
     picker: RefCell<Option<Picker>>,
     app_menu: RefCell<Option<AppMenu>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
+    history: RefCell<Option<HistoryPanel>>,
     link_menu: LinkMenu,
     link_generation: Cell<u64>,
     find_bar: RefCell<Option<FindBar>>,
@@ -220,6 +223,7 @@ impl Tabs {
             }
             app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
             link_shelf::CLOSE_SHELF => self.shelf().is_some_and(|shelf| shelf.close(window, true)),
+            history_panel::CLOSE_HISTORY => self.dismiss_history(true),
             find_bar::OPEN_FIND | find_bar::OPEN_FIND_CASE => {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
@@ -227,6 +231,7 @@ impl Tabs {
                 if let Some(menu) = self.menu() {
                     menu.close(window, true);
                 }
+                self.dismiss_history(false);
                 self.dismiss_shelf(window);
                 let mode = if command == find_bar::OPEN_FIND_CASE {
                     find_bar::Mode::MatchCase
@@ -298,6 +303,51 @@ impl Tabs {
         }
     }
 
+    fn history(&self) -> Option<HistoryPanel> {
+        self.history.borrow().clone()
+    }
+
+    pub(super) fn dismiss_history(&self, restore_focus: bool) -> bool {
+        self.history().is_some_and(|panel| panel.dismiss(restore_focus))
+    }
+
+    pub(super) fn open_history_from_button(self: &Rc<Self>, window: &Window, button: &Button) {
+        if self.destroyed.get() {
+            return;
+        }
+        let Some(menu) = self.menu().filter(AppMenu::is_open) else {
+            return;
+        };
+        let expected = menu.history_button();
+        let Some(intent) = HistoryIntent::from_button_press(button, &expected) else {
+            return;
+        };
+        let snapshot = intent.capture(|window| self.history_owner(window));
+        if !menu.close(window, false) {
+            return;
+        }
+        self.dismiss_shelf(window);
+        self.dismiss_find(window);
+        self.dismiss_switcher(window);
+        let panel = self.history().or_else(|| {
+            let owner = Rc::downgrade(self);
+            let panel = HistoryPanel::build(move |_| {
+                if let Some(menu) = owner.upgrade().and_then(|tabs| tabs.menu()) {
+                    menu.focus_trigger();
+                }
+            })?;
+            let deck = window.view_for_id(CONTENT_DECK)?;
+            if !panel.attach_before(window, &deck) {
+                return None;
+            }
+            *self.history.borrow_mut() = Some(panel.clone());
+            Some(panel)
+        });
+        if !panel.is_some_and(|panel| panel.open(window, snapshot)) {
+            menu.focus_trigger();
+        }
+    }
+
     fn shelf(&self) -> Option<Rc<LinkShelf>> {
         self.shelf.borrow().clone()
     }
@@ -322,6 +372,7 @@ impl Tabs {
             return;
         };
         if action == MenuAction::Toggle {
+            self.dismiss_history(false);
             if !menu.close(window, true) {
                 self.dismiss_shelf(window);
                 self.dismiss_find(window);
@@ -612,6 +663,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_history(false);
         self.dismiss_menu(window);
         self.dismiss_shelf(window);
         let Some(picker) = self.picker.borrow().clone() else {
@@ -786,6 +838,7 @@ impl Tabs {
     }
 
     fn request_tab_close(&self, window: &Window) {
+        self.dismiss_history(false);
         let Some(id) = self.model.borrow().view(u32::MAX).active else {
             return;
         };
@@ -904,8 +957,7 @@ impl Tabs {
         self.model.borrow().view(u32::MAX).active == Some(id)
     }
 
-    #[cfg(test)]
-    pub(super) fn history_owner(
+    pub(super) fn history_owner(&self, window: &Window) -> Option<VerifiedOwner> {
         &self,
         window: &Window,
     ) -> Option<super::tab_history::VerifiedOwner> {
@@ -918,7 +970,7 @@ impl Tabs {
         }
         let views = self.views.try_borrow().ok()?;
         let owner = views.iter().find(|owner| owner.id == id)?;
-        super::tab_history::VerifiedOwner::read(
+        VerifiedOwner::read(
             window,
             id,
             &owner.view,
@@ -977,6 +1029,9 @@ impl Tabs {
                 && browser.is_same(Some(&mut owner)) != 0
         }) {
             return;
+        }
+        if self.is_active(id) && !matches!(&event, SiteEvent::End(..)) {
+            self.dismiss_history(false);
         }
         let observation = event.read(browser);
         let change = {
@@ -1110,6 +1165,10 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        let history = self.history.borrow_mut().take();
+        if let Some(history) = history {
+            history.retire();
+        }
         self.closed_pages.borrow_mut().clear_window();
         self.status_tab.set(None);
         self.page_status.borrow_mut().reset(false);
@@ -1136,6 +1195,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.dismiss_history(false);
             self.advance_link_generation();
             let loading = views
                 .iter()

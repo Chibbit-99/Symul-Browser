@@ -1,0 +1,769 @@
+//! Inline display of an already-verified, ephemeral snapshot.
+//! This panel never calls CEF navigation/history or exposes a row action.
+
+use std::{
+    cell::{Cell, OnceCell, RefCell},
+    rc::{Rc, Weak},
+};
+
+use cef::*;
+use symul_library_model::tab_history::{MAX_QUERY_BYTES, Snapshot};
+
+pub(super) const CLOSE_HISTORY: i32 = 820;
+const PANEL: i32 = 821;
+const FILTER: i32 = 822;
+const DONE: i32 = 823;
+const PREVIOUS: i32 = 824;
+const NEXT: i32 = 825;
+const STATUS: i32 = 826;
+const KEY_ESCAPE: i32 = 27;
+const KEY_ENTER: i32 = 13;
+const PAGE_ROWS: usize = 3;
+
+#[derive(Clone)]
+pub(super) struct HistoryPanel {
+    driver: Rc<Driver>,
+}
+
+struct Driver {
+    controls: OnceCell<Controls>,
+    session: RefCell<Option<Session>>,
+    epoch: Cell<u64>,
+    deferred_blur: Cell<Option<u64>>,
+    resetting: Cell<bool>,
+    restore_menu_focus: Box<dyn Fn(&Window)>,
+}
+
+struct Controls {
+    panel: Panel,
+    input: Textfield,
+    done: LabelButton,
+    previous: LabelButton,
+    next: LabelButton,
+    status: LabelButton,
+    rows: [LabelButton; PAGE_ROWS],
+}
+
+struct Session {
+    snapshot: Option<Snapshot>,
+    query: Option<String>,
+    page: usize,
+}
+
+struct Projection {
+    status: String,
+    rows: [Option<String>; PAGE_ROWS],
+    can_filter: bool,
+    can_previous: bool,
+    can_next: bool,
+}
+
+impl Projection {
+    fn message(status: &str, can_filter: bool) -> Self {
+        Self {
+            status: status.to_owned(),
+            rows: Default::default(),
+            can_filter,
+            can_previous: false,
+            can_next: false,
+        }
+    }
+
+    fn for_session(session: &mut Session) -> Self {
+        let Some(snapshot) = &session.snapshot else {
+            return Self::message("History unavailable for this page", false);
+        };
+        let Some(query) = &session.query else {
+            return Self::message("Filter not accepted", true);
+        };
+        let Ok(matches) = snapshot.filter(query) else {
+            return Self::message("Filter not accepted", true);
+        };
+        if matches.is_empty() {
+            return if query.trim().is_empty() {
+                Self::message("No earlier pages in this tab", false)
+            } else {
+                Self::message("0 matches", true)
+            };
+        }
+        let count = matches.len();
+        let pages = count.div_ceil(PAGE_ROWS);
+        session.page = session.page.min(pages - 1);
+        let rows = std::array::from_fn(|index| {
+            let row = matches.get(session.page * PAGE_ROWS + index)?;
+            Some(match row.title() {
+                Some(title) => format!("{} · {title}", row.site()),
+                None => row.site().to_owned(),
+            })
+        });
+        let count_label = if query.trim().is_empty() {
+            if count == 1 {
+                "1 earlier page".to_owned()
+            } else {
+                format!("{count} earlier pages")
+            }
+        } else if count == 1 {
+            "1 match".to_owned()
+        } else {
+            format!("{count} matches")
+        };
+        let status = if pages == 1 {
+            count_label
+        } else {
+            format!("{count_label} · {}/{}", session.page + 1, pages)
+        };
+        Self {
+            status,
+            rows,
+            can_filter: true,
+            can_previous: session.page > 0,
+            can_next: session.page + 1 < pages,
+        }
+    }
+}
+
+impl HistoryPanel {
+    pub(super) fn build(restore_menu_focus: impl Fn(&Window) + 'static) -> Option<Self> {
+        if currently_on(ThreadId::UI) == 0 {
+            return None;
+        }
+        let driver = Rc::new(Driver {
+            controls: OnceCell::new(),
+            session: RefCell::new(None),
+            epoch: Cell::new(0),
+            deferred_blur: Cell::new(None),
+            resetting: Cell::new(false),
+            restore_menu_focus: Box::new(restore_menu_focus),
+        });
+        let weak = Rc::downgrade(&driver);
+        let (panel, _) = container(false, 2, 8)?;
+        panel.set_id(PANEL);
+        panel.set_visible(0);
+        let (header, header_layout) = container(true, 6, 0)?;
+        let heading = button(&weak, Command::Display, 0, "This tab’s history", 155)?;
+        let done = button(&weak, Command::Done, DONE, "Done", 58)?;
+        add_flex(&header, &header_layout, View::from(&heading));
+        header.add_child_view(Some(&mut View::from(&done)));
+        panel.add_child_view(Some(&mut View::from(&header)));
+
+        let mut editor = HistoryFilter::new(weak.clone());
+        let input = textfield_create(Some(&mut editor))?;
+        input.set_id(FILTER);
+        input.set_accessible_name(Some(&CefString::from("Filter this tab’s history")));
+        input.set_placeholder_text(Some(&CefString::from("Filter titles or sites")));
+        panel.add_child_view(Some(&mut View::from(&input)));
+
+        let rows = [
+            button(&weak, Command::Display, 0, "", 40)?,
+            button(&weak, Command::Display, 0, "", 40)?,
+            button(&weak, Command::Display, 0, "", 40)?,
+        ];
+        for row in &rows {
+            row.set_visible(0);
+            panel.add_child_view(Some(&mut View::from(row)));
+        }
+
+        let (pager, pager_layout) = container(true, 4, 0)?;
+        let status = button(&weak, Command::Display, STATUS, "", 40)?;
+        let previous = button(&weak, Command::Previous, PREVIOUS, "Prev", 54)?;
+        let next = button(&weak, Command::Next, NEXT, "Next", 54)?;
+        previous.set_accessible_name(Some(&CefString::from("Previous results")));
+        next.set_accessible_name(Some(&CefString::from("Next results")));
+        add_flex(&pager, &pager_layout, View::from(&status));
+        pager.add_child_view(Some(&mut View::from(&previous)));
+        pager.add_child_view(Some(&mut View::from(&next)));
+        panel.add_child_view(Some(&mut View::from(&pager)));
+
+        driver
+            .controls
+            .set(Controls {
+                panel,
+                input,
+                done,
+                previous,
+                next,
+                status,
+                rows,
+            })
+            .ok()?;
+        Some(Self { driver })
+    }
+
+    /// Attach lazily, once, immediately before the exact direct deck view.
+    pub(super) fn attach_before(&self, window: &Window, deck: &View) -> bool {
+        if !active_window(window) {
+            return false;
+        }
+        let Some(ui) = self.driver.controls.get() else {
+            return false;
+        };
+        if window.view_for_id(PANEL).is_some() || ui.panel.is_attached() != 0 {
+            return false;
+        }
+        let Some(index) = (0..window.child_view_count())
+            .filter_map(|index| i32::try_from(index).ok())
+            .find(|&index| {
+                window
+                    .child_view_at(index)
+                    .is_some_and(|child| same(&child, deck))
+            })
+        else {
+            return false;
+        };
+        let mut view = View::from(&ui.panel);
+        window.add_child_view_at(Some(&mut view), index);
+        if registered(window, &ui.panel)
+            && window
+                .child_view_at(index)
+                .is_some_and(|child| same(&child, &view))
+        {
+            true
+        } else {
+            if ui.panel.is_attached() != 0 {
+                window.remove_child_view(Some(&mut view));
+            }
+            false
+        }
+    }
+
+    pub(super) fn is_open(&self) -> bool {
+        self.driver
+            .session
+            .try_borrow()
+            .is_ok_and(|state| state.is_some())
+    }
+
+    /// Caller must have consumed a trusted, explicit native history-button
+    /// intent already. This only paints that result; it cannot capture.
+    pub(super) fn open(&self, window: &Window, snapshot: Option<Snapshot>) -> bool {
+        if !active_window(window) || self.is_open() {
+            return false;
+        }
+        let Some(ui) = self.driver.controls.get() else {
+            return false;
+        };
+        if !registered(window, &ui.panel) {
+            return false;
+        }
+        let Some(epoch) = self.driver.epoch.get().checked_add(1) else {
+            return false;
+        };
+        self.driver.epoch.set(epoch);
+        self.driver.deferred_blur.set(None);
+        let Ok(mut state) = self.driver.session.try_borrow_mut() else {
+            return false;
+        };
+        *state = Some(Session {
+            snapshot,
+            query: Some(String::new()),
+            page: 0,
+        });
+        drop(state);
+        self.driver.scrub_input(ui);
+        if !self.driver.refresh(ui) {
+            self.driver.dismiss(false);
+            return false;
+        }
+        ui.panel.set_visible(1);
+        window.set_accelerator(CLOSE_HISTORY, KEY_ESCAPE, 0, 0, 0, 1);
+        window.layout();
+        let focus = if ui.input.is_enabled() != 0 {
+            View::from(&ui.input)
+        } else {
+            View::from(&ui.done)
+        };
+        if !active_window(window) || focus.is_drawn() == 0 {
+            self.driver.dismiss(false);
+            return false;
+        }
+        focus.request_focus();
+        if !self.is_open() || focus.has_focus() == 0 {
+            self.driver.dismiss(false);
+            return false;
+        }
+        true
+    }
+
+    /// Restore only after explicit Done/Escape, not navigation or focus loss.
+    pub(super) fn dismiss(&self, restore_focus: bool) -> bool {
+        self.driver.dismiss(restore_focus)
+    }
+
+    /// Window teardown drops model data even if Views are already unavailable.
+    /// No Window calls or focus restoration are made here.
+    pub(super) fn retire(&self) {
+        self.driver.retire();
+    }
+}
+
+fn container(horizontal: bool, gap: i32, inset: i32) -> Option<(Panel, BoxLayout)> {
+    let panel = panel_create(None)?;
+    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: i32::from(horizontal),
+        between_child_spacing: gap,
+        inside_border_insets: Insets {
+            left: inset,
+            right: inset,
+            ..Insets::default()
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
+    Some((panel, layout))
+}
+
+fn add_flex(panel: &Panel, layout: &BoxLayout, mut view: View) {
+    panel.add_child_view(Some(&mut view));
+    layout.set_flex_for_view(Some(&mut view), 1);
+}
+
+fn active_window(window: &Window) -> bool {
+    currently_on(ThreadId::UI) != 0
+        && window.is_valid() != 0
+        && window.is_closed() == 0
+        && window.is_active() != 0
+}
+
+fn same(left: &View, right: &View) -> bool {
+    left.is_valid() != 0 && right.is_valid() != 0 && left.is_same(Some(&mut right.clone())) != 0
+}
+
+fn registered(window: &Window, panel: &Panel) -> bool {
+    window.is_valid() != 0
+        && panel.is_valid() != 0
+        && panel.is_attached() != 0
+        && window
+            .view_for_id(PANEL)
+            .is_some_and(|view| same(&view, &View::from(panel)))
+        && panel
+            .window()
+            .is_some_and(|owner| same(&View::from(&owner), &View::from(window)))
+}
+
+fn set_label(label: &LabelButton, value: &str) {
+    if label.is_valid() == 0 {
+        return;
+    }
+    let text = CefString::from(value);
+    label.set_text(Some(&text));
+    label.set_accessible_name(Some(&text));
+}
+
+impl Driver {
+    fn refresh(&self, ui: &Controls) -> bool {
+        let projection = {
+            let Ok(mut state) = self.session.try_borrow_mut() else {
+                return false;
+            };
+            let Some(session) = state.as_mut() else {
+                return false;
+            };
+            Projection::for_session(session)
+        };
+        set_label(&ui.status, &projection.status);
+        ui.input.set_visible(i32::from(projection.can_filter));
+        ui.input.set_enabled(i32::from(projection.can_filter));
+        for (label, value) in ui.rows.iter().zip(projection.rows) {
+            set_label(label, value.as_deref().unwrap_or_default());
+            label.set_visible(i32::from(value.is_some()));
+        }
+        let has_multiple = projection.can_previous || projection.can_next;
+        for (label, enabled) in [
+            (&ui.previous, projection.can_previous),
+            (&ui.next, projection.can_next),
+        ] {
+            label.set_enabled(i32::from(enabled));
+            label.set_visible(i32::from(has_multiple));
+        }
+        if !self.session.try_borrow().is_ok_and(|session| session.is_some()) {
+            self.scrub(ui);
+            return false;
+        }
+        true
+    }
+
+    fn scrub_input(&self, ui: &Controls) {
+        if ui.input.is_valid() != 0 {
+            let was_resetting = self.resetting.replace(true);
+            ui.input.set_text(Some(&CefString::from("")));
+            ui.input.clear_edit_history();
+            self.resetting.set(was_resetting);
+        }
+    }
+
+    fn scrub(&self, ui: &Controls) {
+        self.scrub_input(ui);
+        set_label(&ui.status, "");
+        for label in &ui.rows {
+            set_label(label, "");
+        }
+    }
+
+    fn forget(&self) -> bool {
+        self.deferred_blur.set(None);
+        self.session.borrow_mut().take().is_some()
+    }
+
+    fn dismiss(&self, restore_focus: bool) -> bool {
+        let had_session = self.forget();
+        let Some(ui) = self.controls.get() else {
+            return had_session;
+        };
+        if currently_on(ThreadId::UI) == 0 {
+            return had_session;
+        }
+        let panel_valid = ui.panel.is_valid() != 0;
+        if !had_session && (!panel_valid || ui.panel.is_visible() == 0) {
+            return false;
+        }
+        self.scrub(ui);
+        if !panel_valid {
+            return had_session;
+        }
+        let window = ui.panel.window().filter(|window| {
+            window.is_valid() != 0 && window.is_closed() == 0 && registered(window, &ui.panel)
+        });
+        if let Some(window) = &window {
+            window.remove_accelerator(CLOSE_HISTORY);
+        }
+        ui.panel.set_visible(0);
+        if let Some(window) = &window {
+            window.layout();
+            if restore_focus && active_window(window) {
+                (self.restore_menu_focus)(window);
+            }
+        }
+        true
+    }
+
+    fn retire(&self) {
+        self.forget();
+        if currently_on(ThreadId::UI) != 0
+            && let Some(ui) = self.controls.get()
+        {
+            self.scrub(ui);
+        }
+    }
+
+    fn live_controls(&self) -> Option<(&Controls, Window)> {
+        if currently_on(ThreadId::UI) == 0
+            || !self.session.try_borrow().is_ok_and(|session| session.is_some())
+        {
+            return None;
+        }
+        let ui = self.controls.get()?;
+        if ui.panel.is_valid() == 0 || ui.panel.is_visible() == 0 {
+            return None;
+        }
+        let window = ui.panel.window()?;
+        (active_window(&window) && registered(&window, &ui.panel)).then_some((ui, window))
+    }
+
+    fn edited(&self, field: &Textfield) {
+        if self.resetting.get() {
+            return;
+        }
+        let Some((ui, window)) = self.live_controls() else {
+            return;
+        };
+        if !same(&View::from(field), &View::from(&ui.input)) || field.has_focus() == 0 {
+            return;
+        }
+        let input = bounded_text(field);
+        let rejected = {
+            let Ok(mut state) = self.session.try_borrow_mut() else {
+                return;
+            };
+            let Some(session) = state.as_mut() else {
+                return;
+            };
+            let accepted = input.filter(|query| {
+                session
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|snapshot| snapshot.filter(query).is_ok())
+            });
+            let rejected = accepted.is_none();
+            session.query = accepted;
+            session.page = 0;
+            rejected
+        };
+        if rejected {
+            self.scrub_input(ui);
+        }
+        if self.refresh(ui) {
+            window.layout();
+        } else {
+            self.dismiss(false);
+        }
+    }
+
+    fn pressed(&self, button: &Button, command: Command) {
+        let Some((ui, window)) = self.live_controls() else {
+            return;
+        };
+        let expected = match command {
+            Command::Display => return,
+            Command::Done => &ui.done,
+            Command::Previous => &ui.previous,
+            Command::Next => &ui.next,
+        };
+        if button.is_enabled() == 0 || !same(&View::from(button), &View::from(expected)) {
+            return;
+        }
+        if command == Command::Done {
+            self.dismiss(true);
+            return;
+        }
+        {
+            let Ok(mut state) = self.session.try_borrow_mut() else {
+                return;
+            };
+            let Some(session) = state.as_mut() else {
+                return;
+            };
+            session.page = match command {
+                Command::Previous => session.page.saturating_sub(1),
+                Command::Next => session.page.saturating_add(1),
+                _ => return,
+            };
+        }
+        if !self.refresh(ui) {
+            self.dismiss(false);
+            return;
+        }
+        window.layout();
+        if expected.is_enabled() == 0 {
+            let other = if command == Command::Previous {
+                &ui.next
+            } else {
+                &ui.previous
+            };
+            if other.is_enabled() != 0 {
+                other.request_focus();
+            } else {
+                ui.input.request_focus();
+            }
+        }
+    }
+
+    fn defer_blur(self: &Rc<Self>) {
+        if currently_on(ThreadId::UI) == 0
+            || !self.session.try_borrow().is_ok_and(|session| session.is_some())
+        {
+            return;
+        }
+        let epoch = self.epoch.get();
+        if self.deferred_blur.replace(Some(epoch)) == Some(epoch) {
+            return;
+        }
+        let mut task = VerifyFocus::new(Rc::downgrade(self), epoch);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.dismiss(false);
+        }
+    }
+
+    fn finish_blur(&self, epoch: u64) {
+        if self.epoch.get() != epoch || self.deferred_blur.get() != Some(epoch) {
+            return;
+        }
+        self.deferred_blur.set(None);
+        let inside = self.live_controls().is_some_and(|(ui, _)| {
+            ui.input.has_focus() != 0
+                || ui.done.has_focus() != 0
+                || ui.previous.has_focus() != 0
+                || ui.next.has_focus() != 0
+        });
+        if !inside {
+            self.dismiss(false);
+        }
+    }
+}
+
+fn bounded_text(field: &Textfield) -> Option<String> {
+    let raw = field.text();
+    let data: Option<&sys::_cef_string_utf16_t> = (&raw).into();
+    if data.is_some_and(|data| data.length > MAX_QUERY_BYTES) {
+        return None;
+    }
+    let query = CefString::from(&raw).to_string();
+    (query.len() <= MAX_QUERY_BYTES && !query.contains('\u{fffd}')).then_some(query)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Command {
+    Display,
+    Done,
+    Previous,
+    Next,
+}
+
+fn button(
+    driver: &Weak<Driver>,
+    command: Command,
+    id: i32,
+    title: &str,
+    width: i32,
+) -> Option<LabelButton> {
+    let mut delegate = HistoryButton::new(driver.clone(), command, width);
+    let title = CefString::from(title);
+    let button = label_button_create(Some(&mut delegate), Some(&title))?;
+    if id != 0 {
+        button.set_id(id);
+    }
+    button.set_accessible_name(Some(&title));
+    let interactive = command != Command::Display;
+    button.set_focusable(i32::from(interactive));
+    button.set_enabled(i32::from(interactive));
+    if !interactive {
+        button.set_horizontal_alignment(HorizontalAlignment::LEFT);
+    }
+    Some(button)
+}
+
+wrap_button_delegate! {
+    struct HistoryButton {
+        driver: Weak<Driver>,
+        command: Command,
+        width: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.width, height: 24 }
+        }
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 0, height: 24 }
+        }
+        fn on_blur(&self, _view: Option<&mut View>) {
+            if self.command != Command::Display
+                && let Some(driver) = self.driver.upgrade()
+            {
+                driver.defer_blur();
+            }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if self.command != Command::Display
+                && let (Some(driver), Some(button)) = (self.driver.upgrade(), button)
+            {
+                driver.pressed(button, self.command);
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct HistoryFilter {
+        driver: Weak<Driver>,
+    }
+
+    impl ViewDelegate {
+        fn on_blur(&self, _view: Option<&mut View>) {
+            if let Some(driver) = self.driver.upgrade() {
+                driver.defer_blur();
+            }
+        }
+    }
+
+    impl TextfieldDelegate {
+        fn on_after_user_action(&self, field: Option<&mut Textfield>) {
+            if let (Some(driver), Some(field)) = (self.driver.upgrade(), field) {
+                driver.edited(field);
+            }
+        }
+
+        fn on_key_event(&self, field: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+            let (Some(driver), Some(field), Some(event)) = (self.driver.upgrade(), field, event)
+            else {
+                return 0;
+            };
+            if field.has_focus() == 0
+                || !matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN)
+                || driver.live_controls().is_none()
+            {
+                return 0;
+            }
+            match event.windows_key_code {
+                KEY_ESCAPE => i32::from(driver.dismiss(true)),
+                KEY_ENTER => 1,
+                _ => 0,
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct VerifyFocus {
+        driver: Weak<Driver>,
+        epoch: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(driver) = self.driver.upgrade() {
+                driver.finish_blur(self.epoch);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use symul_library_model::tab_history::{Scan, Visit};
+
+    fn session(titles: &[&str]) -> Session {
+        let mut scan = Scan::default();
+        let count = titles.len();
+        for (index, title) in titles.iter().enumerate() {
+            scan.observe(index, count + 1, false, Visit::new("local.test", title))
+                .unwrap();
+        }
+        scan.observe(count, count + 1, true, None).unwrap();
+        Session {
+            snapshot: Some(scan.finish().unwrap()),
+            query: Some(String::new()),
+            page: 0,
+        }
+    }
+
+    #[test]
+    fn displays_at_most_three_and_labels_exact_total_without_reordering() {
+        let mut state = session(&["One", "Two", "Three", "Four"]);
+        let first = Projection::for_session(&mut state);
+        assert_eq!(first.status, "4 earlier pages · 1/2");
+        assert_eq!(first.rows[0].as_deref(), Some("local.test · Four"));
+        assert_eq!(first.rows[2].as_deref(), Some("local.test · Two"));
+        assert!(first.can_next && !first.can_previous);
+        state.page = 7;
+        let last = Projection::for_session(&mut state);
+        assert_eq!(last.status, "4 earlier pages · 2/2");
+        assert_eq!(last.rows[0].as_deref(), Some("local.test · One"));
+        assert!(last.rows[1..].iter().all(Option::is_none));
+        assert!(last.can_previous && !last.can_next);
+    }
+
+    #[test]
+    fn distinguishes_unavailable_empty_and_literal_filter_results() {
+        let mut state = session(&[]);
+        let empty = Projection::for_session(&mut state);
+        assert_eq!(empty.status, "No earlier pages in this tab");
+        assert!(!empty.can_filter);
+        state.snapshot = None;
+        let blocked = Projection::for_session(&mut state);
+        assert_eq!(blocked.status, "History unavailable for this page");
+        assert!(!blocked.can_filter);
+        state = session(&["Alpha", "A /private?secret=data", "Beta"]);
+        state.query = Some("secret".to_owned());
+        let redacted = Projection::for_session(&mut state);
+        assert_eq!(redacted.status, "0 matches");
+        assert!(redacted.can_filter && redacted.rows.iter().all(Option::is_none));
+        state.query = Some("BEta".to_owned());
+        let filtered = Projection::for_session(&mut state);
+        assert_eq!(filtered.status, "1 match");
+        assert_eq!(filtered.rows[0].as_deref(), Some("local.test · Beta"));
+    }
+}
