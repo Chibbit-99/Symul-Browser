@@ -20,6 +20,7 @@ mod link_menu;
 mod link_shelf;
 mod navigation;
 mod page_status;
+mod renderer_status;
 mod tab_audio;
 mod tab_switcher;
 mod tabs;
@@ -318,7 +319,7 @@ wrap_request_handler! {
     impl RequestHandler {
         fn on_before_browse(
             &self,
-            browser: Option<&mut Browser>,
+            mut browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: i32,
@@ -328,6 +329,13 @@ wrap_request_handler! {
                 && frame.is_main() != 0
             {
                 tabs.invalidate_link_context(self.id);
+                if tabs.has_renderer_loss(self.id)
+                    && let Some(browser) = browser.as_deref_mut()
+                {
+                    tabs.observe_renderer_status(self.id, browser, |status| {
+                        status.interrupt_recovery();
+                    });
+                }
                 tabs.observe_page_status(self.id, browser, |status, browser| {
                     let prior = page_status::MainFrame::read(frame);
                     let current = browser
@@ -346,6 +354,18 @@ wrap_request_handler! {
             }
             // Observation only. CEF still owns loading and its error page.
             0
+        }
+
+        fn on_render_process_terminated(
+            &self,
+            browser: Option<&mut Browser>,
+            _status: TerminationStatus,
+            _error_code: i32,
+            _error_string: Option<&CefString>,
+        ) {
+            if let (Some(tabs), Some(browser)) = (self.tabs.upgrade(), browser) {
+                tabs.observe_renderer_status(self.id, browser, |status| status.renderer_gone());
+            }
         }
     }
 }
@@ -500,19 +520,43 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            if frame.is_some_and(|frame| frame.is_main() != 0)
-                && let (Some(tabs), Some(browser)) = (self.tabs.upgrade(), browser)
+            if let (Some(tabs), Some(browser), Some(frame)) = (self.tabs.upgrade(), browser, frame)
+                && frame.is_main() != 0
             {
                 tabs.invalidate_link_context(self.id);
                 tabs.find_document_changed(browser);
-                // OnLoadStart means a commit; this notice is provisional-only.
+                if tabs.has_renderer_loss(self.id) && browser.is_valid() != 0 {
+                    let current = renderer_status::RecoveryFrame::current(browser, frame);
+                    tabs.observe_renderer_status(self.id, browser, |status| {
+                        status.committed(current);
+                    });
+                }
+                // The transport notice is provisional-only.
                 tabs.observe_page_status(self.id, Some(browser), |status, _| status.reset(true));
+            }
+        }
+
+        fn on_load_end(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            http_status_code: i32,
+        ) {
+            if let (Some(tabs), Some(browser), Some(frame)) = (self.tabs.upgrade(), browser, frame)
+                && frame.is_main() != 0
+                && tabs.has_renderer_loss(self.id)
+                && browser.is_valid() != 0
+            {
+                let current = renderer_status::RecoveryFrame::current(browser, frame);
+                tabs.observe_renderer_status(self.id, browser, |status| {
+                    status.finished(current, http_status_code);
+                });
             }
         }
 
         fn on_load_error(
             &self,
-            browser: Option<&mut Browser>,
+            mut browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             _error_text: Option<&CefString>,
@@ -521,6 +565,13 @@ wrap_load_handler! {
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
+                if tabs.has_renderer_loss(self.id)
+                    && let Some(browser) = browser.as_deref_mut()
+                {
+                    tabs.observe_renderer_status(self.id, browser, |status| {
+                        status.interrupt_recovery();
+                    });
+                }
                 tabs.observe_page_status(self.id, browser, |status, browser| {
                     let reported = page_status::MainFrame::read(frame);
                     let current = browser

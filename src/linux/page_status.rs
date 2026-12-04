@@ -4,8 +4,29 @@ use cef::*;
 
 // Keep distinct from tab-strip controls (110–119) and Find (131–137).
 const NOTICE_ID: i32 = 121;
-const NOTICE: &str = "Page didn’t load";
-const NOTICE_BACKGROUND: u32 = 0xff7a_251a;
+const NOTICE_LABEL_ID: i32 = 122;
+
+#[derive(Clone, Copy)]
+pub(super) enum Notice {
+    Transport,
+    Renderer,
+}
+
+impl Notice {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Transport => "Page didn’t load",
+            Self::Renderer => "This page stopped running",
+        }
+    }
+
+    fn background(self) -> u32 {
+        match self {
+            Self::Transport => 0xff7a_251a,
+            Self::Renderer => 0xff46_316b,
+        }
+    }
+}
 const CHROMIUM_ERROR_PAGE: &str = "chrome-error://chromewebdata/";
 
 #[derive(PartialEq, Eq)]
@@ -229,8 +250,10 @@ pub(super) fn attach(window: &Window) -> Option<()> {
     }))?;
 
     let mut delegate = NoticeDelegate::new();
-    let label = label_button_create(Some(&mut delegate), Some(&CefString::from(NOTICE)))?;
-    label.set_accessible_name(Some(&CefString::from(NOTICE)));
+    let text = CefString::from(Notice::Transport.text());
+    let label = label_button_create(Some(&mut delegate), Some(&text))?;
+    label.set_id(NOTICE_LABEL_ID);
+    label.set_accessible_name(Some(&text));
     label.set_focusable(0);
     label.set_enabled(0);
     label.set_text_color(ButtonState::DISABLED, 0xffff_ffff);
@@ -240,14 +263,27 @@ pub(super) fn attach(window: &Window) -> Option<()> {
     Some(())
 }
 
-pub(super) fn show(window: &Window, visible: bool) {
-    if let Some(view) = window.view_for_id(NOTICE_ID)
-        && (view.is_visible() != 0) != visible
-    {
+pub(super) fn show(window: &Window, notice: Option<Notice>) {
+    let Some(view) = window.view_for_id(NOTICE_ID) else { return };
+    let visible = notice.is_some();
+    let visibility_changed = (view.is_visible() != 0) != visible;
+    if visibility_changed {
         view.set_visible(i32::from(visible));
-        if visible {
-            view.set_background_color(NOTICE_BACKGROUND);
+    }
+    if let Some(notice) = notice
+        && let Some(label) = view.view_for_id(NOTICE_LABEL_ID).and_then(|v| v.as_label_button())
+    {
+        let new_label = CefString::from(&label.text()).to_string() != notice.text();
+        if new_label {
+            let text = CefString::from(notice.text());
+            label.set_text(Some(&text));
+            label.set_accessible_name(Some(&text));
         }
+        if new_label || visibility_changed {
+            view.set_background_color(notice.background());
+        }
+    }
+    if visibility_changed {
         window.layout();
     }
 }
@@ -260,7 +296,14 @@ wrap_panel_delegate! {
             // CEF clears pre-attach backgrounds when it applies the window's
             // theme. Restore our status color after that and later theme changes.
             if let Some(view) = view {
-                view.set_background_color(NOTICE_BACKGROUND);
+                let notice = view
+                    .view_for_id(NOTICE_LABEL_ID)
+                    .and_then(|v| v.as_label_button())
+                    .filter(|label| {
+                        CefString::from(&label.text()).to_string() == Notice::Renderer.text()
+                    })
+                    .map_or(Notice::Transport, |_| Notice::Renderer);
+                view.set_background_color(notice.background());
             }
         }
     }
