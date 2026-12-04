@@ -134,8 +134,9 @@ impl Picker {
 
         let mut search_delegate = SearchEditor::new(tabs.clone());
         let search = textfield_create(Some(&mut search_delegate))?;
-        search.set_accessible_name(Some(&CefString::from("Search tabs")));
-        search.set_placeholder_text(Some(&CefString::from("Search open tabs by title")));
+        let name = CefString::from("Search titles or sites");
+        search.set_accessible_name(Some(&name));
+        search.set_placeholder_text(Some(&name));
         let mut search_view = View::from(&search);
         header.add_child_view(Some(&mut search_view));
         header_layout.set_flex_for_view(Some(&mut search_view), 1);

@@ -19,6 +19,7 @@ use super::{
     link_shelf::{self, LinkShelf},
     navigation,
     page_status::{self, PageStatus},
+    site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
     tab_switcher::{self, Picker},
 };
 
@@ -115,6 +116,7 @@ struct LiveView {
     id: TabId,
     view: BrowserView,
     button: LabelButton,
+    site_receipt: SiteReceipt,
 }
 
 #[derive(Default)]
@@ -425,6 +427,7 @@ impl Tabs {
             id,
             button: button.clone(),
             view: view.clone(),
+            site_receipt: SiteReceipt::default(),
         });
         strip.add_child_view(Some(&mut View::from(&button)));
         deck.add_child_view(Some(&mut View::from(&view)));
@@ -823,6 +826,46 @@ impl Tabs {
 
     pub(super) fn is_active(&self, id: TabId) -> bool {
         self.model.borrow().view(u32::MAX).active == Some(id)
+    }
+
+    pub(super) fn observe_switcher_site(
+        &self,
+        id: TabId,
+        browser: &mut Browser,
+        event: SiteEvent<'_>,
+    ) {
+        if self.destroyed.get() || browser.is_valid() == 0 {
+            return;
+        }
+        let owner = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.browser());
+        if !owner.is_some_and(|mut owner| {
+            owner.is_valid() != 0
+                && owner.identifier() == browser.identifier()
+                && browser.is_same(Some(&mut owner)) != 0
+        }) {
+            return;
+        }
+        let observation = event.read(browser);
+        let change = {
+            let mut views = self.views.borrow_mut();
+            let Some(tab) = views.iter_mut().find(|tab| tab.id == id) else { return };
+            tab.site_receipt.observe(observation)
+        };
+        let host = match &change {
+            HostUpdate::Keep => return,
+            HostUpdate::Clear => None,
+            HostUpdate::Confirm(host) => Some(host.as_str()),
+        };
+        let changed = self.model.borrow_mut().set_site_host(id, host);
+        let picker_open = changed && self.model.borrow().switcher_view().is_some();
+        if picker_open && let Some(window) = navigation::window_for_browser(Some(browser)) {
+            self.render_switcher(&window);
+        }
     }
 
     pub(super) fn observe_page_status(
