@@ -669,7 +669,8 @@ wait_browser_exit 'Ctrl+W on the last tab'
 
 # A separate launch checks the currently attached Alloy view's default
 # attachment handling without sharing a download directory or changing CEF policy.
-download_case="$scratch/alloy-default-download"
+# Keep Chromium's Linux singleton socket below the Unix path limit.
+download_case="$scratch/d"
 download_home="$download_case/home"
 download_destination="$download_home/Downloads"
 mkdir -p "$download_destination" "$download_case"/{config,data,cache,state,run,tmp,cwd}
