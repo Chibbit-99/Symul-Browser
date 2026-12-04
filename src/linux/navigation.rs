@@ -16,6 +16,54 @@ const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
 const KEY_L: i32 = 76;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
+const COMPACT_BELOW: i32 = 520;
+const WIDE_BUTTON_WIDTH: i32 = 76;
+const COMPACT_BUTTON_WIDTH: i32 = 38;
+const CONTROL_HEIGHT: i32 = 34;
+const STATIC_BUTTONS: [(i32, &str, &str); 3] = [
+    (BACK, "Back", "←"),
+    (FORWARD, "Forward", "→"),
+    (HOME, "Home", "⌂"),
+];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Density {
+    Wide,
+    Compact,
+}
+
+impl Density {
+    fn for_width(width: i32) -> Self {
+        if (1..COMPACT_BELOW).contains(&width) {
+            Self::Compact
+        } else {
+            Self::Wide
+        }
+    }
+
+    fn for_window(window: &Window) -> Self {
+        let width = window.client_area_bounds_in_screen().width;
+        Self::for_width(if width > 0 {
+            width
+        } else {
+            window.size().width
+        })
+    }
+
+    fn button_width(self) -> i32 {
+        match self {
+            Self::Wide => WIDE_BUTTON_WIDTH,
+            Self::Compact => COMPACT_BUTTON_WIDTH,
+        }
+    }
+
+    fn label<'a>(self, wide: &'a str, compact: &'a str) -> &'a str {
+        match self {
+            Self::Wide => wide,
+            Self::Compact => compact,
+        }
+    }
+}
 
 pub(super) fn toolbar(window: &Window) -> Option<Panel> {
     let toolbar = panel_create(None)?;
@@ -47,6 +95,7 @@ pub(super) fn toolbar(window: &Window) -> Option<Panel> {
         let mut delegate = NavigationButton::new();
         let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
         button.set_id(id);
+        set_button_name(&button, title);
         button.set_enabled(0);
         toolbar.add_child_view(Some(&mut View::from(&button)));
     }
@@ -56,6 +105,38 @@ pub(super) fn toolbar(window: &Window) -> Option<Panel> {
 
     window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
     Some(toolbar)
+}
+
+/// Reflow the existing controls without replacing the address field or
+/// refreshing its text. The same CEF views retain their focus and commands.
+pub(super) fn window_resized(window: &Window) {
+    let density = Density::for_window(window);
+    let Some(back) = navigation_button(window, BACK) else {
+        return;
+    };
+    let expected_back = density.label(STATIC_BUTTONS[0].1, STATIC_BUTTONS[0].2);
+    if CefString::from(&back.text()).to_string() == expected_back {
+        return;
+    }
+    for (id, wide, compact) in STATIC_BUTTONS {
+        if let Some(button) = navigation_button(window, id) {
+            button.set_text(Some(&CefString::from(density.label(wide, compact))));
+            button.invalidate_layout();
+        }
+    }
+    if let Some(button) = navigation_button(window, RELOAD) {
+        // Reproject the last shown intent, not current CEF load state. A
+        // delayed click must not interpret an old Stop as a fresh Reload.
+        let shown = CefString::from(&button.text()).to_string();
+        if let Some(action) = LoadAction::from_label(&shown) {
+            present_load_button(&button, action, density);
+        }
+        button.invalidate_layout();
+    }
+    if let Some(toolbar) = back.parent_view() {
+        toolbar.invalidate_layout();
+    }
+    window.layout();
 }
 
 pub(super) fn synchronize(window: &Window) {
@@ -132,6 +213,16 @@ fn content_view(window: &Window) -> Option<BrowserView> {
     window.view_for_id(ACTIVE_VIEW_ID)?.as_browser_view()
 }
 
+fn navigation_button(window: &Window, id: i32) -> Option<LabelButton> {
+    window.view_for_id(id)?.as_button()?.as_label_button()
+}
+
+fn set_button_name(button: &LabelButton, name: &str) {
+    let name = CefString::from(name);
+    button.set_accessible_name(Some(&name));
+    button.set_tooltip_text(Some(&name));
+}
+
 fn active_browser(window: &Window) -> Option<Browser> {
     content_view(window)?
         .browser()
@@ -148,16 +239,9 @@ fn sync_buttons(window: &Window, can_back: i32, can_forward: i32, loading: Optio
             button.set_enabled(enabled);
         }
     }
-    if let Some(button) = window
-        .view_for_id(RELOAD)
-        .and_then(|view| view.as_button())
-        .and_then(|button| button.as_label_button())
-    {
+    if let Some(button) = navigation_button(window, RELOAD) {
         let action = LoadAction::for_loading(loading.unwrap_or(false));
-        let shown = CefString::from(&button.text()).to_string();
-        if shown != action.label() {
-            button.set_text(Some(&CefString::from(action.label())));
-        }
+        present_load_button(&button, action, Density::for_window(window));
         button.set_enabled(i32::from(loading.is_some()));
     }
 }
@@ -183,15 +267,37 @@ impl LoadAction {
         }
     }
 
+    fn visual(self, density: Density) -> &'static str {
+        let symbol = match self {
+            Self::Reload => "↻",
+            Self::Stop => "×",
+        };
+        density.label(self.label(), symbol)
+    }
+
+    fn from_label(shown: &str) -> Option<Self> {
+        [Self::Reload, Self::Stop].into_iter().find(|action| {
+            action.visual(Density::Wide) == shown || action.visual(Density::Compact) == shown
+        })
+    }
+
     fn for_press(is_loading: bool, shown: &str) -> Option<Self> {
         let current = Self::for_loading(is_loading);
         // If CEF changed state since the label was presented, refresh the label
         // instead of interpreting a stale Stop click as an unexpected Reload.
-        (shown == current.label()).then_some(current)
+        (Self::from_label(shown) == Some(current)).then_some(current)
     }
 }
 
-fn press_load_button(button: &Button, browser: &Browser) -> bool {
+fn present_load_button(button: &LabelButton, action: LoadAction, density: Density) {
+    let shown = CefString::from(&button.text()).to_string();
+    if shown != action.visual(density) {
+        button.set_text(Some(&CefString::from(action.visual(density))));
+        set_button_name(button, action.label());
+    }
+}
+
+fn press_load_button(button: &Button, browser: &Browser, density: Density) -> bool {
     let Some(label) = button.as_label_button() else {
         return false;
     };
@@ -202,7 +308,7 @@ fn press_load_button(button: &Button, browser: &Browser) -> bool {
         Some(LoadAction::Stop) => browser.stop_load(),
         None => {
             let current = LoadAction::for_loading(loading);
-            label.set_text(Some(&CefString::from(current.label())));
+            present_load_button(&label, current, density);
             return false;
         }
     }
@@ -259,8 +365,12 @@ wrap_button_delegate! {
     struct NavigationButton {}
 
     impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 76, height: 34 }
+        fn preferred_size(&self, view: Option<&mut View>) -> Size {
+            let density = view
+                .and_then(|view| view.window())
+                .as_ref()
+                .map_or(Density::Wide, Density::for_window);
+            Size { width: density.button_width(), height: CONTROL_HEIGHT }
         }
     }
     impl ButtonDelegate {
@@ -276,7 +386,7 @@ wrap_button_delegate! {
                 BACK if browser.can_go_back() != 0 => browser.go_back(),
                 FORWARD if browser.can_go_forward() != 0 => browser.go_forward(),
                 RELOAD => {
-                    if !press_load_button(button, &browser) {
+                    if !press_load_button(button, &browser, Density::for_window(&window)) {
                         return;
                     }
                 }
@@ -353,6 +463,28 @@ mod tests {
         assert_eq!(LoadAction::for_press(false, "Stop"), None);
         assert_eq!(LoadAction::for_press(true, "Reload"), None);
         assert_eq!(LoadAction::for_press(true, ""), None);
+    }
+
+    #[test]
+    fn compact_controls_retain_full_names_and_revalidate_the_shown_load_action() {
+        assert_eq!(LoadAction::Reload.visual(Density::Compact), "↻");
+        assert_eq!(LoadAction::Stop.visual(Density::Compact), "×");
+        assert_eq!(LoadAction::Reload.label(), "Reload");
+        assert_eq!(LoadAction::Stop.label(), "Stop");
+        assert_eq!(LoadAction::for_press(false, "↻"), Some(LoadAction::Reload));
+        assert_eq!(LoadAction::for_press(true, "×"), Some(LoadAction::Stop));
+        assert_eq!(LoadAction::for_press(false, "×"), None);
+        assert_eq!(LoadAction::for_press(true, "↻"), None);
+    }
+
+    #[test]
+    fn narrow_controls_budget_real_address_width_without_changing_wide_geometry() {
+        assert_eq!(Density::for_width(0), Density::Wide);
+        assert_eq!(Density::for_width(519), Density::Compact);
+        assert_eq!(Density::for_width(520), Density::Wide);
+        assert_eq!(Density::for_width(1000).button_width(), 76);
+        let four_buttons = 4 * Density::for_width(320).button_width();
+        assert_eq!(320 - four_buttons - 4 * 6 - 2 * 8, 128);
     }
 
     #[test]

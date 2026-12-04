@@ -58,6 +58,7 @@ class Fixture(BaseHTTPRequestHandler):
         pages = {
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
+            "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
@@ -337,6 +338,39 @@ wait_menu menu-light
 xdotool key --clearmodifiers Escape
 wait_menu menu-hidden
 wait_title 'Local Navigation Ready'
+# Navigation still owns usable horizontal space beside the compact buttons.
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]] || {
+  echo "Native tab cycling, the picker, or the menu reloaded a page." >&2
+  exit 1
+}
+other_tab_requests() { grep -Ec 'GET /symul-(extra-[2-6]|third) HTTP/' "$scratch/fixture.log"; }
+narrow_other_before="$(other_tab_requests)"
+xdotool mousemove --window "$window" 244 23 click 1
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-narrow-address"
+# Leave the draft in the same focused field across both layout modes.
+wait_compact_test_width() {
+  local target="$1" measured
+  for _ in {1..40}; do
+    measured="$(width_now)"
+    [[ "$measured" =~ ^[0-9]+$ ]] && (( measured >= target - 8 && measured <= target + 8 )) && return 0
+    sleep 0.15
+  done
+  printf 'The address-draft test never reached width %s (actual %s).\n' "$target" "$measured" >&2
+  return 1
+}
+xdotool windowsize "$window" 600 590
+wait_compact_test_width 600
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+xdotool key --clearmodifiers Return
+wait_title 'Narrow Address Ready'
+[[ "$(grep -cF '"GET /symul-narrow-address HTTP/' "$scratch/fixture.log")" == 1 ]]
+xdotool mousemove --window "$window" 27 23 click 1
+wait_title 'Local Navigation Ready'
+[[ "$(other_tab_requests)" == "$narrow_other_before" ]]
+echo "The narrow native address field accepted a new URL and compact Back restored the prior page."
+cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 xdotool windowsize "$window" 1000 720
 for _ in {1..40}; do
   width="$(width_now)"
