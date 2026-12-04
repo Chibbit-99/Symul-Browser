@@ -82,6 +82,26 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
             "/symul-session-link": b"<!doctype html><title>Session Link Ready</title><h1>Opened only by explicit choice</h1>",
+            "/symul-link-menu-source": (
+                b'<!doctype html><meta charset="utf-8"><title>Link Menu Fixture Loading</title>'
+                b'<style>html,body{margin:0}a,button{position:fixed;left:0;width:100%;height:50%;'
+                b'box-sizing:border-box;font:24px sans-serif}a{top:0;display:grid;place-items:center;'
+                b'background:#fff}button{bottom:0}</style>'
+                b'<a href="/symul-link-menu-target?native=1" target="_blank">Open using the native menu</a>'
+                b'<button type="button" id="script-popup">Try a web-script popup</button>'
+                b'<script>'
+                b"const attemptPopup=()=>window.open('/symul-script-popup');"
+                b"document.getElementById('script-popup').onclick=()=>{"
+                b"document.title='Script Popup Clicked';"
+                b"try{attemptPopup()}finally{document.title='Script Popup Tried'}};"
+                b"let painted=false,automaticAttempted=false;"
+                b"const ready=()=>{if(painted&&automaticAttempted)document.title='Link Menu Fixture Ready'};"
+                b"addEventListener('load',()=>requestAnimationFrame(()=>requestAnimationFrame(()=>"
+                b"{painted=true;ready()})));"
+                b"setTimeout(()=>{try{attemptPopup()}finally{automaticAttempted=true;ready()}},100);"
+                b'</script>'
+            ),
+            "/symul-link-menu-target": b"<!doctype html><title>Unexpected opener</title><h1>Synthetic target</h1><script>if(!window.opener)document.title='Independent Link Tab Ready'</script>",
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
@@ -808,6 +828,60 @@ xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
 wait_title 'Alloy Source Still Active'
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
 assert_no_default_download
+# Native context menu offers one explicit link action without accepting web popups.
+link_target_hits() { awk '/GET \/symul-link-menu-target\?native=1 HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+script_popup_hits() { awk '/GET \/symul-script-popup HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-link-menu-source"
+xdotool key --clearmodifiers Return
+wait_title 'Link Menu Fixture Ready'
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+read -r link_width link_height < <(
+  xdotool getwindowgeometry --shell "$window" |
+    awk -F= '$1 == "WIDTH" { w=$2 } $1 == "HEIGHT" { h=$2 } END { print w,h }'
+)
+[[ "$link_width" =~ ^[0-9]+$ && "$link_height" =~ ^[0-9]+$ ]] &&
+  (( link_width >= 320 && link_height >= 300 ))
+# The fixture paints the whole upper web half white, so reuse the native
+# pixel edge probe to find the actual page origin below the browser controls.
+menu_baseline
+[[ "$menu_origin" =~ ^[0-9]+$ ]] && (( menu_origin >= 44 && menu_origin < 160 && link_height - menu_origin >= 160 ))
+link_view_height=$((link_height - menu_origin))
+link_x=$((link_width / 4))
+link_anchor_y=$((menu_origin + link_view_height / 4))
+popup_button_y=$((menu_origin + link_view_height * 3 / 4))
+echo 'Native link phase: physical scripted-popup attempt (before context menu).'
+xdotool mousemove --window "$window" "$link_x" "$popup_button_y" click 1
+wait_title 'Script Popup Tried' || {
+  if xdotool getwindowname "$window" | grep -qF 'Script Popup Clicked'; then
+    echo 'The physical click reached the script handler, but the popup call did not return.' >&2
+  else
+    echo 'The physical click did not reach the rendered scripted-popup button.' >&2
+  fi
+  exit 1
+}
+for _ in {1..10}; do
+  [[ "$(script_popup_hits)" == 0 && "$(link_target_hits)" == 0 ]]
+  sleep 0.10
+done
+echo 'Native link phase: dismiss context menu.'
+xdotool mousemove --window "$window" "$link_x" "$link_anchor_y" click 3
+sleep 0.30
+xdotool key --clearmodifiers Escape
+wait_title 'Script Popup Tried'
+[[ "$(link_target_hits)" == 0 ]]
+echo 'Native link phase: select the explicit context-menu command.'
+xdotool mousemove --window "$window" "$link_x" "$link_anchor_y" click 3
+sleep 0.30
+xdotool key --clearmodifiers Home Return
+wait_title 'Independent Link Tab Ready'
+[[ "$(link_target_hits)" == 1 && "$(script_popup_hits)" == 0 ]]
+echo 'Native link phase: return to the original source tab.'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Script Popup Tried'
+[[ "$(link_target_hits)" == 1 && "$(script_popup_hits)" == 0 ]]
+echo "The native link menu opened one independent tab; web-script popups and dismissal made no target requests."
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated attached Alloy download fixture'
 assert_no_default_download

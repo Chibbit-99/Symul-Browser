@@ -16,6 +16,7 @@ mod app_menu;
 mod appearance;
 mod closed_pages;
 mod find_bar;
+mod link_menu;
 mod link_shelf;
 mod navigation;
 mod page_status;
@@ -278,6 +279,12 @@ wrap_client! {
             Some(MainViewLifetime::new(self.tabs.clone(), self.id))
         }
 
+        fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            self.tabs
+                .upgrade()
+                .map(|tabs| tabs.link_menu_handler(self.id))
+        }
+
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(NativeTitle::new(self.tabs.clone(), self.id))
         }
@@ -314,6 +321,7 @@ wrap_request_handler! {
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
+                tabs.invalidate_link_context(self.id);
                 tabs.observe_page_status(self.id, browser, |status, browser| {
                     let prior = page_status::MainFrame::read(frame);
                     let current = browser
@@ -409,6 +417,7 @@ wrap_display_handler! {
                 if frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
                     && let Some(browser) = browser.as_deref_mut()
                 {
+                    tabs.invalidate_link_context(self.id);
                     tabs.find_document_changed(browser);
                     tabs.observe_page_status(self.id, Some(browser), |status, browser| {
                         status.reset(browser.is_loading() != 0);
@@ -470,6 +479,7 @@ wrap_load_handler! {
             if frame.is_some_and(|frame| frame.is_main() != 0)
                 && let (Some(tabs), Some(browser)) = (self.tabs.upgrade(), browser)
             {
+                tabs.invalidate_link_context(self.id);
                 tabs.find_document_changed(browser);
                 // OnLoadStart means a commit; this notice is provisional-only.
                 tabs.observe_page_status(self.id, Some(browser), |status, _| status.reset(true));
