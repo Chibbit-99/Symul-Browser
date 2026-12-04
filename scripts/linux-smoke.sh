@@ -129,6 +129,19 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
+            "/symul-site-path-only-marker": (
+                b"<!doctype html><title>Host One Loading</title><style>"
+                b"button{position:fixed;top:12px;left:16px;width:130px;height:56px}</style>"
+                b'<button onclick="location.hash=\'fragment-only-marker\'">Change fragment</button>'
+                b"<script>addEventListener('load', () => requestAnimationFrame(() =>"
+                b"document.title = 'Host One Fixture Ready'));"
+                b"addEventListener('hashchange', () => document.title = 'Host One Same Document');</script>"
+            ),
+            "/symul-site-second": (
+                b"<!doctype html><title>Host Two Loading</title><h1>Independent web fixture</h1>"
+                b"<script>addEventListener('load', () => requestAnimationFrame(() =>"
+                b"document.title = 'Host Two Fixture Ready'));</script>"
+            ),
         }
         body = pages.get(self.path.split("?", 1)[0])
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
@@ -1453,3 +1466,99 @@ else
   echo "No Chromium staging file was sampled during the bounded attachment check."
 fi
 echo "One native attachment request reached the attached Alloy fixture; its source responded and no download output remained."
+
+# Test title-only fallback and host matching through two distinct live browsers,
+# each starting at the native offline page before a genuine network navigation.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Start$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]] || {
+  echo "No owned Symul Start window for tab hostname matching." >&2
+  exit 1
+}
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+host_navigate() {
+  xdotool key --clearmodifiers ctrl+l ctrl+a
+  xdotool type --clearmodifiers "$1"
+  xdotool key --clearmodifiers Return
+}
+host_navigate "http://localhost:$port/symul-site-path-only-marker?probe=query-only-marker"
+wait_title 'Host One Fixture Ready'
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-site-second"
+wait_title 'Host Two Fixture Ready'
+host_one_hits() {
+  awk '/GET \/symul-site-path-only-marker\?probe=query-only-marker HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+host_two_hits() {
+  awk '/GET \/symul-site-second HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+[[ "$(host_one_hits)" == 1 && "$(host_two_hits)" == 1 ]]
+menu_baseline
+
+host_search() {
+  xdotool key --clearmodifiers ctrl+shift+a
+  xdotool type --clearmodifiers "$1"
+}
+host_picker_still_open() {
+  local sample height ink stable=0
+  for _ in {1..30}; do
+    if sample="$(recent_paint 2>/dev/null)"; then
+      read -r height ink <<< "$sample"
+      (( height >= 33 )) && stable=$((stable + 1)) || stable=0
+      (( stable >= 4 )) && return 0
+    else stable=0; fi
+    sleep 0.15
+  done
+  echo "The native tab picker closed on a hostname/path query that should not match." >&2
+  return 1
+}
+host_no_result() {
+  host_search "$1"
+  xdotool key --clearmodifiers Return
+  host_picker_still_open
+  wait_title 'Host Two Fixture Ready'
+  xdotool key --clearmodifiers Escape
+  wait_menu menu-hidden
+}
+host_search 'localhost'
+wait_title 'Host Two Fixture Ready'
+xdotool key --clearmodifiers Return
+wait_title 'Host One Fixture Ready'
+wait_menu menu-hidden
+host_search '127.0.0.1'
+wait_title 'Host One Fixture Ready'
+xdotool key --clearmodifiers Return
+wait_title 'Host Two Fixture Ready'
+wait_menu menu-hidden
+host_no_result 'path-only-marker'
+host_no_result 'query-only-marker'
+
+# A real same-document hash navigation produces no positive fresh-frame
+# receipt. Its tab must still be searchable by the updated document title.
+host_search 'localhost'
+xdotool key --clearmodifiers Return
+wait_title 'Host One Fixture Ready'
+wait_menu menu-hidden
+xdotool mousemove --window "$window" 78 "$((menu_origin + 38))" click 1
+wait_title 'Host One Same Document'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Host Two Fixture Ready'
+host_no_result 'localhost'
+host_no_result 'fragment-only-marker'
+host_search 'Host One Same Document'
+wait_title 'Host Two Fixture Ready'
+xdotool key --clearmodifiers Return
+wait_title 'Host One Same Document'
+[[ "$(host_one_hits)" == 1 && "$(host_two_hits)" == 1 ]]
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated verified tab hostname fixture'
+echo 'Native tab picker matched committed loopback hosts without loading either tab again, and kept title-only same-document fallback.'

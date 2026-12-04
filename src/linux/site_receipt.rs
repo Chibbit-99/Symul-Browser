@@ -1,0 +1,279 @@
+//! An optional tab-search host from one unambiguous fresh main-frame load.
+//! Values stored between callbacks are frame tokens, never document URLs.
+
+use cef::*;
+use url::Url;
+
+const MAX_TOKEN_BYTES: usize = 256;
+const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
+
+type Token = String;
+
+#[derive(Default)]
+enum Phase {
+    #[default]
+    Idle,
+    Started(Token),
+    Committed(Token),
+    Unattributed,
+}
+
+#[derive(Default)]
+pub(super) struct Receipt {
+    phase: Phase,
+}
+
+pub(super) enum Event<'a> {
+    Begin(&'a Frame, bool),
+    Commit(&'a Frame),
+    Address(&'a Frame),
+    End(&'a Frame, i32),
+    Revoke,
+}
+
+pub(super) enum Observation {
+    Begin(Option<Token>, bool),
+    Commit(Option<Token>),
+    Address(Option<Token>),
+    End(Token, Option<String>),
+    Revoke,
+    Ignore,
+}
+
+pub(super) enum HostUpdate {
+    Keep,
+    Clear,
+    Confirm(String),
+}
+
+impl Receipt {
+    pub(super) fn observe(&mut self, observed: Observation) -> HostUpdate {
+        match observed {
+            Observation::Begin(prior, redirected) => {
+                self.phase = match (std::mem::take(&mut self.phase), prior, redirected) {
+                    (Phase::Idle, Some(token), false) => Phase::Started(token),
+                    _ => Phase::Unattributed,
+                };
+                HostUpdate::Clear
+            }
+            Observation::Commit(current) => {
+                self.phase = match (std::mem::take(&mut self.phase), current) {
+                    (Phase::Started(prior), Some(token)) if prior != token => {
+                        Phase::Committed(token)
+                    }
+                    _ => Phase::Unattributed,
+                };
+                HostUpdate::Clear
+            }
+            Observation::Address(current) => {
+                // A normal commit reports its address between start and end.
+                // Same-document address changes have no such fresh candidate.
+                if let Phase::Committed(token) = &self.phase
+                    && current.as_ref() == Some(token)
+                {
+                    return HostUpdate::Keep;
+                }
+                self.phase = Phase::Idle;
+                HostUpdate::Clear
+            }
+            Observation::End(current, host) => {
+                let phase = std::mem::take(&mut self.phase);
+                match (phase, host) {
+                    (Phase::Committed(token), Some(host)) if token == current => {
+                        HostUpdate::Confirm(host)
+                    }
+                    // Don't index a mismatched or failed completion.
+                    _ => HostUpdate::Keep,
+                }
+            }
+            Observation::Revoke => {
+                self.phase = Phase::Idle;
+                HostUpdate::Clear
+            }
+            Observation::Ignore => HostUpdate::Keep,
+        }
+    }
+}
+
+impl Event<'_> {
+    pub(super) fn read(self, browser: &Browser) -> Observation {
+        match self {
+            Self::Begin(frame, redirected) => {
+                Observation::Begin(current_token(browser, frame), redirected)
+            }
+            Self::Commit(frame) => Observation::Commit(current_token(browser, frame)),
+            Self::Address(frame) => Observation::Address(current_token(browser, frame)),
+            Self::End(frame, status) => {
+                let Some(token) = current_token(browser, frame) else {
+                    return Observation::Ignore;
+                };
+                let host = if successful_status(status) {
+                    end_host(browser, frame, status)
+                } else {
+                    None
+                };
+                Observation::End(token, host)
+            }
+            Self::Revoke => Observation::Revoke,
+        }
+    }
+}
+
+fn checked_string(raw: &CefStringUserfree, max: usize) -> Option<String> {
+    let data: Option<&sys::_cef_string_utf16_t> = raw.into();
+    let data = data?;
+    if data.length == 0 || data.length > max {
+        return None;
+    }
+    let value = CefString::from(raw).to_string();
+    (value.len() <= max).then_some(value)
+}
+
+fn token(frame: &Frame) -> Option<Token> {
+    if frame.is_valid() == 0 || frame.is_main() == 0 {
+        return None;
+    }
+    checked_string(&frame.identifier(), MAX_TOKEN_BYTES)
+}
+
+fn current_token(browser: &Browser, reported: &Frame) -> Option<Token> {
+    let seen = token(reported)?;
+    let current = token(&browser.main_frame()?)?;
+    (seen == current).then_some(current)
+}
+
+fn successful_status(status: i32) -> bool {
+    (200..300).contains(&status) && !matches!(status, 204 | 205)
+}
+
+fn end_host(browser: &Browser, frame: &Frame, status: i32) -> Option<String> {
+    let entry = browser.host()?.visible_navigation_entry()?;
+    if entry.is_valid() == 0 || entry.http_status_code() != status {
+        return None;
+    }
+    let end_url = checked_string(&frame.url(), MAX_DOCUMENT_BYTES)?;
+    let current_url = checked_string(&browser.main_frame()?.url(), MAX_DOCUMENT_BYTES)?;
+    let visible_url = checked_string(&entry.url(), MAX_DOCUMENT_BYTES)?;
+    if end_url != current_url || end_url != visible_url {
+        return None;
+    }
+    host_only(&end_url)
+}
+
+fn host_only(address: &str) -> Option<String> {
+    if address.len() > MAX_DOCUMENT_BYTES || address.chars().any(char::is_control) {
+        return None;
+    }
+    let parsed = Url::parse(address).ok()?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.authority().contains('@')
+        || parsed.as_str() != address
+    {
+        return None;
+    }
+    let host = parsed.host_str()?;
+    (host.is_ascii() && host.len() <= 254).then(|| host.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn prior(token: &str) -> Option<Token> {
+        Some(token.into())
+    }
+
+    fn begin(receipt: &mut Receipt, old: Option<Token>, new: Option<Token>) {
+        assert!(matches!(
+            receipt.observe(Observation::Begin(old, false)),
+            HostUpdate::Clear
+        ));
+        assert!(matches!(
+            receipt.observe(Observation::Commit(new)),
+            HostUpdate::Clear
+        ));
+    }
+
+    #[test]
+    fn only_a_distinct_current_frame_can_index_a_confirmed_host() {
+        for old in [None, prior("result-frame")] {
+            let mut receipt = Receipt::default();
+            begin(&mut receipt, old, prior("result-frame"));
+            assert!(matches!(
+                receipt.observe(Observation::End("result-frame".into(), prior("host.test"))),
+                HostUpdate::Keep
+            ));
+        }
+
+        let mut receipt = Receipt::default();
+        begin(&mut receipt, prior("old-frame"), prior("new-frame"));
+        assert!(matches!(
+            receipt.observe(Observation::Address(prior("new-frame"))),
+            HostUpdate::Keep
+        ));
+        assert!(matches!(
+            receipt.observe(Observation::Ignore), // Stale callback does not match the current frame.
+            HostUpdate::Keep
+        ));
+        assert!(matches!(
+            receipt.observe(Observation::End("new-frame".into(), prior("host.test"))),
+            HostUpdate::Confirm(host) if host == "host.test"
+        ));
+        assert!(matches!(
+            receipt.observe(Observation::Address(prior("new-frame"))),
+            HostUpdate::Clear
+        ));
+    }
+
+    #[test]
+    fn stale_ambiguous_and_failed_completions_cannot_grant_a_site() {
+        for revoked in [
+            Observation::Revoke,
+            Observation::Begin(prior("new"), false),
+            Observation::End("new".into(), None),
+            Observation::End("unrelated".into(), prior("other.test")),
+        ] {
+            let mut receipt = Receipt::default();
+            begin(&mut receipt, prior("old"), prior("new"));
+            assert!(!matches!(receipt.observe(revoked), HostUpdate::Confirm(_)));
+            assert!(matches!(
+                receipt.observe(Observation::End("new".into(), prior("host.test"))),
+                HostUpdate::Keep
+            ));
+        }
+
+        let mut receipt = Receipt::default();
+        let _ = receipt.observe(Observation::Begin(prior("old"), false));
+        let _ = receipt.observe(Observation::Begin(prior("old"), true));
+        let _ = receipt.observe(Observation::Commit(prior("new")));
+        assert!(matches!(
+            receipt.observe(Observation::End("new".into(), prior("host.test"))),
+            HostUpdate::Keep
+        ));
+    }
+
+    #[test]
+    fn accepts_successful_web_documents_and_extracts_only_the_host() {
+        assert_eq!(
+            host_only("http://localhost:8765/a?secret=1#only-here").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            host_only("https://[2001:db8::1]:2222/a").as_deref(),
+            Some("[2001:db8::1]")
+        );
+        for address in [
+            "data:text/html,Start",
+            "chrome-error://chromewebdata/",
+            "https://me:password@www.example.test/a",
+            "https://@www.example.test/a",
+            "https://host.test/control\n",
+        ] {
+            assert!(host_only(address).is_none());
+        }
+        for status in [0, -3, 204, 205, 404, 500] {
+            assert!(!successful_status(status));
+        }
+        assert!(successful_status(200));
+    }
+}
