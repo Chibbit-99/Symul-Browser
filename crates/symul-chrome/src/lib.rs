@@ -87,7 +87,10 @@ impl Chrome {
     pub fn open_tab(&mut self, title: &str) -> Option<TabId> {
         let id = TabId(self.last_issued.checked_add(1)?);
         self.last_issued = id.0;
-        self.tabs.push(Tab { id, title: title.trim().to_owned() });
+        self.tabs.push(Tab {
+            id,
+            title: title.trim().to_owned(),
+        });
         self.active = Some(id);
         self.switcher = None;
         self.request_address_focus();
@@ -126,7 +129,10 @@ impl Chrome {
                 .or_else(|| self.tabs.last())
                 .map(Tab::id);
             if self.switcher.is_none() {
-                self.focus = Some(self.active.map_or(FocusRequest::TabSummary, FocusRequest::Page));
+                self.focus = Some(
+                    self.active
+                        .map_or(FocusRequest::TabSummary, FocusRequest::Page),
+                );
             }
         } else if self.focus == Some(FocusRequest::Page(id)) {
             self.focus = None;
@@ -141,8 +147,8 @@ impl Chrome {
         let active_index = self
             .active
             .and_then(|id| self.tabs.iter().position(|tab| tab.id == id));
-        let capacity = ((width.saturating_sub(SUMMARY_ROOM) / TAB_ROOM) as usize)
-            .min(self.tabs.len());
+        let capacity =
+            ((width.saturating_sub(SUMMARY_ROOM) / TAB_ROOM) as usize).min(self.tabs.len());
         let start = active_index
             .unwrap_or(0)
             .saturating_sub(capacity / 2)
@@ -216,13 +222,27 @@ impl Chrome {
         };
         let last = ids.len() - 1;
         let index = match key {
-            SwitcherKey::Next => if index == last { 0 } else { index + 1 },
-            SwitcherKey::Previous => if index == 0 { last } else { index - 1 },
+            SwitcherKey::Next => {
+                if index == last {
+                    0
+                } else {
+                    index + 1
+                }
+            }
+            SwitcherKey::Previous => {
+                if index == 0 {
+                    last
+                } else {
+                    index - 1
+                }
+            }
             SwitcherKey::First => 0,
             SwitcherKey::Last => last,
             SwitcherKey::Confirm => return self.activate_tab(ids[index]),
             SwitcherKey::CloseSelected => {
-                let next = ids.get(index + 1).or_else(|| index.checked_sub(1).and_then(|i| ids.get(i)));
+                let next = ids
+                    .get(index + 1)
+                    .or_else(|| index.checked_sub(1).and_then(|i| ids.get(i)));
                 if self.close_tab(ids[index]) {
                     if let Some(switcher) = &mut self.switcher {
                         switcher.selection = next.copied();
@@ -262,7 +282,10 @@ impl Chrome {
         let selection = switcher
             .selection
             .filter(|id| matches.iter().any(|tab| tab.id == *id))
-            .or_else(|| self.active.filter(|id| matches.iter().any(|tab| tab.id == *id)))
+            .or_else(|| {
+                self.active
+                    .filter(|id| matches.iter().any(|tab| tab.id == *id))
+            })
             .or_else(|| matches.first().map(|tab| tab.id));
         if let Some(switcher) = &mut self.switcher {
             switcher.selection = selection;

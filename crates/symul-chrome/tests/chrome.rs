@@ -33,7 +33,10 @@ fn logical_strip_preserves_active_tab_when_space_shrinks() {
     assert_eq!(wide.visible_tabs.len(), 6);
     assert!(!wide.prioritize_switcher);
     let medium = chrome.view(400);
-    assert_eq!(medium.visible_tabs.iter().map(Tab::id).collect::<Vec<_>>(), ids[2..4]);
+    assert_eq!(
+        medium.visible_tabs.iter().map(Tab::id).collect::<Vec<_>>(),
+        ids[2..4]
+    );
     assert_eq!(medium.hidden_count, 4);
     assert!(medium.prioritize_switcher);
     let tiny = chrome.view(0);
@@ -52,7 +55,10 @@ fn keyboard_highlight_is_separate_from_active_tab_until_confirmed() {
     let second = chrome.open_tab("Travel WEATHER").unwrap();
     let third = chrome.open_tab("Books").unwrap();
     chrome.open_switcher();
-    assert_eq!(chrome.take_focus_request(), Some(FocusRequest::SwitcherSearch));
+    assert_eq!(
+        chrome.take_focus_request(),
+        Some(FocusRequest::SwitcherSearch)
+    );
     assert_eq!(chrome.take_focus_request(), None);
     assert!(chrome.set_switcher_query("  WEATHER "));
     assert_eq!(chrome.switcher_view().unwrap().selection, Some(first));
@@ -65,7 +71,10 @@ fn keyboard_highlight_is_separate_from_active_tab_until_confirmed() {
     assert!(chrome.switcher_key(SwitcherKey::Confirm));
     assert!(chrome.switcher_view().is_none());
     assert_eq!(chrome.view(700).active, Some(second));
-    assert_eq!(chrome.take_focus_request(), Some(FocusRequest::Page(second)));
+    assert_eq!(
+        chrome.take_focus_request(),
+        Some(FocusRequest::Page(second))
+    );
 }
 
 #[test]
