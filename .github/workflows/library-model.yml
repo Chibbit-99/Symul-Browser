@@ -1,0 +1,40 @@
+name: Symul library model
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/symul-library-model/**'
+      - '.github/workflows/library-model.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'crates/symul-library-model/**'
+      - '.github/workflows/library-model.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-library-model
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check the independent library model
+        run: |
+          cargo +stable generate-lockfile --offline
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --offline --all-targets -- -D warnings
+          cargo +stable test --locked --offline
