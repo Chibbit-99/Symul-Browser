@@ -64,7 +64,12 @@ pub(super) fn synchronize(window: &Window) {
     };
     if let Some(browser) = content_view(window).and_then(|view| view.browser()) {
         sync_address(&field, &browser);
-        sync_buttons(window, browser.can_go_back(), browser.can_go_forward(), true);
+        sync_buttons(
+            window,
+            browser.can_go_back(),
+            browser.can_go_forward(),
+            true,
+        );
     } else {
         set_address(&field, "");
         sync_buttons(window, 0, 0, false);

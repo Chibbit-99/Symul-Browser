@@ -81,7 +81,19 @@ done
 [[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
 grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
 xdotool mousemove --window "$window" 350 170
-python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" light
+wait_palette() {
+  local theme="$1" sample
+  for _ in {1..50}; do
+    if sample="$(python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" "$theme" 2>&1)"; then
+      printf '%s\n' "$sample"
+      return 0
+    fi
+    sleep 0.20
+  done
+  printf 'Native %s paint did not settle: %s\n' "$theme" "$sample" >&2
+  return 1
+}
+wait_palette light
 timeout 5 xdotool windowactivate --sync "$window"
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-redirect"
@@ -317,6 +329,6 @@ for _ in {1..100}; do
 done
 [[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
 xdotool mousemove --window "$window" 350 170
-python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" dark
+wait_palette dark
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
