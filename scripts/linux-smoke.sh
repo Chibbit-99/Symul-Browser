@@ -38,6 +38,10 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
         body = pages.get(self.path)
+        extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
+        if self.path in extra:
+            index = extra[self.path]
+            body = f"<!doctype html><title>Symul Extra Tab {index}</title><h1>Synthetic tab {index}</h1>".encode("ascii")
         if body is None:
             self.send_error(404)
             return
@@ -193,6 +197,75 @@ echo "Ctrl+W closed only the active tab; the survivor retained its navigation hi
 # Opening again proves the real browser close callback released the preview slot.
 xdotool key --clearmodifiers ctrl+t
 wait_title 'Symul | Start'
+open_extra_fixture() {
+  local index="$1"
+  xdotool key --clearmodifiers ctrl+l ctrl+a
+  xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-extra-$index"
+  xdotool key --clearmodifiers Return
+  wait_title "Symul Extra Tab $index"
+}
+open_extra_fixture 2
+for index in 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+t
+  wait_title 'Symul | Start'
+  open_extra_fixture "$index"
+done
+# At the preview limit, another Ctrl+T must not add a seventh page.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul Extra Tab 6'
+cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+for index in 2 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "Symul Extra Tab $index"
+done
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+
+width_now() { xdotool getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}'; }
+xdotool windowsize "$window" 320 590
+for _ in {1..40}; do
+  width="$(width_now)"
+  [[ "$width" =~ ^[0-9]+$ ]] && (( width >= 300 && width < 332 )) && break
+  sleep 0.15
+done
+[[ "$width" =~ ^[0-9]+$ ]] && (( width >= 300 && width < 332 )) || {
+  echo "The native window did not reach the summary-only test width: $width" >&2
+  exit 1
+}
+xdotool mousemove --window "$window" 110 64 click 1
+xdotool type --clearmodifiers "Symul Extra Tab 6"
+xdotool key --clearmodifiers Return
+wait_title 'Symul Extra Tab 6'
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+xdotool windowsize "$window" 1000 720
+for _ in {1..40}; do
+  width="$(width_now)"
+  [[ "$width" =~ ^[0-9]+$ ]] && (( width >= 900 )) && break
+  sleep 0.15
+done
+[[ "$width" =~ ^[0-9]+$ ]] && (( width >= 900 )) || {
+  echo "The native window did not widen again: $width" >&2
+  exit 1
+}
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]] || {
+  echo "Cycling or finding a hidden live tab reloaded a fixture." >&2
+  exit 1
+}
+echo "Six real Symul tabs cycled in order and remained searchable in the narrow window."
+# Return to two live tabs, preserving the original native-window close test.
+for index in 6 5 4 3; do
+  xdotool key --clearmodifiers ctrl+shift+a
+  xdotool type --clearmodifiers "Symul Extra Tab $index"
+  xdotool key --clearmodifiers Return
+  wait_title "Symul Extra Tab $index"
+  xdotool key --clearmodifiers ctrl+w
+  wait_title "Symul Extra Tab $((index-1))"
+done
 wait_browser_exit() {
   local method="$1"
   for _ in {1..80}; do

@@ -207,6 +207,13 @@ wrap_window_delegate! {
                 return;
             }
             window.show();
+            self.tabs.window_resized(window);
+        }
+
+        fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
+            if let Some(window) = window {
+                self.tabs.window_resized(window);
+            }
         }
 
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {

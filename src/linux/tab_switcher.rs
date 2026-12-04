@@ -11,6 +11,7 @@ use symul_chrome::{Chrome, SwitcherKey, TabId};
 use super::{appearance::ChromeAppearance, tabs::Tabs};
 
 pub(super) const TOGGLE: i32 = 115;
+pub(super) const SUMMARY_WIDTH: i32 = 204;
 const KEY_A: i32 = 65;
 const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
@@ -206,7 +207,7 @@ wrap_button_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 204, height: 30 }
+            Size { width: SUMMARY_WIDTH, height: 30 }
         }
     }
 
@@ -339,5 +340,22 @@ mod tests {
         assert_eq!(model.view(u32::MAX).active, Some(second));
         assert!(model.set_switcher_query("not present"));
         assert!(project(&model).rows.is_empty());
+    }
+
+    #[test]
+    fn the_picker_search_reaches_every_live_tab() {
+        let mut model = Chrome::default();
+        let names = ["Amber", "Blue", "Cyan", "Gold", "Rose", "Violet"];
+        for name in names {
+            model.open_tab(name).unwrap();
+        }
+        model.open_switcher();
+        assert_eq!(project(&model).rows.len(), 6);
+        for name in names {
+            assert!(model.set_switcher_query(name));
+            let view = project(&model);
+            assert_eq!(view.rows.len(), 1);
+            assert!(view.rows[0].accessible_name.starts_with(name));
+        }
     }
 }

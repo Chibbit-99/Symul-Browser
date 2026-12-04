@@ -16,7 +16,34 @@ use super::{
     tab_switcher::{self, Picker},
 };
 
-const MAX_TABS: usize = 2;
+const MAX_TABS: usize = 6;
+const STRIP_PADDING: i32 = 8;
+const STRIP_GAP: i32 = 6;
+const CHIP_WIDTH: i32 = 106;
+// Chrome::view reserves 152 px for the summary and uses 112 px per
+// projected chip. Translate the measured native width into that system.
+const MODEL_SUMMARY_WIDTH: u32 = 152;
+const NATIVE_SUMMARY_WIDTH: u32 = (tab_switcher::SUMMARY_WIDTH + 2 * STRIP_PADDING) as u32;
+
+fn strip_model_width(client_width: u32) -> u32 {
+    client_width.saturating_sub(NATIVE_SUMMARY_WIDTH - MODEL_SUMMARY_WIDTH)
+}
+
+fn client_width(window: &Window) -> u32 {
+    let width = window.client_area_bounds_in_screen().width;
+    u32::try_from(if width > 0 { width } else { window.size().width }).unwrap_or(0)
+}
+
+fn next_tab(model: &Chrome) -> Option<TabId> {
+    // The full logical order is independent of the currently fitted chips.
+    let strip = model.view(u32::MAX);
+    let tabs = strip.visible_tabs;
+    if tabs.len() < 2 {
+        return None;
+    }
+    let active = tabs.iter().position(|tab| Some(tab.id()) == strip.active)?;
+    Some(tabs[(active + 1) % tabs.len()].id())
+}
 const TAB_STRIP: i32 = 110;
 const CONTENT_DECK: i32 = 111;
 const NEW_TAB: i32 = 112;
@@ -43,6 +70,7 @@ pub(super) struct Tabs {
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
+    strip_width: Cell<u32>,
     destroyed: Cell<bool>,
 }
 
@@ -53,12 +81,12 @@ impl Tabs {
         strip.set_id(TAB_STRIP);
         strip.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
-            between_child_spacing: 6,
+            between_child_spacing: STRIP_GAP,
             inside_border_insets: Insets {
                 top: 3,
-                left: 8,
+                left: STRIP_PADDING,
                 bottom: 3,
-                right: 8,
+                right: STRIP_PADDING,
             },
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
@@ -105,15 +133,7 @@ impl Tabs {
                 true
             }
             CYCLE_TAB => {
-                let alternate = {
-                    let model = self.model.borrow();
-                    let strip = model.view(u32::MAX);
-                    strip
-                        .visible_tabs
-                        .iter()
-                        .find(|tab| Some(tab.id()) != strip.active)
-                        .map(symul_chrome::Tab::id)
-                };
+                let alternate = next_tab(&self.model.borrow());
                 if let Some(alternate) = alternate {
                     self.activate(window, alternate);
                 }
@@ -473,10 +493,21 @@ impl Tabs {
         }
     }
 
+    pub(super) fn window_resized(&self, window: &Window) {
+        if !self.destroyed.get()
+            && self.strip_width.get() != client_width(window)
+            && window.view_for_id(TAB_STRIP).is_some()
+        {
+            self.update_labels(window);
+        }
+    }
+
     fn update_labels(&self, window: &Window) {
+        let width = client_width(window);
+        self.strip_width.set(width);
         let (active, caption, labels) = {
             let model = self.model.borrow();
-            let strip = model.view(u32::MAX);
+            let strip = model.view(strip_model_width(width));
             let caption = strip.active.map_or_else(
                 || APP_NAME.to_owned(),
                 |_| format!("{APP_NAME} | {}", strip.active_title),
@@ -485,13 +516,13 @@ impl Tabs {
                 .visible_tabs
                 .iter()
                 .map(|tab| {
-                    let text: String = tab.title().chars().take(28).collect();
+                    let text: String = tab.title().chars().take(12).collect();
                     let marker = if Some(tab.id()) == strip.active {
                         "◆ "
                     } else {
                         ""
                     };
-                    (tab.id(), format!("{marker}{text}"))
+                    (tab.id(), format!("{marker}{text}"), tab.title().to_owned())
                 })
                 .collect();
             (strip.active, caption, labels)
@@ -510,9 +541,13 @@ impl Tabs {
             .map(|tab| (tab.id, tab.button.clone()))
             .collect();
         for (id, button) in buttons {
-            if let Some((_, label)) = labels.iter().find(|(tab, _)| *tab == id) {
-                button.set_text(Some(&CefString::from(label.as_str())));
-                button.set_accessible_name(Some(&CefString::from(label.as_str())));
+            let label = labels.iter().find(|(tab, _, _)| *tab == id);
+            if (button.is_visible() != 0) != label.is_some() {
+                button.set_visible(i32::from(label.is_some()));
+            }
+            if let Some((_, compact, full)) = label {
+                button.set_text(Some(&CefString::from(compact.as_str())));
+                button.set_accessible_name(Some(&CefString::from(full.as_str())));
                 self.appearance.apply_tab(&button, Some(id) == active);
             }
         }
@@ -528,7 +563,7 @@ wrap_button_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 174, height: 30 }
+            Size { width: CHIP_WIDTH, height: 30 }
         }
     }
 
@@ -554,6 +589,54 @@ wrap_task! {
             if let Some(tabs) = self.tabs.upgrade() {
                 tabs.finish_tab_close(self.id);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fitted_strip_uses_real_summary_padding_and_chip_width() {
+        let mut model = Chrome::default();
+        let ids: Vec<_> = (1..=MAX_TABS)
+            .map(|number| model.open_tab(&format!("Fixture {number}")).unwrap())
+            .collect();
+        for (client_width, expected) in [
+            (300, 0),
+            (331, 0),
+            (332, 1),
+            (443, 1),
+            (444, 2),
+            (891, 5),
+            (892, 6),
+            (1000, 6),
+        ] {
+            let view = model.view(strip_model_width(client_width));
+            assert_eq!(view.visible_tabs.len(), expected);
+            assert_eq!(view.active, ids.last().copied());
+            if expected > 0 {
+                assert!(
+                    view.visible_tabs
+                        .iter()
+                        .any(|tab| Some(tab.id()) == view.active)
+                );
+            }
+        }
+        assert_eq!(CHIP_WIDTH + STRIP_GAP, 112);
+    }
+
+    #[test]
+    fn ctrl_tab_follows_all_six_in_stable_order_despite_a_hidden_strip() {
+        let mut model = Chrome::default();
+        let ids: Vec<_> = (1..=MAX_TABS)
+            .map(|number| model.open_tab(&format!("Fixture {number}")).unwrap())
+            .collect();
+        assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
+        for expected in ids {
+            assert_eq!(next_tab(&model), Some(expected));
+            assert!(model.activate_tab(expected));
         }
     }
 }
