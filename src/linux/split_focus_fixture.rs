@@ -539,15 +539,12 @@ fn marker_key(
                         false
                     }
                 }
-                Stage::LeftKey => {
+                Stage::LeftKey
                     if super::split_geometry_fixture::finish_focus_parent_gate()
-                        && replace(&identity, stage, Stage::Verified)
-                    {
-                        println!("Split focus: ordered native owner key path verified.");
-                        true
-                    } else {
-                        false
-                    }
+                        && replace(&identity, stage, Stage::Verified) =>
+                {
+                    println!("Split focus: ordered native owner key path verified.");
+                    true
                 }
                 _ => false,
             }
