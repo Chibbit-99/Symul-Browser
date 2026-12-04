@@ -952,9 +952,14 @@ name = "symul"
 version = "0.1.0"
 dependencies = [
  "cef",
+ "symul-chrome",
  "tempfile",
  "url",
 ]
+
+[[package]]
+name = "symul-chrome"
+version = "0.1.0"
 
 [[package]]
 name = "syn"

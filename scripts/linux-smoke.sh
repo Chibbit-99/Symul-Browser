@@ -35,6 +35,7 @@ class Fixture(BaseHTTPRequestHandler):
         pages = {
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
+            "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
         body = pages.get(self.path)
         if body is None:
@@ -120,6 +121,33 @@ for _ in {1..60}; do
 done
 (( after_reload > before_reload )) || { echo "Reload did not request the current local page again." >&2; exit 1; }
 wait_title 'Local Navigation Ready'
+
+# Keep both CEF BrowserViews live. Neither switch should reload a page.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-third"
+xdotool key --clearmodifiers Return
+wait_title 'Second Live Tab Ready'
+grep -F '"GET /symul-third HTTP/' "$scratch/fixture.log"
+before_switch="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+after_switch="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+[[ "$after_switch" == "$before_switch" ]] || { echo "Switching live tabs reloaded a fixture." >&2; exit 1; }
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Fixture Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Fixture Ready'
+xdotool mousemove --window "$window" 128 23 click 1
+wait_title 'Local Navigation Ready'
+echo "Two real Symul tabs retained independent page and history state."
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then
