@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -116,8 +116,30 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    if width.value < 420 or height.value < 230 or depth.value != 24:
+    minimum_width = 300 if theme == "menu-metrics" else 420
+    if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme == "menu-metrics":
+        # Follow the synthetic fixture edge rather than a hardcoded menu Y.
+        # Measure the painted native interior above the web-content boundary.
+        column = width.value - 24
+        image = x.XGetImage(display, window, column, 0, 4, 190, id_type(-1), 2)
+        if not image:
+            raise SystemExit("could not read the owned Menu fixture")
+        try:
+            rows = [[x.XGetPixel(image, a, b) & 0xffffff for a in range(4)] for b in range(190)]
+            background = rows[177][0]
+            if background not in (0xffffff, FIND_GREEN):
+                raise SystemExit("synthetic Menu fixture has not painted")
+            viewport = next((b for b in range(44, 160)
+                             if all(shade == background for row in rows[b:b+12] for shade in row)), None)
+            if viewport is None:
+                raise SystemExit("synthetic Menu fixture boundary is not yet visible")
+            sample = collections.Counter(shade for row in rows[viewport - 20:viewport] for shade in row)
+            print(viewport, sample[0xf3f2f8], sample[0x181620])
+        finally:
+            x.XDestroyImage(image)
+        raise SystemExit(0)
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
         print(sorted(counts(184, 14, 52, 18).items()))

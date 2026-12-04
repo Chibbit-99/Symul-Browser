@@ -12,6 +12,7 @@ use cef::*;
 use symul::launch;
 use symul_chrome::TabId;
 
+mod app_menu;
 mod appearance;
 mod find_bar;
 mod navigation;
@@ -225,6 +226,7 @@ wrap_window_delegate! {
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
             i32::from(if command == navigation::FOCUS_ADDRESS {
+                self.tabs.dismiss_menu(window);
                 self.tabs.dismiss_find(window);
                 navigation::focus_address(window)
             } else {
