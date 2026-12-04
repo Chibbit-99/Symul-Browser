@@ -14,11 +14,13 @@ use symul_chrome::TabId;
 
 mod appearance;
 mod navigation;
+mod tab_switcher;
 mod tabs;
 
 use tabs::Tabs;
 
 const APP_NAME: &str = "Symul";
+const FIRST_TAB_ERROR: &str = "Could not prepare the first tab";
 type StartupError = Rc<Cell<Option<&'static str>>>;
 
 pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
@@ -193,7 +195,15 @@ wrap_window_delegate! {
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else { return };
             if self.tabs.install(window, &self.destination).is_none() {
-                report_startup_error(&self.startup_error, "Could not prepare the first tab");
+                // OnWindowCreated may still be on the native creation stack.
+                // Tear down the window normally on the UI loop before shutdown.
+                let mut cleanup = CloseFailedFirstWindow::new(
+                    window.clone(),
+                    Rc::clone(&self.startup_error),
+                );
+                if post_task(ThreadId::UI, Some(&mut cleanup)) == 0 {
+                    report_startup_error(&self.startup_error, FIRST_TAB_ERROR);
+                }
                 return;
             }
             window.show();
@@ -216,6 +226,20 @@ wrap_window_delegate! {
             if self.tabs.window_destroyed() {
                 quit_message_loop();
             }
+        }
+    }
+}
+
+wrap_task! {
+    struct CloseFailedFirstWindow {
+        window: Window,
+        startup_error: StartupError,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            self.startup_error.set(Some(FIRST_TAB_ERROR));
+            self.window.close();
         }
     }
 }

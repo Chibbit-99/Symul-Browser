@@ -150,8 +150,35 @@ wait_title 'Local Fixture Ready'
 xdotool mousemove --window "$window" 128 23 click 1
 wait_title 'Local Navigation Ready'
 echo "Two real Symul tabs retained independent page and history state."
+
+# Search live titles in Symul's native in-window switcher. Typing and dismissing
+# never navigates a fixture; Enter deliberately activates the selected tab.
+switcher_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "no such fixture title"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers Escape
+wait_title 'Local Navigation Ready'
+
+# The visible summary control also opens the search, on the same native XID.
+xdotool mousemove --window "$window" 100 65 click 1
+xdotool type --clearmodifiers "Second Live Tab Ready"
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers Return
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$switcher_requests" ]] || {
+  echo "Opening the native switcher or moving between tabs reloaded a fixture." >&2
+  exit 1
+}
+echo "Native in-window title search selected an existing tab without touching page data."
 # Close the active second tab without closing the native window.
 xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
 wait_title 'Second Live Tab Ready'
 xdotool key --clearmodifiers ctrl+w
 wait_title 'Local Navigation Ready'

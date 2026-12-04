@@ -7,9 +7,14 @@ use std::{
 };
 
 use cef::*;
-use symul_chrome::{Chrome, FocusRequest, TabId};
+use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
 
-use super::{APP_NAME, PageClient, PageViewStyle, appearance::ChromeAppearance, navigation};
+use super::{
+    APP_NAME, PageClient, PageViewStyle,
+    appearance::ChromeAppearance,
+    navigation,
+    tab_switcher::{self, Picker},
+};
 
 const MAX_TABS: usize = 2;
 const TAB_STRIP: i32 = 110;
@@ -34,6 +39,7 @@ struct LiveView {
 pub(super) struct Tabs {
     appearance: ChromeAppearance,
     model: RefCell<Chrome>,
+    picker: RefCell<Option<Picker>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
@@ -57,6 +63,7 @@ impl Tabs {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
         deck.set_to_fill_layout()?;
@@ -68,6 +75,8 @@ impl Tabs {
         }))?;
         window.add_child_view(Some(&mut View::from(&navigation)));
         window.add_child_view(Some(&mut View::from(&strip)));
+        picker.attach(window, &strip);
+        *self.picker.borrow_mut() = Some(picker);
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
         column.set_flex_for_view(Some(&mut deck_view), 1);
@@ -80,6 +89,10 @@ impl Tabs {
 
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
+            tab_switcher::TOGGLE => {
+                self.toggle_switcher(window);
+                true
+            }
             NEW_TAB => {
                 if let Ok(address) = symul::launch::destination([] as [&str; 0]) {
                     let _ = self.open(window, &address);
@@ -87,6 +100,7 @@ impl Tabs {
                 true
             }
             CLOSE_TAB => {
+                self.dismiss_switcher(window);
                 self.request_tab_close(window);
                 true
             }
@@ -158,6 +172,97 @@ impl Tabs {
         let activated = self.model.borrow_mut().activate_tab(id);
         if activated {
             self.present(window, true);
+        }
+    }
+
+    pub(super) fn toggle_switcher(&self, window: &Window) {
+        if self.destroyed.get() {
+            return;
+        }
+        let Some(picker) = self.picker.borrow().clone() else {
+            return;
+        };
+        if self.model.borrow().switcher_view().is_some() {
+            self.switcher_key(window, SwitcherKey::Cancel);
+            return;
+        }
+        self.model.borrow_mut().open_switcher();
+        picker.reset_query();
+        self.render_switcher(window);
+        let focus = self.model.borrow_mut().take_focus_request();
+        if focus == Some(FocusRequest::SwitcherSearch) {
+            picker.focus_search();
+        }
+    }
+
+    pub(super) fn update_switcher_query(&self, window: &Window, query: &str) {
+        let changed = {
+            let mut model = self.model.borrow_mut();
+            model
+                .switcher_view()
+                .is_some_and(|view| view.query != query)
+                && model.set_switcher_query(query)
+        };
+        if changed {
+            self.render_switcher(window);
+        }
+    }
+
+    pub(super) fn switcher_key(&self, window: &Window, key: SwitcherKey) -> bool {
+        if !matches!(
+            key,
+            SwitcherKey::Previous | SwitcherKey::Next | SwitcherKey::Confirm | SwitcherKey::Cancel
+        ) {
+            return false;
+        }
+        let handled = {
+            let mut model = self.model.borrow_mut();
+            if model.switcher_view().is_none() {
+                return false;
+            }
+            model.switcher_key(key)
+        };
+        if handled {
+            if matches!(key, SwitcherKey::Confirm | SwitcherKey::Cancel) {
+                self.present(window, true);
+            } else {
+                self.render_switcher(window);
+            }
+        }
+        // Absorb picker keys even with no matches, without navigating the page.
+        true
+    }
+
+    pub(super) fn choose_switcher_result(&self, window: &Window, id: TabId) {
+        let valid = self
+            .model
+            .borrow()
+            .switcher_view()
+            .is_some_and(|view| view.results.iter().any(|tab| tab.id() == id));
+        if valid {
+            self.activate(window, id);
+        }
+    }
+
+    fn dismiss_switcher(&self, window: &Window) {
+        let closed = {
+            let mut model = self.model.borrow_mut();
+            let closed = model.switcher_key(SwitcherKey::Cancel);
+            if closed {
+                let _ = model.take_focus_request();
+            }
+            closed
+        };
+        if closed {
+            self.render_switcher(window);
+        }
+    }
+
+    fn render_switcher(&self, window: &Window) {
+        let picker = self.picker.borrow().clone();
+        if let Some(picker) = picker {
+            let projection = tab_switcher::project(&self.model.borrow());
+            picker.render(window, &projection, self.appearance);
         }
     }
 
@@ -319,6 +424,8 @@ impl Tabs {
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
         self.tab_closes.borrow_mut().clear();
+        let picker = self.picker.borrow_mut().take();
+        drop(picker);
         let views = std::mem::take(&mut *self.views.borrow_mut());
         drop(views);
         self.browsers.borrow().is_empty()
@@ -353,6 +460,12 @@ impl Tabs {
                 Some(FocusRequest::Page(id)) => {
                     if let Some((_, view)) = views.iter().find(|(tab, _)| *tab == id) {
                         view.request_focus();
+                    }
+                }
+                Some(FocusRequest::TabSummary) => {
+                    let picker = self.picker.borrow().clone();
+                    if let Some(picker) = picker {
+                        picker.focus_summary();
                     }
                 }
                 _ => {}
@@ -403,6 +516,7 @@ impl Tabs {
                 self.appearance.apply_tab(&button, Some(id) == active);
             }
         }
+        self.render_switcher(window);
     }
 }
 
