@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted", "renderer-failure", "renderer-clear"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted|renderer-failure|renderer-clear")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -162,6 +162,15 @@ try:
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
         print(sorted(counts(184, 14, 52, 18).items()))
+        raise SystemExit(0)
+    if theme in ("renderer-failure", "renderer-clear"):
+        # Same synthetic native row region, but never confuse renderer loss
+        # with the existing red transport error.
+        sample = counts(5, 63, 8, 66)
+        expected = sample[0x46316b] >= 128 if theme == "renderer-failure" else sample[0x46316b] == 0
+        if not expected or sample[0x7a251a] != 0:
+            raise SystemExit(f"fixed native renderer row did not match {theme}")
+        print(f"{theme}: native renderer status paint verified.")
         raise SystemExit(0)
     if theme in ("failure", "neutral"):
         # Look only at a narrow left-edge slice of the owned native fixture.

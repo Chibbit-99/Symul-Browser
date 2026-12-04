@@ -18,7 +18,8 @@ use super::{
     link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
     navigation,
-    page_status::{self, PageStatus},
+    page_status::{self, Notice, PageStatus},
+    renderer_status::RendererStatus,
     tab_switcher::{self, Picker},
 };
 
@@ -115,6 +116,7 @@ struct LiveView {
     id: TabId,
     view: BrowserView,
     button: LabelButton,
+    renderer_status: RendererStatus,
 }
 
 #[derive(Default)]
@@ -420,6 +422,7 @@ impl Tabs {
             id,
             button: button.clone(),
             view: view.clone(),
+            renderer_status: RendererStatus::default(),
         });
         strip.add_child_view(Some(&mut View::from(&button)));
         deck.add_child_view(Some(&mut View::from(&view)));
@@ -839,14 +842,75 @@ impl Tabs {
         if !owner.is_some_and(|owner| owner.identifier() == browser.identifier()) {
             return;
         }
-        let visible = {
-            let mut status = self.page_status.borrow_mut();
-            observe(&mut status, browser);
-            status.visible()
-        };
+        observe(&mut self.page_status.borrow_mut(), browser);
         if let Some(window) = navigation::window_for_browser(Some(browser)) {
-            page_status::show(&window, visible);
+            self.show_current_notice(&window, Some(id));
         }
+    }
+
+    pub(super) fn has_renderer_loss(&self, id: TabId) -> bool {
+        !self.destroyed.get()
+            && self
+                .views
+                .borrow()
+                .iter()
+                .any(|tab| tab.id == id && tab.renderer_status.failed())
+    }
+
+    pub(super) fn observe_renderer_status(
+        &self,
+        id: TabId,
+        browser: &mut Browser,
+        observe: impl FnOnce(&mut RendererStatus),
+    ) {
+        if self.destroyed.get() || browser.is_valid() == 0 {
+            return;
+        }
+        let owner = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.browser());
+        if !owner.is_some_and(|mut owner| {
+            owner.is_valid() != 0
+                && owner.identifier() == browser.identifier()
+                && browser.is_same(Some(&mut owner)) != 0
+        }) {
+            return;
+        }
+        let visibility_changed = {
+            let mut tabs = self.views.borrow_mut();
+            let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id) else {
+                return;
+            };
+            let before = tab.renderer_status.failed();
+            observe(&mut tab.renderer_status);
+            before != tab.renderer_status.failed()
+        };
+        if visibility_changed
+            && self.status_tab.get() == Some(id)
+            && self.is_active(id)
+            && let Some(window) = navigation::window_for_browser(Some(browser))
+        {
+            self.show_current_notice(&window, Some(id));
+        }
+    }
+
+    fn show_current_notice(&self, window: &Window, active: Option<TabId>) {
+        let notice = if self.page_status.borrow().visible() {
+            Some(Notice::Transport)
+        } else if self
+            .views
+            .borrow()
+            .iter()
+            .any(|tab| Some(tab.id) == active && tab.renderer_status.failed())
+        {
+            Some(Notice::Renderer)
+        } else {
+            None
+        };
+        page_status::show(window, notice);
     }
 
     pub(super) fn title_changed(&self, id: TabId, title: &str, window: Option<&Window>) {
@@ -965,7 +1029,7 @@ impl Tabs {
                 .and_then(|(_, view)| view.browser())
                 .is_some_and(|browser| browser.is_loading() != 0);
             self.page_status.borrow_mut().reset(loading);
-            page_status::show(window, false);
+            self.show_current_notice(window, active);
         }
         for (id, view) in &views {
             if Some(*id) != active {

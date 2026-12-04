@@ -30,15 +30,21 @@ import sys
 import time
 
 release_stop = Path(sys.argv[1]).with_name("release-stop-image")
+release_renderer = Path(sys.argv[1]).with_name("release-renderer-image")
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/symul-held-image":
-            print("Held image request entered.", flush=True)
+        if self.path in ("/symul-held-image", "/symul-renderer-held-image"):
+            if self.path == "/symul-held-image":
+                release = release_stop
+                print("Held image request entered.", flush=True)
+            else:
+                release = release_renderer
+                print("Renderer recovery image request entered.", flush=True)
             deadline = time.monotonic() + 60
-            while not release_stop.exists() and time.monotonic() < deadline:
+            while not release.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
-            if not release_stop.exists():
+            if not release.exists():
                 self.send_error(503)
                 return
             body = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>'
@@ -118,6 +124,15 @@ class Fixture(BaseHTTPRequestHandler):
             ),
             "/symul-link-menu-target": b"<!doctype html><title>Unexpected opener</title><h1>Synthetic target</h1><script>if(!window.opener)document.title='Independent Link Tab Ready'</script>",
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
+            "/symul-renderer-source": (
+                b"<!doctype html><title>Renderer Source Loading</title>"
+                b"<h1>Disposable renderer fixture</h1><script>addEventListener('load', () => "
+                b"document.title = 'Renderer Source Ready');</script>"
+            ),
+            "/symul-renderer-recovery": (
+                b'<!doctype html><title>Renderer Recovery Committed</title>'
+                b'<h1>Disposable recovery fixture</h1><img src="/symul-renderer-held-image" alt="">'
+            ),
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
@@ -1371,3 +1386,78 @@ else
   echo "No Chromium staging file was sampled during the bounded attachment check."
 fi
 echo "One native attachment request reached the attached Alloy fixture; its source responded and no download output remained."
+
+# Scope the renderer termination check to one more disposable, sandboxed process
+# and a fixture that has completed a real primary document. Never scan or
+# target other browser processes on the machine.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-renderer-source" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Renderer Source Ready$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]] || {
+  echo "No owned ready Symul window for the renderer loss fixture." >&2
+  exit 1
+}
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool mousemove --window "$window" 350 170
+wait_palette light
+
+renderer_requests() {
+  case "$1" in
+    source) awk '/GET \/symul-renderer-source HTTP\// {n++} END {print n+0}' "$scratch/fixture.log" ;;
+    recovery) awk '/GET \/symul-renderer-recovery HTTP\// {n++} END {print n+0}' "$scratch/fixture.log" ;;
+    held) awk '/Renderer recovery image request entered\./ {n++} END {print n+0}' "$scratch/fixture.log" ;;
+  esac
+}
+wait_renderer_paint() {
+  local mode="$1"
+  for _ in {1..60}; do
+    if python3 "$colors" "$window" "$mode" >"$scratch/renderer-paint.log" 2>&1; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  cat "$scratch/renderer-paint.log" >&2
+  echo "The owned renderer fixture never reached $mode." >&2
+  return 1
+}
+[[ "$(renderer_requests source)" == 1 && "$(renderer_requests recovery)" == 0 ]]
+python3 "$colors" "$window" renderer-clear
+python3 "$(dirname "$0")/linux-owned-renderer.py" "$browser_pid" "$1" "$port"
+wait_renderer_paint renderer-failure
+[[ "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+[[ "$(renderer_requests source)" == 1 && "$(renderer_requests recovery)" == 0 ]]
+
+# The loss belongs to the original tab only, and chrome still switches it.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+wait_renderer_paint renderer-clear
+xdotool key --clearmodifiers ctrl+Tab
+wait_renderer_paint renderer-failure
+[[ "$(renderer_requests source)" == 1 && "$(renderer_requests recovery)" == 0 ]]
+
+# Deliberate navigation must not clear on address/title/commit alone. A held
+# image leaves the new primary HTTP document committed but not complete.
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-renderer-recovery"
+xdotool key --clearmodifiers Return
+wait_title 'Renderer Recovery Committed'
+for _ in {1..60}; do
+  (( $(renderer_requests held) > 0 )) && break
+  sleep 0.15
+done
+[[ "$(renderer_requests recovery)" == 1 && "$(renderer_requests held)" == 1 ]]
+[[ ! -e "$scratch/release-renderer-image" ]]
+python3 "$colors" "$window" renderer-failure
+: >"$scratch/release-renderer-image"
+wait_renderer_paint renderer-clear
+[[ "$(renderer_requests source)" == 1 && "$(renderer_requests recovery)" == 1 ]]
+[[ "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated renderer loss and healthy recovery'
+echo 'The native renderer notice stayed scoped to one tab and cleared after deliberate healthy recovery.'
