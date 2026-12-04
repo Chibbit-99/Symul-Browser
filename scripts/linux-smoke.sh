@@ -131,6 +131,22 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
+            "/symul-focus-owner-one": (
+                b"<!doctype html><title>Focus Owner One Ready</title><h1>First synthetic page</h1>"
+                b"<script>addEventListener('keydown', e => {"
+                b"if (!e.isTrusted || e.ctrlKey || e.altKey || e.metaKey) return;"
+                b"if (e.key === 'j') document.title = 'Focus Owner One Confirmed';"
+                b"if (e.key === 'k') document.title = 'Focus Owner One Wrong Key';"
+                b"if (e.key === 'm') document.title = 'Focus Owner One After Editor';"
+                b"});</script>"
+            ),
+            "/symul-focus-owner-two": (
+                b"<!doctype html><title>Focus Owner Two Ready</title><h1>Second synthetic page</h1>"
+                b"<script>addEventListener('keydown', e => {"
+                b"if (e.isTrusted && e.key === 'k' && !e.ctrlKey && !e.altKey && !e.metaKey)"
+                b"document.title = 'Focus Owner Two Confirmed';"
+                b"});</script>"
+            ),
             "/symul-content-deck-one": (
                 b"<!doctype html><title>Content Deck One</title><style>html{background:#1d7358}</style>"
             ),
@@ -1719,3 +1735,46 @@ wait_title 'Content Deck One'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated full-size managed web deck'
 echo "The active native page filled the whole deck after resize, Menu, Find, switching, and close without reloading."
+
+# Verify keyboard delivery to the actual projected live page after forward
+# cycling. Existing native address focus remains a separate control path.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-focus-owner-one" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Focus Owner One Ready$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-focus-owner-two"
+wait_title 'Focus Owner Two Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Focus Owner One Ready'
+xdotool mousemove --window "$window" 190 236 click 1
+xdotool key --clearmodifiers j
+wait_title 'Focus Owner One Confirmed'
+xdotool key --clearmodifiers --delay 0 ctrl+Tab k
+wait_title 'Focus Owner Two Confirmed'
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Focus Owner One Confirmed'
+
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Focus Owner Two Confirmed'
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-unused-address-draft"
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Focus Owner One Confirmed'
+xdotool key --clearmodifiers m
+wait_title 'Focus Owner One After Editor'
+[[ "$(grep -cF 'GET /symul-focus-owner-one HTTP/' "$scratch/fixture.log")" == 1 ]]
+[[ "$(grep -cF 'GET /symul-focus-owner-two HTTP/' "$scratch/fixture.log")" == 1 ]]
+! grep -qF 'GET /symul-unused-address-draft' "$scratch/fixture.log" || exit 1
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated live keyboard focus ownership'
+echo 'Physical forward cycling delivered the next key to the live target; reverse cycling and the discarded address draft remained separate.'
