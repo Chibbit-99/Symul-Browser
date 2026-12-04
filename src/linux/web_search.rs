@@ -517,8 +517,10 @@ mod tests {
 
     #[test]
     fn capacity_and_failed_allocation_block_repeated_submission() {
-        let mut state = State::default();
-        state.provider = Some(SearchProvider::Brave);
+        let mut state = State {
+            provider: Some(SearchProvider::Brave),
+            ..State::default()
+        };
         state.draft.choose_provider(SearchProvider::Brave);
         assert!(state.begin(owner(), false));
         state.edit("local draft");
