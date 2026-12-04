@@ -381,6 +381,10 @@ impl FindBar {
         true
     }
 
+    pub(super) fn is_open(&self) -> bool {
+        self.panel.is_visible() != 0
+    }
+
     /// Dismiss before switching/hiding the owner browser, not after.
     pub(super) fn dismiss(&self, window: &Window, restore_page_focus: bool) -> bool {
         dismiss(window, &self.state, restore_page_focus)

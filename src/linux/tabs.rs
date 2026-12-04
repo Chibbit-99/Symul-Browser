@@ -622,12 +622,21 @@ impl Tabs {
             .iter()
             .find(|tab| tab.id == target)
             .map(|tab| tab.view.clone());
-        if target_view
-            .and_then(|view| view.browser())
-            .is_some_and(|browser| browser.is_valid() != 0)
+        let Some(target_view) = target_view.filter(|view| {
+            view.browser().is_some_and(|browser| browser.is_valid() != 0)
+        }) else {
+            return;
+        };
+        let no_close_pending = self.tab_closes.borrow().is_empty();
+        let immediate = if no_close_pending
+            && !self.history().is_some_and(|panel| panel.is_open())
+            && !self.find_bar().is_some_and(|bar| bar.is_open())
         {
-            self.activate(window, target);
-        }
+            CycleFocus::prepare(window, &target_view)
+        } else {
+            None
+        };
+        self.activate_with_focus(window, target, immediate);
     }
 
     fn activate(&self, window: &Window, id: TabId) {
