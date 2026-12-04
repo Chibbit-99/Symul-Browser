@@ -36,6 +36,8 @@ These are post-merge runs on `main`, not old-repo or PR-head-only checks. Native
 | #41 Recently closed | [`42e4224` · job 145086014521](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47346097357/job/145086014521) | At 320 px, Escape returns to the tab switcher control without navigating, and selecting an older entry reopens that exact page once, not the newest. Uses only the existing bounded, window-local confirmed closes. |
 | #43 Page mute | [`8274633` · job 145147599469](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47363669922/job/145147599469) | Ctrl+Shift+M toggled the active page's CEF mute flag independently across two tabs, preserved both text editors' behavior, and reset on navigation, including same-title navigation. This verifies the engine flag and UI marker, not sound playback or speaker output. |
 | #45 Move active tab | [`87b9754` · job 145158012403](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47366615981/job/145158012403) | Ctrl+Shift+Page Up/Down moved the active tab earlier/later. Cycling all six tabs and the picker at 320 px agreed with real wide chip clicks; fixture requests did not increase during reordering and back/forward history survived. |
+| #55 Session Links Add site | [`a86f056` · job 145288533084](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47403688428/job/145288533084) | At 320 px, a loaded queried root could not be captured; adding the eligible exact root twice produced one link and no new fixture request. Explicit Open alone issued the exact root request in a separate tab. |
+| #58 Single-page managed deck | [`7725652` · job 145301124619](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47407291245/job/145301124619) | Native paint checks at 1000 and 320 px: one active fixture filled the deck; at 1000 px, Menu and Find resized its available area, and Escape restored it. Switching existing tabs and closing one preserved full paint without repeat fixture GETs. No split panes. |
 
 **#49 Match case (merged Ubuntu main):** [Ubuntu job 145226467965](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47386027589/job/145226467965) used mixed-case loopback text and actual CEF highlights at 320 px. Ctrl+Shift+F selected Match case and Ctrl+F returned to case-insensitive Find, retaining the query.
 
@@ -46,6 +48,15 @@ These are post-merge runs on `main`, not old-repo or PR-head-only checks. Native
 **Attachment limit:** [Pinned CEF](https://github.com/chromiumembedded/cef/blob/23f1736e2d5e65155607a588e09ab3efd254dd38/libcef/browser/download_manager_delegate_impl.cc#L458-L468) cancels an unhandled attached Alloy download without a final target. [Pinned Chromium](https://github.com/chromium/chromium/blob/158.0.8127.89/components/download/internal/common/base_file.cc#L139-L170) can create a temporary file in the default download directory before a target is chosen. The [earlier #42 job 145087831924](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47346602935/job/145087831924) stopped after sampling a hidden Chromium temporary-file candidate and did not observe its cleanup. Neither job proves zero temporary writes. This is not a Save picker, completed download, or detached download support.
 
 **Platform and pending work:** [#19](https://github.com/Chibbit-99/Symul-Browser/pull/19) is Windows x64 client-DLL compile/export evidence only, not Windows launch or desktop verification. The [native web search UI #48](https://github.com/Chibbit-99/Symul-Browser/pull/48) and [renderer exit/recovery #46](https://github.com/Chibbit-99/Symul-Browser/pull/46) remain held for their isolated native acceptance tests.
+
+## New portable policies
+
+These isolated jobs checked out the listed post-merge `main` commits. The Windows jobs ran the Rust models, not a Windows browser.
+
+| Main change | Exact portable evidence | Scope verified |
+| --- | --- | --- |
+| #56 Split pairing `fa53425` | [Ubuntu · 145282727113](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47402048120/job/145282727113); [Windows · 145282727488](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47402048120/job/145282727488) | Five tests: explicit distinct live members, equal geometry at the minimum, suspension/restored order at narrow width, stale-focus rejection and close handling. No browser views or split UI. |
+| #57 Tab history `004f816` | [Ubuntu · 145307068002](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47408975868/job/145307068002); [Windows · 145307068284](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47408975868/job/145307068284) | Six tests: complete scan with exactly one current position, capped prior-only hostname/title labels, preserved duplicates and literal search of displayed fields. No browser history access, URL retention, native picker, actions or persistence. Ordinary titles can still contain sensitive words supplied by a page. |
 
 ## Linux development size evidence
 
