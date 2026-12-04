@@ -153,9 +153,13 @@ def audit_and_stage(path, target):
                         raise ValueError(f"Conflicting case in archive path: {name!r}")
                 if item.isdir():
                     continue
+                # Exact gender suffixes from Chromium 158.0.8127.89 build/config/locales.gni.
                 selected = (
                     name in REQUIRED or name in EXTRA
-                    or re.fullmatch(r"Resources/locales/[A-Za-z0-9-]+[.]pak", name)
+                    or re.fullmatch(
+                        r"Resources/locales/[A-Za-z0-9-]+(?:_(?:MASCULINE|FEMININE|NEUTER))?[.]pak",
+                        name,
+                    )
                 )
                 if not selected:
                     if name.startswith(("Release/", "Resources/")) and name not in BUILD_ONLY:
