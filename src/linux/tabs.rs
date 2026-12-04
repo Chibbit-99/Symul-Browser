@@ -904,6 +904,26 @@ impl Tabs {
         self.model.borrow().view(u32::MAX).active == Some(id)
     }
 
+    #[cfg(test)]
+    pub(super) fn history_owner(&self, window: &Window) -> Option<super::tab_history::VerifiedOwner> {
+        if self.destroyed.get() {
+            return None;
+        }
+        let id = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        if self.tab_closes.try_borrow().ok()?.contains_key(&id) {
+            return None;
+        }
+        let views = self.views.try_borrow().ok()?;
+        let owner = views.iter().find(|owner| owner.id == id)?;
+        super::tab_history::VerifiedOwner::read(
+            window,
+            id,
+            &owner.view,
+            self.link_generation.get(),
+            &owner.site_receipt,
+        )
+    }
+
     fn capture_session_site(&self, window: &Window) -> Option<String> {
         if self.destroyed.get() || window.is_closed() != 0 {
             return None;
