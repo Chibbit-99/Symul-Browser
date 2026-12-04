@@ -17,6 +17,7 @@ mod appearance;
 mod closed_pages;
 mod content_deck;
 mod find_bar;
+mod focus_owner;
 mod link_menu;
 mod link_shelf;
 mod navigation;
