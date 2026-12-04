@@ -315,6 +315,13 @@ done
   echo "The native window did not reach the summary-only test width: $width" >&2
   exit 1
 }
+# Reverse cycling uses stable logical order even when all chips are hidden.
+for index in 6 5 4 3 2; do
+  xdotool key --clearmodifiers ctrl+shift+Tab
+  wait_title "Symul Extra Tab $index"
+done
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Local Navigation Ready'
 xdotool mousemove --window "$window" 110 64 click 1
 xdotool type --clearmodifiers "Symul Extra Tab 6"
 xdotool key --clearmodifiers Return
@@ -344,7 +351,7 @@ done
   echo "Cycling or finding a hidden live tab reloaded a fixture." >&2
   exit 1
 }
-echo "Six real Symul tabs cycled in order and remained searchable in the narrow window."
+echo "Six real Symul tabs cycled both ways without reloading and remained searchable in the narrow window."
 # Home loads the built-in Start document in the current tab, without allocating
 # a seventh tab or contacting the fixture server. A second click on Start is a
 # no-op so Back should reach the pre-Home page directly.
