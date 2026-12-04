@@ -22,6 +22,8 @@ const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
+const KEY_ONE: i32 = 0x31;
+const KEY_SIX: i32 = 0x36;
 const KEY_L: i32 = 76;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
@@ -355,6 +357,7 @@ enum Shortcut {
     Run(PageNavigation),
     ToggleAudio,
     MoveTab(TabMove),
+    SelectTab(usize),
     IgnoreRepeat,
 }
 
@@ -367,8 +370,8 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
     }
 
     const ALT: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
-    const CTRL_SHIFT: u32 =
-        EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const CTRL: u32 = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+    const CTRL_SHIFT: u32 = CTRL | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
     const KEYBOARD_MODIFIERS: u32 = ALT
         | CTRL_SHIFT
         | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
@@ -388,6 +391,9 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
+        (CTRL, key @ KEY_ONE..=KEY_SIX) => {
+            Shortcut::SelectTab(usize::try_from(key - KEY_ONE).ok()?)
+        }
         _ => return None,
     };
     Some(
@@ -447,6 +453,10 @@ wrap_input_handler! {
                 Shortcut::MoveTab(direction) => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
                     let _ = tabs.move_active_tab(&window, self.id, direction);
+                }
+                Shortcut::SelectTab(index) => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    tabs.select_tab_slot(&window, self.id, index);
                 }
                 Shortcut::IgnoreRepeat => {}
             }
@@ -673,6 +683,38 @@ mod tests {
             }
             event.modifiers = mods;
             event.type_ = KeyEventType::KEYUP;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn exact_control_digits_target_six_logical_slots_outside_editors() {
+        let ctrl = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        for (index, key) in (KEY_ONE..=KEY_SIX).enumerate() {
+            let mut event = shortcut_event(key);
+            event.modifiers = ctrl;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::SelectTab(index)));
+            assert_eq!(page_shortcut(&event, true), None);
+            event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+            for modifier in [
+                EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+            ] {
+                event.modifiers = ctrl | modifier;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+            event.modifiers = ctrl;
+            for kind in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+                event.type_ = kind;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+        }
+        for key in [0x30, 0x37, 0x61] {
+            let mut event = shortcut_event(key);
+            event.modifiers = ctrl;
             assert_eq!(page_shortcut(&event, false), None);
         }
     }

@@ -7,7 +7,7 @@ use std::{
 };
 
 use cef::*;
-use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId, TabMove};
+use symul_chrome::{Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove};
 
 use super::{
     APP_NAME, PageClient, PageViewStyle,
@@ -55,6 +55,10 @@ fn client_width(window: &Window) -> u32 {
 enum Cycle {
     Forward,
     Backward,
+}
+
+fn tab_at_slot(tabs: &[Tab], index: usize) -> Option<TabId> {
+    tabs.get(index).map(Tab::id)
 }
 
 fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
@@ -531,6 +535,47 @@ impl Tabs {
         self.update_labels(window);
         window.layout();
         Some(())
+    }
+
+    pub(super) fn select_tab_slot(&self, window: &Window, source: TabId, index: usize) {
+        if self.destroyed.get()
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return;
+        }
+        let target = {
+            let model = self.model.borrow();
+            let strip = model.view(u32::MAX);
+            if strip.active != Some(source) || model.switcher_view().is_some() {
+                return;
+            }
+            tab_at_slot(strip.visible_tabs, index)
+        };
+        let Some(target) = target.filter(|target| *target != source) else {
+            return;
+        };
+        let closing = {
+            let closes = self.tab_closes.borrow();
+            closes.contains_key(&source) || closes.contains_key(&target)
+        };
+        if closing {
+            return;
+        }
+        let target_view = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == target)
+            .map(|tab| tab.view.clone());
+        if target_view
+            .and_then(|view| view.browser())
+            .is_some_and(|browser| browser.is_valid() != 0)
+        {
+            self.activate(window, target);
+        }
     }
 
     fn activate(&self, window: &Window, id: TabId) {
@@ -1216,6 +1261,24 @@ wrap_task! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ordinal_slots_follow_live_order_even_when_the_strip_has_no_chips() {
+        let mut model = Chrome::default();
+        let a = model.open_tab("A").unwrap();
+        let b = model.open_tab("B").unwrap();
+        let c = model.open_tab("C").unwrap();
+        assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
+        let at = |model: &Chrome, index| tab_at_slot(model.view(u32::MAX).visible_tabs, index);
+        assert_eq!([at(&model, 0), at(&model, 1), at(&model, 2)], [Some(a), Some(b), Some(c)]);
+        assert_eq!(at(&model, 5), None);
+        assert!(model.move_active_tab(TabMove::Earlier));
+        assert_eq!(model.view(u32::MAX).active, Some(c));
+        assert_eq!(at(&model, 1), Some(c));
+        assert_eq!(at(&model, 2), Some(b));
+        assert!(model.close_tab(b));
+        assert_eq!(at(&model, 2), None);
+    }
 
     #[test]
     fn fitted_strip_uses_real_summary_padding_and_chip_width() {

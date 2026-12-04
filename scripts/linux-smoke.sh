@@ -105,6 +105,7 @@ class Fixture(BaseHTTPRequestHandler):
                 b'<input aria-label="Shortcut test field" autofocus '
                 b'onfocus="document.title = \'Shortcut Editor Ready\'" '
                 b'onblur="document.title = \'Shortcut Page Focused\'" '
+                b'onkeydown="if(event.isTrusted&&event.ctrlKey&&event.key===\'2\')document.title=\'Tab Digit Editor Kept Chord\'" '
                 b'oninput="if (this.value === \'safe\') document.title = \'Web Editor Retained\'">'
             ),
             "/symul-session-link": b"<!doctype html><title>Session Link Ready</title><h1>Opened only by explicit choice</h1>",
@@ -131,6 +132,7 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
+            "/symul-tab-digit-native-draft": b"<!doctype html><title>Tab Digit Draft Submitted</title>",
             "/symul-focus-owner-one": (
                 b"<!doctype html><title>Focus Owner One Ready</title><h1>First synthetic page</h1>"
                 b"<script>addEventListener('keydown', e => {"
@@ -533,6 +535,21 @@ done
   echo "The native window did not reach the summary-only test width: $width" >&2
   exit 1
 }
+# Native digits use current logical slots, not the strip's fitted chips.
+tab_digit() {
+  xdotool mousemove --window "$window" 165 280 click 1
+  xdotool key --clearmodifiers "ctrl+$1"
+  wait_title "$2"
+}
+tab_digit 5 'Symul Extra Tab 5'
+tab_digit 1 'Local Navigation Ready'
+tab_digit 6 'Symul Extra Tab 6'
+tab_digit 2 'Symul Extra Tab 2'
+tab_digit 4 'Symul Extra Tab 4'
+tab_digit 3 'Symul Extra Tab 3'
+tab_digit 1 'Local Navigation Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
+echo 'Native Control plus 1–6 selected the ordered six live tabs at compact width without new requests.'
 # Reverse cycling uses stable logical order even when all chips are hidden.
 for index in 6 5 4 3 2; do
   xdotool key --clearmodifiers ctrl+shift+Tab
@@ -604,6 +621,9 @@ for expected in 'Symul Extra Tab 3' 'Symul Extra Tab 5' 'Symul Extra Tab 6' \
   xdotool key --clearmodifiers ctrl+Tab
   wait_title "$expected"
 done
+tab_digit 4 'Symul Extra Tab 3'
+tab_digit 3 'Symul Extra Tab 4'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
 # The picker at 320px must project the same reordered adjacency.
 xdotool key --clearmodifiers --delay 100 ctrl+shift+a Down Return
 wait_title 'Symul Extra Tab 3'
@@ -829,6 +849,8 @@ wait_palette summary-muted
 xdotool key --clearmodifiers ctrl+shift+m alt+Left alt+Right alt+Home
 xdotool type --clearmodifiers safe
 wait_title 'Web Editor Retained'
+xdotool key --clearmodifiers ctrl+2
+wait_title 'Tab Digit Editor Kept Chord'
 wait_palette summary-muted
 xdotool mousemove --window "$window" 160 290 click 1
 wait_title 'Shortcut Page Focused'
@@ -1775,6 +1797,18 @@ wait_title 'Focus Owner One After Editor'
 [[ "$(grep -cF 'GET /symul-focus-owner-one HTTP/' "$scratch/fixture.log")" == 1 ]]
 [[ "$(grep -cF 'GET /symul-focus-owner-two HTTP/' "$scratch/fixture.log")" == 1 ]]
 ! grep -qF 'GET /symul-unused-address-draft' "$scratch/fixture.log" || exit 1
+tab_digit 6 'Focus Owner One After Editor'
+xdotool key --clearmodifiers j
+wait_title 'Focus Owner One Confirmed'
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-tab-digit-native-draft"
+xdotool key --clearmodifiers ctrl+2
+wait_title 'Focus Owner One Confirmed'
+! grep -qF 'GET /symul-tab-digit-native-draft' "$scratch/fixture.log" || exit 1
+xdotool key --clearmodifiers Return
+wait_title 'Tab Digit Draft Submitted'
+[[ "$(grep -cF 'GET /symul-tab-digit-native-draft HTTP/' "$scratch/fixture.log")" == 1 ]]
+echo 'A missing numeric slot kept page focus, and the native address draft submitted only on Enter.'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated live keyboard focus ownership'
 echo 'Physical forward cycling delivered the next key to the live target; reverse cycling and the discarded address draft remained separate.'
