@@ -145,7 +145,9 @@ class Fixture(BaseHTTPRequestHandler):
                 b"document.title = 'Host Two Fixture Ready'));</script>"
             ),
         }
-        body = pages.get(self.path.split("?", 1)[0])
+        body = pages.get(self.path)
+        if body is None:
+            body = pages.get(self.path.split("?", 1)[0])
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
         if self.path in extra:
             index = extra[self.path]
