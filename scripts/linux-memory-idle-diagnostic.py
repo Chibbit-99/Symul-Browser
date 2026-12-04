@@ -43,6 +43,10 @@ class NotMeasured(Exception):
     """Only fixed, sanitized reason labels."""
 
 
+class CensusChurn(NotMeasured):
+    """A short-lived census mismatch while the same owned browser is alive."""
+
+
 def need(ok, reason):
     if not ok:
         raise NotMeasured(reason)
@@ -114,24 +118,64 @@ def descendants_of(root, parents):
     return reached
 
 
-def browser_snapshot(group, raw, main, binary, external):
+def verify_main(group, raw, main, binary, external, stage, expected_start=None):
+    pids = members(group)
+    need(not (set(external) & pids), f"{stage}_observer_listed_in_leaf")
+    need(len(pids) <= 64, f"{stage}_member_bound_exceeded")
+    try:
+        # MainPID came from our verified transient unit. Do not open its other
+        # proc files unless this independent grouping and the census agree.
+        actual = group_name(main)
+    except (FileNotFoundError, ProcessLookupError) as error:
+        raise NotMeasured(f"{stage}_main_pid_gone") from error
+    need(actual == raw, f"{stage}_main_group_mismatch")
+    if main not in pids:
+        raise CensusChurn(f"{stage}_main_not_listed")
+    try:
+        start, _, _ = proc_details(main)
+        argv0 = (Path("/proc") / str(main) / "cmdline").read_bytes().partition(b"\0")[0]
+    except (FileNotFoundError, ProcessLookupError) as error:
+        raise NotMeasured(f"{stage}_main_pid_gone") from error
+    need(argv0 == os.fsencode(binary), f"{stage}_app_identity_unverified")
+    need(expected_start is None or start == expected_start, f"{stage}_main_identity_changed")
+    need(all(outside(raw, group_name(pid)) for pid in external), f"{stage}_observer_in_leaf")
+    return start, pids
+
+
+def confirm_launch(group, raw, main, binary, external):
+    for _ in range(16):
+        try:
+            start, _ = verify_main(group, raw, main, binary, external, "launch")
+            return start
+        except CensusChurn:
+            time.sleep(0.18)
+    raise NotMeasured("launch_main_not_listed")
+
+
+def browser_snapshot(group, raw, main, binary, external, main_start):
     need(group.resolve(strict=True) == group, "service_leaf_unverified")
     need((group / "cgroup.type").read_text().strip() == "domain"
          and fields((group / "cgroup.stat").read_text(), " ").get("nr_descendants") == "0",
          "service_leaf_not_exclusive")
-    pids = members(group)
-    need(main in pids and len(pids) <= 64 and not (set(external) & pids), "browser_membership_invalid")
-    need(all(outside(raw, group_name(pid)) for pid in external), "observer_in_browser_leaf")
+    _, pids = verify_main(group, raw, main, binary, external, "idle", main_start)
     identities, parents, renderers = {}, {}, []
     main_filters = None
     for pid in pids:
-        need(group_name(pid) == raw, "browser_membership_changed")
-        start, parent, status = proc_details(pid)
-        args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+        try:
+            need(group_name(pid) == raw, "idle_member_group_mismatch")
+            start, parent, status = proc_details(pid)
+            args = (Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+        except (FileNotFoundError, ProcessLookupError) as error:
+            if pid != main and pid not in members(group):
+                raise CensusChurn("idle_member_exited_during_census") from error
+            raise NotMeasured("idle_owned_member_unreadable") from error
+        if not args[0] and pid != main and pid not in members(group):
+            raise CensusChurn("idle_member_exited_during_census")
         need(args[0] and not {arg.split(b"=", 1)[0] for arg in args} & BAD_FLAGS,
              "sandbox_or_process_unverified")
         if pid == main:
-            need(args[0] == os.fsencode(binary), "browser_identity_unverified")
+            need(args[0] == os.fsencode(binary) and start == main_start,
+                 "idle_main_identity_changed")
             main_filters = status.get("Seccomp_filters")
         if b"--type=renderer" in args:
             need(status.get("Seccomp") == "2", "renderer_sandbox_unverified")
@@ -142,8 +186,28 @@ def browser_snapshot(group, raw, main, binary, external):
     if main_filters is not None:
         need(all(value is not None and int(value) > int(main_filters) for value in renderers),
              "renderer_filter_not_distinct")
-    need(members(group) == pids, "browser_membership_changed")
+    _, after = verify_main(group, raw, main, binary, external, "idle", main_start)
+    if after != pids:
+        raise CensusChurn("idle_members_changed_during_census")
     return identities
+
+
+def stable_before_samples(snapshot):
+    previous = None
+    last_reason = "idle_census_did_not_settle"
+    for _ in range(16):
+        try:
+            current = snapshot()
+        except CensusChurn as error:
+            previous = None
+            last_reason = str(error)
+        else:
+            if previous == current:
+                return current
+            previous = current
+            last_reason = "idle_census_did_not_settle"
+        time.sleep(0.18)
+    raise NotMeasured(last_reason)
 
 
 def hash_file(path):
@@ -380,7 +444,7 @@ def trial(binary, library, xdotool, external, auth, directory, count):
             need(main > 0 and main not in external, "browser_identity_unverified")
             raw = unit.get("ControlGroup", "")
             service_leaf = leaf_path(name, raw)
-            need(main in members(service_leaf) and group_name(main) == raw, "browser_membership_invalid")
+            main_start = confirm_launch(service_leaf, raw, main, binary, external)
             window = until(lambda: visible_window(xdotool, main), 15, "owned_fixture_window_missing")
             command([xdotool, "windowactivate", "--sync", window], "owned_fixture_window_not_focused")
             need(command([xdotool, "getactivewindow"], "owned_fixture_window_not_focused")
@@ -408,9 +472,9 @@ def trial(binary, library, xdotool, external, auth, directory, count):
             need(profile_from(temp) == profile, "fresh_profile_unverified")
 
             def snapshot():
-                return browser_snapshot(service_leaf, raw, main, binary, external)
+                return browser_snapshot(service_leaf, raw, main, binary, external, main_start)
 
-            stable = snapshot()
+            stable = stable_before_samples(snapshot)
             rows = []
             for index in range(SAMPLES):
                 if index:
@@ -483,6 +547,7 @@ def run(binary, runtime, app_sha, pairs):
     return {"outcome": "measured", "declared_source": SOURCE, "app_sha256": app_sha,
             "libcef_sha256": CEF_SHA, "pairs": pairs, "idle_seconds": IDLE_SECONDS,
             "samples_per_trial": SAMPLES, "sample_interval_seconds": INTERVAL,
+            "pre_sample_census_rechecks_max": 16,
             "bytes_by_tab_count": summary,
             "current_six_minus_one_bytes": summary["6"]["current"]["median_of_trial_medians"]
             - summary["1"]["current"]["median_of_trial_medians"],
@@ -505,6 +570,38 @@ class LogicTests(unittest.TestCase):
 
     def test_ancestry_is_local_and_transitive(self):
         self.assertEqual(descendants_of(1, {3: 2, 2: 1, 1: 100, 4: 55, 5: 5}), {1, 2, 3})
+
+    def test_pre_sample_poll_discards_churn_not_identity_failures(self):
+        module = sys.modules[__name__]
+
+        def scripted(values):
+            iterator = iter(values)
+
+            def snapshot():
+                value = next(iterator)
+                if isinstance(value, Exception):
+                    raise value
+                return value
+            return snapshot
+
+        with patch.object(module.time, "sleep"):
+            self.assertEqual(stable_before_samples(scripted([
+                {1: 10}, CensusChurn("idle_member_exited_during_census"),
+                {1: 10, 2: 20}, {1: 10, 2: 20},
+            ])), {1: 10, 2: 20})
+            with self.assertRaisesRegex(NotMeasured, "idle_main_identity_changed"):
+                stable_before_samples(scripted([
+                    NotMeasured("idle_main_identity_changed"), {1: 10}, {1: 10},
+                ]))
+
+    def test_wrong_leaf_is_not_treated_as_a_transient_listing(self):
+        module = sys.modules[__name__]
+        with patch.object(module, "members", return_value={1}), patch.object(
+            module, "group_name", return_value="/elsewhere"
+        ), patch.object(module, "proc_details") as read_identity:
+            with self.assertRaisesRegex(NotMeasured, "launch_main_group_mismatch"):
+                confirm_launch(Path("/synthetic"), "/owned", 2, Path("/browser"), (3,))
+            read_identity.assert_not_called()
 
     def test_fixtures_are_once_only(self):
         check_pages({1: 1, "favicon": 2}, 1)
