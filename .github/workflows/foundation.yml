@@ -31,6 +31,13 @@ jobs:
         run: cargo +stable fmt --all -- --check
       - name: Test the library-only foundation
         run: cargo +stable test --locked --no-default-features
+      - name: Test the standalone layout crate offline
+        run: |
+          manifest=crates/symul-layout/Cargo.toml
+          cargo +stable fmt --manifest-path "$manifest" -- --check
+          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
+          cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo +stable test --offline --locked --manifest-path "$manifest"
       - name: Install the isolated Linux test dependencies
         run: |
           sudo apt-get update
