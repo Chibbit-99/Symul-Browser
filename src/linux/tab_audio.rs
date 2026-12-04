@@ -43,7 +43,8 @@ fn live_host(browser: &Browser) -> Option<BrowserHost> {
     browser.host()
 }
 
-/// This is the browser-controlled mute flag, not an audibility measurement.
+/// Browser-controlled mute for the current page, not an audibility measurement.
+/// A new primary document can reset the CEF flag; do not reapply it.
 pub(super) fn read(browser: &Browser) -> Option<bool> {
     Some(live_host(browser)?.is_audio_muted() != 0)
 }
@@ -67,8 +68,8 @@ pub(super) fn summary(title: &str, count: usize, muted: Option<bool>) -> (String
     let compact: String = title.chars().take(title_chars).collect();
     let visible = format!("{prefix}{compact} · {count} {tabs}");
     let status = match muted {
-        Some(true) => "; sound muted",
-        Some(false) => "; sound unmuted",
+        Some(true) => "; sound muted for this page",
+        Some(false) => "; sound unmuted for this page",
         None => "",
     };
     let accessible = format!("Current tab: {title}; {count} {tabs}{status}; search tabs");
@@ -91,8 +92,10 @@ mod tests {
         assert_eq!(shortcut(&event, true), None);
         event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
         assert_eq!(shortcut(&event, false), Some(AudioKey::IgnoreRepeat));
-        event.type_ = KeyEventType::KEYUP;
-        assert_eq!(shortcut(&event, false), None);
+        for phase in [KeyEventType::KEYUP, KeyEventType::KEYDOWN, KeyEventType::CHAR] {
+            event.type_ = phase;
+            assert_eq!(shortcut(&event, false), None);
+        }
         event.type_ = KeyEventType::RAWKEYDOWN;
         for extra in [
             EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
@@ -115,10 +118,10 @@ mod tests {
         let (visible, accessible) = summary(title, 2, Some(true));
         assert_eq!(visible, "Muted · An independe · 2 tabs");
         assert!(accessible.contains(title));
-        assert!(accessible.contains("sound muted"));
+        assert!(accessible.contains("sound muted for this page"));
         let (visible, accessible) = summary(title, 1, Some(false));
         assert_eq!(visible, "An independent fixtu · 1 tab");
-        assert!(accessible.contains("sound unmuted"));
+        assert!(accessible.contains("sound unmuted for this page"));
         let (_, unavailable) = summary(title, 1, None);
         assert!(!unavailable.contains("sound"));
     }

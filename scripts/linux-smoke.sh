@@ -83,10 +83,17 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
+            "/symul-mute-same-title": (
+                b'<!doctype html><title>Local Navigation Ready</title>'
+                b'<button style="position:fixed;left:0;bottom:0;width:100%;height:50%" '
+                b'onclick="document.title=\'Same Title Destination Confirmed\'">Confirm same-title page</button>'
+            ),
             "/symul-keyboard-editor": (
                 b'<!doctype html><title>Shortcut Editor Loading</title><h1>Shortcut editor</h1>'
+                b'<style>input{position:fixed;top:12px;left:16px;width:240px;height:36px;box-sizing:border-box}</style>'
                 b'<input aria-label="Shortcut test field" autofocus '
                 b'onfocus="document.title = \'Shortcut Editor Ready\'" '
+                b'onblur="document.title = \'Shortcut Page Focused\'" '
                 b'oninput="if (this.value === \'safe\') document.title = \'Web Editor Retained\'">'
             ),
             "/symul-session-link": b"<!doctype html><title>Session Link Ready</title><h1>Opened only by explicit choice</h1>",
@@ -641,6 +648,11 @@ wait_palette summary-unmuted
 xdotool key --clearmodifiers ctrl+shift+m
 wait_palette summary-muted
 wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-unmuted
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-muted
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Symul Extra Tab 2'
 wait_palette summary-unmuted
@@ -653,6 +665,9 @@ wait_palette summary-muted
 xdotool mousemove --window "$window" 160 290 click 1
 xdotool key --clearmodifiers alt+Right
 wait_title 'Narrow Address Ready'
+# A new primary document can clear CEF's flag, even on the same origin.
+wait_palette summary-unmuted
+xdotool key --clearmodifiers ctrl+shift+m
 wait_palette summary-muted
 xdotool keydown Alt_L keydown Home
 sleep 1.2
@@ -663,6 +678,10 @@ wait_title 'Narrow Address Ready'
 # A single Back leaves Start; additional Home history entries would fail this.
 xdotool key --clearmodifiers alt+Left
 wait_title 'Local Navigation Ready'
+wait_palette summary-unmuted
+xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-muted
 
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "xhttp://127.0.0.1:$port/symul-keyboard-editor"
@@ -673,18 +692,53 @@ wait_palette summary-muted
 xdotool key --clearmodifiers Home Right BackSpace Return
 wait_title 'Shortcut Editor Ready'
 [[ "$(grep -cF '"GET /symul-keyboard-editor HTTP/' "$scratch/fixture.log")" == 1 ]]
+wait_palette summary-unmuted
+editor_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+menu_baseline
+xdotool mousemove --window "$window" 160 290 click 1
+wait_title 'Shortcut Page Focused'
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-muted
+xdotool mousemove --window "$window" 100 "$((menu_origin + 26))" click 1
+wait_title 'Shortcut Editor Ready'
+wait_palette summary-muted
 xdotool key --clearmodifiers ctrl+shift+m alt+Left alt+Right alt+Home
 xdotool type --clearmodifiers safe
 wait_title 'Web Editor Retained'
 wait_palette summary-muted
 xdotool mousemove --window "$window" 160 290 click 1
+wait_title 'Shortcut Page Focused'
 xdotool key --clearmodifiers ctrl+shift+m
 wait_palette summary-unmuted
-echo "The native mute flag was independent across same-origin tabs, survived navigation, and both editors left it unchanged."
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$editor_requests" ]]
+echo "Native page mute toggled independently across same-origin tabs, reset on navigation, and both editors left it unchanged."
 xdotool key --clearmodifiers alt+Left
 wait_title 'Local Navigation Ready'
 [[ "$(other_tab_requests)" == "$narrow_other_before" ]]
 echo "Native page Alt shortcuts navigated at 320px, preserved both text editors, and left other tabs alone."
+
+# A different committed page can keep the same native caption. Require the
+# actual reset paint before asking the destination's test button for a title.
+wait_palette summary-unmuted
+xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-muted
+same_title_hits() { awk '/GET \/symul-mute-same-title HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+[[ "$(same_title_hits)" == 0 ]]
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-mute-same-title"
+xdotool key --clearmodifiers Return
+wait_palette summary-unmuted
+[[ "$(same_title_hits)" == 1 ]]
+wait_title 'Local Navigation Ready'
+xdotool mousemove --window "$window" 160 450 click 1
+wait_title 'Same Title Destination Confirmed'
+xdotool key --clearmodifiers alt+Left
+wait_title 'Local Navigation Ready'
+wait_palette summary-unmuted
+[[ "$(same_title_hits)" == 1 && "$(other_tab_requests)" == "$narrow_other_before" ]]
+echo "The current-page mute marker also refreshed on a same-title navigation."
+
 cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 # At six live tabs and 320px, direct addition stays entirely local.
 session_link_hits() { awk '/GET \/symul-session-link\?manual=yes HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
