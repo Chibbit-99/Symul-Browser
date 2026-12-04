@@ -1597,12 +1597,11 @@ open_empty_root_shelf() {
   xdotool key --clearmodifiers --delay 120 Tab Tab space
 }
 [[ "$(root_hits)" == 0 && "$(queried_root_hits)" == 0 ]]
-open_empty_root_shelf
-xdotool key --clearmodifiers Escape
-wait_menu menu-hidden
-wait_title 'Symul | Start'
+# Measure the Menu only over the known white synthetic HTTP fixture, not
+# the branded offline Start page, whose independent palette is intentional.
 host_navigate "http://localhost:$port/?probe=unavailable"
 wait_title 'Session Queried Root Ready'
+echo 'Native Add site phase: reject a loaded root with a query.'
 open_empty_root_shelf
 xdotool key --clearmodifiers Escape
 wait_menu menu-hidden
@@ -1613,6 +1612,7 @@ wait_title 'Symul | Start'
 host_navigate "http://127.0.0.1:$port/"
 wait_title 'Session Site Root Ready'
 [[ "$(root_hits)" == 1 ]]
+echo 'Native Add site phase: add the exact root twice without opening.'
 open_empty_root_shelf
 # Add site remains focused; repeat selects the same record but never opens it.
 xdotool key --clearmodifiers space
