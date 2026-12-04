@@ -23,6 +23,7 @@ const KEY_ESCAPE: i32 = 27;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
 const KEY_L: i32 = 76;
+const KEY_K: i32 = 75;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
 const WIDE_BUTTON_WIDTH: i32 = 76;
@@ -354,6 +355,7 @@ impl PageNavigation {
 enum Shortcut {
     Run(PageNavigation),
     ToggleAudio,
+    OpenWebSearch,
     MoveTab(TabMove),
     IgnoreRepeat,
 }
@@ -367,8 +369,8 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
     }
 
     const ALT: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
-    const CTRL_SHIFT: u32 =
-        EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const CTRL: u32 = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+    const CTRL_SHIFT: u32 = CTRL | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
     const KEYBOARD_MODIFIERS: u32 = ALT
         | CTRL_SHIFT
         | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
@@ -386,6 +388,7 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 37) => Shortcut::Run(PageNavigation::Back),
         (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
+        (CTRL, KEY_K) => Shortcut::OpenWebSearch,
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         _ => return None,
@@ -443,6 +446,10 @@ wrap_input_handler! {
                     if tab_audio::toggle(&active).is_some() {
                         tabs.refresh_tab_audio(&window);
                     }
+                }
+                Shortcut::OpenWebSearch => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    tabs.open_web_search(&window, self.id, identifier);
                 }
                 Shortcut::MoveTab(direction) => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };

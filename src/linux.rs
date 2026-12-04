@@ -23,6 +23,7 @@ mod page_status;
 mod tab_audio;
 mod tab_switcher;
 mod tabs;
+mod web_search;
 
 use tabs::Tabs;
 
@@ -234,6 +235,7 @@ wrap_window_delegate! {
                 self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
                 self.tabs.dismiss_recent_picker(window);
+                self.tabs.dismiss_web_search(window);
                 navigation::focus_address(window)
             } else {
                 self.tabs.on_accelerator(window, command)
@@ -244,7 +246,10 @@ wrap_window_delegate! {
             1
         }
 
-        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+        fn can_close(&self, window: Option<&mut Window>) -> i32 {
+            if let Some(window) = window {
+                self.tabs.dismiss_web_search(window);
+            }
             i32::from(self.tabs.can_close_window())
         }
 
@@ -324,10 +329,16 @@ wrap_request_handler! {
             _user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
+            let mut browser = browser;
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
                 tabs.invalidate_link_context(self.id);
+                if tabs.is_active(self.id)
+                    && let Some(window) = navigation::window_for_browser(browser.as_deref_mut())
+                {
+                    tabs.dismiss_web_search(&window);
+                }
                 tabs.observe_page_status(self.id, browser, |status, browser| {
                     let prior = page_status::MainFrame::read(frame);
                     let current = browser

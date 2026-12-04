@@ -7,6 +7,7 @@ use std::{
 };
 
 use cef::*;
+use symul::search::SearchSubmission;
 use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId, TabMove};
 
 use super::{
@@ -20,6 +21,7 @@ use super::{
     navigation,
     page_status::{self, PageStatus},
     tab_switcher::{self, Picker},
+    web_search::{self, SearchOutcome, SearchOwner, WebSearch},
 };
 
 const MAX_TABS: usize = 6;
@@ -124,6 +126,7 @@ pub(super) struct Tabs {
     picker: RefCell<Option<Picker>>,
     app_menu: RefCell<Option<AppMenu>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
+    web_search: RefCell<Option<WebSearch>>,
     link_menu: LinkMenu,
     link_generation: Cell<u64>,
     find_bar: RefCell<Option<FindBar>>,
@@ -172,6 +175,7 @@ impl Tabs {
             },
         )?);
         let find_bar = FindBar::build()?;
+        let web_search = WebSearch::build(Rc::downgrade(self), self.appearance.get())?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
         deck.set_to_fill_layout()?;
@@ -191,6 +195,8 @@ impl Tabs {
         *self.shelf.borrow_mut() = Some(shelf);
         find_bar.attach(window);
         *self.find_bar.borrow_mut() = Some(find_bar);
+        web_search.attach(window);
+        *self.web_search.borrow_mut() = Some(web_search);
         page_status::attach(window)?;
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
@@ -212,6 +218,9 @@ impl Tabs {
             }
             app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
             link_shelf::CLOSE_SHELF => self.shelf().is_some_and(|shelf| shelf.close(window, true)),
+            web_search::CLOSE_SEARCH => self
+                .web_search()
+                .is_some_and(|search| search.dismiss(window, true)),
             find_bar::OPEN_FIND => {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
@@ -220,6 +229,7 @@ impl Tabs {
                     menu.close(window, true);
                 }
                 self.dismiss_shelf(window);
+                self.dismiss_web_search(window);
                 self.find_bar().is_some_and(|bar| bar.open(window))
             }
             tab_switcher::ESCAPE_PICKER => self.switcher_key(window, SwitcherKey::Cancel),
@@ -232,12 +242,14 @@ impl Tabs {
                 true
             }
             NEW_TAB => {
+                self.dismiss_web_search(window);
                 if let Ok(address) = symul::launch::destination([] as [&str; 0]) {
                     let _ = self.open(window, &address);
                 }
                 true
             }
             CLOSE_TAB => {
+                self.dismiss_web_search(window);
                 self.dismiss_menu(window);
                 self.dismiss_shelf(window);
                 self.dismiss_find(window);
@@ -295,6 +307,7 @@ impl Tabs {
             return;
         };
         if action == MenuAction::Toggle {
+            self.dismiss_web_search(window);
             if !menu.close(window, true) {
                 self.dismiss_shelf(window);
                 self.dismiss_find(window);
@@ -385,6 +398,110 @@ impl Tabs {
         }
     }
 
+    fn web_search(&self) -> Option<WebSearch> {
+        self.web_search.borrow().clone()
+    }
+
+    pub(super) fn dismiss_web_search(&self, window: &Window) {
+        if let Some(search) = self.web_search() {
+            search.dismiss(window, false);
+        }
+    }
+
+    fn web_search_owner(&self, id: TabId) -> Option<(SearchOwner, BrowserView)> {
+        let generation = self.link_generation.get();
+        if self.destroyed.get() || generation == u64::MAX || !self.is_active(id) {
+            return None;
+        }
+        let view = self
+            .views
+            .borrow()
+            .iter()
+            .find(|entry| entry.id == id)?
+            .view
+            .clone();
+        let browser = view.browser()?;
+        let browser_id = browser.identifier();
+        (browser.is_valid() != 0 && browser_id > 0).then_some((
+            SearchOwner {
+                tab: id,
+                browser: browser_id,
+                generation,
+            },
+            view,
+        ))
+    }
+
+    pub(super) fn open_web_search(&self, window: &Window, id: TabId, browser: i32) {
+        if window.is_active() == 0 || !self.tab_closes.borrow().is_empty() {
+            return;
+        }
+        let Some((owner, _)) = self
+            .web_search_owner(id)
+            .filter(|(key, _)| key.browser == browser)
+        else {
+            return;
+        };
+        let Some(search) = self.web_search() else {
+            return;
+        };
+        if search.is_open() {
+            return;
+        }
+        self.dismiss_menu(window);
+        self.dismiss_shelf(window);
+        self.dismiss_find(window);
+        self.dismiss_switcher(window);
+        search.open(window, owner, self.can_open_tab());
+    }
+
+    pub(super) fn restore_web_search_focus(&self, window: &Window, owner: SearchOwner) {
+        if window.is_active() != 0
+            && let Some((_, view)) = self
+                .web_search_owner(owner.tab)
+                .filter(|(key, _)| *key == owner)
+        {
+            view.request_focus();
+        }
+    }
+
+    pub(super) fn submit_web_search(
+        self: &Rc<Self>,
+        window: &Window,
+        owner: SearchOwner,
+        submission: SearchSubmission,
+    ) -> SearchOutcome {
+        if window.is_active() == 0
+            || !self.tab_closes.borrow().is_empty()
+            || !self
+                .web_search_owner(owner.tab)
+                .is_some_and(|(key, _)| key == owner)
+        {
+            return SearchOutcome::Stale;
+        }
+        if !self.can_open_tab() {
+            return SearchOutcome::NoRoom;
+        }
+        let destination = submission.into_url();
+        if self.open(window, destination.as_str()).is_none() {
+            return if self
+                .web_search_owner(owner.tab)
+                .is_some_and(|(key, _)| key == owner)
+            {
+                SearchOutcome::Unavailable
+            } else {
+                SearchOutcome::Stale
+            };
+        }
+        // An explicit search is a reading action: focus the results view,
+        // not the address editor. Standard New Tab retains its usual focus.
+        let active = self.model.borrow().view(u32::MAX).active;
+        if let Some((_, view)) = active.and_then(|id| self.web_search_owner(id)) {
+            view.request_focus();
+        }
+        SearchOutcome::Opened
+    }
+
     fn open(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
         self.dismiss_menu(window);
         if !self.can_open_tab() {
@@ -416,6 +533,7 @@ impl Tabs {
         };
         self.dismiss_shelf(window);
         self.dismiss_find(window);
+        self.dismiss_web_search(window);
         self.views.borrow_mut().push(LiveView {
             id,
             button: button.clone(),
@@ -512,6 +630,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_web_search(window);
         self.dismiss_menu(window);
         self.dismiss_shelf(window);
         let was_active = self.is_active(id);
@@ -528,6 +647,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_web_search(window);
         self.dismiss_menu(window);
         self.dismiss_shelf(window);
         let Some(picker) = self.picker.borrow().clone() else {
@@ -942,6 +1062,8 @@ impl Tabs {
         drop(menu); // the destroyed CEF window has already revoked its accelerators
         let picker = self.picker.borrow_mut().take();
         drop(picker);
+        let web_search = self.web_search.borrow_mut().take();
+        drop(web_search);
         let find_bar = self.find_bar.borrow_mut().take();
         drop(find_bar);
         let views = std::mem::take(&mut *self.views.borrow_mut());
