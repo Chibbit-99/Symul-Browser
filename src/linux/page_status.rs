@@ -287,9 +287,24 @@ mod tests {
                     status.before_browse(true, NEWER, frame("original", PRIOR));
                     fail(&mut status);
                 }
-                2 => status.failed(true, FAILING, frame("original", PRIOR), frame("original", PRIOR)),
-                3 => status.failed(false, NEWER, frame("original", PRIOR), frame("original", PRIOR)),
-                4 => status.failed(false, FAILING, frame("other", PRIOR), frame("original", PRIOR)),
+                2 => status.failed(
+                    true,
+                    FAILING,
+                    frame("original", PRIOR),
+                    frame("original", PRIOR),
+                ),
+                3 => status.failed(
+                    false,
+                    NEWER,
+                    frame("original", PRIOR),
+                    frame("original", PRIOR),
+                ),
+                4 => status.failed(
+                    false,
+                    FAILING,
+                    frame("other", PRIOR),
+                    frame("original", PRIOR),
+                ),
                 _ => {
                     status.reset(true);
                     fail(&mut status);
@@ -325,11 +340,20 @@ mod tests {
 
     #[test]
     fn untracked_and_credentialed_destinations_remain_neutral() {
-        for candidate in ["http://user@localhost/dropped", "chrome://settings", "data:,fixture"] {
+        for candidate in [
+            "http://user@localhost/dropped",
+            "chrome://settings",
+            "data:,fixture",
+        ] {
             let mut status = PageStatus::default();
             status.before_browse(false, candidate, frame("original", PRIOR));
             status.loading_started();
-            status.failed(false, candidate, frame("original", PRIOR), frame("original", PRIOR));
+            status.failed(
+                false,
+                candidate,
+                frame("original", PRIOR),
+                frame("original", PRIOR),
+            );
             status.loading_finished(false, frame("original", PRIOR));
             assert!(!status.visible());
         }
