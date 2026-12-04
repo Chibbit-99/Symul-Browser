@@ -57,7 +57,10 @@ fn native_color_encoding_is_opaque_and_has_explicit_channel_order() {
         blue: 0x56,
     };
     assert_eq!(color.to_opaque_argb(), 0xff12_3456);
-    assert_eq!(Theme::Dark.chrome_palette().canvas.to_opaque_argb(), 0xff18_1620);
+    assert_eq!(
+        Theme::Dark.chrome_palette().canvas.to_opaque_argb(),
+        0xff18_1620
+    );
 }
 
 #[test]

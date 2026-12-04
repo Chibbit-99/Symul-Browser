@@ -11,7 +11,10 @@ fn page<'a>(address: &'a str, title: &'a str) -> BookmarkSource<'a> {
 fn saves_one_normalized_committed_page_and_reuses_its_id_without_mutation() {
     let mut session = SessionBookmarks::new(BookmarkScope::Regular);
     let BookmarkSave::Saved(id) = session
-        .save(page("HTTPS://Example.test:443/lesson?q=one#top", " Lesson "))
+        .save(page(
+            "HTTPS://Example.test:443/lesson?q=one#top",
+            " Lesson ",
+        ))
         .unwrap()
     else {
         panic!("first deliberate save should create a bookmark");
@@ -92,7 +95,10 @@ fn refusal_does_not_allocate_a_saved_entry_or_consume_its_slot() {
 
     assert!(session.entries().is_empty());
     assert!(matches!(
-        session.save(page("https://example.test/?mail=x@y.test", "Positive control")),
+        session.save(page(
+            "https://example.test/?mail=x@y.test",
+            "Positive control"
+        )),
         Ok(BookmarkSave::Saved(_))
     ));
     assert_eq!(session.entries().len(), 1);
@@ -101,7 +107,10 @@ fn refusal_does_not_allocate_a_saved_entry_or_consume_its_slot() {
 #[test]
 fn bounds_raw_and_encoded_urls_and_uses_bounded_safe_display_titles() {
     let mut session = SessionBookmarks::new(BookmarkScope::Regular);
-    let too_long_raw = format!("https://example.test/{}", "x".repeat(MAX_BOOKMARK_URL_BYTES));
+    let too_long_raw = format!(
+        "https://example.test/{}",
+        "x".repeat(MAX_BOOKMARK_URL_BYTES)
+    );
     let too_long_encoded = format!("https://example.test/{}", "é".repeat(400));
     assert!(too_long_encoded.len() < MAX_BOOKMARK_URL_BYTES);
     for address in [&too_long_raw, &too_long_encoded] {
@@ -169,5 +178,9 @@ fn private_and_independently_created_sessions_do_not_share_or_restore_entries() 
     assert_eq!(normal.entries()[0].title(), "Main");
     assert_eq!(separate.entries()[0].title(), "Separate");
     drop(normal);
-    assert!(SessionBookmarks::new(BookmarkScope::Regular).entries().is_empty());
+    assert!(
+        SessionBookmarks::new(BookmarkScope::Regular)
+            .entries()
+            .is_empty()
+    );
 }
