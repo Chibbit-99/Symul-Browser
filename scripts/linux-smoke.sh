@@ -55,7 +55,29 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_header("Location", "/symul-second")
             self.end_headers()
             return
+        if self.path == "/symul-alloy-default-attachment":
+            body = b"Symul disposable Alloy attachment fixture.\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Disposition", 'attachment; filename="symul-alloy-default-proof.txt"')
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
+            try:
+                self.end_headers()
+                print("Alloy fixture attachment headers sent.", flush=True)
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # A canceled download can close the response immediately.
+            return
         pages = {
+            "/symul-alloy-default-page": (
+                b'<!doctype html><meta charset="utf-8"><title>Alloy Download Fixture Ready</title>'
+                b'<style>html,body{margin:0}a,button{position:fixed;left:0;width:100%;height:50%;'
+                b'box-sizing:border-box;font:24px sans-serif}a{top:0;display:grid;place-items:center;'
+                b'background:#def}button{bottom:0}</style>'
+                b'<a href="/symul-alloy-default-attachment">Try test attachment</a>'
+                b'<button onclick="document.title=\'Alloy Source Still Active\'">Check source page</button>'
+            ),
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
@@ -145,14 +167,25 @@ grep -F '"GET /symul-redirect HTTP/' "$scratch/fixture.log"
 grep -F '"GET /symul-second HTTP/' "$scratch/fixture.log"
 menu_metrics() { python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" menu-metrics; }
 menu_baseline() {
-  local measured ignored_light ignored_dark
+  local measured previous="" stable=0 ignored_light ignored_dark
   for _ in {1..50}; do
     if measured="$(menu_metrics 2>"$scratch/menu-metrics.log")"; then
-      read -r menu_origin ignored_light ignored_dark <<< "$measured"
-      return 0
+      if [[ "$measured" == "$previous" ]]; then
+        stable=$((stable + 1))
+      else
+        stable=1
+        previous="$measured"
+      fi
+      if (( stable >= 4 )); then
+        read -r menu_origin ignored_light ignored_dark <<< "$measured"
+        return 0
+      fi
+    else
+      stable=0
     fi
     sleep 0.15
   done
+  printf 'The closed fixture did not settle before measuring the Menu: %s\n' "$previous" >&2
   cat "$scratch/menu-metrics.log" >&2
   return 1
 }
@@ -164,7 +197,8 @@ wait_menu() {
       case "$mode" in
         menu-light) (( current >= menu_origin + 24 && light >= 60 )) && return 0 ;;
         menu-dark) (( current >= menu_origin + 24 && dark >= 60 )) && return 0 ;;
-        menu-hidden) (( current >= menu_origin - 2 && current <= menu_origin + 2 )) && return 0 ;;
+        # Treat a small fixture-edge shift as closed, never the full menu row.
+        menu-hidden) (( current >= menu_origin - 7 && current <= menu_origin + 7 )) && return 0 ;;
       esac
     fi
     sleep 0.15
@@ -632,3 +666,99 @@ wait_title 'Symul | Start'
 echo "Native Stop canceled the active held load and a separate Reload fetched it again."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
+
+# A separate launch checks the currently attached Alloy view's default
+# attachment handling without sharing a download directory or changing CEF policy.
+# Keep Chromium's Linux singleton socket below the Unix path limit.
+download_case="$scratch/d"
+download_home="$download_case/home"
+download_destination="$download_home/Downloads"
+mkdir -p "$download_destination" "$download_case"/{config,data,cache,state,run,tmp,cwd}
+chmod 700 "$download_case/run"
+printf '%s\n' 'XDG_DOWNLOAD_DIR="$HOME/Downloads"' >"$download_case/config/user-dirs.dirs"
+
+assert_no_default_download() {
+  local artifact
+  artifact="$(find "$download_destination" -mindepth 1 -print -quit)"
+  if [[ -z "$artifact" ]]; then
+    artifact="$(find "$download_case" -ignore_readdir_race \
+      \( -iname '*symul-alloy-default-proof*' -o -iname '*.crdownload' \
+        -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)"
+  fi
+  if [[ -n "$artifact" ]]; then
+    printf 'The attached Alloy fixture produced an unexpected download artifact: %s\n' "$artifact" >&2
+    return 1
+  fi
+}
+default_attachment_hits() {
+  awk '/"GET \/symul-alloy-default-attachment HTTP\// { n++ } END { print n+0 }' "$scratch/fixture.log"
+}
+default_page_hits() {
+  awk '/"GET \/symul-alloy-default-page HTTP\// { n++ } END { print n+0 }' "$scratch/fixture.log"
+}
+
+download_browser="$(realpath -- "$1")"
+(
+  cd "$download_case/cwd"
+  exec env HOME="$download_home" XDG_CONFIG_HOME="$download_case/config" \
+    XDG_DATA_HOME="$download_case/data" XDG_CACHE_HOME="$download_case/cache" \
+    XDG_STATE_HOME="$download_case/state" XDG_RUNTIME_DIR="$download_case/run" \
+    XDG_DOWNLOAD_DIR="$download_destination" TMPDIR="$download_case/tmp" \
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$download_case/run/no-session-bus" \
+    SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$download_browser" \
+    "--start-url=http://127.0.0.1:$port/symul-alloy-default-page"
+) >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..120}; do
+  if ! kill -0 "$browser_pid" 2>/dev/null; then
+    wait "$browser_pid"
+    echo "Symul exited before showing the isolated attachment fixture." >&2
+    exit 1
+  fi
+  window="$(xdotool search --onlyvisible --name 'Symul.*Alloy Download Fixture Ready' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
+[[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
+assert_no_default_download
+
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+download_height="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == "HEIGHT" { print $2 }')"
+[[ "$download_height" =~ ^[0-9]+$ ]] && (( download_height >= 300 ))
+# The upper half of the web content is a single large attachment link.
+xdotool mousemove --window "$window" 200 "$((download_height / 3))" click 1
+confirmed_attachment=''
+for _ in {1..60}; do
+  assert_no_default_download
+  if grep -qF 'Alloy fixture attachment headers sent.' "$scratch/fixture.log"; then
+    confirmed_attachment=yes
+    break
+  fi
+  kill -0 "$browser_pid" 2>/dev/null
+  sleep 0.15
+done
+[[ "$confirmed_attachment" == yes && "$(default_attachment_hits)" == 1 ]] || {
+  echo "No single loopback attachment response followed the native link click." >&2
+  exit 1
+}
+
+# Check during a bounded observation window, not after profile teardown alone.
+for _ in {1..20}; do
+  kill -0 "$browser_pid" 2>/dev/null
+  xdotool getwindowname "$window" | grep -qF 'Alloy Download Fixture Ready'
+  assert_no_default_download
+  sleep 0.10
+done
+# A second real pointer action in the original document proves it still responds.
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
+wait_title 'Alloy Source Still Active'
+[[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
+assert_no_default_download
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated attached Alloy download fixture'
+assert_no_default_download
+echo "A native click reached the attached Alloy download fixture, retained its source page, and left no observed output."
