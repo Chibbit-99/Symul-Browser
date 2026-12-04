@@ -1,6 +1,12 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param([switch] $SignedRuntime)
+param(
+    [switch] $SignedRuntime,
+    [switch] $AppLocalCompatibility
+)
+if ($SignedRuntime -and $AppLocalCompatibility) {
+    throw 'Choose one optional inspection mode; do not combine them.'
+}
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -44,6 +50,8 @@ VERSION = "158.0.6+g23f1736+chromium-158.0.8127.89"
 ROOT = f"cef_binary_{VERSION}_windows64_minimal"
 URL = f"https://cef-builds.spotifycdn.com/{ROOT}.tar.bz2"
 SHA1 = "2abb78fcd3b07ea0fb2014e3867a0902f19f1731"
+MINIMAL_SIZE = 180_965_986
+MINIMAL_SHA256 = "1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a"
 SIGNED_URL = f"https://cef-builds.spotifycdn.com/cef_binary_{VERSION}_windows64_signed.tar.xz"
 SIGNED_SIZE = 145_221_464
 SIGNED_SHA1 = "78ab6a0c0301fa049b1cb080459031687f86b5c0"
@@ -51,7 +59,9 @@ SIGNED_SHA256 = "af0b2771a4e119a477047e5c920eb858ce0cc691dd75b8020a9ce1ff5159a40
 COMMIT = "23f1736e2d5e65155607a588e09ab3efd254dd38"
 ABI = "289b33a8be8a12a3"
 MIB = 1024 * 1024
-PES = ("Release/bootstrap.exe", "Release/chrome_elf.dll", "Release/libcef.dll")
+APP_LOCAL_PES = ("Release/bootstrap.exe", "Release/chrome_elf.dll")
+APP_LOCAL_REQUIRED = {*APP_LOCAL_PES, "include/cef_version.h"}
+PES = (*APP_LOCAL_PES, "Release/libcef.dll")
 REQUIRED = {
     *PES,
     "Release/d3dcompiler_47.dll",
@@ -151,14 +161,18 @@ class SignedXZReader:
         return bytes(result)
 
 
-def acquire(path, signed=False):
+def acquire(path, *, signed=False, app_local=False):
     # Pin both origin and filename. Do not load proxy overrides or accept redirects.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     sha1 = hashlib.sha1()
     sha256 = hashlib.sha256()
+    expected_size = SIGNED_SIZE if signed else MINIMAL_SIZE if app_local else None
+    expected_sha256 = SIGNED_SHA256 if signed else MINIMAL_SHA256 if app_local else None
     with opener.open(SIGNED_URL if signed else URL, timeout=60) as response, path.open("xb") as target:
         size = int(response.headers["Content-Length"])
-        if response.status != 200 or not 0 < size <= 256 * MIB or (signed and size != SIGNED_SIZE):
+        if response.status != 200 or not 0 < size <= 256 * MIB or (
+            expected_size is not None and size != expected_size
+        ):
             raise ValueError("Missing or incorrect pinned archive length")
         seen = 0
         while chunk := response.read(MIB):
@@ -171,8 +185,8 @@ def acquire(path, signed=False):
     digest = sha256.hexdigest()
     if seen != size or sha1.hexdigest() != (SIGNED_SHA1 if signed else SHA1):
         raise ValueError("Pinned archive SHA-1 or response length mismatch")
-    if signed and digest != SIGNED_SHA256:
-        raise ValueError("Pinned signed archive SHA-256 mismatch")
+    if expected_sha256 is not None and digest != expected_sha256:
+        raise ValueError("Pinned archive SHA-256 mismatch")
     return digest
 
 
@@ -196,7 +210,7 @@ def check_name(item, *, sdk_root=True):
     return "/".join(parts[1:] if sdk_root else parts)
 
 
-def audit_and_stage(path, target):
+def audit_and_stage(path, target, *, app_local=False):
     seen = {}
     prefixes = {}
     staged = set()
@@ -228,6 +242,8 @@ def audit_and_stage(path, target):
                     if name.startswith(("Release/", "Resources/")) and name not in BUILD_ONLY:
                         raise ValueError(f"Unreviewed runtime package member: {name!r}")
                     continue
+                if app_local and name not in APP_LOCAL_REQUIRED:
+                    continue
                 limit = 512 * MIB if name == "Release/libcef.dll" else 32 * MIB
                 if not 0 < item.size <= limit:
                     raise ValueError(f"Unexpected staged file size: {name!r}")
@@ -252,7 +268,7 @@ def audit_and_stage(path, target):
         for end in range(1, len(parts)):
             if seen.get("/".join(parts[:end])) is False:
                 raise ValueError(f"File used as archive directory: {name!r}")
-    missing = REQUIRED - staged
+    missing = (APP_LOCAL_REQUIRED if app_local else REQUIRED) - staged
     if missing:
         raise ValueError(f"Missing expected runtime files: {', '.join(sorted(missing))}")
     return sorted(staged)
@@ -411,20 +427,22 @@ if __name__ == "__main__":
     mode = sys.argv[2]
     if mode == "signed-metadata":
         check_runtime_metadata(target, required=True)
-    elif mode in {"minimal", "signed-runtime"}:
+    elif mode in {"minimal", "signed-runtime", "app-local-minimal"}:
         signed = mode == "signed-runtime"
+        app_local = mode == "app-local-minimal"
         target.mkdir(exist_ok=False)
         archive = work / ("download.tar.xz" if signed else "download.tar.bz2")
-        sha256 = acquire(archive, signed=signed)
+        sha256 = acquire(archive, signed=signed, app_local=app_local)
         if signed:
             members = audit_and_stage_signed(archive, target)
             for name in SIGNED_PES:
                 embedded_pe_status(target / name)  # Structural x64 PE check only.
             embedded = {}
         else:
-            members = audit_and_stage(archive, target)
+            members = audit_and_stage(archive, target, app_local=app_local)
             check_metadata(target)
-            embedded = {name: embedded_pe_status(target / name) for name in PES}
+            pe_files = APP_LOCAL_PES if app_local else PES
+            embedded = {name: embedded_pe_status(target / name) for name in pe_files}
         print(json.dumps({"archive_sha256": sha256, "members": members, "embedded": embedded}))
     else:
         raise ValueError("Unknown inspection mode")
@@ -439,9 +457,13 @@ function Invoke-SignToolVerify {
 }
 
 function Get-VerifiedEmbeddedThumbprint {
-    param([string] $Path)
+    param([string] $Path, [switch] $SummaryOnly)
     # No catalog source options: verify the object's own Authenticode signature.
-    Invoke-SignToolVerify -Arguments @('verify', '/pa', '/all', '/v', $Path) | Out-Host
+    if ($SummaryOnly) {
+        Invoke-SignToolVerify -Arguments @('verify', '/pa', '/all', $Path) | Out-Null
+    } else {
+        Invoke-SignToolVerify -Arguments @('verify', '/pa', '/all', '/v', $Path) | Out-Host
+    }
     $signature = Get-AuthenticodeSignature -LiteralPath $Path
     if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
         $null -eq $signature.SignerCertificate) {
@@ -454,6 +476,88 @@ function Get-VerifiedEmbeddedThumbprint {
     return $thumbprint.ToUpperInvariant()
 }
 
+function Get-AppLocalEmbeddedFact {
+    param([string] $Path, [string] $TableState)
+    switch -CaseSensitive ($TableState) {
+        'absent' {
+            return @{ status = 'absent'; signer = '' }
+        }
+        'present' {
+            try {
+                $signer = Get-VerifiedEmbeddedThumbprint -Path $Path -SummaryOnly
+                return @{ status = 'valid embedded signer'; signer = $signer }
+            } catch {
+                return @{ status = 'embedded signer unverified'; signer = '' }
+            }
+        }
+        default { throw "Unexpected PE certificate-table state for $([IO.Path]::GetFileName($Path))." }
+    }
+}
+
+function Write-AppLocalCompatibility {
+    param([object] $Work, [string] $AuthenticatedRuntime)
+
+    $appWork = New-Item -Path (Join-Path $Work.FullName 'app-local') -ItemType Directory
+    $localJson = $stageArchive | & $python '-I' '-S' '-' $appWork.FullName 'app-local-minimal'
+    if ($LASTEXITCODE -ne 0) {
+        throw 'Exact minimal archive digest, staging, or app-local PE inspection failed.'
+    }
+    $local = $localJson | ConvertFrom-Json -AsHashtable
+    if ($local['archive_sha256'] -notmatch '\A[0-9a-f]{64}\z') {
+        throw 'The app-local inspection did not report a minimal archive SHA-256 digest.'
+    }
+    $localStage = Join-Path $appWork.FullName 'stage'
+    $localPaths = @('Release/bootstrap.exe', 'Release/chrome_elf.dll', 'include/cef_version.h')
+    foreach ($name in $localPaths) {
+        if ($name -cnotin @($local['members'])) {
+            throw "Expected app-local diagnostic member not found: $name."
+        }
+    }
+
+    $entries = @(Get-Item -LiteralPath $localStage) + @(Get-ChildItem -LiteralPath $localStage -Recurse -Force)
+    foreach ($entry in $entries) {
+        if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Unexpected reparse point in app-local inspection staging.'
+        }
+    }
+
+    $elf = 'Release/chrome_elf.dll'
+    $bootstrap = 'Release/bootstrap.exe'
+    $appElfPath = Join-Path $localStage $elf
+    $appBootstrapPath = Join-Path $localStage $bootstrap
+    $managedElf = (Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $AuthenticatedRuntime $elf)).Hash
+    $appElf = (Get-FileHash -Algorithm SHA256 -LiteralPath $appElfPath).Hash
+    $elfMatches = $appElf -ceq $managedElf
+    if ($elfMatches) {
+        Write-Host 'chrome_elf.dll full-file SHA-256: app-local and catalog-authenticated managed copies match.'
+    } else {
+        Write-Host 'Blocker: chrome_elf.dll copies differ; managed catalog evidence does not identify the app-local file.'
+    }
+    $identities = @{}
+    $identities[$bootstrap] = Get-AppLocalEmbeddedFact -Path $appBootstrapPath -TableState ($local['embedded'][$bootstrap])
+    $identities[$elf] = Get-AppLocalEmbeddedFact -Path $appElfPath -TableState ($local['embedded'][$elf])
+    foreach ($name in @($bootstrap, $elf)) {
+        $fact = $identities[$name]
+        $extra = if ($fact['signer']) { " ($($fact['signer']))" } else { '' }
+        Write-Host "$name embedded signature: $($fact['status'])$extra"
+    }
+
+    $exe = $identities[$bootstrap]
+    $dll = $identities[$elf]
+    if ($exe['status'] -ceq 'absent' -and $dll['status'] -ceq 'absent') {
+        Write-Host 'Both PE certificate tables are absent. This does not provide embedded publisher authentication.'
+    } elseif ($exe['status'] -ceq 'embedded signer unverified' -or $dll['status'] -ceq 'embedded signer unverified') {
+        Write-Host 'Blocker: at least one present embedded signature could not be verified.'
+    } elseif ($exe['signer'] -and $exe['signer'] -ceq $dll['signer']) {
+        Write-Host 'Both files report the same valid primary embedded signer. This diagnostic does not approve that signer as a Symul identity.'
+    } else {
+        Write-Host 'Blocker: the bootstrap and adjacent DLL have different embedded signature identities or presence.'
+    }
+
+    Write-Host 'Launch remains blocked: the managed catalog does not authenticate the app-local launcher, and no Symul client DLL was inspected.'
+    Write-Host 'Diagnostic completed only. No binary ran, no catalog was registered, and nothing was installed or signed.'
+}
+
 $temp = Get-Item -LiteralPath $env:RUNNER_TEMP
 if (-not $temp.PSIsContainer -or ($temp.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
     throw 'RUNNER_TEMP must be an ordinary directory on the disposable runner.'
@@ -464,8 +568,10 @@ $work = New-Item -Path $workPath -ItemType Directory
 try {
     Push-Location -LiteralPath $temp.FullName
     try {
-        $mode = if ($SignedRuntime) { 'signed-runtime' } else { 'minimal' }
-        Write-Host "CEF provenance inspection mode: $mode"
+        $managedMode = $SignedRuntime -or $AppLocalCompatibility
+        $mode = if ($managedMode) { 'signed-runtime' } else { 'minimal' }
+        $diagnostic = if ($AppLocalCompatibility) { 'app-local compatibility' } else { $mode }
+        Write-Host "CEF provenance inspection mode: $diagnostic"
         $recordJson = $stageArchive | & $python '-I' '-S' '-' $work.FullName $mode
         if ($LASTEXITCODE -ne 0) {
             throw 'Pinned archive acquisition, staging, or metadata inspection failed.'
@@ -495,7 +601,7 @@ try {
         }
         Write-Host "Verified CEF catalog publisher: $verifiedSigner"
         $catalogMembers = @($members | Where-Object {
-            $_ -cne 'catalog.cat' -and ($SignedRuntime -or $_ -cne 'include/cef_version.h')
+            $_ -cne 'catalog.cat' -and ($managedMode -or $_ -cne 'include/cef_version.h')
         })
         foreach ($name in $catalogMembers) {
             try {
@@ -507,13 +613,17 @@ try {
         }
         Write-Host "Verified $($catalogMembers.Count) staged runtime and metadata catalog members."
 
-        if ($SignedRuntime) {
+        if ($managedMode) {
             $stageArchive | & $python '-I' '-S' '-' $work.FullName 'signed-metadata'
             if ($LASTEXITCODE -ne 0) {
                 throw 'Catalog-authenticated CEF version metadata did not match the pin.'
             }
-            Write-Host 'Result: exact Windows x64 managed CEF runtime authenticated for inspection only.'
-            Write-Host 'No installer or library ran. This does not authenticate a Symul launcher or prove sandboxed launch.'
+            if ($AppLocalCompatibility) {
+                Write-AppLocalCompatibility -Work $work -AuthenticatedRuntime $stage
+            } else {
+                Write-Host 'Result: exact Windows x64 managed CEF runtime authenticated for inspection only.'
+                Write-Host 'No installer or library ran. This does not authenticate a Symul launcher or prove sandboxed launch.'
+            }
             return
         }
 

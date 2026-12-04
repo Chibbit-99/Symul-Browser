@@ -27,4 +27,4 @@ jobs:
           architecture: x64
       - name: Verify the first-party archive and Windows catalog
         shell: pwsh
-        run: ./scripts/verify-windows-cef.ps1 -SignedRuntime
+        run: ./scripts/verify-windows-cef.ps1 -AppLocalCompatibility
