@@ -184,6 +184,10 @@ wrap_window_delegate! {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 1000, height: 680 }
         }
+
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 320, height: 300 }
+        }
     }
 
     impl PanelDelegate {}
@@ -207,6 +211,13 @@ wrap_window_delegate! {
                 return;
             }
             window.show();
+            self.tabs.window_resized(window);
+        }
+
+        fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
+            if let Some(window) = window {
+                self.tabs.window_resized(window);
+            }
         }
 
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
@@ -216,6 +227,10 @@ wrap_window_delegate! {
             } else {
                 self.tabs.on_accelerator(window, command)
             })
+        }
+
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            1
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
