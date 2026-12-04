@@ -4,3 +4,4 @@
 
 pub mod bookmark_candidates;
 pub mod history_rank;
+pub mod tab_history;
