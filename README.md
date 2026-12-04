@@ -4,7 +4,9 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Where things stand
 
-The first milestone is a small, sandboxed Linux browser window with a disposable-profile smoke test. The Rust implementation is not yet verified. Windows needs its own native entry point and launch test.
+The first native milestone passed on Ubuntu 22.04: Symul opened a local fixture in a real CEF window and closed normally with the sandbox configuration unchanged. This is a developer preview, not an installer. Windows needs its own native entry point and launch test.
+
+See [Linux development and launch](docs/linux-development.md) for the tested setup and [migration verification](docs/migration-verification-matrix.md) for which feature batches have independent evidence.
 
 The [Python UI concept](https://github.com/Chibbit-99/Symul-Browser/tree/2cc77f4493d775b01f43990912dafc0c7c4cd3fe) is a design reference, not the product or a dependency. See [UI direction](docs/ui-direction.md) for how its ideas map to the Rust implementation and [feature claims](docs/feature-claims.md) for ownership and tests.
 
