@@ -674,9 +674,11 @@ impl Tabs {
     }
 
     pub(super) fn window_resized(&self, window: &Window) {
-        if !self.destroyed.get()
-            && self.strip_width.get() != client_width(window)
-            && window.view_for_id(TAB_STRIP).is_some()
+        if self.destroyed.get() {
+            return;
+        }
+        navigation::window_resized(window);
+        if self.strip_width.get() != client_width(window) && window.view_for_id(TAB_STRIP).is_some()
         {
             self.update_labels(window);
         }
