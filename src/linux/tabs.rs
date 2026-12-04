@@ -10,7 +10,9 @@ use cef::*;
 use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
 
 use super::{
-    APP_NAME, PageClient, PageViewStyle, appearance::ChromeAppearance, navigation,
+    APP_NAME, PageClient, PageViewStyle,
+    appearance::ChromeAppearance,
+    navigation,
     tab_switcher::{self, Picker},
 };
 

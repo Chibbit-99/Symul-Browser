@@ -122,10 +122,8 @@ impl Picker {
         for _ in 0..capacity {
             let target = Rc::new(Cell::new(None));
             let mut result_delegate = ResultButton::new(tabs.clone(), Rc::clone(&target));
-            let button = label_button_create(
-                Some(&mut result_delegate),
-                Some(&CefString::from("")),
-            )?;
+            let button =
+                label_button_create(Some(&mut result_delegate), Some(&CefString::from("")))?;
             button.set_visible(0);
             panel.add_child_view(Some(&mut View::from(&button)));
             results.push(ResultControl { button, target });
@@ -299,11 +297,16 @@ mod tests {
     fn summary_is_compact_and_keeps_the_local_tab_count() {
         let mut model = Chrome::default();
         model.open_tab("Fixture one").unwrap();
-        model.open_tab("A second fixture with a long title").unwrap();
+        model
+            .open_tab("A second fixture with a long title")
+            .unwrap();
 
         let view = project(&model);
         assert_eq!(view.caption, "A second fixture wit · 2 tabs");
-        assert!(view.summary_name.contains("A second fixture with a long title"));
+        assert!(
+            view.summary_name
+                .contains("A second fixture with a long title")
+        );
         assert!(!view.expanded);
         assert!(view.rows.is_empty());
     }
