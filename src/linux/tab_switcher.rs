@@ -128,7 +128,11 @@ impl Picker {
             panel.add_child_view(Some(&mut View::from(&button)));
             results.push(ResultControl { button, target });
         }
-        let empty = label_button_create(None, Some(&CefString::from("No matching tabs")))?;
+        let mut empty_delegate = EmptyStatus::new();
+        let empty = label_button_create(
+            Some(&mut empty_delegate),
+            Some(&CefString::from("No matching tabs")),
+        )?;
         empty.set_enabled(0);
         empty.set_focusable(0);
         empty.set_visible(0);
@@ -240,6 +244,14 @@ wrap_button_delegate! {
             }
         }
     }
+}
+
+// CEF requires a non-null ButtonDelegate even for a disabled LabelButton.
+wrap_button_delegate! {
+    struct EmptyStatus {}
+
+    impl ViewDelegate {}
+    impl ButtonDelegate {}
 }
 
 wrap_textfield_delegate! {
