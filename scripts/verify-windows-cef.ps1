@@ -1,6 +1,6 @@
 #Requires -Version 7.4
 [CmdletBinding()]
-param()
+param([switch] $SignedRuntime)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -25,6 +25,7 @@ $stageArchive = @'
 import bz2
 import hashlib
 import json
+import lzma
 from pathlib import Path
 import re
 import struct
@@ -43,6 +44,10 @@ VERSION = "158.0.6+g23f1736+chromium-158.0.8127.89"
 ROOT = f"cef_binary_{VERSION}_windows64_minimal"
 URL = f"https://cef-builds.spotifycdn.com/{ROOT}.tar.bz2"
 SHA1 = "2abb78fcd3b07ea0fb2014e3867a0902f19f1731"
+SIGNED_URL = f"https://cef-builds.spotifycdn.com/cef_binary_{VERSION}_windows64_signed.tar.xz"
+SIGNED_SIZE = 145_221_464
+SIGNED_SHA1 = "78ab6a0c0301fa049b1cb080459031687f86b5c0"
+SIGNED_SHA256 = "af0b2771a4e119a477047e5c920eb858ce0cc691dd75b8020a9ce1ff5159a40a"
 COMMIT = "23f1736e2d5e65155607a588e09ab3efd254dd38"
 ABI = "289b33a8be8a12a3"
 MIB = 1024 * 1024
@@ -68,6 +73,22 @@ EXTRA = {
     "cef_version.json",
 }
 BUILD_ONLY = {"Release/libcef.lib"}
+SIGNED_PES = ("Release/libcef.dll", "Release/chrome_elf.dll")
+SIGNED_REQUIRED = {
+    *SIGNED_PES,
+    "catalog.cat",
+    "cef_version.json",
+    "Release/chrome_100_percent.pak",
+    "Release/chrome_200_percent.pak",
+    "Release/icudtl.dat",
+    "Release/resources.pak",
+    "Release/locales/en-US.pak",
+}
+SIGNED_OPTIONAL = {
+    "CREDITS.html", "LICENSE.txt", "README.txt",
+    "Release/d3dcompiler_47.dll", "Release/dxcompiler.dll", "Release/v8_context_snapshot.bin",
+    "Release/vk_swiftshader.dll", "Release/vk_swiftshader_icd.json", "Release/vulkan-1.dll",
+}
 RESERVED = {"CON", "PRN", "AUX", "NUL"} | {
     f"{prefix}{digit}" for prefix in ("COM", "LPT") for digit in range(10)
 }
@@ -91,15 +112,54 @@ class LimitedReader:
         return data
 
 
-def acquire(path):
+class SignedXZReader:
+    """Bound decompressor memory, output, and trailing padding; accept one XZ stream."""
+
+    def __init__(self, source):
+        self.source = source
+        self.decoder = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=128 * MIB)
+        self.total = 0
+        self.finished = False
+
+    def read(self, size):
+        if not 0 < size <= MIB:
+            raise ValueError("XZ read exceeded chunk bound")
+        result = bytearray()
+        while len(result) < size and not self.finished:
+            if self.decoder.eof:
+                padding = self.decoder.unused_data or self.source.read(64 * 1024)
+                count = 0
+                while padding:
+                    count += len(padding)
+                    if count > MIB or padding.strip(b"\0"):
+                        raise ValueError("Unexpected trailing XZ data")
+                    padding = self.source.read(64 * 1024)
+                if count % 4:
+                    raise ValueError("Malformed XZ stream padding")
+                self.finished = True
+                break
+            incoming = self.source.read(64 * 1024) if self.decoder.needs_input else b""
+            if not incoming and self.decoder.needs_input:
+                raise ValueError("Truncated XZ stream")
+            decoded = self.decoder.decompress(incoming, max_length=size - len(result))
+            if not decoded and not self.decoder.eof and not self.decoder.needs_input:
+                raise ValueError("XZ decoder made no progress")
+            self.total += len(decoded)
+            if self.total > 512 * MIB:
+                raise ValueError("Signed archive exceeded decompressed byte limit")
+            result.extend(decoded)
+        return bytes(result)
+
+
+def acquire(path, signed=False):
     # Pin both origin and filename. Do not load proxy overrides or accept redirects.
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     sha1 = hashlib.sha1()
     sha256 = hashlib.sha256()
-    with opener.open(URL, timeout=60) as response, path.open("xb") as target:
+    with opener.open(SIGNED_URL if signed else URL, timeout=60) as response, path.open("xb") as target:
         size = int(response.headers["Content-Length"])
-        if response.status != 200 or not 0 < size <= 256 * MIB:
-            raise ValueError("Missing or out-of-range pinned archive length")
+        if response.status != 200 or not 0 < size <= 256 * MIB or (signed and size != SIGNED_SIZE):
+            raise ValueError("Missing or incorrect pinned archive length")
         seen = 0
         while chunk := response.read(MIB):
             seen += len(chunk)
@@ -108,14 +168,17 @@ def acquire(path):
             sha1.update(chunk)
             sha256.update(chunk)
             target.write(chunk)
-    if seen != size or sha1.hexdigest() != SHA1:
+    digest = sha256.hexdigest()
+    if seen != size or sha1.hexdigest() != (SIGNED_SHA1 if signed else SHA1):
         raise ValueError("Pinned archive SHA-1 or response length mismatch")
-    return sha256.hexdigest()
+    if signed and digest != SIGNED_SHA256:
+        raise ValueError("Pinned signed archive SHA-256 mismatch")
+    return digest
 
 
-def check_name(item):
+def check_name(item, *, sdk_root=True):
     parts = item.name.split("/")
-    if not parts or parts[0] != ROOT or any(
+    if (sdk_root and parts[0] != ROOT) or any(
         not re.fullmatch(r"[A-Za-z0-9_+.-]{1,240}", part, re.ASCII)
         or part.endswith(".")
         or part.split(".")[0].upper() in RESERVED
@@ -126,11 +189,11 @@ def check_name(item):
         raise ValueError(f"Refusing non-regular tar entry: {item.name!r}")
     if item.sparse is not None or item.linkname or item.size < 0:
         raise ValueError(f"Refusing sparse, linked or malformed entry: {item.name!r}")
-    if not item.isdir() and len(parts) == 1:
+    if sdk_root and not item.isdir() and len(parts) == 1:
         raise ValueError("SDK root is not a directory")
     if item.isdir() and item.size != 0:
         raise ValueError("Malformed archive directory")
-    return "/".join(parts[1:])
+    return "/".join(parts[1:] if sdk_root else parts)
 
 
 def audit_and_stage(path, target):
@@ -195,6 +258,74 @@ def audit_and_stage(path, target):
     return sorted(staged)
 
 
+def audit_and_stage_signed(path, target):
+    # Use the layout expected by the official installer: a flat tar whose root
+    # holds the signed catalog and JSON. Do not apply SDK layout rules or TAR metadata.
+    seen = set()
+    staged = set()
+    with path.open("rb") as source:
+        reader = SignedXZReader(source)
+
+        def take(size):
+            data = reader.read(size)
+            if len(data) != size:
+                raise ValueError("Truncated signed TAR data")
+            return data
+
+        while True:
+            header = take(tarfile.BLOCKSIZE)
+            if not header.strip(b"\0"):
+                if take(tarfile.BLOCKSIZE).strip(b"\0"):
+                    raise ValueError("Invalid signed TAR terminator")
+                while tail := reader.read(MIB):
+                    if tail.strip(b"\0"):
+                        raise ValueError("Unexpected data after signed TAR terminator")
+                break
+            # Parsing one 512-byte header validates its checksum without processing
+            # links, sparse maps, GNU long names or PAX path/type overrides.
+            item = tarfile.TarInfo.frombuf(header, "ascii", "strict")
+            if len(seen) >= 5000:
+                raise ValueError("Too many signed TAR entries")
+            if item.name.startswith("./"):
+                item.name = item.name[2:]
+            if item.name == "." and item.type == tarfile.DIRTYPE and item.size == 0 and not item.linkname:
+                name = "."
+            else:
+                name = check_name(item, sdk_root=False)
+            lower = name.lower()
+            if lower in seen:
+                raise ValueError(f"Duplicate signed TAR entry: {name!r}")
+            seen.add(lower)
+            if item.isdir():
+                if name not in {".", "Release", "Release/locales"}:
+                    raise ValueError(f"Unreviewed signed TAR directory: {name!r}")
+                continue
+            if name not in SIGNED_REQUIRED and name not in SIGNED_OPTIONAL and not re.fullmatch(
+                r"Release/locales/[A-Za-z0-9-]+(?:_(?:MASCULINE|FEMININE|NEUTER))?[.]pak", name,
+            ):
+                raise ValueError(f"Unreviewed signed TAR member: {name!r}")
+            limit = 512 * MIB if name == "Release/libcef.dll" else 32 * MIB
+            if name == "cef_version.json":
+                limit = 64 * 1024
+            if not 0 < item.size <= limit:
+                raise ValueError(f"Unexpected signed TAR member size: {name!r}")
+            destination = target.joinpath(*name.split("/"))
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            with destination.open("xb") as target_file:
+                remaining = item.size
+                while remaining:
+                    chunk = take(min(remaining, MIB))
+                    target_file.write(chunk)
+                    remaining -= len(chunk)
+            padding = -item.size % tarfile.BLOCKSIZE
+            if padding and take(padding).strip(b"\0"):
+                raise ValueError(f"Nonzero signed TAR member padding: {name!r}")
+            staged.add(name)
+    if missing := SIGNED_REQUIRED - staged:
+        raise ValueError(f"Missing expected signed runtime files: {', '.join(sorted(missing))}")
+    return sorted(staged)
+
+
 def embedded_pe_status(path):
     # IMAGE_DIRECTORY_ENTRY_SECURITY stores a file offset, not an RVA.
     # Distinguish no table from a malformed/untrusted embedded signature.
@@ -247,6 +378,10 @@ def check_metadata(target):
         if len(actual) != 1 or actual[0].lower() != expected.lower():
             raise ValueError(f"Archive header mismatch: {name}")
 
+    check_runtime_metadata(target)
+
+
+def check_runtime_metadata(target, *, required=False):
     def unique_keys(pairs):
         result = {}
         for key, value in pairs:
@@ -256,6 +391,8 @@ def check_metadata(target):
         return result
 
     path = target / "cef_version.json"
+    if required and not path.is_file():
+        raise ValueError("Missing catalog-authenticated CEF version metadata")
     if path.is_file():
         if path.stat().st_size > 64 * 1024:
             raise ValueError("CEF version metadata too large")
@@ -270,17 +407,27 @@ def check_metadata(target):
 
 if __name__ == "__main__":
     work = Path(sys.argv[1])
-    archive = work / "download.tar.bz2"
     target = work / "stage"
-    target.mkdir(exist_ok=False)
-    sha256 = acquire(archive)
-    members = audit_and_stage(archive, target)
-    check_metadata(target)
-    print(json.dumps({
-        "archive_sha256": sha256,
-        "members": members,
-        "embedded": {name: embedded_pe_status(target / name) for name in PES},
-    }))
+    mode = sys.argv[2]
+    if mode == "signed-metadata":
+        check_runtime_metadata(target, required=True)
+    elif mode in {"minimal", "signed-runtime"}:
+        signed = mode == "signed-runtime"
+        target.mkdir(exist_ok=False)
+        archive = work / ("download.tar.xz" if signed else "download.tar.bz2")
+        sha256 = acquire(archive, signed=signed)
+        if signed:
+            members = audit_and_stage_signed(archive, target)
+            for name in SIGNED_PES:
+                embedded_pe_status(target / name)  # Structural x64 PE check only.
+            embedded = {}
+        else:
+            members = audit_and_stage(archive, target)
+            check_metadata(target)
+            embedded = {name: embedded_pe_status(target / name) for name in PES}
+        print(json.dumps({"archive_sha256": sha256, "members": members, "embedded": embedded}))
+    else:
+        raise ValueError("Unknown inspection mode")
 '@
 
 function Invoke-SignToolVerify {
@@ -317,7 +464,9 @@ $work = New-Item -Path $workPath -ItemType Directory
 try {
     Push-Location -LiteralPath $temp.FullName
     try {
-        $recordJson = $stageArchive | & $python '-I' '-S' '-' $work.FullName
+        $mode = if ($SignedRuntime) { 'signed-runtime' } else { 'minimal' }
+        Write-Host "CEF provenance inspection mode: $mode"
+        $recordJson = $stageArchive | & $python '-I' '-S' '-' $work.FullName $mode
         if ($LASTEXITCODE -ne 0) {
             throw 'Pinned archive acquisition, staging, or metadata inspection failed.'
         }
@@ -345,12 +494,28 @@ try {
             throw "Pinned CEF catalog signer mismatch: observed $verifiedSigner."
         }
         Write-Host "Verified CEF catalog publisher: $verifiedSigner"
-        $catalogMembers = @($members | Where-Object { $_ -cne 'catalog.cat' -and $_ -cne 'include/cef_version.h' })
+        $catalogMembers = @($members | Where-Object {
+            $_ -cne 'catalog.cat' -and ($SignedRuntime -or $_ -cne 'include/cef_version.h')
+        })
         foreach ($name in $catalogMembers) {
-            Invoke-SignToolVerify -Arguments @('verify', '/pa', '/c', $catalog, (Join-Path $stage $name)) |
-                Out-Null
+            try {
+                Invoke-SignToolVerify -Arguments @('verify', '/pa', '/c', $catalog, (Join-Path $stage $name)) |
+                    Out-Null
+            } catch {
+                throw "Catalog verification failed for staged member $name. $($_.Exception.Message)"
+            }
         }
         Write-Host "Verified $($catalogMembers.Count) staged runtime and metadata catalog members."
+
+        if ($SignedRuntime) {
+            $stageArchive | & $python '-I' '-S' '-' $work.FullName 'signed-metadata'
+            if ($LASTEXITCODE -ne 0) {
+                throw 'Catalog-authenticated CEF version metadata did not match the pin.'
+            }
+            Write-Host 'Result: exact Windows x64 managed CEF runtime authenticated for inspection only.'
+            Write-Host 'No installer or library ran. This does not authenticate a Symul launcher or prove sandboxed launch.'
+            return
+        }
 
         $states = @{}
         foreach ($name in @('Release/bootstrap.exe', 'Release/chrome_elf.dll', 'Release/libcef.dll')) {
