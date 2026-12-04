@@ -124,9 +124,9 @@ impl Tabs {
         let shelf = Rc::new(LinkShelf::build(
             self.appearance,
             move |window, address| {
-                owner.upgrade().is_some_and(|tabs| {
-                    tabs.can_open_tab() && tabs.open(window, address).is_some()
-                })
+                owner
+                    .upgrade()
+                    .is_some_and(|tabs| tabs.can_open_tab() && tabs.open(window, address).is_some())
             },
             move |_| {
                 if let Some(menu) = restore.upgrade().and_then(|tabs| tabs.menu()) {

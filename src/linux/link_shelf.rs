@@ -189,7 +189,14 @@ impl LinkShelf {
         }))?;
         appearance.apply_tab_strip(&panel);
         let (header, header_layout) = row()?;
-        let heading = control(&driver, appearance, Action::Display, 0, "Session links", 120)?;
+        let heading = control(
+            &driver,
+            appearance,
+            Action::Display,
+            0,
+            "Session links",
+            120,
+        )?;
         add_flexible(&header, &header_layout, View::from(&heading));
         let close = control(&driver, appearance, Action::Close, 0, "Close", 62)?;
         header.add_child_view(Some(&mut View::from(&close)));
@@ -221,7 +228,14 @@ impl LinkShelf {
         panel.add_child_view(Some(&mut View::from(&list)));
 
         let (actions, _) = row()?;
-        let open = control(&driver, appearance, Action::Open, OPEN, "Open in new tab", 144)?;
+        let open = control(
+            &driver,
+            appearance,
+            Action::Open,
+            OPEN,
+            "Open in new tab",
+            144,
+        )?;
         let remove = control(&driver, appearance, Action::Remove, REMOVE, "Remove", 82)?;
         actions.add_child_view(Some(&mut View::from(&open)));
         actions.add_child_view(Some(&mut View::from(&remove)));
@@ -374,7 +388,9 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
                 .borrow()
                 .current()
                 .map(|url| url.as_str().to_owned());
-            let Some(destination) = destination else { return };
+            let Some(destination) = destination else {
+                return;
+            };
             if (driver.open_link)(window, &destination) {
                 hide(window, driver, false);
                 return;
@@ -504,7 +520,10 @@ mod tests {
     fn numbering_stays_bounded_and_duplicate_selection_does_not_insert() {
         let mut shelf = SessionLinks::default();
         for i in 0..LIMIT {
-            assert_eq!(shelf.add(&format!("http://example.test/{i}")), Status::Added);
+            assert_eq!(
+                shelf.add(&format!("http://example.test/{i}")),
+                Status::Added
+            );
         }
         assert_eq!(shelf.add("http://example.test/new"), Status::AtCapacity);
         assert_eq!(shelf.add("HTTP://Example.test:80/0"), Status::AlreadyAdded);
