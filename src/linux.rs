@@ -11,6 +11,8 @@ use std::{
 use cef::*;
 use symul::launch;
 
+mod navigation;
+
 const APP_NAME: &str = "Symul";
 type StartupError = Rc<Cell<Option<&'static str>>>;
 
@@ -195,10 +197,18 @@ wrap_window_delegate! {
                 (window, self.webview.borrow().as_ref())
             {
                 window.set_title(Some(&CefString::from(APP_NAME)));
-                window.add_child_view(Some(&mut View::from(webview)));
+                if navigation::install(window, webview).is_none() {
+                    eprintln!("Symul: native navigation controls are unavailable");
+                    window.add_child_view(Some(&mut View::from(webview)));
+                }
                 window.show();
                 webview.request_focus();
             }
+        }
+
+        fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
+            i32::from(command == navigation::FOCUS_ADDRESS
+                && window.is_some_and(|window| navigation::focus_address(window)))
         }
 
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
@@ -224,6 +234,10 @@ wrap_client! {
 
         fn display_handler(&self) -> Option<DisplayHandler> {
             Some(NativeTitle::new())
+        }
+
+        fn load_handler(&self) -> Option<LoadHandler> {
+            Some(NavigationProgress::new())
         }
     }
 }
@@ -261,6 +275,15 @@ wrap_display_handler! {
     struct NativeTitle;
 
     impl DisplayHandler {
+        fn on_address_change(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            url: Option<&CefString>,
+        ) {
+            navigation::address_changed(browser, frame, url);
+        }
+
         fn on_title_change(&self, browser: Option<&mut Browser>, title: Option<&CefString>) {
             let window = browser_view_get_for_browser(browser).and_then(|view| view.window());
             let Some(window) = window else { return };
@@ -277,6 +300,22 @@ wrap_display_handler! {
                 format!("{APP_NAME} | {}", subtitle.trim())
             };
             window.set_title(Some(&CefString::from(display.as_str())));
+        }
+    }
+}
+
+wrap_load_handler! {
+    struct NavigationProgress {}
+
+    impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            _loading: i32,
+            can_back: i32,
+            can_forward: i32,
+        ) {
+            navigation::loading_changed(browser, can_back, can_forward);
         }
     }
 }
