@@ -2,6 +2,8 @@
 
 use std::str::FromStr;
 
+pub mod divider;
+
 /// A nonempty rectangle with finite coordinates and representable dimensions.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Frame {
