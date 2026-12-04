@@ -560,10 +560,22 @@ impl Tabs {
         }
     }
 
+    pub(super) fn refresh_tab_audio(&self, window: &Window) {
+        if !self.destroyed.get() {
+            self.render_switcher(window);
+        }
+    }
+
     fn render_switcher(&self, window: &Window) {
         let picker = self.picker.borrow().clone();
         if let Some(picker) = picker {
-            let projection = tab_switcher::project(&self.model.borrow());
+            let sound_muted = window
+                .view_for_id(navigation::ACTIVE_VIEW_ID)
+                .and_then(|view| view.as_browser_view())
+                .and_then(|view| view.browser())
+                .as_ref()
+                .and_then(super::tab_audio::read);
+            let projection = tab_switcher::project(&self.model.borrow(), sound_muted);
             picker.render(
                 window,
                 &projection,

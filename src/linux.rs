@@ -20,6 +20,7 @@ mod link_menu;
 mod link_shelf;
 mod navigation;
 mod page_status;
+mod tab_audio;
 mod tab_switcher;
 mod tabs;
 
@@ -281,7 +282,7 @@ wrap_client! {
         }
 
         fn input_handler(&self) -> Option<InputHandler> {
-            Some(navigation::shortcut_handler())
+            Some(navigation::shortcut_handler(self.tabs.clone(), self.id))
         }
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {

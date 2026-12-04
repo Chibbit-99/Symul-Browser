@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -116,9 +116,18 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    minimum_width = 300 if theme == "menu-metrics" or theme.startswith("narrow-tab-") else 420
+    minimum_width = 300 if theme == "menu-metrics" or theme.startswith(("narrow-tab-", "summary-")) else 420
     if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme.startswith("summary-"):
+        # Inside the closed native current-tab button, away from the pointer.
+        # Only a confirmed CEF mute flag selects this palette when closed.
+        summary = counts(16, 53, 22, 14)
+        expected = 0xe7def4 if theme == "summary-muted" else 0xf3f2f8
+        if summary[expected] < 100:
+            raise SystemExit(f"{theme}: expected tab summary paint, got {summary.most_common(5)}")
+        print(f"{theme}: native summary marker verified.")
+        raise SystemExit(0)
     if theme.startswith("narrow-tab-"):
         # At 320px, sample the native strip's outer padding, outside its controls.
         # A separate plain fixture patch below the open menu must remain white.

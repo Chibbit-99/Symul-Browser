@@ -501,10 +501,27 @@ wait_title 'Local Navigation Ready'
 [[ "$(other_tab_requests)" == "$narrow_other_before" ]]
 echo "The narrow native address field accepted a new URL and compact Back restored the prior page."
 
+# Page mute exposes the real CEF flag in the closed current-tab summary.
+# These two resident tabs share the fixture origin but never the mute state.
+mute_counts_before="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool mousemove --window "$window" 160 290 click 1
+wait_palette summary-unmuted
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-muted
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul Extra Tab 2'
+wait_palette summary-unmuted
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Local Navigation Ready'
+wait_palette summary-muted
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$mute_counts_before" ]]
+
 # App shortcuts apply to a focused page, not to either text editor.
 xdotool mousemove --window "$window" 160 290 click 1
 xdotool key --clearmodifiers alt+Right
 wait_title 'Narrow Address Ready'
+wait_palette summary-muted
 xdotool keydown Alt_L keydown Home
 sleep 1.2
 xdotool keyup Home keyup Alt_L
@@ -517,16 +534,21 @@ wait_title 'Local Navigation Ready'
 
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "xhttp://127.0.0.1:$port/symul-keyboard-editor"
-xdotool key --clearmodifiers alt+Left alt+Right alt+Home
+xdotool key --clearmodifiers ctrl+shift+m alt+Left alt+Right alt+Home
 wait_title 'Local Navigation Ready'
+wait_palette summary-muted
 # Ordinary Home/Right and BackSpace must edit the unsent draft normally.
 xdotool key --clearmodifiers Home Right BackSpace Return
 wait_title 'Shortcut Editor Ready'
 [[ "$(grep -cF '"GET /symul-keyboard-editor HTTP/' "$scratch/fixture.log")" == 1 ]]
-xdotool key --clearmodifiers alt+Left alt+Right alt+Home
+xdotool key --clearmodifiers ctrl+shift+m alt+Left alt+Right alt+Home
 xdotool type --clearmodifiers safe
 wait_title 'Web Editor Retained'
+wait_palette summary-muted
 xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers ctrl+shift+m
+wait_palette summary-unmuted
+echo "The native mute flag was independent across same-origin tabs, survived navigation, and both editors left it unchanged."
 xdotool key --clearmodifiers alt+Left
 wait_title 'Local Navigation Ready'
 [[ "$(other_tab_requests)" == "$narrow_other_before" ]]
