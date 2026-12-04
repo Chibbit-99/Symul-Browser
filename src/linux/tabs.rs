@@ -212,7 +212,7 @@ impl Tabs {
             }
             app_menu::CLOSE_MENU => self.menu().is_some_and(|menu| menu.close(window, true)),
             link_shelf::CLOSE_SHELF => self.shelf().is_some_and(|shelf| shelf.close(window, true)),
-            find_bar::OPEN_FIND => {
+            find_bar::OPEN_FIND | find_bar::OPEN_FIND_CASE => {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
                 }
@@ -220,7 +220,12 @@ impl Tabs {
                     menu.close(window, true);
                 }
                 self.dismiss_shelf(window);
-                self.find_bar().is_some_and(|bar| bar.open(window))
+                let mode = if command == find_bar::OPEN_FIND_CASE {
+                    find_bar::Mode::MatchCase
+                } else {
+                    find_bar::Mode::IgnoreCase
+                };
+                self.find_bar().is_some_and(|bar| bar.open(window, mode))
             }
             tab_switcher::ESCAPE_PICKER => self.switcher_key(window, SwitcherKey::Cancel),
             tab_switcher::TOGGLE => {

@@ -93,6 +93,7 @@ const WELCOME_HTML: &str = r#"<!doctype html>
         <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
         <div><dt>Move this tab earlier or later while the page has focus</dt><dd><kbd>Ctrl + Shift + Page Up / Page Down</kbd></dd></div>
         <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
+        <div><dt>Find matching case</dt><dd><kbd>Ctrl + Shift + F</kbd></dd></div>
         <div><dt>Mute this page until you navigate</dt><dd><kbd>Ctrl + Shift + M</kbd></dd></div>
       </dl>
     </section>
