@@ -24,6 +24,8 @@ mod navigation;
 mod page_status;
 mod site_receipt;
 mod tab_audio;
+#[cfg(test)]
+mod tab_history;
 mod tab_switcher;
 mod tabs;
 
