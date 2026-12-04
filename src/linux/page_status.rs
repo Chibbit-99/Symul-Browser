@@ -212,8 +212,12 @@ impl PageStatus {
                 .zip(current.as_ref())
                 .is_some_and(|(a, b)| a.id == b.id),
             current.as_ref() == Some(&attempt.prior),
-            current.as_ref().is_some_and(|frame| frame.address == attempt.address),
-            current.as_ref().is_some_and(|frame| frame.address == CHROMIUM_ERROR_PAGE),
+            current
+                .as_ref()
+                .is_some_and(|frame| frame.address == attempt.address),
+            current
+                .as_ref()
+                .is_some_and(|frame| frame.address == CHROMIUM_ERROR_PAGE),
         ));
         if !aborted_or_unknown
             && attempt.address == address
@@ -276,8 +280,12 @@ pub(super) fn show(window: &Window, visible: bool) {
         trace(format_args!(
             "native view_present={} visible={} laid_out={}",
             native_view.is_some(),
-            native_view.as_ref().is_some_and(|view| view.is_visible() != 0),
-            native_view.as_ref().is_some_and(|view| view.bounds().height >= 20),
+            native_view
+                .as_ref()
+                .is_some_and(|view| view.is_visible() != 0),
+            native_view
+                .as_ref()
+                .is_some_and(|view| view.bounds().height >= 20),
         ));
     }
 }
