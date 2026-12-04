@@ -32,11 +32,7 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
-    pub(super) fn install(
-        self: &Rc<Self>,
-        window: &Window,
-        initial_address: &str,
-    ) -> Option<()> {
+    pub(super) fn install(self: &Rc<Self>, window: &Window, initial_address: &str) -> Option<()> {
         let navigation = navigation::toolbar(window)?;
         let strip = panel_create(None)?;
         strip.set_id(TAB_STRIP);
@@ -153,9 +149,16 @@ impl Tabs {
     }
 
     pub(super) fn title_changed(&self, id: TabId, title: &str, window: Option<&Window>) {
-        let title: String = title.chars().filter(|ch| !ch.is_control()).take(120).collect();
+        let title: String = title
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(120)
+            .collect();
         let updated = self.model.borrow_mut().set_title(id, &title);
-        if updated && let Some(window) = window && !self.destroyed.get() {
+        if updated
+            && let Some(window) = window
+            && !self.destroyed.get()
+        {
             self.update_labels(window);
         }
     }
@@ -176,14 +179,20 @@ impl Tabs {
         };
         drop(removed);
         let empty = self.browsers.borrow().is_empty() && self.views.borrow().is_empty();
-        if !empty && !self.destroyed.get() && let Some(window) = window {
+        if !empty
+            && !self.destroyed.get()
+            && let Some(window) = window
+        {
             self.present(window, false);
         }
         empty
     }
 
     pub(super) fn can_close_window(&self) -> bool {
-        let hosts: Vec<_> = self.views.borrow().iter()
+        let hosts: Vec<_> = self
+            .views
+            .borrow()
+            .iter()
             .filter_map(|tab| tab.view.browser()?.host())
             .collect();
         // Each browser may initiate asynchronous beforeunload handling. Do not
@@ -204,7 +213,10 @@ impl Tabs {
 
     pub(super) fn present(&self, window: &Window, focus: bool) {
         let active = self.model.borrow().view(u32::MAX).active;
-        let views: Vec<_> = self.views.borrow().iter()
+        let views: Vec<_> = self
+            .views
+            .borrow()
+            .iter()
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         for (id, view) in &views {
@@ -243,15 +255,26 @@ impl Tabs {
                 || APP_NAME.to_owned(),
                 |_| format!("{APP_NAME} | {}", strip.active_title),
             );
-            let labels: Vec<_> = strip.visible_tabs.iter().map(|tab| {
-                let text: String = tab.title().chars().take(28).collect();
-                let marker = if Some(tab.id()) == strip.active { "◆ " } else { "" };
-                (tab.id(), format!("{marker}{text}"))
-            }).collect();
+            let labels: Vec<_> = strip
+                .visible_tabs
+                .iter()
+                .map(|tab| {
+                    let text: String = tab.title().chars().take(28).collect();
+                    let marker = if Some(tab.id()) == strip.active {
+                        "◆ "
+                    } else {
+                        ""
+                    };
+                    (tab.id(), format!("{marker}{text}"))
+                })
+                .collect();
             (caption, labels)
         };
         window.set_title(Some(&CefString::from(caption.as_str())));
-        let buttons: Vec<_> = self.views.borrow().iter()
+        let buttons: Vec<_> = self
+            .views
+            .borrow()
+            .iter()
             .map(|tab| (tab.id, tab.button.clone()))
             .collect();
         for (id, button) in buttons {
