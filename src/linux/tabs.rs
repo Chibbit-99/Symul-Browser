@@ -31,7 +31,12 @@ fn strip_model_width(client_width: u32) -> u32 {
 
 fn client_width(window: &Window) -> u32 {
     let width = window.client_area_bounds_in_screen().width;
-    u32::try_from(if width > 0 { width } else { window.size().width }).unwrap_or(0)
+    u32::try_from(if width > 0 {
+        width
+    } else {
+        window.size().width
+    })
+    .unwrap_or(0)
 }
 
 fn next_tab(model: &Chrome) -> Option<TabId> {
