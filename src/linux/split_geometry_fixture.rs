@@ -352,13 +352,22 @@ fn initial_progress(members: &DeckMembers, ids: [(TabId, i32); 2]) -> Option<Pro
     let mut delegate = SpacerSizer::new();
     let gutter = panel_create(Some(&mut delegate))?;
     gutter.set_id(SPACER_ID);
-    gutter.set_background_color(SPACER_COLOR);
     let mut view = View::from(&gutter);
     PARENT_NOTIFICATIONS.with(|count| count.set(0));
     TRACK_PARENTS.with(|track| track.set(true));
     // Only the synthetic spacer is added. Neither existing browser moves.
     deck.add_child_view_at(Some(&mut view), 1);
     if !child_is(deck.child_view_at(1), &view) || gutter.is_attached() == 0 {
+        return None;
+    }
+    // Joining the widget can propagate OnThemeChanged and reset a background
+    // installed before attachment. Verify the actual attached view's color.
+    gutter.set_background_color(SPACER_COLOR);
+    if gutter.background_color() != SPACER_COLOR {
+        eprintln!(
+            "Split fixture: attached spacer background was {:08x}.",
+            gutter.background_color(),
+        );
         return None;
     }
     layout.set_flex_for_view(Some(&mut view), 0);
@@ -369,20 +378,30 @@ fn initial_progress(members: &DeckMembers, ids: [(TabId, i32); 2]) -> Option<Pro
     })
 }
 
+fn rect_tuple(rect: &Rect) -> (i32, i32, i32, i32) {
+    (rect.x, rect.y, rect.width, rect.height)
+}
+
 fn exact_rect(rect: Rect, x: i32, width: i32, height: i32) -> bool {
-    (rect.x, rect.y, rect.width, rect.height) == (x, 0, width, height)
+    rect_tuple(&rect) == (x, 0, width, height)
 }
 
 fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Option<()> {
     let deck = &members.deck;
     let [(leading_id, leading), (trailing_id, trailing)] = &members.members;
     let gutter = deck.child_view_at(1)?.as_panel()?;
+    let color = gutter.background_color();
+    eprintln!(
+        "Split fixture: deck width={}, spacer preferred={}, background={color:08x}.",
+        deck.bounds().width,
+        gutter.preferred_size().width,
+    );
     if deck.child_view_count() != 3
         || !child_is(deck.child_view_at(0), &View::from(leading))
         || !child_is(deck.child_view_at(2), &View::from(trailing))
         || gutter.id() != SPACER_ID
         || gutter.is_attached() == 0
-        || gutter.background_color() != SPACER_COLOR
+        || color != SPACER_COLOR
         || gutter.preferred_size().width != i32::try_from(SPLIT_GUTTER).ok()?
     {
         return None;
@@ -416,12 +435,22 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
             gutter.set_visible(1);
             trailing.set_visible(1);
             deck.layout();
+            let (a, gap_rect, b) = (leading.bounds(), gutter.bounds(), trailing.bounds());
+            eprintln!(
+                "Split fixture: paired native rects A={:?} gap={:?} B={:?}, drawn={}/{}/{}.",
+                rect_tuple(&a),
+                rect_tuple(&gap_rect),
+                rect_tuple(&b),
+                leading.is_drawn(),
+                gutter.is_drawn(),
+                trailing.is_drawn(),
+            );
             (leading.is_drawn() != 0
                 && gutter.is_drawn() != 0
                 && trailing.is_drawn() != 0
-                && exact_rect(leading.bounds(), 0, l, bounds.height)
-                && exact_rect(gutter.bounds(), l, gap, bounds.height)
-                && exact_rect(trailing.bounds(), l + gap, r, bounds.height))
+                && exact_rect(a, 0, l, bounds.height)
+                && exact_rect(gap_rect, l, gap, bounds.height)
+                && exact_rect(b, l + gap, r, bounds.height))
             .then_some(())
         }
         (
@@ -435,10 +464,18 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
             gutter.set_visible(0);
             trailing.set_visible(0);
             deck.layout();
+            let visible = leading.bounds();
+            eprintln!(
+                "Split fixture: suspended native rect A={:?}, drawn={}/{}/{}.",
+                rect_tuple(&visible),
+                leading.is_drawn(),
+                gutter.is_drawn(),
+                trailing.is_drawn(),
+            );
             (leading.is_drawn() != 0
                 && gutter.is_drawn() == 0
                 && trailing.is_drawn() == 0
-                && exact_rect(leading.bounds(), 0, gate.width, bounds.height))
+                && exact_rect(visible, 0, gate.width, bounds.height))
             .then_some(())
         }
         _ => None,
@@ -455,17 +492,35 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
         return None;
     }
     window.layout();
-    let members = tabs.split_fixture_members(&window)?;
-    let ids = identities(&window, &members, port)?;
+    let Some(members) = tabs.split_fixture_members(&window) else {
+        eprintln!("Split fixture: Apply rejected by the live two-tab preflight.");
+        return None;
+    };
+    let Some(ids) = identities(&window, &members, port) else {
+        eprintln!("Split fixture: Apply rejected by the committed-document/identity preflight.");
+        return None;
+    };
     let prior = PROGRESS.with(|progress| progress.borrow_mut().take());
     let index = prior.as_ref().map_or(0, |progress| progress.next);
     let plan = *GATES.get(index)?;
-    if members.deck.bounds().width != plan.width {
+    let measured = members.deck.bounds().width;
+    eprintln!(
+        "Split fixture: gate {} expected {} px, measured {measured}.",
+        index + 1,
+        plan.width,
+    );
+    if measured != plan.width {
         return None;
     }
     let mut state = match prior {
         Some(prior) => prior,
-        None => initial_progress(&members, ids)?,
+        None => match initial_progress(&members, ids) {
+            Some(progress) => progress,
+            None => {
+                eprintln!("Split fixture: Apply rejected while attaching the spacer.");
+                return None;
+            }
+        },
     };
     if state.identities != ids || PARENT_NOTIFICATIONS.with(Cell::get) != 0 {
         return None;
@@ -504,6 +559,10 @@ fn press(tabs: &Tabs, button: &Button) {
         return;
     };
     let result = gate(tabs, button, port);
+    eprintln!(
+        "Split fixture: native Apply gate {}.",
+        if result.is_some() { "passed" } else { "rejected" },
+    );
     PHASE.with(|mode| {
         let Phase::Primary(mut phase) = mode.get() else {
             return;
@@ -534,6 +593,11 @@ wrap_panel_delegate! {
                 height: 1,
             }
         }
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_background_color(SPACER_COLOR);
+            }
+        }
     }
 
     impl PanelDelegate {}
@@ -552,7 +616,12 @@ wrap_button_delegate! {
 
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button) {
+            let Some(button) = button else { return };
+            eprintln!(
+                "Split fixture: Apply delegate received at button {:?}.",
+                rect_tuple(&button.bounds()),
+            );
+            if let Some(tabs) = self.tabs.upgrade() {
                 press(&tabs, button);
             }
         }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Inspect only known synthetic pane colors on the owned fixture display."""
 import ctypes as c
+from itertools import groupby
 import os
 import sys
 
@@ -63,8 +64,14 @@ def main():
         if expected_width != wide or len(expected) != wide:
             raise SystemExit("split fixture width does not match the expected partition")
         for row in (edge + 16, (edge + tall) // 2, tall - 12):
-            if sample(0, row, wide, 1)[0] != expected:
-                raise SystemExit("live split fixture colors did not match exact partition")
+            pixels = sample(0, row, wide, 1)[0]
+            if pixels != expected:
+                groups = [(f"{color:06x}", sum(1 for _ in span))
+                          for color, span in groupby(pixels)]
+                raise SystemExit(
+                    f"live split fixture row {row} did not match exact partition; "
+                    f"synthetic color spans {groups[:8]}"
+                )
         print(edge)
     finally:
         x.XCloseDisplay(display)
