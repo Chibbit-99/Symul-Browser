@@ -51,4 +51,6 @@ jobs:
           test -d "$runtime/locales"
           export SYMUL_CEF_RESOURCES="$runtime"
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul"
+          readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
+          ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"

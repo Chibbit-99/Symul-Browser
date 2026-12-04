@@ -48,7 +48,9 @@ for _ in {1..100}; do
 done
 port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
-"$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
+# Scope the locked CEF library ahead of libc only in the browser process tree.
+[[ -f "$2" && "$2" == /*/libcef.so ]]
+env LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..120}; do
