@@ -1,11 +1,8 @@
-name: Symul foundation CI
+name: Observational renderer process census (diagnostic)
 
 on:
-  pull_request:
-    branches: [main]
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches: [dot/renderer-process-census]
 
 permissions:
   contents: read

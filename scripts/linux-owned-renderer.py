@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Send normal SIGTERM only to this smoke shell's single proven CEF renderer."""
+"""Disposable observation only; cannot signal or change process state."""
 
+from itertools import islice
 import os
 from pathlib import Path
-import signal
 import sys
+import time
 
 
 PROC = Path("/proc")
@@ -72,85 +73,106 @@ def verify_owned(pid, binary_stat, argv):
 def children(pid):
     # Chromium can start processes on a non-leader thread. Inspect only
     # the tasks of already-proven descendants, never the global process list.
-    tasks = list((PROC / str(pid) / "task").iterdir())
+    tasks = list(islice((PROC / str(pid) / "task").iterdir(), MAX_TASKS + 1))
     require(len(tasks) <= MAX_TASKS, "owned smoke process has too many threads to verify")
-    return {
-        int(child)
-        for task in tasks
-        for child in (task / "children").read_bytes().split()
-    }
+    owned = set()
+    for task in tasks:
+        with (task / "children").open("rb") as children_file:
+            data = children_file.read(1025)
+        require(len(data) <= 1024, "owned smoke process has too many children to verify")
+        owned.update(int(child) for child in data.split())
+        require(len(owned) < MAX_TREE, "owned smoke process has too many children to verify")
+    return owned
 
 
-def renderer_path(root_pid):
+def argv_shape(pid):
+    # Only categorize representation; neither argv presentation is treated
+    # as an instruction, an executable identity or authority to signal.
+    with (PROC / str(pid) / "cmdline").open("rb") as command:
+        raw = command.read(64 * 1024 + 1)
+    require(len(raw) <= 64 * 1024, "owned process command line exceeds census bound")
+    argv = raw.rstrip(b"\0").split(b"\0")
+
+    def has_renderer_role(items):
+        roles = [value for value in items if value.startswith(b"--type=")]
+        return roles == [b"--type=renderer"]
+
+    return has_renderer_role(argv[1:]), has_renderer_role(argv[0].split()[1:])
+
+
+def census(root_pid, deadline):
     checked = {root_pid}
-    queue = [(root_pid, ())]
-    candidates = []
+    queue = [root_pid]
+    snapshot = {}
     while queue:
-        pid, chain = queue.pop()
+        require(time.monotonic() < deadline, "owned census exceeded its observation time bound")
+        pid = queue.pop()
         for child in sorted(children(pid)):
             require(child not in checked and len(checked) < MAX_TREE,
-                    "owned smoke process tree was ambiguous or too large")
+                    "owned census was ambiguous or exceeded its process bound")
             checked.add(child)
             parent, started = identity(child)
-            require(parent == pid, "owned smoke process ancestry changed")
-            argv = arguments(child)
-            route = (*chain, (child, started))
-            if b"--type=renderer" in argv[1:]:
-                candidates.append(route)
-            queue.append((child, route))
-    require(len(candidates) == 1,
-            f"expected exactly one owned CEF renderer; found {len(candidates)}")
-    return candidates[0]
+            require(parent == pid, "owned census ancestry changed")
+            snapshot[child] = parent, started, argv_shape(child)
+            queue.append(child)
+    return snapshot
+
+
+def name(value):
+    return "yes" if value else "no"
 
 
 def main():
     require(len(sys.argv) == 4, "usage: linux-owned-renderer.py BROWSER_PID BINARY FIXTURE_PORT")
-    require(hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal"),
-            "this test requires Linux pidfds")
     require(sys.argv[1].isascii() and sys.argv[1].isdecimal()
             and sys.argv[3].isascii() and sys.argv[3].isdecimal(), "invalid owned fixture input")
     root_pid, port = int(sys.argv[1]), int(sys.argv[3])
     require(root_pid > 1 and 1 <= port <= 65535, "invalid owned fixture input")
     binary = Path(sys.argv[2]).resolve(strict=True).stat()
     start_url = f"--start-url=http://127.0.0.1:{port}/symul-renderer-source".encode("ascii")
-    shell = os.getppid()
     root_identity = identity(root_pid)
-    require(root_identity[0] == shell, "browser is not a direct child of this smoke shell")
+    require(root_identity[0] == os.getppid(), "browser is not a direct child of this smoke shell")
     root_args = arguments(root_pid)
     require(root_args[1:] == [start_url], "browser was not launched for this isolated fixture")
     verify_owned(root_pid, binary, root_args)
 
-    route = renderer_path(root_pid)
-    renderer_pid, renderer_start = route[-1]
-    pidfd = os.pidfd_open(renderer_pid)
-    try:
-        require(identity(root_pid) == root_identity and arguments(root_pid) == root_args,
-                "owned fixture browser identity changed")
-        require(renderer_path(root_pid) == route, "owned renderer identity changed")
-        parent_pid = root_pid
-        for pid, started in route:
-            require(identity(pid) == (parent_pid, started),
-                    "owned renderer ancestry/start time changed")
-            argv = arguments(pid)
-            roles = [arg for arg in argv[1:] if arg.startswith(b"--type=")]
-            require(roles == [b"--type=renderer"] if pid == renderer_pid
-                    else roles == [b"--type=zygote"], "unexpected owned Chromium process role")
-            status = verify_owned(pid, binary, argv)
-            if pid == renderer_pid:
-                require(status.get(b"NoNewPrivs", b"").strip() == b"1"
-                        and status.get(b"Seccomp", b"").strip() == b"2",
-                        "renderer sandbox state was not verifiable")
-            parent_pid = pid
-        require(identity(renderer_pid)[1] == renderer_start, "renderer start time changed")
-        signal.pidfd_send_signal(pidfd, signal.SIGTERM)
-    finally:
-        os.close(pidfd)
-    print("Signaled the single verified sandboxed renderer in the owned fixture process tree.")
+    deadline = time.monotonic() + 8
+    first = census(root_pid, deadline)
+    second = census(root_pid, deadline)
+    stable = (first == second and identity(root_pid) == root_identity
+              and arguments(root_pid) == root_args)
+    exact = sum(shapes[0] for _, _, shapes in second.values())
+    flattened = sum(shapes[1] for _, _, shapes in second.values())
+    print(f"Owned renderer census: descendants={len(second)} nul_role={exact} "
+          f"flattened_role={flattened} retained_ancestry={name(stable)}")
+    candidates = [(pid, (parent, started))
+                  for pid, (parent, started, shapes) in second.items() if any(shapes)]
+    if stable and len(candidates) == 1:
+        pid, expected_identity = candidates[0]
+        require(identity(pid) == expected_identity,
+                "owned renderer census identity changed before executable observation")
+        try:
+            target = (PROC / str(pid) / "exe").stat()
+        except OSError:
+            target = None
+        try:
+            uid = str(os.getuid()).encode("ascii")
+            status = (PROC / str(pid) / "status").read_bytes().splitlines()
+            uid_matches = any(line.startswith(b"Uid:") and line.split()[1:] == [uid] * 4
+                              for line in status)
+        except OSError:
+            uid_matches = False
+        require(identity(pid) == expected_identity and identity(root_pid) == root_identity,
+                "owned renderer census identity changed after executable observation")
+        exe_matches = (target is not None
+                       and (target.st_dev, target.st_ino) == (binary.st_dev, binary.st_ino))
+        print(f"Single candidate observation: exe_readable={name(target is not None)} "
+              f"exe_matches={name(exe_matches)} uid_matches={name(uid_matches)}")
+    raise SystemExit("Observation only: no signal was sent, native renderer proof remains pending.")
 
 
 if __name__ == "__main__":
-    signal.alarm(8)
     try:
         main()
     except (OSError, KeyError, ValueError):
-        raise SystemExit("could not verify the isolated renderer; no alternate target was used") from None
+        raise SystemExit("Owned renderer census was unavailable; no signal was sent.") from None
