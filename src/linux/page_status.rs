@@ -2,6 +2,42 @@
 
 use cef::*;
 
+// Temporary synthetic fixture tracing; remove before merging this draft.
+#[cfg(debug_assertions)]
+thread_local! {
+    static TRACE_REMAINING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+pub(super) fn trace_start(_request: Option<&Request>) {
+    #[cfg(debug_assertions)]
+    if std::env::var_os("SYMUL_STATUS_SMOKE_TRACE").is_some_and(|value| value == "1")
+        && _request.is_some_and(|request| {
+            let address = CefString::from(&request.url()).to_string();
+            url::Url::parse(&address).is_ok_and(|url| {
+                url.scheme() == "http"
+                    && url.host_str() == Some("127.0.0.1")
+                    && url.path() == "/symul-refused"
+                    && url.query().is_none()
+                    && url.fragment().is_none()
+                    && !url.authority().contains('@')
+            })
+        })
+    {
+        TRACE_REMAINING.set(24);
+        trace(format_args!("fixture request observed"));
+    }
+}
+
+pub(super) fn trace(_record: std::fmt::Arguments<'_>) {
+    #[cfg(debug_assertions)]
+    let _ = TRACE_REMAINING.try_with(|remaining| {
+        if remaining.get() > 0 {
+            remaining.set(remaining.get() - 1);
+            eprintln!("symul-status-smoke {_record}");
+        }
+    });
+}
+
 const NOTICE_ID: i32 = 115;
 const NOTICE: &str = "Page didn’t load";
 const CHROMIUM_ERROR_PAGE: &str = "chrome-error://chromewebdata/";
@@ -60,12 +96,35 @@ pub(super) struct PageStatus {
 
 impl PageStatus {
     pub(super) fn reset(&mut self, loading: bool) {
+        trace(format_args!("reset loading={loading}"));
         self.visible = false;
         self.cycle = if loading {
             Cycle::Ambiguous
         } else {
             Cycle::Idle
         };
+    }
+
+    fn cycle_stage(&self) -> &'static str {
+        match &self.cycle {
+            Cycle::Idle => "idle",
+            Cycle::Observing { loading: false, .. } => "before-loading",
+            Cycle::Observing {
+                loading: true,
+                attempt: None,
+            } => "loading-unbound",
+            Cycle::Observing {
+                loading: true,
+                attempt: Some(attempt),
+            } => {
+                if attempt.failure.is_some() {
+                    "failed-pending-idle"
+                } else {
+                    "loading-bound"
+                }
+            }
+            Cycle::Ambiguous => "ambiguous",
+        }
     }
 
     pub(super) fn visible(&self) -> bool {
@@ -78,6 +137,11 @@ impl PageStatus {
         address: &str,
         prior: Option<MainFrame>,
     ) {
+        trace(format_args!(
+            "before redirect={redirect} validated_prior={} prior_cycle={}",
+            prior.is_some(),
+            self.cycle_stage(),
+        ));
         self.visible = false;
         let loading = match self.cycle {
             Cycle::Idle => false,
@@ -104,6 +168,7 @@ impl PageStatus {
     }
 
     pub(super) fn loading_started(&mut self) {
+        trace(format_args!("started prior_cycle={}", self.cycle_stage()));
         self.visible = false;
         match &mut self.cycle {
             Cycle::Idle => {
@@ -124,6 +189,12 @@ impl PageStatus {
         reported: Option<MainFrame>,
         current: Option<MainFrame>,
     ) {
+        trace(format_args!(
+            "error prior_cycle={} aborted_or_unknown={aborted_or_unknown} reported_valid={} current_valid={}",
+            self.cycle_stage(),
+            reported.is_some(),
+            current.is_some(),
+        ));
         let Cycle::Observing {
             loading: true,
             attempt: Some(attempt),
@@ -133,6 +204,17 @@ impl PageStatus {
             self.reset(true);
             return;
         };
+        trace(format_args!(
+            "error_match request={} same_frame={} prior_document={} failed_document={} internal_document={}",
+            attempt.address == address,
+            reported
+                .as_ref()
+                .zip(current.as_ref())
+                .is_some_and(|(a, b)| a.id == b.id),
+            current.as_ref() == Some(&attempt.prior),
+            current.as_ref().is_some_and(|frame| frame.address == attempt.address),
+            current.as_ref().is_some_and(|frame| frame.address == CHROMIUM_ERROR_PAGE),
+        ));
         if !aborted_or_unknown
             && attempt.address == address
             && attempt.failure.is_none()
@@ -149,6 +231,11 @@ impl PageStatus {
     }
 
     pub(super) fn loading_finished(&mut self, still_loading: bool, current: Option<MainFrame>) {
+        trace(format_args!(
+            "finished prior_cycle={} actual_loading={still_loading} current_valid={}",
+            self.cycle_stage(),
+            current.is_some(),
+        ));
         let cycle = std::mem::take(&mut self.cycle);
         self.visible = !still_loading
             && current.is_some()
@@ -156,6 +243,7 @@ impl PageStatus {
                 loading: true,
                 attempt: Some(Attempt { failure: Some(failed), .. }),
             } if current.as_ref() == Some(&failed));
+        trace(format_args!("finished verdict={}", self.visible));
         if still_loading {
             self.cycle = Cycle::Ambiguous;
         }
@@ -182,6 +270,15 @@ pub(super) fn show(window: &Window, visible: bool) {
     {
         view.set_visible(i32::from(visible));
         window.layout();
+    }
+    if visible {
+        let native_view = window.view_for_id(NOTICE_ID);
+        trace(format_args!(
+            "native view_present={} visible={} laid_out={}",
+            native_view.is_some(),
+            native_view.as_ref().is_some_and(|view| view.is_visible() != 0),
+            native_view.as_ref().is_some_and(|view| view.bounds().height >= 20),
+        ));
     }
 }
 

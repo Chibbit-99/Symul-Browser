@@ -300,6 +300,12 @@ wrap_request_handler! {
             _user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
+            page_status::trace_start(request.as_deref());
+            page_status::trace(format_args!(
+                "raw_before main={} browser={}",
+                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+                browser.is_some(),
+            ));
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
@@ -451,6 +457,10 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
+            page_status::trace(format_args!(
+                "raw_commit main={}",
+                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+            ));
             if let Some(tabs) = self.tabs.upgrade()
                 && frame.is_some_and(|frame| frame.is_main() != 0)
             {
@@ -467,6 +477,11 @@ wrap_load_handler! {
             _error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
+            page_status::trace(format_args!(
+                "raw_error main={} browser={}",
+                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
+                browser.is_some(),
+            ));
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {

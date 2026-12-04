@@ -5,6 +5,7 @@ scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-smoke.XXXXXX")"
 wm_pid='' fixture_pid='' browser_pid=''
 cleanup() {
   local rc=$?
+  if [[ -f "$scratch/browser.log" ]]; then grep '^symul-status-smoke ' "$scratch/browser.log" || true; fi
   if (( rc != 0 )); then
     for log in browser.log fixture.log window-manager.log; do
       if [[ -f "$scratch/$log" ]]; then tail -40 "$scratch/$log" >&2; fi
@@ -288,7 +289,7 @@ timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'native window with two tabs'
 
 # Start a second disposable session to test the last-tab policy separately.
-env SYMUL_CHROME_THEME=dark LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
+env SYMUL_STATUS_SMOKE_TRACE=1 SYMUL_CHROME_THEME=dark LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..100}; do

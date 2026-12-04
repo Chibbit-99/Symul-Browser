@@ -397,6 +397,7 @@ impl Tabs {
     ) {
         let Some(browser) = browser else { return };
         if self.destroyed.get() || self.status_tab.get() != Some(id) || !self.is_active(id) {
+            page_status::trace(format_args!("active owner route rejected"));
             return;
         }
         let owner = self
@@ -406,6 +407,7 @@ impl Tabs {
             .find(|tab| tab.id == id)
             .and_then(|tab| tab.view.browser());
         if !owner.is_some_and(|owner| owner.identifier() == browser.identifier()) {
+            page_status::trace(format_args!("browser owner route rejected"));
             return;
         }
         let visible = {
@@ -415,6 +417,10 @@ impl Tabs {
         };
         if let Some(window) = navigation::window_for_browser(Some(browser)) {
             page_status::show(&window, visible);
+        } else {
+            page_status::trace(format_args!(
+                "native window not found requested_visible={visible}"
+            ));
         }
     }
 
