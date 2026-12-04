@@ -16,3 +16,10 @@ symul-library-model = { path = "crates/symul-library-model" }
 cef = { version = "=158.0.0", default-features = false, features = ["sandbox"], optional = true }
 symul-chrome = { path = "crates/symul-chrome", optional = true }
 tempfile = { version = "3", optional = true }
+
+[[test]]
+name = "linux-history-fixture"
+path = "src/linux_history_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]

@@ -18,6 +18,8 @@ mod closed_pages;
 mod content_deck;
 mod find_bar;
 mod focus_owner;
+#[cfg(test)]
+pub(super) mod history_fixture;
 mod link_menu;
 mod link_shelf;
 mod navigation;
@@ -47,7 +49,14 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         _ => return Err(io::Error::other("CEF subprocess dispatch failed").into()),
     }
 
+    #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
+    #[cfg(test)]
+    let destination = if history_fixture::prepare_primary()? {
+        launch::destination([] as [&str; 0])?
+    } else {
+        launch::destination(env::args_os().skip(1))?
+    };
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -210,7 +219,10 @@ wrap_window_delegate! {
 
         fn on_window_created(&self, window: Option<&mut Window>) {
             let Some(window) = window else { return };
-            if self.tabs.install(window, &self.destination).is_none() {
+            let installed = self.tabs.install(window, &self.destination);
+            #[cfg(test)]
+            let installed = installed.filter(|_| history_fixture::attach(window, &self.tabs));
+            if installed.is_none() {
                 // OnWindowCreated may still be on the native creation stack.
                 // Tear down the window normally on the UI loop before shutdown.
                 let mut cleanup = CloseFailedFirstWindow::new(
@@ -254,6 +266,8 @@ wrap_window_delegate! {
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+            #[cfg(test)]
+            history_fixture::note_window_destroyed();
             if self.tabs.window_destroyed() {
                 quit_message_loop();
             }
