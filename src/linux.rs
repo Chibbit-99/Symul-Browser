@@ -319,12 +319,13 @@ wrap_request_handler! {
     impl RequestHandler {
         fn on_before_browse(
             &self,
-            mut browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             request: Option<&mut Request>,
             _user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
+            let mut browser = browser;
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
@@ -552,12 +553,13 @@ wrap_load_handler! {
 
         fn on_load_error(
             &self,
-            mut browser: Option<&mut Browser>,
+            browser: Option<&mut Browser>,
             frame: Option<&mut Frame>,
             error_code: Errorcode,
             _error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
+            let mut browser = browser;
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {
