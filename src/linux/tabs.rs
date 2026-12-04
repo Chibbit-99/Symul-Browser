@@ -43,7 +43,13 @@ fn client_width(window: &Window) -> u32 {
     .unwrap_or(0)
 }
 
-fn next_tab(model: &Chrome) -> Option<TabId> {
+#[derive(Clone, Copy)]
+enum Cycle {
+    Forward,
+    Backward,
+}
+
+fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
     // The full logical order is independent of the currently fitted chips.
     let strip = model.view(u32::MAX);
     let tabs = strip.visible_tabs;
@@ -51,13 +57,18 @@ fn next_tab(model: &Chrome) -> Option<TabId> {
         return None;
     }
     let active = tabs.iter().position(|tab| Some(tab.id()) == strip.active)?;
-    Some(tabs[(active + 1) % tabs.len()].id())
+    let offset = match direction {
+        Cycle::Forward => 1,
+        Cycle::Backward => tabs.len() - 1,
+    };
+    Some(tabs[(active + offset) % tabs.len()].id())
 }
 const TAB_STRIP: i32 = 110;
 const CONTENT_DECK: i32 = 111;
 const NEW_TAB: i32 = 112;
 const CYCLE_TAB: i32 = 113;
 const CLOSE_TAB: i32 = 114;
+const CYCLE_PREVIOUS: i32 = 119;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabClose {
@@ -130,6 +141,7 @@ impl Tabs {
         column.set_flex_for_view(Some(&mut deck_view), 1);
         window.set_accelerator(NEW_TAB, 84, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_TAB, 9, 0, 1, 0, 1);
+        window.set_accelerator(CYCLE_PREVIOUS, 9, 1, 1, 0, 1);
         window.set_accelerator(CLOSE_TAB, 87, 0, 1, 0, 1);
 
         self.open(window, initial_address)
@@ -168,8 +180,13 @@ impl Tabs {
                 self.request_tab_close(window);
                 true
             }
-            CYCLE_TAB => {
-                let alternate = next_tab(&self.model.borrow());
+            CYCLE_TAB | CYCLE_PREVIOUS => {
+                let direction = if command == CYCLE_PREVIOUS {
+                    Cycle::Backward
+                } else {
+                    Cycle::Forward
+                };
+                let alternate = adjacent_tab(&self.model.borrow(), direction);
                 if let Some(alternate) = alternate {
                     self.activate(window, alternate);
                 }
@@ -792,14 +809,18 @@ mod tests {
     }
 
     #[test]
-    fn ctrl_tab_follows_all_six_in_stable_order_despite_a_hidden_strip() {
+    fn tab_cycle_wraps_in_both_directions_despite_a_hidden_strip() {
         let mut model = Chrome::default();
         let ids: Vec<_> = (1..=MAX_TABS)
             .map(|number| model.open_tab(&format!("Fixture {number}")).unwrap())
             .collect();
         assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
-        for expected in ids {
-            assert_eq!(next_tab(&model), Some(expected));
+        for &expected in &ids {
+            assert_eq!(adjacent_tab(&model, Cycle::Forward), Some(expected));
+            assert!(model.activate_tab(expected));
+        }
+        for &expected in ids.iter().rev().cycle().skip(1).take(MAX_TABS) {
+            assert_eq!(adjacent_tab(&model, Cycle::Backward), Some(expected));
             assert!(model.activate_tab(expected));
         }
     }
