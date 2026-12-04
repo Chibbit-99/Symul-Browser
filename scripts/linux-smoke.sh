@@ -140,13 +140,16 @@ class Fixture(BaseHTTPRequestHandler):
                 b"if (e.key === 'j') document.title = 'Focus Owner One Confirmed';"
                 b"if (e.key === 'k') document.title = 'Focus Owner One Wrong Key';"
                 b"if (e.key === 'm') document.title = 'Focus Owner One After Editor';"
+                b"if (e.key === 'p') document.title = 'Focus Owner One After Digit';"
+                b"if (e.key === 'n') document.title = 'Focus Owner One Wrong Key';"
                 b"});</script>"
             ),
             "/symul-focus-owner-two": (
                 b"<!doctype html><title>Focus Owner Two Ready</title><h1>Second synthetic page</h1>"
                 b"<script>addEventListener('keydown', e => {"
-                b"if (e.isTrusted && e.key === 'k' && !e.ctrlKey && !e.altKey && !e.metaKey)"
-                b"document.title = 'Focus Owner Two Confirmed';"
+                b"if (!e.isTrusted || e.ctrlKey || e.altKey || e.metaKey) return;"
+                b"if (e.key === 'k') document.title = 'Focus Owner Two Confirmed';"
+                b"if (e.key === 'n') document.title = 'Focus Owner Two After Digit';"
                 b"});</script>"
             ),
             "/symul-product-history-alpha": (
@@ -1821,10 +1824,18 @@ wait_title 'Focus Owner One After Editor'
 tab_digit 6 'Focus Owner One After Editor'
 xdotool key --clearmodifiers j
 wait_title 'Focus Owner One Confirmed'
+# The title changes only after the target receives the next trusted page key.
+xdotool key --clearmodifiers --delay 0 ctrl+2 n
+wait_title 'Focus Owner Two After Digit'
+xdotool key --clearmodifiers --delay 0 ctrl+1 p
+wait_title 'Focus Owner One After Digit'
+[[ "$(grep -cF 'GET /symul-focus-owner-one HTTP/' "$scratch/fixture.log")" == 1 ]]
+[[ "$(grep -cF 'GET /symul-focus-owner-two HTTP/' "$scratch/fixture.log")" == 1 ]]
+echo 'The first physical key after a numeric tab selection reached the exact live target.'
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-tab-digit-native-draft"
 xdotool key --clearmodifiers ctrl+2
-wait_title 'Focus Owner One Confirmed'
+wait_title 'Focus Owner One After Digit'
 ! grep -qF 'GET /symul-tab-digit-native-draft' "$scratch/fixture.log" || exit 1
 xdotool key --clearmodifiers Return
 wait_title 'Tab Digit Draft Submitted'
