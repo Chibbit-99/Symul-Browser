@@ -525,14 +525,22 @@ impl Tabs {
 
     pub(super) fn choose_recent_result(self: &Rc<Self>, window: &Window, entry: &ReopenEntry) {
         if self.model.borrow().switcher_view().is_some()
-            && self.picker.borrow().as_ref().is_some_and(Picker::recent_mode)
+            && self
+                .picker
+                .borrow()
+                .as_ref()
+                .is_some_and(Picker::recent_mode)
         {
             self.reopen_entry(window, entry);
         }
     }
 
     pub(super) fn dismiss_recent_picker(&self, window: &Window) {
-        let recent = self.picker.borrow().as_ref().is_some_and(Picker::recent_mode);
+        let recent = self
+            .picker
+            .borrow()
+            .as_ref()
+            .is_some_and(Picker::recent_mode);
         if recent {
             self.dismiss_switcher(window);
         }

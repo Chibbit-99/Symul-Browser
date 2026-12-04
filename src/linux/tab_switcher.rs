@@ -275,36 +275,37 @@ impl Picker {
             appearance.apply_tab(&self.recent_status, false);
         }
         for (index, result) in self.results.iter().enumerate() {
-            let (target, caption, accessible_name, selected, enabled) = if let Some(entries) =
-                recent.as_deref()
-            {
-                let Some(entry) = entries.get(index) else {
-                    result.clear();
-                    continue;
+            let (target, caption, accessible_name, selected, enabled) =
+                if let Some(entries) = recent.as_deref() {
+                    let Some(entry) = entries.get(index) else {
+                        result.clear();
+                        continue;
+                    };
+                    let label = entry.label();
+                    (
+                        ResultTarget::Recent(entry.clone()),
+                        format!("{}. {label}", index + 1),
+                        format!("Reopen item {}: {label}", index + 1),
+                        false,
+                        can_open_tab,
+                    )
+                } else {
+                    let Some(row) = view.rows.get(index) else {
+                        result.clear();
+                        continue;
+                    };
+                    (
+                        ResultTarget::Open(row.id),
+                        row.caption.clone(),
+                        row.accessible_name.clone(),
+                        row.selected,
+                        true,
+                    )
                 };
-                let label = entry.label();
-                (
-                    ResultTarget::Recent(entry.clone()),
-                    format!("{}. {label}", index + 1),
-                    format!("Reopen item {}: {label}", index + 1),
-                    false,
-                    can_open_tab,
-                )
-            } else {
-                let Some(row) = view.rows.get(index) else {
-                    result.clear();
-                    continue;
-                };
-                (
-                    ResultTarget::Open(row.id),
-                    row.caption.clone(),
-                    row.accessible_name.clone(),
-                    row.selected,
-                    true,
-                )
-            };
             let _ = result.target.replace(Some(target));
-            result.button.set_text(Some(&CefString::from(caption.as_str())));
+            result
+                .button
+                .set_text(Some(&CefString::from(caption.as_str())));
             result
                 .button
                 .set_accessible_name(Some(&CefString::from(accessible_name.as_str())));
@@ -313,8 +314,9 @@ impl Picker {
             appearance.apply_tab(&result.button, selected);
         }
         appearance.apply_tab(&self.empty, false);
-        self.empty
-            .set_visible(i32::from(view.expanded && !is_recent && view.rows.is_empty()));
+        self.empty.set_visible(i32::from(
+            view.expanded && !is_recent && view.rows.is_empty(),
+        ));
 
         let changed = (self.panel.is_visible() != 0) != view.expanded;
         self.panel.set_visible(i32::from(view.expanded));
