@@ -211,16 +211,30 @@ impl PageStatus {
 }
 
 pub(super) fn attach(window: &Window) -> Option<()> {
+    // Put the full-width notice fill on an ordinary Panel, the same native
+    // paint surface as the tab strip. The inactive label only renders text.
+    let row = panel_create(None)?;
+    row.set_id(NOTICE_ID);
+    row.set_background_color(0xff7a_251a);
+    row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        inside_border_insets: Insets {
+            left: 16,
+            ..Insets::default()
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
+
     let mut delegate = NoticeDelegate::new();
     let label = label_button_create(Some(&mut delegate), Some(&CefString::from(NOTICE)))?;
-    label.set_id(NOTICE_ID);
     label.set_accessible_name(Some(&CefString::from(NOTICE)));
     label.set_focusable(0);
     label.set_enabled(0);
     label.set_text_color(ButtonState::DISABLED, 0xffff_ffff);
-    label.set_background_color(0xff7a_251a);
-    label.set_visible(0);
-    window.add_child_view(Some(&mut View::from(&label)));
+    row.add_child_view(Some(&mut View::from(&label)));
+    row.set_visible(0);
+    window.add_child_view(Some(&mut View::from(&row)));
     Some(())
 }
 
