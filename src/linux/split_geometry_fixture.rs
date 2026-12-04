@@ -482,15 +482,45 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
     }
 }
 
-fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
-    let window = button.window()?;
-    if window.is_active() == 0
-        || window.is_closed() == 0
-        || button.is_drawn() == 0
-        || !child_is(window.view_for_id(APPLY_BUTTON), &View::from(button))
-    {
+fn verified_apply_window(button: &Button) -> Option<Window> {
+    if currently_on(ThreadId::UI) == 0 || button.is_valid() == 0 {
+        eprintln!("Split fixture: Apply is not a valid browser UI button.");
         return None;
     }
+    let Some(window) = button.window() else {
+        eprintln!("Split fixture: Apply does not own a native window.");
+        return None;
+    };
+    if window.is_valid() == 0 {
+        eprintln!("Split fixture: Apply native window is invalid.");
+        return None;
+    }
+    let active = window.is_active() != 0;
+    let closed = window.is_closed() != 0;
+    let drawn = button.is_drawn() != 0;
+    let attached = button.is_attached() != 0;
+    let enabled = button.is_enabled() != 0;
+    let correct_id = button.id() == APPLY_BUTTON;
+    let actual = View::from(button);
+    let direct = find_child(&window, &actual).is_some();
+    let expected = window
+        .view_for_id(APPLY_BUTTON)
+        .and_then(|view| view.as_button());
+    let typed = expected.is_some();
+    let identity = expected.is_some_and(|expected| same(&actual, &View::from(&expected)));
+    if !active || closed || !drawn || !attached || !enabled || !correct_id || !direct || !identity {
+        eprintln!(
+            "Split fixture: Apply ownership rejected: active={active}, closed={closed}, \
+             drawn={drawn}, attached={attached}, enabled={enabled}, correct_id={correct_id}, \
+             direct={direct}, typed={typed}, identity={identity}."
+        );
+        return None;
+    }
+    Some(window)
+}
+
+fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
+    let window = verified_apply_window(button)?;
     window.layout();
     let Some(members) = tabs.split_fixture_members(&window) else {
         eprintln!("Split fixture: Apply rejected by the live two-tab preflight.");
