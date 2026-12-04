@@ -159,6 +159,7 @@ impl Tabs {
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
         let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
         let owner = Rc::downgrade(self);
+        let capture = Rc::downgrade(self);
         let restore = Rc::downgrade(self);
         let shelf = Rc::new(LinkShelf::build(
             self.appearance.get(),
@@ -167,6 +168,7 @@ impl Tabs {
                     .upgrade()
                     .is_some_and(|tabs| tabs.can_open_tab() && tabs.open(window, address).is_some())
             },
+            move |window| capture.upgrade()?.capture_session_site(window),
             move |_| {
                 if let Some(menu) = restore.upgrade().and_then(|tabs| tabs.menu()) {
                     menu.focus_trigger();
@@ -826,6 +828,35 @@ impl Tabs {
 
     pub(super) fn is_active(&self, id: TabId) -> bool {
         self.model.borrow().view(u32::MAX).active == Some(id)
+    }
+
+    fn capture_session_site(&self, window: &Window) -> Option<String> {
+        if self.destroyed.get() || window.is_closed() != 0 {
+            return None;
+        }
+        let active = self.model.borrow().view(u32::MAX).active?;
+        if self.tab_closes.borrow().contains_key(&active) {
+            return None;
+        }
+        let mut visible = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        let owned = {
+            let views = self.views.borrow();
+            let entry = views.iter().find(|entry| entry.id == active)?;
+            let owned = entry.view.browser()?;
+            if owned.is_valid() == 0
+                || visible.is_valid() == 0
+                || owned.identifier() != visible.identifier()
+                || owned.is_same(Some(&mut visible)) == 0
+                || !entry.site_receipt.matches_current(&owned)
+            {
+                return None;
+            }
+            owned
+        };
+        reopen_address(&owned)
     }
 
     pub(super) fn observe_switcher_site(

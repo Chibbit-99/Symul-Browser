@@ -72,6 +72,8 @@ class Fixture(BaseHTTPRequestHandler):
                 pass  # A canceled download can close the response immediately.
             return
         pages = {
+            "/": b"<!doctype html><title>Session Site Root Ready</title><h1>Exact site root</h1>",
+            "/?probe=unavailable": b"<!doctype html><title>Session Queried Root Ready</title><h1>Not a site root</h1>",
             "/symul-alloy-default-page": (
                 b'<!doctype html><meta charset="utf-8"><title>Alloy Download Fixture Ready</title>'
                 b'<style>html,body{margin:0}a,button{position:fixed;left:0;width:100%;height:50%;'
@@ -143,7 +145,9 @@ class Fixture(BaseHTTPRequestHandler):
                 b"document.title = 'Host Two Fixture Ready'));</script>"
             ),
         }
-        body = pages.get(self.path.split("?", 1)[0])
+        body = pages.get(self.path)
+        if body is None:
+            body = pages.get(self.path.split("?", 1)[0])
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
         if self.path in extra:
             index = extra[self.path]
@@ -1562,3 +1566,75 @@ wait_title 'Host One Same Document'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated verified tab hostname fixture'
 echo 'Native tab picker matched committed loopback hosts without loading either tab again, and kept title-only same-document fallback.'
+
+# A fresh window verifies explicit root capture without a GET, followed by a
+# separate deliberate Open. Other fixture paths remain unavailable to capture.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Start$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]] || {
+  echo "No owned Symul Start window for site-root capture." >&2
+  exit 1
+}
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+root_hits() {
+  awk '/"GET \/ HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+queried_root_hits() {
+  awk '/"GET \/\?probe=unavailable HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+open_empty_root_shelf() {
+  menu_baseline
+  xdotool key --clearmodifiers alt+f
+  wait_menu menu-light
+  xdotool key --clearmodifiers --delay 120 Tab Tab Tab space
+  # Input → manual Add → Add site; other actions are disabled when empty.
+  xdotool key --clearmodifiers --delay 120 Tab Tab space
+}
+[[ "$(root_hits)" == 0 && "$(queried_root_hits)" == 0 ]]
+# Measure the Menu only over the known white synthetic HTTP fixture, not
+# the branded offline Start page, whose independent palette is intentional.
+host_navigate "http://localhost:$port/?probe=unavailable"
+wait_title 'Session Queried Root Ready'
+echo 'Native Add site phase: reject a loaded root with a query.'
+open_empty_root_shelf
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Session Queried Root Ready'
+[[ "$(root_hits)" == 0 && "$(queried_root_hits)" == 1 ]]
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/"
+wait_title 'Session Site Root Ready'
+[[ "$(root_hits)" == 1 ]]
+echo 'Native Add site phase: add the exact root twice without opening.'
+open_empty_root_shelf
+# Add site remains focused; repeat selects the same record but never opens it.
+xdotool key --clearmodifiers space
+wait_title 'Session Site Root Ready'
+[[ "$(root_hits)" == 1 && "$(queried_root_hits)" == 1 ]]
+# Both Remove and Open become focusable only after a successful explicit Add.
+xdotool key --clearmodifiers --delay 120 shift+Tab shift+Tab space
+for _ in {1..40}; do
+  [[ "$(root_hits)" == 2 ]] && break
+  sleep 0.15
+done
+[[ "$(root_hits)" == 2 && "$(queried_root_hits)" == 1 ]] || {
+  echo "Only an explicit Open should issue the second exact root request." >&2
+  exit 1
+}
+wait_title 'Session Site Root Ready'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Session Site Root Ready'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Session Queried Root Ready'
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated Session Links exact site-root fixture'
+echo 'Native Add site at 320px made no request; only explicit Open loaded the exact eligible site root in another tab.'
