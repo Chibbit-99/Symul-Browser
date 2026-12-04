@@ -12,6 +12,7 @@ use cef::*;
 use symul::launch;
 use symul_chrome::TabId;
 
+mod appearance;
 mod navigation;
 mod tabs;
 

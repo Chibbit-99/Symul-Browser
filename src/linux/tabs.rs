@@ -9,7 +9,7 @@ use std::{
 use cef::*;
 use symul_chrome::{Chrome, FocusRequest, TabId};
 
-use super::{APP_NAME, PageClient, PageViewStyle, navigation};
+use super::{APP_NAME, PageClient, PageViewStyle, appearance::ChromeAppearance, navigation};
 
 const MAX_TABS: usize = 2;
 const TAB_STRIP: i32 = 110;
@@ -32,6 +32,7 @@ struct LiveView {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    appearance: ChromeAppearance,
     model: RefCell<Chrome>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
@@ -360,7 +361,7 @@ impl Tabs {
     }
 
     fn update_labels(&self, window: &Window) {
-        let (caption, labels) = {
+        let (active, caption, labels) = {
             let model = self.model.borrow();
             let strip = model.view(u32::MAX);
             let caption = strip.active.map_or_else(
@@ -380,9 +381,15 @@ impl Tabs {
                     (tab.id(), format!("{marker}{text}"))
                 })
                 .collect();
-            (caption, labels)
+            (strip.active, caption, labels)
         };
         window.set_title(Some(&CefString::from(caption.as_str())));
+        let tab_strip = window
+            .view_for_id(TAB_STRIP)
+            .and_then(|view| view.as_panel());
+        if let Some(tab_strip) = tab_strip {
+            self.appearance.apply_tab_strip(&tab_strip);
+        }
         let buttons: Vec<_> = self
             .views
             .borrow()
@@ -393,6 +400,7 @@ impl Tabs {
             if let Some((_, label)) = labels.iter().find(|(tab, _)| *tab == id) {
                 button.set_text(Some(&CefString::from(label.as_str())));
                 button.set_accessible_name(Some(&CefString::from(label.as_str())));
+                self.appearance.apply_tab(&button, Some(id) == active);
             }
         }
     }
