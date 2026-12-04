@@ -14,6 +14,7 @@ use symul_chrome::TabId;
 
 mod appearance;
 mod navigation;
+mod tab_switcher;
 mod tabs;
 
 use tabs::Tabs;
