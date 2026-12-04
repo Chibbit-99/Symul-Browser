@@ -4,8 +4,8 @@ use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 
 const KEY_M: i32 = 77;
-const REQUIRED: u32 = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
-    | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+const REQUIRED: u32 =
+    EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
 const MODIFIER_MASK: u32 = REQUIRED
     | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
     | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
@@ -27,11 +27,13 @@ pub(super) fn shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Aud
     {
         return None;
     }
-    Some(if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 != 0 {
-        AudioKey::IgnoreRepeat
-    } else {
-        AudioKey::Toggle
-    })
+    Some(
+        if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 != 0 {
+            AudioKey::IgnoreRepeat
+        } else {
+            AudioKey::Toggle
+        },
+    )
 }
 
 fn live_host(browser: &Browser) -> Option<BrowserHost> {
