@@ -14,6 +14,7 @@ use symul_chrome::TabId;
 
 mod app_menu;
 mod appearance;
+mod blocked_attachment;
 mod closed_pages;
 mod content_deck;
 mod find_bar;
@@ -295,13 +296,15 @@ wrap_window_delegate! {
             1
         }
 
-        fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+        fn can_close(&self, window: Option<&mut Window>) -> i32 {
+            self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
             i32::from(self.tabs.can_close_window())
         }
 
-        fn on_window_activation_changed(&self, _window: Option<&mut Window>, active: i32) {
+        fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
             if active == 0 {
+                self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
             }
         }
@@ -359,6 +362,12 @@ wrap_client! {
             }
             #[cfg(not(test))]
             None
+        }
+
+        fn download_handler(&self) -> Option<DownloadHandler> {
+            self.tabs
+                .upgrade()
+                .map(|tabs| tabs.attachment_handler(self.id))
         }
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {

@@ -1421,6 +1421,7 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
+python3 "$colors" "$window" attachment-hidden
 check_alloy_download_artifacts strict
 
 timeout 5 xdotool windowactivate --sync "$window"
@@ -1465,6 +1466,15 @@ done
   exit 1
 }
 check_alloy_download_artifacts strict
+notice=''
+for _ in {1..40}; do
+  if python3 "$colors" "$window" attachment-visible 2>"$scratch/attachment-notice.log"; then
+    notice=yes
+    break
+  fi
+  sleep 0.15
+done
+[[ "$notice" == yes ]] || { cat "$scratch/attachment-notice.log" >&2; exit 1; }
 # A second real pointer action in the original document proves it still responds.
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
@@ -1478,6 +1488,8 @@ xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-link-menu-source"
 xdotool key --clearmodifiers Return
 wait_title 'Link Menu Fixture Ready'
+python3 "$colors" "$window" attachment-hidden
+echo 'The active native attachment notice appeared after cancellation and cleared on real navigation.'
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 read -r link_width link_height < <(
