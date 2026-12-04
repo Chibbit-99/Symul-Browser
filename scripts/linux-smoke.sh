@@ -20,7 +20,9 @@ trap cleanup EXIT
 export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
-python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
+# Keep the body and the staging-file bound tied to one ASCII-only fixture.
+alloy_payload='Symul disposable Alloy attachment fixture.'
+python3 -u - "$scratch/fixture.port" "$alloy_payload" >"$scratch/fixture.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
@@ -56,7 +58,7 @@ class Fixture(BaseHTTPRequestHandler):
             self.end_headers()
             return
         if self.path == "/symul-alloy-default-attachment":
-            body = b"Symul disposable Alloy attachment fixture.\n"
+            body = (sys.argv[2] + "\n").encode("ascii")
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Disposition", 'attachment; filename="symul-alloy-default-proof.txt"')
@@ -1018,16 +1020,59 @@ mkdir -p "$download_destination" "$download_case"/{config,data,cache,state,run,t
 chmod 700 "$download_case/run"
 printf '%s\n' 'XDG_DOWNLOAD_DIR="$HOME/Downloads"' >"$download_case/config/user-dirs.dirs"
 
-assert_no_default_download() {
-  local artifact
-  artifact="$(find "$download_destination" -mindepth 1 -print -quit)"
-  if [[ -z "$artifact" ]]; then
-    artifact="$(find "$download_case" -ignore_readdir_race \
+alloy_payload_bytes=$((${#alloy_payload} + 1))
+alloy_staging_deadline=0
+alloy_observed_staging=''
+alloy_staging_lstat_race=''
+alloy_staging_present=0
+
+check_alloy_download_artifacts() {
+  local phase="$1" artifact basename metadata mode bytes links unexpected
+  local LC_ALL=C
+  alloy_staging_present=0
+  # Use lstat (stat without -L). No directories, links, hardlinks, named
+  # results or other artifacts are exempt inside the isolated Downloads.
+  for artifact in "$download_destination"/* "$download_destination"/.[!.]* "$download_destination"/..?*; do
+    [[ -e "$artifact" || -L "$artifact" ]] || continue
+    basename="${artifact##*/}"
+    if [[ "$phase" != observing || ! "$basename" =~ ^\.org\.chromium\.Chromium\.[A-Za-z0-9]{6}$ ]] ||
+       (( SECONDS >= alloy_staging_deadline )); then
+      printf 'Unexpected Alloy download artifact in %s phase: %s\n' "$phase" "$artifact" >&2
+      return 1
+    fi
+    if ! metadata="$(stat --printf='%f %s %h' -- "$artifact" 2>/dev/null)"; then
+      # A candidate that races out is not a verified staging sample. It
+      # cannot count toward the required stable-empty observations either.
+      if [[ ! -e "$artifact" && ! -L "$artifact" ]]; then
+        alloy_staging_lstat_race=yes
+        alloy_staging_present=1
+        continue
+      fi
+      printf 'Could not inspect an Alloy staging path: %s\n' "$artifact" >&2
+      return 1
+    fi
+    read -r mode bytes links <<< "$metadata"
+    if [[ ! "$mode" =~ ^[0-9a-f]+$ || ! "$bytes" =~ ^[0-9]+$ || "$links" != 1 ]] ||
+       (( (16#$mode & 0170000) != 0100000 || bytes > alloy_payload_bytes )); then
+      printf 'Unexpected type or size for an Alloy staging artifact: %s\n' "$artifact" >&2
+      return 1
+    fi
+    alloy_staging_present=1
+    alloy_observed_staging=yes
+  done
+
+  # The download file implementation can fall back to an ordinary flat
+  # temporary file under TMPDIR. A fallback staging file is not exempt.
+  # Chromium can also create unrelated temporary directories there.
+  unexpected="$(find "$download_case/tmp" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+    ! -type d -name '.org.chromium.Chromium.*' -print -quit)" || return 1
+  if [[ -z "$unexpected" ]]; then
+    unexpected="$(find "$download_case" -ignore_readdir_race \
       \( -iname '*symul-alloy-default-proof*' -o -iname '*.crdownload' \
-        -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)"
+        -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)" || return 1
   fi
-  if [[ -n "$artifact" ]]; then
-    printf 'The attached Alloy fixture produced an unexpected download artifact: %s\n' "$artifact" >&2
+  if [[ -n "$unexpected" ]]; then
+    printf 'Unexpected Alloy named, partial, or out-of-directory output: %s\n' "$unexpected" >&2
     return 1
   fi
 }
@@ -1063,17 +1108,18 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
-assert_no_default_download
+check_alloy_download_artifacts strict
 
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 download_height="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == "HEIGHT" { print $2 }')"
 [[ "$download_height" =~ ^[0-9]+$ ]] && (( download_height >= 300 ))
 # The upper half of the web content is a single large attachment link.
+alloy_staging_deadline=$((SECONDS + 10))
 xdotool mousemove --window "$window" 200 "$((download_height / 3))" click 1
 confirmed_attachment=''
 for _ in {1..60}; do
-  assert_no_default_download
+  check_alloy_download_artifacts observing
   if grep -qF 'Alloy fixture attachment headers sent.' "$scratch/fixture.log"; then
     confirmed_attachment=yes
     break
@@ -1086,19 +1132,32 @@ done
   exit 1
 }
 
-# Check during a bounded observation window, not after profile teardown alone.
-for _ in {1..20}; do
+# Require repeated empty samples *before* teardown, while the same browser
+# and source window are alive. Seeing any allowed staging resets the count.
+stable_alloy_empty=0
+for _ in {1..50}; do
   kill -0 "$browser_pid" 2>/dev/null
   xdotool getwindowname "$window" | grep -qF 'Alloy Download Fixture Ready'
-  assert_no_default_download
+  check_alloy_download_artifacts observing
+  if (( alloy_staging_present )); then
+    stable_alloy_empty=0
+  else
+    stable_alloy_empty=$((stable_alloy_empty + 1))
+    (( stable_alloy_empty >= 20 )) && break
+  fi
   sleep 0.10
 done
+(( stable_alloy_empty >= 20 )) || {
+  echo "The Alloy download destination did not remain empty while the browser was alive." >&2
+  exit 1
+}
+check_alloy_download_artifacts strict
 # A second real pointer action in the original document proves it still responds.
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
 wait_title 'Alloy Source Still Active'
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
-assert_no_default_download
+check_alloy_download_artifacts strict
 # Native context menu offers one explicit link action without accepting web popups.
 link_target_hits() { awk '/GET \/symul-link-menu-target\?native=1 HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
 script_popup_hits() { awk '/GET \/symul-script-popup HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
@@ -1153,7 +1212,16 @@ xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Script Popup Tried'
 [[ "$(link_target_hits)" == 1 && "$(script_popup_hits)" == 0 ]]
 echo "The native link menu opened one independent tab; web-script popups and dismissal made no target requests."
+check_alloy_download_artifacts strict
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated attached Alloy download fixture'
-assert_no_default_download
-echo "A native click reached the attached Alloy download fixture, retained its source page, and left no observed output."
+check_alloy_download_artifacts strict
+[[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
+if [[ "$alloy_observed_staging" == yes ]]; then
+  echo "Observed bounded Chromium staging; it cleared while the source browser was alive."
+elif [[ "$alloy_staging_lstat_race" == yes ]]; then
+  echo "A staging-shaped path disappeared before verification; no staging file was sampled."
+else
+  echo "No Chromium staging file was sampled during the bounded attachment check."
+fi
+echo "One native attachment request reached the attached Alloy fixture; its source responded and no download output remained."
