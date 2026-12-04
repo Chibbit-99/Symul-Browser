@@ -232,6 +232,7 @@ wrap_window_delegate! {
                 self.tabs.dismiss_menu(window);
                 self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
+                self.tabs.dismiss_recent_picker(window);
                 navigation::focus_address(window)
             } else {
                 self.tabs.on_accelerator(window, command)

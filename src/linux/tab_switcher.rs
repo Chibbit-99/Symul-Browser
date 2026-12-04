@@ -1,16 +1,17 @@
 //! Native in-window tab search. This module never creates or destroys a browser.
 
 use std::{
-    cell::Cell,
+    cell::RefCell,
     rc::{Rc, Weak},
 };
 
 use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, TabId};
 
-use super::{appearance::ChromeAppearance, tabs::Tabs};
+use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tabs::Tabs};
 
 pub(super) const TOGGLE: i32 = 115;
+pub(super) const ESCAPE_PICKER: i32 = 117;
 pub(super) const SUMMARY_WIDTH: i32 = 204;
 const KEY_A: i32 = 65;
 const KEY_ENTER: i32 = 13;
@@ -83,7 +84,13 @@ pub(super) fn project(model: &Chrome) -> Projection {
 pub(super) struct Picker {
     summary: LabelButton,
     panel: Panel,
+    header: Panel,
     search: Textfield,
+    recent_status: LabelButton,
+    mode: LabelButton,
+    // A visible row never changes URLs as new closes arrive. Tabs rechecks
+    // snapshot identities against the live bounded stack before opening.
+    recent: Rc<RefCell<Option<Vec<ReopenEntry>>>>,
     empty: LabelButton,
     results: Vec<ResultControl>,
 }
@@ -91,7 +98,13 @@ pub(super) struct Picker {
 #[derive(Clone)]
 struct ResultControl {
     button: LabelButton,
-    target: Rc<Cell<Option<TabId>>>,
+    target: Rc<RefCell<Option<ResultTarget>>>,
+}
+
+#[derive(Clone)]
+enum ResultTarget {
+    Open(TabId),
+    Recent(ReopenEntry),
 }
 
 impl Picker {
@@ -114,17 +127,50 @@ impl Picker {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        let header = panel_create(None)?;
+        let header_layout = header.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        panel.add_child_view(Some(&mut View::from(&header)));
+
         let mut search_delegate = SearchEditor::new(tabs.clone());
         let search = textfield_create(Some(&mut search_delegate))?;
         search.set_accessible_name(Some(&CefString::from("Search tabs")));
         search.set_placeholder_text(Some(&CefString::from("Search open tabs by title")));
-        panel.add_child_view(Some(&mut View::from(&search)));
+        let mut search_view = View::from(&search);
+        header.add_child_view(Some(&mut search_view));
+        header_layout.set_flex_for_view(Some(&mut search_view), 1);
+
+        let mut status_delegate = EmptyStatus::new();
+        let recent_status = label_button_create(
+            Some(&mut status_delegate),
+            Some(&CefString::from("Recently closed")),
+        )?;
+        recent_status.set_enabled(0);
+        recent_status.set_focusable(0);
+        recent_status.set_visible(0);
+        let mut recent_status_view = View::from(&recent_status);
+        header.add_child_view(Some(&mut recent_status_view));
+        header_layout.set_flex_for_view(Some(&mut recent_status_view), 1);
+
+        let mut mode_delegate = PickerModeButton::new(tabs.clone());
+        let mode = label_button_create(
+            Some(&mut mode_delegate),
+            Some(&CefString::from("Recently closed")),
+        )?;
+        mode.set_accessible_name(Some(&CefString::from("Show recently closed tabs")));
+        mode.set_focusable(1);
+        header.add_child_view(Some(&mut View::from(&mode)));
         let mut results = Vec::with_capacity(capacity);
         for _ in 0..capacity {
-            let target = Rc::new(Cell::new(None));
+            let target = Rc::new(RefCell::new(None));
             let mut result_delegate = ResultButton::new(tabs.clone(), Rc::clone(&target));
             let button =
                 label_button_create(Some(&mut result_delegate), Some(&CefString::from("")))?;
+            button.set_focusable(1);
             button.set_visible(0);
             panel.add_child_view(Some(&mut View::from(&button)));
             results.push(ResultControl { button, target });
@@ -142,7 +188,11 @@ impl Picker {
         Some(Self {
             summary,
             panel,
+            header,
             search,
+            recent_status,
+            mode,
+            recent: Rc::new(RefCell::new(None)),
             empty,
             results,
         })
@@ -156,6 +206,19 @@ impl Picker {
 
     pub(super) fn reset_query(&self) {
         self.search.set_text(Some(&CefString::from("")));
+        let _ = self.recent.borrow_mut().take();
+    }
+
+    pub(super) fn recent_mode(&self) -> bool {
+        self.recent.borrow().is_some()
+    }
+
+    pub(super) fn set_recent(&self, entries: Option<Vec<ReopenEntry>>) {
+        let _ = self.recent.replace(entries);
+    }
+
+    pub(super) fn focus_mode(&self) {
+        self.mode.request_focus();
     }
 
     pub(super) fn focus_search(&self) {
@@ -166,34 +229,104 @@ impl Picker {
         self.summary.request_focus();
     }
 
-    pub(super) fn render(&self, window: &Window, view: &Projection, appearance: ChromeAppearance) {
+    pub(super) fn render(
+        &self,
+        window: &Window,
+        view: &Projection,
+        appearance: ChromeAppearance,
+        can_open_tab: bool,
+    ) {
+        if !view.expanded {
+            let _ = self.recent.borrow_mut().take();
+        }
+        let is_recent = self.recent_mode();
         self.summary
             .set_text(Some(&CefString::from(view.caption.as_str())));
         self.summary
             .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
         appearance.apply_tab(&self.summary, view.expanded);
         appearance.apply_tab_strip(&self.panel);
+        appearance.apply_tab_strip(&self.header);
+
+        self.search.set_visible(i32::from(!is_recent));
+        self.recent_status.set_visible(i32::from(is_recent));
+        let (mode_text, mode_name) = if is_recent {
+            ("Open tabs", "Return to open tabs")
+        } else {
+            ("Recently closed", "Show recently closed tabs")
+        };
+        self.mode.set_text(Some(&CefString::from(mode_text)));
+        self.mode
+            .set_accessible_name(Some(&CefString::from(mode_name)));
+        appearance.apply_tab(&self.mode, is_recent);
+
+        let recent = self.recent.borrow();
+        if let Some(entries) = recent.as_deref() {
+            let status = if entries.is_empty() {
+                "No recently closed tabs"
+            } else if !can_open_tab {
+                "Tab limit reached"
+            } else {
+                "Recently closed"
+            };
+            self.recent_status.set_text(Some(&CefString::from(status)));
+            self.recent_status
+                .set_accessible_name(Some(&CefString::from(status)));
+            appearance.apply_tab(&self.recent_status, false);
+        }
         for (index, result) in self.results.iter().enumerate() {
-            let row = view.rows.get(index);
-            result.target.set(row.map(|row| row.id));
-            if let Some(row) = row {
-                result
-                    .button
-                    .set_text(Some(&CefString::from(row.caption.as_str())));
-                result
-                    .button
-                    .set_accessible_name(Some(&CefString::from(row.accessible_name.as_str())));
-                appearance.apply_tab(&result.button, row.selected);
-            }
+            let (target, caption, accessible_name, selected, enabled) =
+                if let Some(entries) = recent.as_deref() {
+                    let Some(entry) = entries.get(index) else {
+                        result.clear();
+                        continue;
+                    };
+                    let label = entry.label();
+                    (
+                        ResultTarget::Recent(entry.clone()),
+                        format!("{}. {label}", index + 1),
+                        format!("Reopen item {}: {label}", index + 1),
+                        false,
+                        can_open_tab,
+                    )
+                } else {
+                    let Some(row) = view.rows.get(index) else {
+                        result.clear();
+                        continue;
+                    };
+                    (
+                        ResultTarget::Open(row.id),
+                        row.caption.clone(),
+                        row.accessible_name.clone(),
+                        row.selected,
+                        true,
+                    )
+                };
+            let _ = result.target.replace(Some(target));
             result
                 .button
-                .set_visible(i32::from(view.expanded && row.is_some()));
+                .set_text(Some(&CefString::from(caption.as_str())));
+            result
+                .button
+                .set_accessible_name(Some(&CefString::from(accessible_name.as_str())));
+            result.button.set_enabled(i32::from(enabled));
+            result.button.set_visible(i32::from(view.expanded));
+            appearance.apply_tab(&result.button, selected);
         }
         appearance.apply_tab(&self.empty, false);
-        self.empty
-            .set_visible(i32::from(view.expanded && view.rows.is_empty()));
+        self.empty.set_visible(i32::from(
+            view.expanded && !is_recent && view.rows.is_empty(),
+        ));
+
         let changed = (self.panel.is_visible() != 0) != view.expanded;
         self.panel.set_visible(i32::from(view.expanded));
+        if changed {
+            if view.expanded {
+                window.set_accelerator(ESCAPE_PICKER, KEY_ESCAPE, 0, 0, 0, 1);
+            } else {
+                window.remove_accelerator(ESCAPE_PICKER);
+            }
+        }
         if changed || view.expanded {
             window.layout();
         }
@@ -222,26 +355,68 @@ wrap_button_delegate! {
     }
 }
 
+impl ResultControl {
+    fn clear(&self) {
+        let _ = self.target.borrow_mut().take();
+        self.button.set_text(Some(&CefString::from("")));
+        self.button.set_accessible_name(Some(&CefString::from("")));
+        self.button.set_visible(0);
+    }
+}
+
 wrap_button_delegate! {
-    struct ResultButton {
+    struct PickerModeButton {
         tabs: Weak<Tabs>,
-        target: Rc<Cell<Option<TabId>>>,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 240, height: 28 }
+            Size { width: 120, height: 34 }
         }
     }
 
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            if let (Some(tabs), Some(window), Some(id)) = (
-                self.tabs.upgrade(),
-                button.and_then(|button| button.window()),
-                self.target.get(),
-            ) {
-                tabs.choose_switcher_result(&window, id);
+            if let (Some(tabs), Some(window)) =
+                (self.tabs.upgrade(), button.and_then(|button| button.window()))
+            {
+                tabs.toggle_recent_picker(&window);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct ResultButton {
+        tabs: Weak<Tabs>,
+        target: Rc<RefCell<Option<ResultTarget>>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            let height = if matches!(&*self.target.borrow(), Some(ResultTarget::Recent(_))) {
+                24
+            } else {
+                28
+            };
+            Size { width: 240, height }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let Some(button) = button else { return };
+            if button.is_enabled() == 0 || button.is_visible() == 0 {
+                return;
+            }
+            let target = self.target.borrow().clone();
+            if let (Some(tabs), Some(window), Some(target)) =
+                (self.tabs.upgrade(), button.window(), target)
+            {
+                match target {
+                    ResultTarget::Open(id) => tabs.choose_switcher_result(&window, id),
+                    ResultTarget::Recent(entry) => tabs.choose_recent_result(&window, &entry),
+                }
             }
         }
     }
@@ -262,7 +437,7 @@ wrap_textfield_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 240, height: 34 }
+            Size { width: 120, height: 34 }
         }
     }
 

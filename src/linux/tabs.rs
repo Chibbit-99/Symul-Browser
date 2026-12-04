@@ -13,7 +13,7 @@ use super::{
     APP_NAME, PageClient, PageViewStyle,
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
-    closed_pages::{ClosedPages, Owner as CloseOwner},
+    closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     find_bar::{self, FindBar},
     link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
@@ -212,6 +212,7 @@ impl Tabs {
                 self.dismiss_shelf(window);
                 self.find_bar().is_some_and(|bar| bar.open(window))
             }
+            tab_switcher::ESCAPE_PICKER => self.switcher_key(window, SwitcherKey::Cancel),
             tab_switcher::TOGGLE => {
                 self.toggle_switcher(window);
                 true
@@ -504,6 +505,47 @@ impl Tabs {
         }
     }
 
+    pub(super) fn toggle_recent_picker(&self, window: &Window) {
+        if self.destroyed.get() || self.model.borrow().switcher_view().is_none() {
+            return;
+        }
+        let picker = self.picker.borrow().clone();
+        let Some(picker) = picker else { return };
+        if picker.recent_mode() {
+            picker.set_recent(None);
+            self.render_switcher(window);
+            picker.focus_search();
+        } else {
+            let entries = self.closed_pages.borrow().newest_first();
+            picker.set_recent(Some(entries));
+            self.render_switcher(window);
+            picker.focus_mode();
+        }
+    }
+
+    pub(super) fn choose_recent_result(self: &Rc<Self>, window: &Window, entry: &ReopenEntry) {
+        if self.model.borrow().switcher_view().is_some()
+            && self
+                .picker
+                .borrow()
+                .as_ref()
+                .is_some_and(Picker::recent_mode)
+        {
+            self.reopen_entry(window, entry);
+        }
+    }
+
+    pub(super) fn dismiss_recent_picker(&self, window: &Window) {
+        let recent = self
+            .picker
+            .borrow()
+            .as_ref()
+            .is_some_and(Picker::recent_mode);
+        if recent {
+            self.dismiss_switcher(window);
+        }
+    }
+
     fn dismiss_switcher(&self, window: &Window) {
         let closed = {
             let mut model = self.model.borrow_mut();
@@ -522,20 +564,37 @@ impl Tabs {
         let picker = self.picker.borrow().clone();
         if let Some(picker) = picker {
             let projection = tab_switcher::project(&self.model.borrow());
-            picker.render(window, &projection, self.appearance.get());
+            picker.render(
+                window,
+                &projection,
+                self.appearance.get(),
+                self.can_open_tab(),
+            );
         }
     }
 
     fn reopen_closed_page(self: &Rc<Self>, window: &Window) {
-        if !self.can_open_tab() {
-            return;
-        }
         let entry = self.closed_pages.borrow().peek();
         if let Some(entry) = entry {
-            let opened = self.open(window, entry.url()).is_some();
-            self.closed_pages
-                .borrow_mut()
-                .consume_opened(&entry, opened);
+            self.reopen_entry(window, &entry);
+        }
+    }
+
+    fn reopen_entry(self: &Rc<Self>, window: &Window, entry: &ReopenEntry) {
+        if !self.can_open_tab() || !self.closed_pages.borrow().contains(entry) {
+            return;
+        }
+        let picker_open = self.model.borrow().switcher_view().is_some();
+        let opened = self.open(window, entry.url()).is_some();
+        self.closed_pages.borrow_mut().consume_opened(entry, opened);
+        if !opened && picker_open {
+            // BrowserView creation can fail after the provisional model tab
+            // closes the switcher. Either way hide it and keep the entry.
+            self.dismiss_switcher(window);
+            self.render_switcher(window);
+            if let Some(picker) = self.picker.borrow().as_ref() {
+                picker.focus_summary();
+            }
         }
     }
 
