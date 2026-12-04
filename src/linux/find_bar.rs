@@ -749,7 +749,10 @@ mod tests {
     fn changing_case_with_pending_text_discards_old_counts_and_starts_fresh() {
         let mut state = FindState::default();
         assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
-        assert_eq!(state.edit(7, "amber".into()), Some(find("amber", true, false)));
+        assert_eq!(
+            state.edit(7, "amber".into()),
+            Some(find("amber", true, false))
+        );
         assert_eq!(state.result(7, 1, 3, 3, false), None);
         assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
         assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
