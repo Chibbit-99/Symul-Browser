@@ -1,0 +1,43 @@
+name: Symul synthetic idle-tab charges (diagnostic)
+
+on:
+  push:
+    branches: [dot/synthetic-idle-tab-measurement]
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 28bebb0b4461605fb46248755afc693c3cfbc80e
+          path: baseline
+          persist-credentials: false
+      - name: Check the diagnostic contracts
+        run: /usr/bin/python3 scripts/linux-memory-idle-diagnostic.py --self-test
+      - name: Prepare disposable X11 and build the pinned release developer executable
+        working-directory: baseline
+        run: |
+          test "$(git rev-parse HEAD)" = "28bebb0b4461605fb46248755afc693c3cfbc80e"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool xvfb
+          rustup toolchain install stable --profile minimal
+          CEF_PATH="$RUNNER_TEMP/symul-cef" cargo +stable build --locked --release --features desktop --bin symul
+      - name: Record a single sandboxed one-versus-six trial pair, or no measurement
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$RUNNER_TEMP/symul-cef" -type f -name libcef.so -print)
+          test "${#libraries[@]}" = 1
+          runtime="$(dirname -- "${libraries[0]}")"
+          binary="$PWD/baseline/target/release/symul"
+          eval_hash="$(sha256sum -- "$binary" | cut -d ' ' -f 1)"
+          code=0
+          xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' /usr/bin/python3 scripts/linux-memory-idle-diagnostic.py --probe "$binary" "$runtime" "$eval_hash" 1 || code=$?
+          if [ "$code" -ne 0 ] && [ "$code" -ne 3 ]; then exit "$code"; fi
