@@ -13,6 +13,7 @@ use symul::launch;
 use symul_chrome::TabId;
 
 mod appearance;
+mod find_bar;
 mod navigation;
 mod tab_switcher;
 mod tabs;
@@ -223,6 +224,7 @@ wrap_window_delegate! {
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
             i32::from(if command == navigation::FOCUS_ADDRESS {
+                self.tabs.dismiss_find(window);
                 navigation::focus_address(window)
             } else {
                 self.tabs.on_accelerator(window, command)
@@ -277,6 +279,10 @@ wrap_client! {
         fn load_handler(&self) -> Option<LoadHandler> {
             Some(NavigationProgress::new(self.tabs.clone(), self.id))
         }
+
+        fn find_handler(&self) -> Option<FindHandler> {
+            self.tabs.upgrade().and_then(|tabs| tabs.find_handler())
+        }
     }
 }
 
@@ -322,8 +328,9 @@ wrap_life_span_handler! {
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(tabs) = self.tabs.upgrade() {
+                let identifier = browser.as_ref().map(|browser| browser.identifier());
                 let window = navigation::window_for_browser(browser);
-                if tabs.browser_closed(self.id, window.as_ref()) {
+                if tabs.browser_closed(self.id, identifier, window.as_ref()) {
                     quit_message_loop();
                 }
             }
@@ -344,7 +351,13 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
+            let mut browser = browser;
+            if let Some(tabs) = self.tabs.upgrade().filter(|tabs| tabs.is_active(self.id)) {
+                if frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
+                    && let Some(browser) = browser.as_deref_mut()
+                {
+                    tabs.find_document_changed(browser);
+                }
                 navigation::address_changed(browser, frame, url);
             }
         }
@@ -366,6 +379,19 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_load_start(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            _transition_type: TransitionType,
+        ) {
+            if frame.is_some_and(|frame| frame.is_main() != 0)
+                && let (Some(tabs), Some(browser)) = (self.tabs.upgrade(), browser)
+            {
+                tabs.find_document_changed(browser);
+            }
+        }
+
         fn on_loading_state_change(
             &self,
             browser: Option<&mut Browser>,

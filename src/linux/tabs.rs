@@ -12,6 +12,7 @@ use symul_chrome::{Chrome, FocusRequest, SwitcherKey, TabId};
 use super::{
     APP_NAME, PageClient, PageViewStyle,
     appearance::ChromeAppearance,
+    find_bar::{self, FindBar},
     navigation,
     tab_switcher::{self, Picker},
 };
@@ -72,6 +73,7 @@ pub(super) struct Tabs {
     appearance: ChromeAppearance,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
+    find_bar: RefCell<Option<FindBar>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
@@ -97,6 +99,7 @@ impl Tabs {
             ..BoxLayoutSettings::default()
         }))?;
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
+        let find_bar = FindBar::build()?;
         let deck = panel_create(None)?;
         deck.set_id(CONTENT_DECK);
         deck.set_to_fill_layout()?;
@@ -110,6 +113,8 @@ impl Tabs {
         window.add_child_view(Some(&mut View::from(&strip)));
         picker.attach(window, &strip);
         *self.picker.borrow_mut() = Some(picker);
+        find_bar.attach(window);
+        *self.find_bar.borrow_mut() = Some(find_bar);
         let mut deck_view = View::from(&deck);
         window.add_child_view(Some(&mut deck_view));
         column.set_flex_for_view(Some(&mut deck_view), 1);
@@ -122,6 +127,12 @@ impl Tabs {
 
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
+            find_bar::OPEN_FIND => {
+                if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
+                    return false;
+                }
+                self.find_bar().is_some_and(|bar| bar.open(window))
+            }
             tab_switcher::TOGGLE => {
                 self.toggle_switcher(window);
                 true
@@ -133,6 +144,7 @@ impl Tabs {
                 true
             }
             CLOSE_TAB => {
+                self.dismiss_find(window);
                 self.dismiss_switcher(window);
                 self.request_tab_close(window);
                 true
@@ -145,6 +157,26 @@ impl Tabs {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn find_bar(&self) -> Option<FindBar> {
+        self.find_bar.borrow().clone()
+    }
+
+    pub(super) fn dismiss_find(&self, window: &Window) {
+        if let Some(bar) = self.find_bar() {
+            bar.dismiss(window, false);
+        }
+    }
+
+    pub(super) fn find_handler(&self) -> Option<FindHandler> {
+        self.find_bar().map(|bar| bar.handler())
+    }
+
+    pub(super) fn find_document_changed(&self, browser: &mut Browser) {
+        if let Some(bar) = self.find_bar() {
+            bar.document_changed(browser);
         }
     }
 
@@ -179,6 +211,7 @@ impl Tabs {
             self.model.borrow_mut().close_tab(id);
             return None;
         };
+        self.dismiss_find(window);
         self.views.borrow_mut().push(LiveView {
             id,
             button: button.clone(),
@@ -194,8 +227,12 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        let was_active = self.is_active(id);
         let activated = self.model.borrow_mut().activate_tab(id);
         if activated {
+            if !was_active {
+                self.dismiss_find(window);
+            }
             self.present(window, true);
         }
     }
@@ -211,6 +248,7 @@ impl Tabs {
             self.switcher_key(window, SwitcherKey::Cancel);
             return;
         }
+        self.dismiss_find(window);
         self.model.borrow_mut().open_switcher();
         picker.reset_query();
         self.render_switcher(window);
@@ -370,6 +408,9 @@ impl Tabs {
             };
             views.remove(index)
         };
+        if self.is_active(id) {
+            self.dismiss_find(&window);
+        }
         self.model.borrow_mut().close_tab(id);
         tab.view.set_id(0);
         tab.view.set_visible(0);
@@ -404,7 +445,15 @@ impl Tabs {
         self.browsers.borrow_mut().insert(id);
     }
 
-    pub(super) fn browser_closed(&self, id: TabId, window: Option<&Window>) -> bool {
+    pub(super) fn browser_closed(
+        &self,
+        id: TabId,
+        browser: Option<i32>,
+        window: Option<&Window>,
+    ) -> bool {
+        if let (Some(bar), Some(browser)) = (self.find_bar(), browser) {
+            bar.browser_closed(browser, window);
+        }
         let tab_teardown = self.tab_closes.borrow_mut().remove(&id) == Some(TabClose::Ready);
         self.browsers.borrow_mut().remove(&id);
         self.model.borrow_mut().close_tab(id);
@@ -451,6 +500,8 @@ impl Tabs {
         self.tab_closes.borrow_mut().clear();
         let picker = self.picker.borrow_mut().take();
         drop(picker);
+        let find_bar = self.find_bar.borrow_mut().take();
+        drop(find_bar);
         let views = std::mem::take(&mut *self.views.borrow_mut());
         drop(views);
         self.browsers.borrow().is_empty()

@@ -2,11 +2,12 @@
 """Check pixels only in Symul's disposable Xvfb fixture window."""
 import collections
 import ctypes
+import hashlib
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "find-metrics"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|find-metrics")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -57,6 +58,32 @@ try:
         raise SystemExit("could not query the owned Symul fixture window")
     if width.value < 420 or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme == "find-metrics":
+        # Sample only synthetic palette pixels, from the owned local fixture.
+        image = x.XGetImage(display, window, 0, 0, width.value, min(height.value, 390), id_type(-1), 2)
+        if not image:
+            raise SystemExit("could not read the owned Find fixture")
+        try:
+            def pixel(a, b):
+                return x.XGetPixel(image, a, b) & 0xffffff
+            sample_x = width.value - 55
+            origin = next((b for b in range(40, 210)
+                           if all(pixel(sample_x, b + d) == 0x17ac79 for d in range(10))), None)
+            if origin is None:
+                raise SystemExit("the green synthetic Find page hasn't painted")
+            checksum = hashlib.blake2b(digest_size=8)
+            hits = 0
+            for b in range(origin, min(height.value, 390), 2):
+                for a in range(16, min(width.value - 40, 370), 2):
+                    rgb = pixel(a, b)
+                    red, green, blue = rgb >> 16, (rgb >> 8) & 255, rgb & 255
+                    if red >= 190 and green >= 70 and blue <= 140 and red >= green - 8 and red > blue + 50:
+                        checksum.update(f"{a}:{b}:{rgb};".encode("ascii"))
+                        hits += 1
+            print(origin, hits, checksum.hexdigest())
+        finally:
+            x.XDestroyImage(image)
+        raise SystemExit(0)
     expected = 0xf3f2f8 if theme == "light" else 0x181620
     strip = counts(width.value - 72, 44, 22, 50)
     page = counts(width.value - 72, 146, 22, 20)

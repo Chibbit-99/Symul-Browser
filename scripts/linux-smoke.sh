@@ -36,6 +36,7 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
+            "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:24px;font:32px sans-serif;color:#101010}p{margin:16px 0}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
         }
         body = pages.get(self.path)
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
@@ -295,5 +296,64 @@ done
 [[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
 xdotool mousemove --window "$window" 350 170
 python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" dark
+colors="$(dirname "$0")/linux-chrome-colors.py"
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-find"
+xdotool key --clearmodifiers Return
+wait_title 'Find Fixture Ready'
+metrics=''
+for _ in {1..50}; do
+  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then break; fi
+  sleep 0.20
+done
+[[ -n "$metrics" ]] || { cat "$scratch/find-metrics.log" >&2; exit 1; }
+read -r origin baseline_hits original_marker <<< "$metrics"
+(( baseline_hits == 0 ))
+xdotool mousemove --window "$window" 360 360 click 1
+xdotool key --clearmodifiers ctrl+f
+xdotool type --clearmodifiers amber
+first=''
+for _ in {1..60}; do
+  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    read -r current hits shape <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 )); then first="$shape"; break; fi
+  fi
+  sleep 0.20
+done
+[[ -n "$first" ]] || { cat "$scratch/find-metrics.log" >&2; echo "Find did not reveal native controls and real highlights." >&2; exit 1; }
+xdotool key --clearmodifiers Return
+moved=''
+for _ in {1..60}; do
+  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    read -r current hits shape <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 )) && [[ "$shape" != "$first" ]]; then moved="$shape"; break; fi
+  fi
+  sleep 0.20
+done
+[[ -n "$moved" ]] || { echo "Native next did not move the visible match." >&2; exit 1; }
+xdotool key --clearmodifiers shift+Return
+back=''
+for _ in {1..60}; do
+  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    read -r current hits shape <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 )) && [[ "$shape" == "$first" ]]; then back=yes; break; fi
+  fi
+  sleep 0.20
+done
+[[ "$back" == yes ]] || { echo "Native previous did not restore the first visible match." >&2; exit 1; }
+xdotool key --clearmodifiers Escape
+cleared=''
+for _ in {1..60}; do
+  if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+    read -r current hits shape <<< "$metrics"
+    if (( current == origin && hits == 0 )); then cleared=yes; break; fi
+  fi
+  sleep 0.20
+done
+[[ "$cleared" == yes ]] || { echo "Escape did not dismiss Find and clear the highlights." >&2; exit 1; }
+wait_title 'Find Fixture Ready'
+echo "Native Find painted real matches, stepped forward/back, and cleared without replacing the page."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
