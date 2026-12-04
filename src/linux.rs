@@ -272,6 +272,14 @@ wrap_life_span_handler! {
             }
         }
 
+        fn do_close(&self, _browser: Option<&mut Browser>) -> i32 {
+            i32::from(
+                self.tabs
+                    .upgrade()
+                    .is_some_and(|tabs| tabs.allow_tab_teardown(self.id)),
+            )
+        }
+
         fn on_before_close(&self, browser: Option<&mut Browser>) {
             if let Some(tabs) = self.tabs.upgrade() {
                 let window = navigation::window_for_browser(browser);
