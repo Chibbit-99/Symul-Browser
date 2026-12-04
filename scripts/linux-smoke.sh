@@ -161,7 +161,13 @@ port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
 # Scope the locked CEF library ahead of libc only in the browser process tree.
 [[ -f "$2" && "$2" == /*/libcef.so ]]
-env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
+preview="$(dirname "$0")/run-linux-preview.sh"
+preview_binary="$(realpath -- "$1")"
+preview_runtime="$(dirname -- "$(realpath -- "$2")")"
+env -u LD_LIBRARY_PATH -u LD_PRELOAD "$preview" --check "$preview_binary" "$preview_runtime"
+env -u LD_LIBRARY_PATH -u LD_PRELOAD SYMUL_CHROME_THEME=light \
+  "$preview" "$preview_binary" "$preview_runtime" "--start-url=http://127.0.0.1:$port/symul-smoke" \
+  >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..120}; do
