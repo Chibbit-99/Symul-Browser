@@ -26,4 +26,4 @@ The [Python UI concept](https://github.com/Chibbit-99/Symul-Browser/tree/2cc77f4
 
 ## How work moves here
 
-Keep the existing work in its original branches until a small reviewed transfer or independent Rust implementation passes the new repository's checks. No old history, TypeScript source, Python runtime, inherited brand assets, live browser profiles or secrets belong in the product. The [migration roadmap](https://github.com/Chibbit-99/scBrowser-in-rust/blob/307f7626c671f98c80355b748a677e56e1daefa2/MIGRATION_ROADMAP.md) explains the cutover and separate approval for distributing installers.
+Keep the existing work in its original branches until a small reviewed transfer or independent Rust implementation passes the new repository's checks. No Python runtime, inherited brand assets, live browser profiles or secrets belong in the product. The [migration roadmap](https://github.com/Chibbit-99/scBrowser-in-rust/blob/307f7626c671f98c80355b748a677e56e1daefa2/MIGRATION_ROADMAP.md) explains the cutover and separate approval for distributing installers.
