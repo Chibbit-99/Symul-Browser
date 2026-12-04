@@ -4,11 +4,17 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Where things stand
 
-The Ubuntu 22.04 developer preview has native Back, Forward, Reload/Stop, offline Home, Find in Page, and six user-opened live tabs. The [combined Ubuntu smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47317038587) verified the narrow tab switcher at 320 pixels, Find in both directions, Home and Back, and a native notice that clears when a failed page recovers. [Ubuntu also verified](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47317226048) that Stop halts an active load without reloading, while a separate Reload fetches again. Profiles are disposable in this preview; there is no installer, user-profile migration or release.
+The Ubuntu 22.04 developer preview has Back, Forward, Reload/Stop, offline Start (Home and new tabs), Find in Page, and up to six live tabs per window. The [Ubuntu browser smoke on main](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47330866012/job/145033842684) exercised a real browser with loopback pages, including the compact address field at 320 px, load failure and recovery, and Stop followed by a separate Reload.
 
-Use Ctrl+L to edit the address, Ctrl+T to open a tab, Ctrl+Tab to cycle, Ctrl+Shift+A to search live tabs by title, and Ctrl+W to close the active tab. The title-and-count button also opens tab search. Ctrl+F opens Find in Page; Enter and Shift+Enter move through matches, and Escape closes it. Symul defaults to a light tab strip. The developer-only `SYMUL_CHROME_THEME=dark` switches the tab strip, not the address field or site content.
+- **Tabs:** Ctrl+T opens a tab; Ctrl+Tab and Ctrl+Shift+Tab cycle in either direction. Ctrl+Shift+A (or the title-and-count button) searches live tabs. Ctrl+W closes the active tab. Ctrl+Shift+T opens the last eligible page you explicitly closed in that window as a fresh tab, without restoring history or form state.
+- **Navigation and menu:** Ctrl+L edits the address. Alt+F (or the Menu button) opens the in-window Browser Menu; Escape dismisses it. Ctrl+F opens Find in Page; Enter and Shift+Enter step through matches, and Escape closes it.
+- **Session Links:** The Browser Menu can hold up to six manually entered HTTP(S) links for the current window. Adding a link does not load it; choose Open in new tab to visit it. Links are not kept after the window closes.
+- **Open links:** Right-click an eligible web link and choose Open link in a new tab. This opens it separately and does not enable web popups.
+- **Appearance:** The tab strip defaults to light. The developer-only `SYMUL_CHROME_THEME=dark` changes the strip, not the address field or page content.
 
-An [experimental Windows x64 client DLL](https://github.com/Chibbit-99/Symul-Browser/pull/19) builds and exports the expected entry point. It has not been loaded or launched. Windows bootstrap, sandbox, and native smoke remain separate gates.
+[The ordinary attachment test](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47325936297/job/145016971863) checked default cancellation on an attached browser and observed no file in the isolated test directories. This is not download support; there is no Save picker. Profiles are disposable in this preview. There is no installer, user-profile migration or release.
+
+The [experimental Windows x64 client DLL](https://github.com/Chibbit-99/Symul-Browser/pull/19) is compile-only: it builds and exports the expected entry point, but has not been loaded or launched. Windows bootstrap, sandbox and native smoke remain separate gates.
 
 See [Linux development and launch](docs/linux-development.md) for the tested setup and [migration verification](docs/migration-verification-matrix.md) for which feature batches have independent evidence.
 

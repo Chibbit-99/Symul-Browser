@@ -373,11 +373,13 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         36 => PageNavigation::Home,
         _ => return None,
     };
-    Some(if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 {
-        Shortcut::Run(navigation)
-    } else {
-        Shortcut::IgnoreRepeat
-    })
+    Some(
+        if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 {
+            Shortcut::Run(navigation)
+        } else {
+            Shortcut::IgnoreRepeat
+        },
+    )
 }
 
 pub(super) fn shortcut_handler() -> InputHandler {
