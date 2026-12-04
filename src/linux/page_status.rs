@@ -275,7 +275,7 @@ pub(super) fn show(window: &Window, notice: Option<Notice>) {
     if let Some(notice) = notice
         && let Some(label) = view
             .view_for_id(NOTICE_LABEL_ID)
-            .and_then(|v| v.as_label_button())
+            .and_then(|v| v.as_button()?.as_label_button())
     {
         let new_label = CefString::from(&label.text()).to_string() != notice.text();
         if new_label {
@@ -302,7 +302,7 @@ wrap_panel_delegate! {
             if let Some(view) = view {
                 let notice = view
                     .view_for_id(NOTICE_LABEL_ID)
-                    .and_then(|v| v.as_label_button())
+                    .and_then(|v| v.as_button()?.as_label_button())
                     .filter(|label| {
                         CefString::from(&label.text()).to_string() == Notice::Renderer.text()
                     })

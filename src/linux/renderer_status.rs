@@ -1,6 +1,6 @@
 //! Local per-tab renderer-loss receipt. Never starts a navigation.
 
-use cef::{Browser, CefString, Frame};
+use cef::{Browser, CefString, Frame, ImplBrowser, ImplFrame};
 use url::Url;
 
 const MAX_ADDRESS_BYTES: usize = 8 * 1024;
