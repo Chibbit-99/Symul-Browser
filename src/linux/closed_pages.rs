@@ -59,7 +59,11 @@ impl ClosedPages {
     }
 
     pub(super) fn disarm(&mut self, owner: Owner) {
-        if self.armed.as_ref().is_some_and(|(armed, _)| *armed == owner) {
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|(armed, _)| *armed == owner)
+        {
             self.armed = None;
         }
     }
@@ -70,7 +74,10 @@ impl ClosedPages {
         if let Some((armed, url)) = self.armed.as_ref()
             && *armed == owner
             && self.pending.len() < MAX_CLOSED
-            && !self.pending.iter().any(|candidate| candidate.owner == owner)
+            && !self
+                .pending
+                .iter()
+                .any(|candidate| candidate.owner == owner)
         {
             self.pending.push(CloseCandidate {
                 owner,
@@ -126,7 +133,11 @@ impl ClosedPages {
 
     /// Clear a pending close even when CEF supplied no trustworthy browser ID.
     pub(super) fn forget_pending_tab(&mut self, tab: TabId) {
-        if self.armed.as_ref().is_some_and(|(owner, _)| owner.tab == tab) {
+        if self
+            .armed
+            .as_ref()
+            .is_some_and(|(owner, _)| owner.tab == tab)
+        {
             self.armed = None;
         }
         self.pending.retain(|candidate| candidate.owner.tab != tab);
@@ -267,10 +278,17 @@ mod tests {
         let (owner, other) = owners();
         let mut stack = ClosedPages::default();
         for number in 0..7 {
-            add_closed(&mut stack, owner, &format!("https://localhost/page-{number}"));
+            add_closed(
+                &mut stack,
+                owner,
+                &format!("https://localhost/page-{number}"),
+            );
         }
         assert_eq!(stack.entries.len(), 6);
-        assert_eq!(stack.entries.front().unwrap().url(), "https://localhost/page-1");
+        assert_eq!(
+            stack.entries.front().unwrap().url(),
+            "https://localhost/page-1"
+        );
         let latest = stack.peek().unwrap();
         assert_eq!(latest.url(), "https://localhost/page-6");
         assert!(!stack.consume_opened(&latest, false));
