@@ -29,6 +29,7 @@ jobs:
           python scripts/stage-windows-cef-sdk.py $path
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "CEF_PATH=$path" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
       - name: Set up Rust MSVC stable and x64 target
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt
@@ -37,13 +38,8 @@ jobs:
       - name: Resolve and verify exact CEF package pins
         working-directory: crates/symul-windows-preview
         run: |
-          $needed = -not (Test-Path Cargo.lock)
-          if ($needed) {
-            cargo +stable generate-lockfile
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          }
-          $env:NEED_WINDOWS_LOCK = [int]$needed
-          python -c "import os,tomllib; p={row['name']: row for row in tomllib.load(open('Cargo.lock','rb'))['package']}; assert all(p[n]['version']=='158.0.0+158.0.6' and p[n]['source']=='registry+https://github.com/rust-lang/crates.io-index' for n in ['cef','cef-dll-sys']); print(open('Cargo.lock').read() if os.environ['NEED_WINDOWS_LOCK']=='1' else 'Exact CEF lock verified.')"
+          if (-not (Test-Path Cargo.lock)) { throw 'Compile-only dependency lock is required.' }
+          python -c "import os,tomllib; p={row['name']: row for row in tomllib.load(open('Cargo.lock','rb'))['package']}; assert all(p[n]['version']=='158.0.0+158.0.6' and p[n]['source']=='registry+https://github.com/rust-lang/crates.io-index' for n in ['cef','cef-dll-sys']); print('Exact CEF lock verified.')"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo +stable fetch --locked --target x86_64-pc-windows-msvc
       - name: Build the client DLL without loading it
@@ -68,7 +64,7 @@ jobs:
           $tools = Get-ChildItem (Join-Path $visual 'VC\Tools\MSVC') -Directory |
             Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
           $dumpbin = Join-Path $tools.FullName 'bin\Hostx64\x64\dumpbin.exe'
-          $dll = Join-Path $PWD 'target\x86_64-pc-windows-msvc\debug\symul_windows_preview.dll'
+          $dll = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug\symul_windows_preview.dll'
           if (-not (Test-Path -LiteralPath $dll) -or -not (Test-Path -LiteralPath $dumpbin)) {
             throw 'Expected compile-only DLL or trusted dumpbin is missing.'
           }
