@@ -157,7 +157,7 @@ wrap_browser_process_handler! {
 }
 
 wrap_browser_view_delegate! {
-    struct PageViewStyle;
+    struct PageViewStyle {}
 
     impl ViewDelegate {}
     impl BrowserViewDelegate {

@@ -27,14 +27,6 @@ jobs:
         run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Resolve the initial lockfile
-        run: |
-          if [[ ! -f Cargo.lock ]]; then
-            cargo +stable generate-lockfile
-            echo 'SYMUL_LOCKFILE_START'
-            cat Cargo.lock
-            echo 'SYMUL_LOCKFILE_END'
-          fi
       - name: Test the library-only foundation
         run: cargo +stable test --locked --no-default-features
       - name: Install the isolated Linux test dependencies
