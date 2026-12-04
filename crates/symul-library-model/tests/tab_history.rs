@@ -146,7 +146,9 @@ fn never_keeps_suspicious_titles_or_accepts_addresses_as_sites() {
         assert!(history.filter("reallyprivate").unwrap().is_empty());
     }
     assert_eq!(
-        Visit::new("safe.test", "  Résumé: Draft  ").unwrap().title(),
+        Visit::new("safe.test", "  Résumé: Draft  ")
+            .unwrap()
+            .title(),
         Some("Résumé: Draft")
     );
 }

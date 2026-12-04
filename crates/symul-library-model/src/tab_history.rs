@@ -69,7 +69,9 @@ impl Scan {
             || !(1..=MAX_POSITIONS).contains(&total)
             || index >= total
             || index != self.count
-            || self.expected_total.is_some_and(|expected| expected != total)
+            || self
+                .expected_total
+                .is_some_and(|expected| expected != total)
             || current && self.current_seen
         {
             self.invalid = true;
