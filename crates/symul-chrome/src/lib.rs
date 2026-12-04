@@ -2,12 +2,15 @@
 
 //! Local tab state and chrome presentation for Symul. No renderer or I/O.
 
+use std::net::{Ipv4Addr, Ipv6Addr};
+
 pub mod appearance;
 
 pub const PRODUCT_NAME: &str = "Symul";
 const UNNAMED_TAB: &str = "Untitled tab";
 const SUMMARY_ROOM: u32 = 152;
 const TAB_ROOM: u32 = 112;
+const MAX_HOST_BYTES: usize = 253;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TabId(u64);
@@ -22,6 +25,7 @@ pub enum TabMove {
 pub struct Tab {
     id: TabId,
     title: String,
+    site_host: Option<String>,
 }
 
 impl Tab {
@@ -98,6 +102,7 @@ impl Chrome {
         self.tabs.push(Tab {
             id,
             title: title.trim().to_owned(),
+            site_host: None,
         });
         self.active = Some(id);
         self.switcher = None;
@@ -144,6 +149,21 @@ impl Chrome {
             return false;
         };
         tab.title = title.trim().to_owned();
+        self.reconcile_switcher();
+        true
+    }
+
+    /// Replace an optional host verified by the browser adapter, never a URL.
+    /// Missing or invalid input clears the previous host. Returns true on a change.
+    pub fn set_site_host(&mut self, id: TabId, host: Option<&str>) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return false;
+        };
+        let host = host.and_then(canonical_site_host);
+        if tab.site_host == host {
+            return false;
+        }
+        tab.site_host = host;
         self.reconcile_switcher();
         true
     }
@@ -301,7 +321,13 @@ impl Chrome {
                     return true;
                 }
                 let title = tab.title().to_lowercase();
-                terms.iter().all(|term| title.contains(*term))
+                terms.iter().all(|term| {
+                    title.contains(*term)
+                        || tab
+                            .site_host
+                            .as_ref()
+                            .is_some_and(|host| host.contains(*term))
+                })
             })
             .collect()
     }
@@ -322,6 +348,161 @@ impl Chrome {
         if let Some(switcher) = &mut self.switcher {
             switcher.selection = selection;
         }
+    }
+}
+
+// This is a host-only choke point, not a URL parser. IPv6 uses its bracketed
+// URL-host form, so accepting a port or userinfo cannot look like a host.
+fn canonical_site_host(raw: &str) -> Option<String> {
+    if raw.len() > MAX_HOST_BYTES + 1 || !raw.is_ascii() {
+        return None;
+    }
+    if let Some(ip) = raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        return ip.parse::<Ipv6Addr>().ok().map(|ip| format!("[{ip}]"));
+    }
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    if name.is_empty() || name.len() > MAX_HOST_BYTES {
+        return None;
+    }
+    if let Ok(ip) = name.parse::<Ipv4Addr>() {
+        return Some(ip.to_string());
+    }
+    let valid = name.split('.').all(|label| {
+        let bytes = label.as_bytes();
+        !bytes.is_empty()
+            && bytes.len() <= 63
+            && bytes[0].is_ascii_alphanumeric()
+            && bytes[bytes.len() - 1].is_ascii_alphanumeric()
+            && bytes
+                .iter()
+                .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+    });
+    if !valid {
+        return None;
+    }
+    let last = name.rsplit('.').next()?;
+    // Reject noncanonical numeric IPv4 spellings, rather than treating them
+    // as DNS. Normal canonical IPv4 has already been parsed above.
+    if last.bytes().all(|byte| byte.is_ascii_digit())
+        || last
+            .strip_prefix("0x")
+            .or_else(|| last.strip_prefix("0X"))
+            .is_some_and(|hex| hex.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    {
+        return None;
+    }
+    Some(name.to_ascii_lowercase())
+}
+
+#[cfg(test)]
+mod host_match_tests {
+    use super::*;
+
+    fn result_ids(model: &Chrome) -> Vec<TabId> {
+        model
+            .switcher_view()
+            .unwrap()
+            .results
+            .into_iter()
+            .map(Tab::id)
+            .collect()
+    }
+
+    #[test]
+    fn accepts_only_bounded_canonical_ascii_hosts() {
+        for (host, expected) in [
+            ("Example.TEST.", "example.test"),
+            ("LOCALHOST", "localhost"),
+            ("127.0.0.1", "127.0.0.1"),
+            ("[2001:0DB8:0:0:0:0:0:1]", "[2001:db8::1]"),
+            ("XN--BCHER-KVA.example", "xn--bcher-kva.example"),
+        ] {
+            assert_eq!(canonical_site_host(host).as_deref(), Some(expected));
+        }
+        let overly_long_label = format!("{}.test", "a".repeat(64));
+        let too_long_name = format!("{}test", "b.".repeat(128));
+        for bad in [
+            "",
+            ".",
+            "example..test",
+            "example.test..",
+            "-bad.example",
+            "bad-.example",
+            "foo_bar.example",
+            "example.test:80",
+            "127.0.0.1:80",
+            "[::1]:80",
+            "[fe80::1%25eth0]",
+            "https://example.test",
+            "example.test/private",
+            "example.test?private=1",
+            "example.test#private",
+            "user@example.test",
+            "example.test\\private",
+            "example.test\u{7f}",
+            "\"example.test\"",
+            " example.test",
+            "bücher.example",
+            "127.1",
+            "0177.0.0.1",
+            "0x7f000001",
+            &overly_long_label,
+            &too_long_name,
+        ] {
+            assert!(canonical_site_host(bad).is_none(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn title_and_host_terms_preserve_existing_order_and_selected_identity() {
+        let mut model = Chrome::default();
+        let first = model.open_tab("Telemetry Overview").unwrap();
+        let second = model.open_tab("Telemetry Notes").unwrap();
+        let third = model.open_tab("Budget Tools").unwrap();
+        assert!(model.set_site_host(first, Some("site.example")));
+        assert!(model.set_site_host(second, Some("SITE.EXAMPLE.")));
+        assert!(model.set_site_host(third, Some("elsewhere.example")));
+
+        model.open_switcher();
+        assert!(model.set_switcher_query("telemetry SITE.example"));
+        assert_eq!(result_ids(&model), [first, second]);
+        assert_eq!(model.switcher_view().unwrap().selection, Some(first));
+        assert!(model.switcher_key(SwitcherKey::Next));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(second));
+        assert!(!model.set_site_host(second, Some("site.example")));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(second));
+        assert!(model.set_switcher_query("telemetry"));
+        assert_eq!(result_ids(&model), [first, second]);
+        assert_eq!(model.switcher_view().unwrap().selection, Some(second));
+        assert!(model.switcher_key(SwitcherKey::Confirm));
+        assert_eq!(model.view(u32::MAX).active, Some(second));
+    }
+
+    #[test]
+    fn invalid_or_missing_host_revokes_stale_results_but_keeps_title_search() {
+        let mut model = Chrome::default();
+        let first = model.open_tab("Trusted Tab").unwrap();
+        let second = model.open_tab("Current Tab").unwrap();
+        assert!(model.set_site_host(first, Some("site.example")));
+        model.open_switcher();
+        assert!(model.set_switcher_query("site.example"));
+        assert_eq!(result_ids(&model), [first]);
+        assert!(model.set_site_host(first, Some("https://site.example/private?token=ignored")));
+        assert!(result_ids(&model).is_empty());
+        assert_eq!(model.switcher_view().unwrap().selection, None);
+        assert!(!model.switcher_key(SwitcherKey::Confirm));
+        assert_eq!(model.view(u32::MAX).active, Some(second));
+
+        assert!(model.set_site_host(first, Some("site.example")));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(first));
+        assert!(model.set_site_host(first, None));
+        assert!(result_ids(&model).is_empty());
+        assert!(model.set_switcher_query("trusted"));
+        assert_eq!(result_ids(&model), [first]);
+        assert_eq!(model.switcher_view().unwrap().selection, Some(first));
+        assert!(model.close_tab(first));
+        assert!(!model.set_site_host(first, Some("site.example")));
+        assert!(result_ids(&model).is_empty());
     }
 }
 
