@@ -15,6 +15,7 @@ use symul_chrome::TabId;
 mod appearance;
 mod find_bar;
 mod navigation;
+mod page_status;
 mod tab_switcher;
 mod tabs;
 
@@ -280,8 +281,52 @@ wrap_client! {
             Some(NavigationProgress::new(self.tabs.clone(), self.id))
         }
 
+        fn request_handler(&self) -> Option<RequestHandler> {
+            Some(NavigationIntent::new(self.tabs.clone(), self.id))
+        }
+
         fn find_handler(&self) -> Option<FindHandler> {
             self.tabs.upgrade().and_then(|tabs| tabs.find_handler())
+        }
+    }
+}
+
+wrap_request_handler! {
+    struct NavigationIntent {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
+
+    impl RequestHandler {
+        fn on_before_browse(
+            &self,
+            browser: Option<&mut Browser>,
+            frame: Option<&mut Frame>,
+            request: Option<&mut Request>,
+            _user_gesture: i32,
+            is_redirect: i32,
+        ) -> i32 {
+            if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
+                && frame.is_main() != 0
+            {
+                tabs.observe_page_status(self.id, browser, |status, browser| {
+                    let prior = page_status::MainFrame::read(frame);
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    let address = request
+                        .map(|request| CefString::from(&request.url()).to_string())
+                        .unwrap_or_default();
+                    status.before_browse(
+                        is_redirect != 0,
+                        &address,
+                        prior.filter(|prior| current.as_ref() == Some(prior)),
+                    );
+                });
+            }
+            // Observation only. CEF still owns loading and its error page.
+            0
         }
     }
 }
@@ -351,12 +396,17 @@ wrap_display_handler! {
             frame: Option<&mut Frame>,
             url: Option<&CefString>,
         ) {
-            let mut browser = browser;
-            if let Some(tabs) = self.tabs.upgrade().filter(|tabs| tabs.is_active(self.id)) {
+            if let Some(tabs) = self.tabs.upgrade()
+                && tabs.is_active(self.id)
+            {
+                let mut browser = browser;
                 if frame.as_ref().is_some_and(|frame| frame.is_main() != 0)
                     && let Some(browser) = browser.as_deref_mut()
                 {
                     tabs.find_document_changed(browser);
+                    tabs.observe_page_status(self.id, Some(browser), |status, browser| {
+                        status.reset(browser.is_loading() != 0);
+                    });
                 }
                 navigation::address_changed(browser, frame, url);
             }
@@ -379,6 +429,32 @@ wrap_load_handler! {
     }
 
     impl LoadHandler {
+        fn on_loading_state_change(
+            &self,
+            browser: Option<&mut Browser>,
+            loading: i32,
+            can_back: i32,
+            can_forward: i32,
+        ) {
+            if let Some(tabs) = self.tabs.upgrade()
+                && tabs.is_active(self.id)
+            {
+                let mut browser = browser;
+                tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    if loading != 0 {
+                        status.loading_started(current.as_ref());
+                    } else {
+                        status.loading_finished(browser.is_loading() != 0, current);
+                    }
+                });
+                navigation::loading_changed(browser, can_back, can_forward);
+            }
+        }
+
         fn on_load_start(
             &self,
             browser: Option<&mut Browser>,
@@ -389,18 +465,36 @@ wrap_load_handler! {
                 && let (Some(tabs), Some(browser)) = (self.tabs.upgrade(), browser)
             {
                 tabs.find_document_changed(browser);
+                // OnLoadStart means a commit; this notice is provisional-only.
+                tabs.observe_page_status(self.id, Some(browser), |status, _| status.reset(true));
             }
         }
 
-        fn on_loading_state_change(
+        fn on_load_error(
             &self,
             browser: Option<&mut Browser>,
-            _loading: i32,
-            can_back: i32,
-            can_forward: i32,
+            frame: Option<&mut Frame>,
+            error_code: Errorcode,
+            _error_text: Option<&CefString>,
+            failed_url: Option<&CefString>,
         ) {
-            if self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)) {
-                navigation::loading_changed(browser, can_back, can_forward);
+            if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
+                && frame.is_main() != 0
+            {
+                tabs.observe_page_status(self.id, browser, |status, browser| {
+                    let reported = page_status::MainFrame::read(frame);
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
+                    let address = failed_url.map(ToString::to_string).unwrap_or_default();
+                    status.failed(
+                        matches!(error_code, Errorcode::ABORTED | Errorcode::NONE),
+                        &address,
+                        reported,
+                        current,
+                    );
+                });
             }
         }
     }

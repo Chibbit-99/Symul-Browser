@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "find-metrics"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|find-metrics")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -49,7 +49,6 @@ def counts(left, top, width, height):
         )
     finally:
         x.XDestroyImage(image)
-
 
 # Shared with the fixed-layout synthetic fixture in linux-smoke.sh.
 FIND_GREEN = 0x17ac79
@@ -119,6 +118,14 @@ try:
         raise SystemExit("could not query the owned Symul fixture window")
     if width.value < 420 or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme in ("failure", "neutral"):
+        # Look only at a narrow left-edge slice of the owned native fixture.
+        # The status row uses this opaque color, outside the web page.
+        present = counts(5, 63, 8, 66)[0x7a251a] >= 128
+        if present != (theme == "failure"):
+            raise SystemExit(f"fixed native failure row did not match {theme}")
+        print(f"{theme}: native page-load status paint verified.")
+        raise SystemExit(0)
     if theme == "find-metrics":
         # Read only the owned synthetic viewport, never arbitrary page content.
         image_height = min(height.value, 460)
