@@ -301,6 +301,8 @@ done
 xdotool mousemove --window "$window" 350 170
 python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" dark
 colors="$(dirname "$0")/linux-chrome-colors.py"
+timeout 5 xdotool windowactivate --sync "$window"
+[[ "$(xdotool getactivewindow)" == "$window" ]]
 python3 "$colors" "$window" neutral
 refusal="$(cat "$scratch/refused.port")"
 [[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
@@ -321,6 +323,17 @@ done
   exit 1
 }
 cat "$scratch/status-check.log"
+# Chromium can retry a refused page immediately and after a delay. A confirmed
+# current error should not flicker away when the same request is canceled.
+for _ in {1..28}; do
+  sleep 0.25
+  python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1 || {
+    cat "$scratch/status-check.log" >&2
+    echo "The confirmed failure notice vanished during same-page retries." >&2
+    exit 1
+  }
+done
+echo "The confirmed native failure notice survived automatic same-page retries."
 recover_before="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-smoke"

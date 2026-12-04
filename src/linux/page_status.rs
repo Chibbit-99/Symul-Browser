@@ -2,15 +2,17 @@
 
 use cef::*;
 
-// Temporary synthetic fixture tracing; remove before merging this draft.
+// Disposable fixture probe. Do not merge into production.
 #[cfg(debug_assertions)]
 thread_local! {
-    static TRACE_REMAINING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static PROBE: std::cell::Cell<Option<(std::time::Instant, u8)>> =
+        const { std::cell::Cell::new(None) };
 }
 
-pub(super) fn trace_start(_request: Option<&Request>) {
+pub(super) fn arm_probe(_request: Option<&Request>) {
     #[cfg(debug_assertions)]
-    if std::env::var_os("SYMUL_STATUS_SMOKE_TRACE").is_some_and(|value| value == "1")
+    if PROBE.get().is_none()
+        && std::env::var_os("SYMUL_STATUS_SMOKE_TRACE").is_some_and(|value| value == "1")
         && _request.is_some_and(|request| {
             let address = CefString::from(&request.url()).to_string();
             url::Url::parse(&address).is_ok_and(|url| {
@@ -23,17 +25,33 @@ pub(super) fn trace_start(_request: Option<&Request>) {
             })
         })
     {
-        TRACE_REMAINING.set(24);
-        trace(format_args!("fixture request observed"));
+        PROBE.set(Some((std::time::Instant::now(), 32)));
+        probe(format_args!("armed"));
     }
 }
 
-pub(super) fn trace(_record: std::fmt::Arguments<'_>) {
+fn probe_open() -> bool {
     #[cfg(debug_assertions)]
-    let _ = TRACE_REMAINING.try_with(|remaining| {
-        if remaining.get() > 0 {
-            remaining.set(remaining.get() - 1);
-            eprintln!("symul-status-smoke {_record}");
+    {
+        PROBE.get().is_some_and(|(_, left)| left > 0)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        false
+    }
+}
+
+pub(super) fn probe(_record: std::fmt::Arguments<'_>) {
+    #[cfg(debug_assertions)]
+    let _ = PROBE.try_with(|probe| {
+        if let Some((start, left)) = probe.get()
+            && left > 0
+        {
+            probe.set(Some((start, left - 1)));
+            eprintln!(
+                "symul-status-smoke +{}ms {_record}",
+                start.elapsed().as_millis()
+            );
         }
     });
 }
@@ -88,16 +106,21 @@ enum Cycle {
     Ambiguous,
 }
 
+struct ConfirmedFailure {
+    address: String,
+    frame: MainFrame,
+    is_error_document: bool,
+}
+
 #[derive(Default)]
 pub(super) struct PageStatus {
     cycle: Cycle,
-    visible: bool,
+    confirmed: Option<ConfirmedFailure>,
 }
 
 impl PageStatus {
     pub(super) fn reset(&mut self, loading: bool) {
-        trace(format_args!("reset loading={loading}"));
-        self.visible = false;
+        self.confirmed = None;
         self.cycle = if loading {
             Cycle::Ambiguous
         } else {
@@ -105,30 +128,33 @@ impl PageStatus {
         };
     }
 
-    fn cycle_stage(&self) -> &'static str {
-        match &self.cycle {
-            Cycle::Idle => "idle",
-            Cycle::Observing { loading: false, .. } => "before-loading",
-            Cycle::Observing {
-                loading: true,
-                attempt: None,
-            } => "loading-unbound",
-            Cycle::Observing {
-                loading: true,
-                attempt: Some(attempt),
-            } => {
-                if attempt.failure.is_some() {
-                    "failed-pending-idle"
-                } else {
-                    "loading-bound"
-                }
-            }
-            Cycle::Ambiguous => "ambiguous",
-        }
+    pub(super) fn visible(&self) -> bool {
+        self.confirmed.is_some()
     }
 
-    pub(super) fn visible(&self) -> bool {
-        self.visible
+    fn retain_current_error(
+        &mut self,
+        phase: &'static str,
+        current: Option<&MainFrame>,
+        address: Option<&str>,
+    ) {
+        if let Some(confirmed) = self.confirmed.as_ref() {
+            probe(format_args!(
+                "retain phase={phase} confirmed=true error_document={} attempt_equal={} frame_id_equal={} frame_equal={}",
+                confirmed.is_error_document,
+                address.is_none_or(|address| address == confirmed.address),
+                current.is_some_and(|current| current.id == confirmed.frame.id),
+                current == Some(&confirmed.frame),
+            ));
+        }
+        if self.confirmed.as_ref().is_some_and(|confirmed| {
+            !confirmed.is_error_document
+                || current != Some(&confirmed.frame)
+                || address.is_some_and(|address| address != confirmed.address)
+        }) {
+            probe(format_args!("dropped phase={phase}"));
+            self.confirmed = None;
+        }
     }
 
     pub(super) fn before_browse(
@@ -137,12 +163,19 @@ impl PageStatus {
         address: &str,
         prior: Option<MainFrame>,
     ) {
-        trace(format_args!(
-            "before redirect={redirect} validated_prior={} prior_cycle={}",
+        // A previous confirmed Chromium error document is still on display
+        // during an exact same-address retry. Keep that notice, but grant no
+        // trust to the retry. This also applies to an explicit same-URL retry.
+        probe(format_args!(
+            "before redirect={redirect} confirmed={} prior_valid={}",
+            self.visible(),
             prior.is_some(),
-            self.cycle_stage(),
         ));
-        self.visible = false;
+        if redirect {
+            self.confirmed = None;
+        } else {
+            self.retain_current_error("before", prior.as_ref(), Some(address));
+        }
         let loading = match self.cycle {
             Cycle::Idle => false,
             Cycle::Observing {
@@ -167,9 +200,13 @@ impl PageStatus {
         };
     }
 
-    pub(super) fn loading_started(&mut self) {
-        trace(format_args!("started prior_cycle={}", self.cycle_stage()));
-        self.visible = false;
+    pub(super) fn loading_started(&mut self, current: Option<&MainFrame>) {
+        probe(format_args!(
+            "busy confirmed={} current_valid={}",
+            self.visible(),
+            current.is_some()
+        ));
+        self.retain_current_error("busy", current, None);
         match &mut self.cycle {
             Cycle::Idle => {
                 self.cycle = Cycle::Observing {
@@ -189,36 +226,35 @@ impl PageStatus {
         reported: Option<MainFrame>,
         current: Option<MainFrame>,
     ) {
-        trace(format_args!(
-            "error prior_cycle={} aborted_or_unknown={aborted_or_unknown} reported_valid={} current_valid={}",
-            self.cycle_stage(),
+        probe(format_args!(
+            "error confirmed={} aborted_or_none={aborted_or_unknown} reported_valid={} current_valid={}",
+            self.visible(),
             reported.is_some(),
             current.is_some(),
         ));
+        self.retain_current_error("error", current.as_ref(), Some(address));
+        if let Some(confirmed) = self.confirmed.as_ref() {
+            probe(format_args!(
+                "reported frame_id_equal={} frame_equal={}",
+                reported
+                    .as_ref()
+                    .is_some_and(|reported| reported.id == confirmed.frame.id),
+                reported.as_ref() == Some(&confirmed.frame),
+            ));
+            if reported.as_ref() != Some(&confirmed.frame) {
+                probe(format_args!("dropped phase=reported"));
+                self.confirmed = None;
+            }
+        }
         let Cycle::Observing {
             loading: true,
             attempt: Some(attempt),
         } = &mut self.cycle
         else {
             // An unrelated or out-of-order error must never bless a new attempt.
-            self.reset(true);
+            self.cycle = Cycle::Ambiguous;
             return;
         };
-        trace(format_args!(
-            "error_match request={} same_frame={} prior_document={} failed_document={} internal_document={}",
-            attempt.address == address,
-            reported
-                .as_ref()
-                .zip(current.as_ref())
-                .is_some_and(|(a, b)| a.id == b.id),
-            current.as_ref() == Some(&attempt.prior),
-            current
-                .as_ref()
-                .is_some_and(|frame| frame.address == attempt.address),
-            current
-                .as_ref()
-                .is_some_and(|frame| frame.address == CHROMIUM_ERROR_PAGE),
-        ));
         if !aborted_or_unknown
             && attempt.address == address
             && attempt.failure.is_none()
@@ -230,41 +266,72 @@ impl PageStatus {
         {
             attempt.failure = Some(current);
         } else {
-            self.reset(true);
+            self.cycle = Cycle::Ambiguous;
         }
     }
 
     pub(super) fn loading_finished(&mut self, still_loading: bool, current: Option<MainFrame>) {
-        trace(format_args!(
-            "finished prior_cycle={} actual_loading={still_loading} current_valid={}",
-            self.cycle_stage(),
-            current.is_some(),
-        ));
         let cycle = std::mem::take(&mut self.cycle);
-        self.visible = !still_loading
-            && current.is_some()
-            && matches!(cycle, Cycle::Observing {
-                loading: true,
-                attempt: Some(Attempt { failure: Some(failed), .. }),
-            } if current.as_ref() == Some(&failed));
-        trace(format_args!("finished verdict={}", self.visible));
+        // A notice over a verified unchanged prior page is allowed once below,
+        // but not retained across another load or recertified from an abort.
+        self.retain_current_error("idle", current.as_ref(), None);
         if still_loading {
             self.cycle = Cycle::Ambiguous;
+            return;
         }
+        if let Cycle::Observing {
+            loading: true,
+            attempt:
+                Some(Attempt {
+                    address,
+                    prior,
+                    failure: Some(frame),
+                }),
+        } = cycle
+            && current.as_ref() == Some(&frame)
+        {
+            let is_error_document = frame.address == CHROMIUM_ERROR_PAGE
+                || (frame != prior && frame.address == address);
+            probe(format_args!("publish error_document={is_error_document}"));
+            self.confirmed = Some(ConfirmedFailure {
+                address,
+                frame,
+                is_error_document,
+            });
+        }
+        probe(format_args!(
+            "settled confirmed={} current_valid={}",
+            self.visible(),
+            current.is_some()
+        ));
     }
 }
 
 pub(super) fn attach(window: &Window) -> Option<()> {
+    // Put the full-width notice fill on an ordinary Panel, the same native
+    // paint surface as the tab strip. The inactive label only renders text.
+    let row = panel_create(None)?;
+    row.set_id(NOTICE_ID);
+    row.set_background_color(0xff7a_251a);
+    row.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        inside_border_insets: Insets {
+            left: 16,
+            ..Insets::default()
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
+
     let mut delegate = NoticeDelegate::new();
     let label = label_button_create(Some(&mut delegate), Some(&CefString::from(NOTICE)))?;
-    label.set_id(NOTICE_ID);
     label.set_accessible_name(Some(&CefString::from(NOTICE)));
     label.set_focusable(0);
     label.set_enabled(0);
     label.set_text_color(ButtonState::DISABLED, 0xffff_ffff);
-    label.set_background_color(0xff7a_251a);
-    label.set_visible(0);
-    window.add_child_view(Some(&mut View::from(&label)));
+    row.add_child_view(Some(&mut View::from(&label)));
+    row.set_visible(0);
+    window.add_child_view(Some(&mut View::from(&row)));
     Some(())
 }
 
@@ -274,19 +341,33 @@ pub(super) fn show(window: &Window, visible: bool) {
     {
         view.set_visible(i32::from(visible));
         window.layout();
-    }
-    if visible {
-        let native_view = window.view_for_id(NOTICE_ID);
-        trace(format_args!(
-            "native view_present={} visible={} laid_out={}",
-            native_view.is_some(),
-            native_view
-                .as_ref()
-                .is_some_and(|view| view.is_visible() != 0),
-            native_view
-                .as_ref()
-                .is_some_and(|view| view.bounds().height >= 20),
+        if !probe_open() {
+            return;
+        }
+        let bounds = view.bounds_in_screen();
+        let client = window.client_area_bounds_in_screen();
+        let x = bounds.x.saturating_sub(client.x);
+        let y = bounds.y.saturating_sub(client.y);
+        let sample_w = 13_i32
+            .min(x.saturating_add(bounds.width))
+            .saturating_sub(5.max(x))
+            .max(0);
+        let sample_h = 129_i32
+            .min(y.saturating_add(bounds.height))
+            .saturating_sub(63.max(y))
+            .max(0);
+        probe(format_args!(
+            "row requested={visible} visible={} drawn={} color_expected={} x={x} y={y} w={} h={} old_sample_area={}",
+            view.is_visible() != 0,
+            view.is_drawn() != 0,
+            view.background_color() == 0xff7a_251a,
+            bounds.width,
+            bounds.height,
+            sample_w * sample_h,
         ));
+    }
+    if visible && probe_open() && window.view_for_id(NOTICE_ID).is_none() {
+        probe(format_args!("row requested=true found=false"));
     }
 }
 
@@ -318,7 +399,7 @@ mod tests {
 
     fn begin(status: &mut PageStatus) {
         status.before_browse(false, FAILING, frame("original", PRIOR));
-        status.loading_started();
+        status.loading_started(frame("original", PRIOR).as_ref());
     }
 
     fn fail(status: &mut PageStatus) {
@@ -335,7 +416,7 @@ mod tests {
         for loading_first in [false, true] {
             let mut status = PageStatus::default();
             if loading_first {
-                status.loading_started();
+                status.loading_started(frame("original", PRIOR).as_ref());
                 status.before_browse(false, FAILING, frame("original", PRIOR));
             } else {
                 begin(&mut status);
@@ -443,6 +524,81 @@ mod tests {
         assert!(status.visible());
     }
 
+    fn confirmed_error(status: &mut PageStatus) {
+        begin(status);
+        // Locked CEF exposes this committed error page using the failed URL.
+        status.failed(
+            false,
+            FAILING,
+            frame("error", FAILING),
+            frame("error", FAILING),
+        );
+        status.loading_finished(false, frame("error", FAILING));
+        assert!(status.visible());
+    }
+
+    #[test]
+    fn same_document_retry_retains_only_an_already_confirmed_notice() {
+        for already_confirmed in [false, true] {
+            let mut status = PageStatus::default();
+            if already_confirmed {
+                confirmed_error(&mut status);
+            }
+            // CEF's automatic reloads can emit outer loading before the
+            // exact same destination, then abort without changing the document.
+            for loading_first in [true, false] {
+                if loading_first {
+                    status.loading_started(frame("error", FAILING).as_ref());
+                    status.before_browse(false, FAILING, frame("error", FAILING));
+                } else {
+                    status.before_browse(false, FAILING, frame("error", FAILING));
+                    status.loading_started(frame("error", FAILING).as_ref());
+                }
+                assert_eq!(status.visible(), already_confirmed);
+                status.failed(
+                    true,
+                    FAILING,
+                    frame("error", FAILING),
+                    frame("error", FAILING),
+                );
+                status.loading_finished(false, frame("error", FAILING));
+                assert_eq!(status.visible(), already_confirmed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_different_target_document_commit_or_foreground_handoff_clears_the_notice() {
+        for scenario in 0..5 {
+            let mut status = PageStatus::default();
+            confirmed_error(&mut status);
+            match scenario {
+                0 => status.before_browse(false, NEWER, frame("error", FAILING)),
+                1 => status.loading_started(frame("other-frame", FAILING).as_ref()),
+                2 => status.loading_finished(false, None),
+                3 => status.before_browse(false, FAILING, frame("error", NEWER)),
+                _ => status.reset(true),
+            }
+            assert!(!status.visible());
+        }
+    }
+
+    #[test]
+    fn an_error_over_an_unchanged_working_document_is_not_retained_on_retry() {
+        let mut status = PageStatus::default();
+        begin(&mut status);
+        status.failed(
+            false,
+            FAILING,
+            frame("original", PRIOR),
+            frame("original", PRIOR),
+        );
+        status.loading_finished(false, frame("original", PRIOR));
+        assert!(status.visible());
+        status.loading_started(frame("original", PRIOR).as_ref());
+        assert!(!status.visible());
+    }
+
     #[test]
     fn untracked_and_credentialed_destinations_remain_neutral() {
         for candidate in [
@@ -452,7 +608,7 @@ mod tests {
         ] {
             let mut status = PageStatus::default();
             status.before_browse(false, candidate, frame("original", PRIOR));
-            status.loading_started();
+            status.loading_started(frame("original", PRIOR).as_ref());
             status.failed(
                 false,
                 candidate,

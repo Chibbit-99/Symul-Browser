@@ -300,11 +300,11 @@ wrap_request_handler! {
             _user_gesture: i32,
             is_redirect: i32,
         ) -> i32 {
-            page_status::trace_start(request.as_deref());
-            page_status::trace(format_args!(
-                "raw_before main={} browser={}",
+            page_status::arm_probe(request.as_deref());
+            page_status::probe(format_args!(
+                "raw_before main={} active={}",
                 frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
-                browser.is_some(),
+                self.tabs.upgrade().is_some_and(|tabs| tabs.is_active(self.id)),
             ));
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
@@ -401,6 +401,10 @@ wrap_display_handler! {
                 let mut browser = browser;
                 if frame.as_ref().is_some_and(|frame| frame.is_main() != 0) {
                     tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                        page_status::probe(format_args!(
+                            "reset phase=address confirmed={}",
+                            status.visible()
+                        ));
                         status.reset(browser.is_loading() != 0);
                     });
                 }
@@ -437,13 +441,13 @@ wrap_load_handler! {
             {
                 let mut browser = browser;
                 tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
                     if loading != 0 {
-                        status.loading_started();
+                        status.loading_started(current.as_ref());
                     } else {
-                        let current = browser
-                            .main_frame()
-                            .as_ref()
-                            .and_then(page_status::MainFrame::read);
                         status.loading_finished(browser.is_loading() != 0, current);
                     }
                 });
@@ -457,15 +461,17 @@ wrap_load_handler! {
             frame: Option<&mut Frame>,
             _transition_type: TransitionType,
         ) {
-            page_status::trace(format_args!(
-                "raw_commit main={}",
-                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
-            ));
             if let Some(tabs) = self.tabs.upgrade()
                 && frame.is_some_and(|frame| frame.is_main() != 0)
             {
                 // OnLoadStart means a commit; this notice is provisional-only.
-                tabs.observe_page_status(self.id, browser, |status, _| status.reset(true));
+                tabs.observe_page_status(self.id, browser, |status, _| {
+                    page_status::probe(format_args!(
+                        "reset phase=commit confirmed={}",
+                        status.visible()
+                    ));
+                    status.reset(true);
+                });
             }
         }
 
@@ -477,11 +483,6 @@ wrap_load_handler! {
             _error_text: Option<&CefString>,
             failed_url: Option<&CefString>,
         ) {
-            page_status::trace(format_args!(
-                "raw_error main={} browser={}",
-                frame.as_ref().is_some_and(|frame| frame.is_main() != 0),
-                browser.is_some(),
-            ));
             if let (Some(tabs), Some(frame)) = (self.tabs.upgrade(), frame)
                 && frame.is_main() != 0
             {

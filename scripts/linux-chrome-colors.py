@@ -60,11 +60,10 @@ try:
     if theme in ("failure", "neutral"):
         # Look only at a narrow left-edge slice of the owned native fixture.
         # The status row uses this opaque color, outside the web page.
-        columns = (5, 25, 60, 114, 190, width.value // 2, width.value - 35)
-        markers = [(column, counts(column, 52, 8, 102)[0x7a251a]) for column in columns]
-        present = any(total >= 128 for _, total in markers)
+        matched = counts(5, 63, 8, 66)[0x7a251a]
+        present = matched >= 128
         if present != (theme == "failure"):
-            raise SystemExit(f"fixed native failure row did not match {theme}; marker counts: {markers}")
+            raise SystemExit(f"fixed native failure row did not match {theme}; matching pixels={matched}")
         print(f"{theme}: native page-load status paint verified.")
         raise SystemExit(0)
     expected = 0xf3f2f8 if theme == "light" else 0x181620
