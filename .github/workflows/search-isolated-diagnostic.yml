@@ -37,6 +37,8 @@ jobs:
             test "$(readlink /proc/self/ns/mnt)" != "$7"
             mount -t tmpfs -o mode=1777,nosuid,nodev tmpfs /tmp
             mount -t tmpfs -o mode=0755,nosuid,nodev tmpfs /run
+            mount --make-private /tmp
+            mount --make-private /run
             install -d -o root -g root -m 1777 /tmp/.X11-unix
             ip link set lo up
             exec /usr/bin/env -i PATH=/usr/bin:/bin LC_ALL=C /usr/bin/setpriv               --reuid "$1" --regid "$2" --clear-groups --inh-caps=-all --ambient-caps=-all               /bin/bash "$3" "$4" "$5" "$6" "$7"

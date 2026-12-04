@@ -29,16 +29,87 @@ for fd in /proc/$$/fd/*; do
   target="$(readlink "$fd" 2>/dev/null || true)"
   [[ "$target" != socket:* ]] || fail 'inherited socket descriptor'
 done
-for mountpoint in /tmp /run; do
-  [[ "$(findmnt -n --raw -o TARGET,FSTYPE,PROPAGATION -T "$mountpoint")" == "$mountpoint tmpfs private" ]] ||
-    fail 'isolated private /tmp and /run tmpfs mounts are required'
-done
+# Select the kernel mount backing an open directory descriptor. A target
+# lookup alone can also return mounts which are hidden under the intended one.
+python3 - <<'PY'
+from contextlib import ExitStack
+import os
+from pathlib import Path
+import re
+
+
+class MountWitnessError(Exception):
+    """A fixed categorical refusal, without mount IDs, paths or proc contents."""
+
+
+def mount_id(data):
+    keys = []
+    for line in data.splitlines():
+        key, separator, value = line.partition(b":")
+        if key == b"mnt_id" and separator:
+            keys.append(value.split())
+    if len(keys) != 1 or len(keys[0]) != 1 or not keys[0][0].isdigit():
+        raise MountWitnessError("mount_descriptor_unavailable")
+    return int(keys[0][0])
+
+
+def decode_mount_field(value):
+    # mountinfo encodes space, tab, newline and backslash as octal escapes.
+    return re.sub(rb"\\(040|011|012|134)",
+                  lambda match: bytes([int(match[1], 8)]), value)
+
+
+def verify_mounts(wanted, mountinfo):
+    seen = set()
+    for raw in mountinfo.splitlines():
+        left, separator, right = raw.partition(b" - ")
+        columns = left.split()
+        if not columns or not columns[0].isdigit():
+            raise MountWitnessError("mount_metadata_unreadable")
+        identity = int(columns[0])
+        if identity not in wanted:
+            continue
+        filesystem = right.split()
+        if not separator or len(columns) < 6 or len(filesystem) < 3 or identity in seen:
+            raise MountWitnessError("mount_metadata_unreadable")
+        if decode_mount_field(columns[4]) != wanted[identity]:
+            raise MountWitnessError("mount_exact_target_unverified")
+        if filesystem[0] != b"tmpfs":
+            raise MountWitnessError("mount_not_tmpfs")
+        tags = {entry.partition(b":")[0] for entry in columns[6:]}
+        if tags & {b"shared", b"master", b"propagate_from", b"unbindable"}:
+            raise MountWitnessError("mount_not_private")
+        seen.add(identity)
+    if seen != wanted.keys():
+        raise MountWitnessError("mount_descriptor_not_in_namespace")
+
+
+def mount_gate():
+    with ExitStack() as cleanup:
+        descriptors = {}
+        for target in (b"/tmp", b"/run"):
+            fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            cleanup.callback(os.close, fd)
+            identity = mount_id(Path(f"/proc/self/fdinfo/{fd}").read_bytes())
+            if identity in descriptors:
+                raise MountWitnessError("mount_distinct_targets_unverified")
+            descriptors[identity] = target
+        verify_mounts(descriptors, Path("/proc/self/mountinfo").read_bytes())
+
+
+try:
+    mount_gate()
+except MountWitnessError as error:
+    raise SystemExit(f"search isolated smoke: {error}")
+except (OSError, ValueError, OverflowError):
+    raise SystemExit("search isolated smoke: mount_witness_unavailable")
+PY
 [[ "$(realpath -e /var/run)" == /run ]] || fail 'unexpected /var/run broker path'
 [[ -z "$(find /tmp /run -xdev -type s -print -quit)" ]] || fail 'pre-existing runtime socket'
 for candidate in /var/lib/sss/pipes/nss /var/lib/sss/pipes/pam /var/lib/samba/winbindd_privileged/pipe; do
   [[ ! -S "$candidate" ]] || fail 'pre-existing host authentication broker'
 done
-for tool in ip findmnt Xvfb xauth xdotool xclip openbox python3 timeout sha256sum; do
+for tool in ip Xvfb xauth xdotool xclip openbox python3 timeout sha256sum; do
   command -v "$tool" >/dev/null || fail 'required local diagnostic tool unavailable'
 done
 [[ "$(sha256sum -- "$lib" | cut -d ' ' -f 1)" == \
