@@ -36,7 +36,10 @@ enum Badge {
     Blank,
     Pending,
     Unavailable,
-    Matches { count: i32, ordinal: Option<i32> },
+    Matches {
+        count: i32,
+        ordinal: Option<i32>,
+    },
 }
 
 impl Badge {
@@ -46,8 +49,14 @@ impl Badge {
             Self::Pending => "Finding…".into(),
             Self::Unavailable => "Count unavailable".into(),
             Self::Matches { count: 0, .. } => "No matches".into(),
-            Self::Matches { count, ordinal: Some(ordinal) } => format!("{ordinal} of {count}"),
-            Self::Matches { count, ordinal: None } => format!("{count} matches"),
+            Self::Matches {
+                count,
+                ordinal: Some(ordinal),
+            } => format!("{ordinal} of {count}"),
+            Self::Matches {
+                count,
+                ordinal: None,
+            } => format!("{count} matches"),
         }
     }
 
@@ -327,8 +336,7 @@ impl FindBar {
             .session
             .as_ref()
             .is_some_and(|session| session.browser == owner);
-        if was_searching
-            && let Some(window) = super::navigation::window_for_browser(Some(browser))
+        if was_searching && let Some(window) = super::navigation::window_for_browser(Some(browser))
         {
             self.dismiss(&window, false);
         }
