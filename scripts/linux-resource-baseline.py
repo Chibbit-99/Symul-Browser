@@ -59,19 +59,97 @@ def fail_walk(error):
     raise error
 
 
+def regular_files(root):
+    for directory, _, names in os.walk(root, followlinks=False, onerror=fail_walk):
+        for name in names:
+            path = Path(directory) / name
+            entry = path.lstat()
+            if stat.S_ISREG(entry.st_mode):
+                yield path, entry
+
+
 def regular_bytes(root):
     """Logical bytes of unique regular files, with no symlink targets."""
     seen = set()
     size = count = 0
-    for directory, _, names in os.walk(root, followlinks=False, onerror=fail_walk):
-        for name in names:
-            entry = (Path(directory) / name).lstat()
-            identity = (entry.st_dev, entry.st_ino)
-            if stat.S_ISREG(entry.st_mode) and identity not in seen:
-                seen.add(identity)
-                size += entry.st_size
-                count += 1
+    for _, entry in regular_files(root):
+        identity = (entry.st_dev, entry.st_ino)
+        if identity not in seen:
+            seen.add(identity)
+            size += entry.st_size
+            count += 1
     return {"bytes": size, "files": count}
+
+
+# Order also breaks ties when the same inode has names in different buckets.
+CEF_COMPONENTS = (
+    "libcef",
+    "chromium_helper_executables",
+    "graphics_support",
+    "locales",
+    "shared_resource_files",
+    "distribution_metadata",
+    "possible_sdk_build_debug",
+    "unclassified",
+)
+
+
+def cef_component(relative):
+    """Name-based accounting only: no dependency or shipping inference."""
+    if relative.parts[0] == "locales":
+        return "locales"
+    name = relative.name
+    if len(relative.parts) == 1:
+        if name == "libcef.so":
+            return "libcef"
+        if name in {"chrome-sandbox", "chrome_sandbox", "chrome_crashpad_handler"}:
+            return "chromium_helper_executables"
+        if name in {"libEGL.so", "libGLESv2.so", "libvk_swiftshader.so", "vk_swiftshader_icd.json"}:
+            return "graphics_support"
+        if name == "libvulkan.so" or name.startswith("libvulkan.so."):
+            return "graphics_support"
+        if name.endswith(".pak") or name in {"icudtl.dat", "snapshot_blob.bin", "v8_context_snapshot.bin"}:
+            return "shared_resource_files"
+        if name in {"AUTHORS", "LICENSE", "LICENSE.txt", "README.txt", "NOTICE", "NOTICE.txt"}:
+            return "distribution_metadata"
+    if relative.parts[0].lower() in {"include", "cmake", "debug", "symbols", "libcef_dll", "libcef_dll_wrapper"}:
+        return "possible_sdk_build_debug"
+    if relative.suffix.lower() in {".a", ".o", ".obj", ".lib", ".debug", ".dwo", ".dwp", ".pdb", ".sym", ".cmake"}:
+        return "possible_sdk_build_debug"
+    return "unclassified"
+
+
+def cef_runtime_bytes(root):
+    buckets = {name: {"bytes": 0, "files": 0} for name in CEF_COMPONENTS}
+    seen = {}
+    total_bytes = total_files = 0
+    try:
+        for path, entry in regular_files(root):
+            identity = (entry.st_dev, entry.st_ino)
+            rank = CEF_COMPONENTS.index(cef_component(path.relative_to(root)))
+            previous = seen.get(identity)
+            if previous is None:
+                total_bytes += entry.st_size
+                total_files += 1
+                seen[identity] = (rank, entry.st_size)
+            elif previous[1] != entry.st_size:
+                raise RuntimeError("a CEF file changed size during the component scan")
+            elif rank < previous[0]:
+                seen[identity] = (rank, entry.st_size)
+    except OSError as error:
+        raise RuntimeError("could not inventory every CEF regular file") from error
+    for rank, size in seen.values():
+        bucket = buckets[CEF_COMPONENTS[rank]]
+        bucket["bytes"] += size
+        bucket["files"] += 1
+    if buckets["libcef"]["files"] != 1:
+        raise RuntimeError("the component scan did not find the expected root libcef")
+    if (
+        sum(bucket["bytes"] for bucket in buckets.values()) != total_bytes
+        or sum(bucket["files"] for bucket in buckets.values()) != total_files
+    ):
+        raise RuntimeError("CEF component totals do not match the complete directory totals")
+    return {"bytes": total_bytes, "files": total_files, "components": buckets}
 
 
 def starttime(text):
@@ -404,11 +482,11 @@ def probe_cgroup(parent):
     }))
 
 
-def logical_build_bytes(binary, runtime, app_digest, cef_digest):
+def logical_build_bytes(binary, runtime, app_digest, cef_digest, *, components=False):
     return {
         "app_binary_bytes": binary.stat().st_size,
         "app_binary_sha256": app_digest,
-        "cef_runtime": regular_bytes(runtime),
+        "cef_runtime": cef_runtime_bytes(runtime) if components else regular_bytes(runtime),
         "libcef_sha256": cef_digest,
     }
 
@@ -495,6 +573,7 @@ def run(args):
             "cef_id_declared": args.cef_id,
             "logical_build_bytes": logical_build_bytes(
                 args.binary, args.runtime, digest(args.binary), digest(library),
+                components=True,
             ),
             "live_profile_bytes": None,
             "proportional_memory": None,
@@ -542,6 +621,52 @@ class BaselineTests(unittest.TestCase):
             Path, "lstat", side_effect=[original, empty, original, link]
         ):
             self.assertEqual(regular_bytes(Path("/test")), {"bytes": 4, "files": 2})
+
+    def test_cef_bucket_counts_are_exact_private_and_independent_of_walk_order(self):
+        root = Path("/test")
+        contents = [
+            ("dev/private-build-copy.o", 1, 320),
+            ("libcef.so", 1, 320),  # Same inode, canonical libcef bucket wins.
+            ("chrome_crashpad_handler", 2, 11),
+            ("libGLESv2.so", 3, 12),
+            ("locales/xx.pak", 4, 13),
+            ("icudtl.dat", 5, 14),
+            ("LICENSE.txt", 6, 15),
+            ("include/a.h", 7, 16),
+            ("private-unknown-name", 8, 17),
+        ]
+        entries = [
+            (root / name, SimpleNamespace(st_dev=1, st_ino=ino, st_size=size))
+            for name, ino, size in contents
+        ]
+        module = sys.modules[__name__]
+        for order in (entries, list(reversed(entries))):
+            with patch.object(module, "regular_files", return_value=order):
+                full = regular_bytes(root)
+                view = cef_runtime_bytes(root)
+            self.assertEqual(full, {"bytes": 418, "files": 8})
+            self.assertEqual((view["bytes"], view["files"]), (full["bytes"], full["files"]))
+            self.assertEqual(tuple(view["components"]), CEF_COMPONENTS)
+            for bucket, expected in zip(CEF_COMPONENTS, (320, 11, 12, 13, 14, 15, 16, 17)):
+                self.assertEqual(view["components"][bucket], {"bytes": expected, "files": 1})
+            self.assertNotIn("private-", json.dumps(view))
+
+    def test_changed_hardlink_size_does_not_publish_a_breakdown(self):
+        module = sys.modules[__name__]
+        rows = [
+            (Path("/test/libcef.so"), SimpleNamespace(st_dev=1, st_ino=1, st_size=20)),
+            (Path("/test/alias.o"), SimpleNamespace(st_dev=1, st_ino=1, st_size=21)),
+        ]
+        with patch.object(module, "regular_files", return_value=rows):
+            with self.assertRaisesRegex(RuntimeError, "changed size"):
+                cef_runtime_bytes(Path("/test"))
+
+    def test_missing_core_lib_refuses_an_incomplete_breakdown(self):
+        module = sys.modules[__name__]
+        rows = [(Path("/test/resources.pak"), SimpleNamespace(st_dev=1, st_ino=1, st_size=6))]
+        with patch.object(module, "regular_files", return_value=rows):
+            with self.assertRaisesRegex(RuntimeError, "expected root libcef"):
+                cef_runtime_bytes(Path("/test"))
 
     def test_condition_uses_trial_medians_not_raw_sample_spikes(self):
         def row(pss, size, tabs=1):
@@ -613,12 +738,15 @@ class BaselineTests(unittest.TestCase):
             patch.object(Path, "is_dir", return_value=True),
             patch.object(os, "access", return_value=True),
             patch.object(module, "digest", return_value="digest-fixture"),
-            patch.object(module, "logical_build_bytes", return_value=expected),
+            patch.object(module, "logical_build_bytes", return_value=expected) as account,
             patch.object(module, "delegated_parent", side_effect=AssertionError("no cgroup")),
             patch.object(subprocess, "run", side_effect=AssertionError("no child")),
             patch("builtins.print") as output,
         ):
             run(args)
+        account.assert_called_once_with(
+            args.binary, args.runtime, "digest-fixture", "digest-fixture", components=True,
+        )
         result = json.loads(output.call_args.args[0])
         self.assertEqual(result["logical_build_bytes"], expected)
         self.assertIsNone(result["proportional_memory"])
