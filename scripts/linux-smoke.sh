@@ -162,8 +162,13 @@ class Fixture(BaseHTTPRequestHandler):
                 b'<script>addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Gamma"));</script>'
             ),
             "/symul-product-history-current": (
-                b'<!doctype html><title>History Loading</title><style>html{background:#17ac79}</style>'
-                b'<script>addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Current"));</script>'
+                b'<!doctype html><title>History Loading</title>'
+                b'<style>html{background:#17ac79}button{position:fixed;left:16px;top:10px;width:150px;height:36px}</style>'
+                b'<button id="arm">Change fixture fragment</button><script>'
+                b'addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Current"));'
+                b'document.getElementById("arm").onclick=()=>{document.title="History Current Armed";'
+                b'setTimeout(()=>{location.hash="same-document";document.title="History Current Changed"},9000);};'
+                b'</script>'
             ),
             "/symul-content-deck-one": (
                 b"<!doctype html><title>Content Deck One</title><style>html{background:#1d7358}</style>"
@@ -1925,6 +1930,19 @@ xdotool key --clearmodifiers ctrl+l
 wait_menu menu-hidden
 wait_title 'History Current'
 product_history_counts 4
+# An actual same-document address change must discard a displayed snapshot
+# even while focus remains in the browser-owned History filter.
+base_edge="$(history_edge)"
+xdotool mousemove --window "$window" 85 "$((base_edge + 25))" click 1
+wait_title 'History Current Armed'
+menu_baseline
+xdotool key --clearmodifiers alt+f
+click_history_menu_item
+wait_history_text all >/dev/null
+wait_title 'History Current Changed'
+wait_menu menu-hidden
+product_history_counts 4
+echo 'Product History cleared when the actual current page changed its fragment.'
 # A fresh confirmed page in a separate tab has no earlier eligible visits.
 xdotool key --clearmodifiers ctrl+t
 wait_title 'Symul | Start'
