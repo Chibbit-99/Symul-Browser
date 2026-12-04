@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Inspect only known synthetic pane colors on the owned fixture display."""
+import ctypes as c
+import os
+import sys
+
+GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
+
+
+def main():
+    if (len(sys.argv) not in (3, 5) or not sys.argv[1].isascii()
+            or not sys.argv[1].isdecimal() or not os.environ.get("DISPLAY")):
+        raise SystemExit("invalid split fixture probe input")
+    xid = int(sys.argv[1])
+    x = c.CDLL("libX11.so.6")
+    pointer, window, integer, unsigned = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+    x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], pointer
+    x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [pointer], integer
+    x.XGetGeometry.argtypes = [
+        pointer, window, c.POINTER(window), c.POINTER(integer), c.POINTER(integer),
+        c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned),
+    ]
+    x.XGetGeometry.restype = integer
+    x.XGetImage.argtypes = [pointer, window, integer, integer, unsigned, unsigned, window, integer]
+    x.XGetImage.restype = pointer
+    x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], window
+    x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
+    display = x.XOpenDisplay(None)
+    if not display:
+        raise SystemExit("could not open synthetic split display")
+
+    def sample(left, top, wide, tall):
+        img = x.XGetImage(display, xid, left, top, wide, tall, window(-1), 2)
+        if not img:
+            raise SystemExit("could not read owned split fixture")
+        try:
+            return [[x.XGetPixel(img, a, b) & 0xffffff for a in range(wide)] for b in range(tall)]
+        finally:
+            x.XDestroyImage(img)
+
+    try:
+        root, left, top = window(), integer(), integer()
+        width, height, border, depth = [unsigned() for _ in range(4)]
+        if not x.XGetGeometry(display, xid, c.byref(root), c.byref(left), c.byref(top),
+                              c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
+            raise SystemExit("could not measure split fixture geometry")
+        wide, tall = width.value, height.value
+        if wide not in (1000, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
+            raise SystemExit("unexpected split fixture geometry")
+        stripe = sample(4, 42, 4, 188)
+        edge = next((index + 42 for index in range(len(stripe) - 9)
+                     if all(pixel == GREEN for row in stripe[index:index + 10] for pixel in row)), None)
+        if edge is None:
+            raise SystemExit("first fixture page has not painted")
+        if len(sys.argv) == 3:
+            if sys.argv[2] != "edge":
+                raise SystemExit("unexpected split edge operation")
+            print(edge)
+            return
+        expected_width, left_span, right_span = map(int, sys.argv[2:])
+        expected = ([GREEN] * left_span + [GUTTER] * 8 + [BLUE] * right_span
+                    if right_span else [GREEN] * left_span)
+        if expected_width != wide or len(expected) != wide:
+            raise SystemExit("split fixture width does not match the expected partition")
+        for row in (edge + 16, (edge + tall) // 2, tall - 12):
+            if sample(0, row, wide, 1)[0] != expected:
+                raise SystemExit("live split fixture colors did not match exact partition")
+        print(edge)
+    finally:
+        x.XCloseDisplay(display)
+
+
+if __name__ == "__main__":
+    main()

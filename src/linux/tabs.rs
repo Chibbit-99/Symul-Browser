@@ -987,6 +987,37 @@ impl Tabs {
         )
     }
 
+    #[cfg(test)]
+    pub(super) fn split_fixture_deck(&self, window: &Window) -> Option<Panel> {
+        if self.destroyed.get() || window.is_closed() != 0 {
+            return None;
+        }
+        window.view_for_id(CONTENT_DECK)?.as_panel()
+    }
+
+    #[cfg(test)]
+    pub(super) fn split_fixture_members(
+        &self,
+        window: &Window,
+    ) -> Option<super::split_geometry_fixture::DeckMembers> {
+        let deck = self.split_fixture_deck(window)?;
+        if !self.tab_closes.try_borrow().ok()?.is_empty()
+            || self.browsers.try_borrow().ok()?.len() != 2
+        {
+            return None;
+        }
+        let active = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        let views = self.views.try_borrow().ok()?;
+        let [first, second] = views.as_slice() else {
+            return None;
+        };
+        Some(super::split_geometry_fixture::DeckMembers {
+            deck,
+            active,
+            members: [(first.id, first.view.clone()), (second.id, second.view.clone())],
+        })
+    }
+
     fn capture_session_site(&self, window: &Window) -> Option<String> {
         if self.destroyed.get() || window.is_closed() != 0 {
             return None;

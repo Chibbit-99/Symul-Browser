@@ -953,6 +953,7 @@ version = "0.1.0"
 dependencies = [
  "cef",
  "symul-chrome",
+ "symul-layout",
  "symul-library-model",
  "tempfile",
  "url",
@@ -960,6 +961,10 @@ dependencies = [
 
 [[package]]
 name = "symul-chrome"
+version = "0.1.0"
+
+[[package]]
+name = "symul-layout"
 version = "0.1.0"
 
 [[package]]
