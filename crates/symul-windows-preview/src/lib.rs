@@ -69,7 +69,10 @@ mod preview {
         let Some(url) = fixture_url() else {
             return ARGUMENT_ERROR;
         };
-        let Ok(profile) = tempfile::Builder::new().prefix("symul-windows-preview-").tempdir() else {
+        let Ok(profile) = tempfile::Builder::new()
+            .prefix("symul-windows-preview-")
+            .tempdir()
+        else {
             return PROFILE_ERROR;
         };
         let Some(profile_path) = profile.path().to_str() else {
