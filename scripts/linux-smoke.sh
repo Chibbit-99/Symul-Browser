@@ -61,7 +61,7 @@ port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
 # Scope the locked CEF library ahead of libc only in the browser process tree.
 [[ -f "$2" && "$2" == /*/libcef.so ]]
-env LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..120}; do
@@ -76,6 +76,8 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
 grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
+xdotool mousemove --window "$window" 350 170
+python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" light
 timeout 5 xdotool windowactivate --sync "$window"
 xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-redirect"
@@ -182,7 +184,7 @@ timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'native window with two tabs'
 
 # Start a second disposable session to test the last-tab policy separately.
-env LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
+env SYMUL_CHROME_THEME=dark LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..100}; do
@@ -191,5 +193,7 @@ for _ in {1..100}; do
   sleep 0.25
 done
 [[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
+xdotool mousemove --window "$window" 350 170
+python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" dark
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
