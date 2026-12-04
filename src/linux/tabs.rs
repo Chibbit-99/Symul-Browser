@@ -623,7 +623,8 @@ impl Tabs {
             .find(|tab| tab.id == target)
             .map(|tab| tab.view.clone());
         let Some(target_view) = target_view.filter(|view| {
-            view.browser().is_some_and(|browser| browser.is_valid() != 0)
+            view.browser()
+                .is_some_and(|browser| browser.is_valid() != 0)
         }) else {
             return;
         };
