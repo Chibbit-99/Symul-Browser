@@ -31,6 +31,17 @@ impl fmt::Display for LaunchError {
 
 impl Error for LaunchError {}
 
+/// The built-in offline destination for launch and the native Home control.
+pub fn start_page() -> &'static str {
+    WELCOME
+}
+
+/// A Home action needs a live frame and never uses its URL as the destination.
+pub fn home_destination(current: Option<&str>) -> Option<&'static str> {
+    let start = start_page();
+    (current? != start).then_some(start)
+}
+
 /// The application only consumes its own option. CEF subprocess options are
 /// passed through to CEF before the browser process calls this function.
 pub fn destination<I, A>(args: I) -> Result<String, LaunchError>
@@ -54,7 +65,7 @@ where
             requested = Some(web_address(value)?);
         }
     }
-    Ok(requested.unwrap_or_else(|| WELCOME.to_owned()))
+    Ok(requested.unwrap_or_else(|| start_page().to_owned()))
 }
 
 fn web_address(raw: &str) -> Result<String, LaunchError> {
@@ -82,8 +93,25 @@ mod tests {
 
     #[test]
     fn start_page_is_static_without_an_explicit_destination() {
-        assert_eq!(destination([] as [&str; 0]).unwrap(), WELCOME);
-        assert_eq!(destination(["--other=value"]).unwrap(), WELCOME);
+        assert_eq!(destination([] as [&str; 0]).unwrap(), start_page());
+        assert_eq!(destination(["--other=value"]).unwrap(), start_page());
+        // The built-in destination does not relax validation of external input.
+        let typed = format!("--start-url={}", start_page());
+        assert_eq!(destination([typed]), Err(LaunchError::InvalidAddress));
+    }
+
+    #[test]
+    fn home_requires_a_current_frame_and_does_not_reload_the_start_page() {
+        assert_eq!(home_destination(None), None);
+        assert_eq!(home_destination(Some(start_page())), None);
+        assert_eq!(
+            home_destination(Some("http://127.0.0.1:4321/fixture")),
+            Some(start_page())
+        );
+        assert_eq!(
+            home_destination(Some("data:text/html,not-the-built-in-page")),
+            Some(start_page())
+        );
     }
 
     #[test]

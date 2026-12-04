@@ -257,6 +257,29 @@ done
   exit 1
 }
 echo "Six real Symul tabs cycled in order and remained searchable in the narrow window."
+# Home loads the built-in Start document in the current tab, without allocating
+# a seventh tab or contacting the fixture server. A second click on Start is a
+# no-op so Back should reach the pre-Home page directly.
+home_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+xdotool mousemove --window "$window" 292 23 click 1
+wait_title 'Symul | Start'
+xdotool mousemove --window "$window" 292 23 click 1
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul Extra Tab 2'
+for index in 3 4 5 6; do
+  xdotool key --clearmodifiers ctrl+Tab
+  wait_title "Symul Extra Tab $index"
+done
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul | Start'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$home_requests" ]] || {
+  echo "Home reloaded an HTTP fixture or disturbed another live tab." >&2
+  exit 1
+}
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Navigation Ready'
+echo "Native Home opened offline Start without adding a tab; Back restored the preceding page."
 # Return to two live tabs, preserving the original native-window close test.
 for index in 6 5 4 3; do
   xdotool key --clearmodifiers ctrl+shift+a
