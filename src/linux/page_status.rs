@@ -2,7 +2,8 @@
 
 use cef::*;
 
-const NOTICE_ID: i32 = 115;
+// Keep distinct from tab-strip controls (110–119) and Find (131–137).
+const NOTICE_ID: i32 = 121;
 const NOTICE: &str = "Page didn’t load";
 const NOTICE_BACKGROUND: u32 = 0xff7a_251a;
 const CHROMIUM_ERROR_PAGE: &str = "chrome-error://chromewebdata/";
