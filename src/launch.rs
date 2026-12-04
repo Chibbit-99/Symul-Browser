@@ -92,6 +92,7 @@ const WELCOME_HTML: &str = r#"<!doctype html>
         <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
         <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
         <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
+        <div><dt>Mute this page until you navigate</dt><dd><kbd>Ctrl + Shift + M</kbd></dd></div>
       </dl>
     </section>
   </main>

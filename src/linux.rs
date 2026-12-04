@@ -20,6 +20,7 @@ mod link_menu;
 mod link_shelf;
 mod navigation;
 mod page_status;
+mod tab_audio;
 mod tab_switcher;
 mod tabs;
 
@@ -281,7 +282,7 @@ wrap_client! {
         }
 
         fn input_handler(&self) -> Option<InputHandler> {
-            Some(navigation::shortcut_handler())
+            Some(navigation::shortcut_handler(self.tabs.clone(), self.id))
         }
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
@@ -471,6 +472,24 @@ wrap_load_handler! {
                         status.loading_finished(browser.is_loading() != 0, current);
                     }
                 });
+                if loading == 0
+                    && let Some(current) = browser.as_deref_mut()
+                    && current.is_valid() != 0
+                    && current.is_loading() == 0
+                {
+                    let id = current.identifier();
+                    if let Some(window) = navigation::window_for_browser(Some(current))
+                        && window
+                            .view_for_id(navigation::ACTIVE_VIEW_ID)
+                            .and_then(|view| view.as_browser_view())
+                            .and_then(|view| view.browser())
+                            .is_some_and(|owner| owner.is_valid() != 0 && owner.identifier() == id)
+                    {
+                        // Browser policy can reset the mute flag after a
+                        // commit without changing the displayed page title.
+                        tabs.refresh_tab_audio(&window);
+                    }
+                }
                 navigation::loading_changed(browser, can_back, can_forward);
             }
         }

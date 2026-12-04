@@ -1,9 +1,14 @@
 //! Native controls for the visible Symul browser tab.
 
+use std::rc::Weak;
+
 use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul::launch;
+use symul_chrome::TabId;
 use url::Url;
+
+use super::{tab_audio, tabs::Tabs};
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
 const ADDRESS: i32 = 102;
@@ -346,10 +351,18 @@ impl PageNavigation {
 #[derive(Debug, Eq, PartialEq)]
 enum Shortcut {
     Run(PageNavigation),
+    ToggleAudio,
     IgnoreRepeat,
 }
 
 fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut> {
+    if let Some(audio) = tab_audio::shortcut(event, editable) {
+        return Some(match audio {
+            tab_audio::AudioKey::Toggle => Shortcut::ToggleAudio,
+            tab_audio::AudioKey::IgnoreRepeat => Shortcut::IgnoreRepeat,
+        });
+    }
+
     const ALT_ONLY_MASK: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
         | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
         | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
@@ -382,12 +395,15 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
     )
 }
 
-pub(super) fn shortcut_handler() -> InputHandler {
-    PageInput::new()
+pub(super) fn shortcut_handler(tabs: Weak<Tabs>, id: TabId) -> InputHandler {
+    PageInput::new(tabs, id)
 }
 
 wrap_input_handler! {
-    struct PageInput {}
+    struct PageInput {
+        tabs: Weak<Tabs>,
+        id: TabId,
+    }
 
     impl InputHandler {
         fn on_pre_keyboard_event(
@@ -411,8 +427,20 @@ wrap_input_handler! {
             else {
                 return 0;
             };
-            if let Shortcut::Run(navigation) = shortcut {
-                navigation.run(&active);
+            match shortcut {
+                Shortcut::Run(navigation) => {
+                    navigation.run(&active);
+                }
+                Shortcut::ToggleAudio => {
+                    let Some(tabs) = self.tabs.upgrade().filter(|tabs| tabs.is_active(self.id))
+                    else {
+                        return 0;
+                    };
+                    if tab_audio::toggle(&active).is_some() {
+                        tabs.refresh_tab_audio(&window);
+                    }
+                }
+                Shortcut::IgnoreRepeat => {}
             }
             // Consume a recognized chord in the active page even if that
             // direction is unavailable or the key is held. No native text

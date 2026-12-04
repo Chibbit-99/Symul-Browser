@@ -8,7 +8,7 @@ use std::{
 use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, TabId};
 
-use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tabs::Tabs};
+use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tab_audio, tabs::Tabs};
 
 pub(super) const TOGGLE: i32 = 115;
 pub(super) const ESCAPE_PICKER: i32 = 117;
@@ -24,6 +24,7 @@ pub(super) struct Projection {
     caption: String,
     summary_name: String,
     expanded: bool,
+    muted: bool,
     rows: Vec<Row>,
 }
 
@@ -34,16 +35,10 @@ struct Row {
     selected: bool,
 }
 
-pub(super) fn project(model: &Chrome) -> Projection {
+pub(super) fn project(model: &Chrome, sound_muted: Option<bool>) -> Projection {
     let chrome = model.view(u32::MAX);
-    let count = chrome.tab_count;
-    let tabs = if count == 1 { "tab" } else { "tabs" };
-    let compact: String = chrome.active_title.chars().take(20).collect();
-    let caption = format!("{compact} · {count} {tabs}");
-    let summary_name = format!(
-        "Current tab: {}; {count} {tabs}; search tabs",
-        chrome.active_title
-    );
+    let (caption, summary_name) =
+        tab_audio::summary(chrome.active_title, chrome.tab_count, sound_muted);
     let switcher = model.switcher_view();
     let expanded = switcher.is_some();
     let rows = switcher.map_or_else(Vec::new, |view| {
@@ -76,6 +71,7 @@ pub(super) fn project(model: &Chrome) -> Projection {
         caption,
         summary_name,
         expanded,
+        muted: sound_muted == Some(true),
         rows,
     }
 }
@@ -244,7 +240,7 @@ impl Picker {
             .set_text(Some(&CefString::from(view.caption.as_str())));
         self.summary
             .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
-        appearance.apply_tab(&self.summary, view.expanded);
+        appearance.apply_tab(&self.summary, view.expanded || view.muted);
         appearance.apply_tab_strip(&self.panel);
         appearance.apply_tab_strip(&self.header);
 
@@ -489,7 +485,7 @@ mod tests {
             .open_tab("A second fixture with a long title")
             .unwrap();
 
-        let view = project(&model);
+        let view = project(&model, None);
         assert_eq!(view.caption, "A second fixture wit · 2 tabs");
         assert!(
             view.summary_name
@@ -507,14 +503,14 @@ mod tests {
         model.open_switcher();
         assert!(model.set_switcher_query("navigation"));
 
-        let view = project(&model);
+        let view = project(&model, None);
         assert!(view.expanded);
         assert_eq!(view.rows.len(), 1);
         assert_eq!(view.rows[0].id, first);
         assert!(view.rows[0].selected);
         assert_eq!(model.view(u32::MAX).active, Some(second));
         assert!(model.set_switcher_query("not present"));
-        assert!(project(&model).rows.is_empty());
+        assert!(project(&model, None).rows.is_empty());
     }
 
     #[test]
@@ -525,10 +521,10 @@ mod tests {
             model.open_tab(name).unwrap();
         }
         model.open_switcher();
-        assert_eq!(project(&model).rows.len(), 6);
+        assert_eq!(project(&model, None).rows.len(), 6);
         for name in names {
             assert!(model.set_switcher_query(name));
-            let view = project(&model);
+            let view = project(&model, None);
             assert_eq!(view.rows.len(), 1);
             assert!(view.rows[0].accessible_name.starts_with(name));
         }
