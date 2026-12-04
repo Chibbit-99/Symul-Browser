@@ -5,8 +5,8 @@ import ctypes
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -118,6 +118,10 @@ try:
         raise SystemExit("could not query the owned Symul fixture window")
     if width.value < 420 or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    if theme == "load-button":
+        # Exact native label crop, with the pointer outside the toolbar.
+        print(sorted(counts(184, 14, 52, 18).items()))
+        raise SystemExit(0)
     if theme in ("failure", "neutral"):
         # Look only at a narrow left-edge slice of the owned native fixture.
         # The status row uses this opaque color, outside the web page.

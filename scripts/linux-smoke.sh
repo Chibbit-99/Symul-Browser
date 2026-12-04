@@ -21,13 +21,35 @@ export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
 python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import socket
 import sys
+import time
+
+release_stop = Path(sys.argv[1]).with_name("release-stop-image")
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
+        if self.path == "/symul-held-image":
+            print("Held image request entered.", flush=True)
+            deadline = time.monotonic() + 60
+            while not release_stop.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            if not release_stop.exists():
+                self.send_error(503)
+                return
+            body = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>'
+            try:
+                self.send_response(200)
+                self.send_header("Content-Type", "image/svg+xml")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # An explicit browser Stop may close this connection.
+            return
         if self.path == "/symul-redirect":
             self.send_response(302)
             self.send_header("Location", "/symul-second")
@@ -36,6 +58,7 @@ class Fixture(BaseHTTPRequestHandler):
         pages = {
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
+            "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
@@ -55,7 +78,7 @@ class Fixture(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 # Reserving an unlistened loopback port makes the fixture refuse connections.
-with socket.socket(socket.AF_INET) as refusal, HTTPServer(("127.0.0.1", 0), Fixture) as server:
+with socket.socket(socket.AF_INET) as refusal, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
     refusal.bind(("127.0.0.1", 0))
     Path(sys.argv[1]).with_name("refused.port").write_text(str(refusal.getsockname()[1]), encoding="ascii")
     Path(sys.argv[1]).write_text(str(server.server_port), encoding="ascii")
@@ -458,5 +481,62 @@ done
 [[ "$cleared" == yes ]] || fail_find "Escape did not dismiss Find and clear all real highlights."
 wait_title 'Find Fixture Ready'
 echo "Native Find painted real matches, stepped forward/back, and cleared without replacing the page."
+# Observe an actual loading subresource while leaving the main document committed.
+button_pixels() { python3 "$colors" "$window" load-button; }
+reload_pixels="$(button_pixels)"
+wait_button_pixels() {
+  local relation="$1" previous="" same=0 sample
+  for _ in {1..60}; do
+    if sample="$(button_pixels)"; then
+      if [[ "$relation" == reload && "$sample" == "$reload_pixels" ]] ||
+         [[ "$relation" == stop && "$sample" != "$reload_pixels" ]]; then
+        if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
+        else same=1; previous="$sample"; fi
+        (( same >= 3 )) && return 0
+      else same=0; fi
+    fi
+    sleep 0.15
+  done
+  echo "The active tab never displayed the expected $relation button." >&2
+  return 1
+}
+held_hits() { awk '/Held image request entered\./ {n++} END {print n+0}' "$scratch/fixture.log"; }
+page_hits() { awk '/GET \/symul-stop HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+wait_held_hits() {
+  local expected="$1"
+  for _ in {1..60}; do
+    (( $(held_hits) >= expected )) && return 0
+    sleep 0.15
+  done
+  echo "The fixture did not start the expected held request." >&2
+  return 1
+}
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-stop"
+xdotool key --clearmodifiers Return
+wait_title 'Held Resource Ready'
+wait_held_hits 1
+wait_button_pixels stop
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+wait_button_pixels reload
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Held Resource Ready'
+wait_button_pixels stop
+xdotool mousemove --window "$window" 210 23 click 1
+xdotool mousemove --window "$window" 350 170
+wait_button_pixels reload
+[[ ! -e "$scratch/release-stop-image" && "$(page_hits)" == 1 ]]
+python3 "$colors" "$window" neutral
+xdotool mousemove --window "$window" 210 23 click 1
+xdotool mousemove --window "$window" 350 170
+wait_held_hits 2
+wait_button_pixels stop
+[[ "$(page_hits)" == 2 ]]
+: >"$scratch/release-stop-image"
+wait_button_pixels reload
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul | Start'
+echo "Native Stop canceled the active held load and a separate Reload fetched it again."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
