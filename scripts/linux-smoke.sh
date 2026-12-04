@@ -148,15 +148,48 @@ wait_title 'Local Fixture Ready'
 xdotool mousemove --window "$window" 128 23 click 1
 wait_title 'Local Navigation Ready'
 echo "Two real Symul tabs retained independent page and history state."
+# Close the active second tab without closing the native window.
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Second Live Tab Ready'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Local Navigation Ready'
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Local Navigation Ready'
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Fixture Ready'
+xdotool mousemove --window "$window" 128 23 click 1
+wait_title 'Local Navigation Ready'
+echo "Ctrl+W closed only the active tab; the survivor retained its navigation history."
+
+# Opening again proves the real browser close callback released the preview slot.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+wait_browser_exit() {
+  local method="$1"
+  for _ in {1..80}; do
+    if ! kill -0 "$browser_pid" 2>/dev/null; then
+      wait "$browser_pid"
+      browser_pid=''
+      echo "Symul opened a real local CEF page and closed normally under Xvfb ($method)."
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "Symul did not close normally: $method" >&2
+  return 1
+}
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
-for _ in {1..80}; do
-  if ! kill -0 "$browser_pid" 2>/dev/null; then
-    wait "$browser_pid"
-    browser_pid=''
-    echo "Symul opened a real local CEF page and closed normally under Xvfb."
-    exit 0
-  fi
+wait_browser_exit 'native window with two tabs'
+
+# Start a second disposable session to test the last-tab policy separately.
+env LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --onlyvisible --name 'Symul.*Local Fixture Ready' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
   sleep 0.25
 done
-echo "Symul did not close normally after the window close event." >&2
-exit 1
+[[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
+timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
+wait_browser_exit 'Ctrl+W on the last tab'
