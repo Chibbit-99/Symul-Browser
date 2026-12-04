@@ -1,0 +1,19 @@
+# Linux development and launch
+
+The current native target is the Ubuntu 22.04 Actions runner. The [foundation smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47285325205/job/144880504996) uses the locked Rust dependency graph, a fresh local CEF download directory, a disposable profile, Xvfb and Openbox. It waits for a visible window showing a local HTTP fixture, then closes it normally. It is not a Windows desktop check or an installer test.
+
+## Reproduce the developer smoke
+
+Use the dependency setup in [foundation.yml](../.github/workflows/foundation.yml) on Ubuntu, including a stable Rust toolchain, system CEF runtime libraries, Xvfb, Openbox and xdotool. Use a fresh CEF_PATH in a directory you control. Build with `cargo +stable build --locked --bin symul --features desktop`. The workflow shows how to locate the exact runtime, verify the resources and invoke [the smoke script](../scripts/linux-smoke.sh). No live browsing data is required.
+
+## Launch with the verified runtime ordering
+
+On the runner, the raw binary loaded libc ahead of CEF and CEF stopped before opening a window with `close symbol missing`. The smoke successfully launched the browser by putting **only the exact CEF library from the locked build** first, scoped to the Symul process tree. If you already have a trusted matching build and runtime, the equivalent invocation in a Linux graphical session is:
+
+```bash
+runtime=/absolute/path/to/the/locked/cef/runtime
+SYMUL_CEF_RESOURCES="$runtime" LD_LIBRARY_PATH="$runtime" \
+  LD_PRELOAD="$runtime/libcef.so" ./target/debug/symul
+```
+
+Use only a trusted build directory, never a downloaded loose library or one from a shared writable location. The preload is not a sandbox setting. Do not export it system-wide. The current preview opens a temporary profile; no existing browser profile should be copied or passed in. The optional `--start-url=https://example.test/` selects an initial address instead of the built-in Start page. Real desktop sessions outside the CI setup and a distributable launcher have not yet been verified.
