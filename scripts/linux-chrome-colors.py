@@ -2,11 +2,12 @@
 """Check pixels only in Symul's disposable Xvfb fixture window."""
 import collections
 import ctypes
+import hashlib
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted")
+if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted"):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|find-case-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -116,7 +117,7 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    minimum_width = 300 if theme == "menu-metrics" or theme.startswith(("narrow-tab-", "summary-")) else 420
+    minimum_width = 300 if theme in ("menu-metrics", "find-case-metrics") or theme.startswith(("narrow-tab-", "summary-")) else 420
     if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
     if theme.startswith("summary-"):
@@ -171,7 +172,7 @@ try:
             raise SystemExit(f"fixed native failure row did not match {theme}")
         print(f"{theme}: native page-load status paint verified.")
         raise SystemExit(0)
-    if theme == "find-metrics":
+    if theme in ("find-metrics", "find-case-metrics"):
         # Read only the owned synthetic viewport, never arbitrary page content.
         image_height = min(height.value, 460)
         image = x.XGetImage(display, window, 0, 0, width.value, image_height, id_type(-1), 2)
@@ -188,6 +189,16 @@ try:
             if origin + 4 * FIND_ROW_HEIGHT > image_height:
                 raise SystemExit("the full fixed-layout Find fixture is not visible")
             rows = [find_row_fill(pixel, origin + i * FIND_ROW_HEIGHT, 170) for i in range(4)]
+            if theme == "find-case-metrics":
+                # Case fixture returns a mask of the exact matching rows and
+                # a digest only over the static right portion of native Find.
+                mask = sum(1 << i for i, row in enumerate(rows) if is_filled(row))
+                chrome = hashlib.blake2s(digest_size=6)
+                for y in range(origin - 27, origin - 7):
+                    for x_pos in range(width.value - 145, width.value - 17):
+                        chrome.update(pixel(x_pos, y).to_bytes(3, "big"))
+                print(origin, mask, chrome.hexdigest())
+                raise SystemExit(0)
             filled, marker, control = classify_find_rows(rows)
             # Stable bounded tuple for the shell to log only on a failed assertion.
             details = ",".join(f"{shade:06x}:{count}:{span}:{lines}"

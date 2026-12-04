@@ -82,6 +82,15 @@ class Fixture(BaseHTTPRequestHandler):
             ),
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
+            "/symul-find-case": (
+                b"<!doctype html><title>Find Case Fixture Ready</title>"
+                b"<style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}"
+                b"p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style>"
+                b"<p>amber</p><p>AMBER</p><p>amber</p><p>cobalt</p>"
+                b"<script>addEventListener('keydown', event => {"
+                b"if (event.isTrusted && event.key === 'j') document.title = 'Find Case Page Focus Restored';"
+                b"});</script>"
+            ),
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
             "/symul-mute-same-title": (
                 b'<!doctype html><title>Local Navigation Ready</title>'
@@ -1096,6 +1105,73 @@ done
 [[ "$cleared" == yes ]] || fail_find "Escape did not dismiss Find and clear all real highlights."
 wait_title 'Find Fixture Ready'
 echo "Native Find painted real matches, stepped forward/back, and cleared without replacing the page."
+# Verify actual case-sensitive highlights and the compact mode marker on a
+# separate mixed-case fixture; the earlier bidirectional test stays unchanged.
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-find-case"
+xdotool key --clearmodifiers Return
+wait_title 'Find Case Fixture Ready'
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+xdotool mousemove --window "$window" 250 340 click 1
+case_requests() {
+  awk '/GET \/symul-find-case HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+case_sample() {
+  local sample
+  sample="$(python3 "$colors" "$window" find-case-metrics 2>"$scratch/find-case-metrics.log")" || return 1
+  read -r case_top case_mask case_chrome <<< "$sample"
+}
+stable_case() {
+  local expected="$1" panel="$2" matches=0
+  for _ in {1..60}; do
+    if case_sample && (( case_mask == expected )) &&
+      { { [[ "$panel" == open ]] && (( case_top >= case_origin + 18 )); } ||
+        { [[ "$panel" == closed ]] && (( case_top == case_origin )); }; }; then
+      matches=$((matches + 1))
+      (( matches >= 4 )) && return 0
+    else matches=0; fi
+    sleep 0.15
+  done
+  echo "Find case fixture did not settle in the expected native panel and row mask." >&2
+  exit 1
+}
+case_origin=''
+for _ in {1..60}; do
+  if case_sample && (( case_mask == 0 )); then case_origin="$case_top"; break; fi
+  sleep 0.15
+done
+[[ -n "$case_origin" && "$(case_requests)" == 1 ]]
+xdotool key --clearmodifiers ctrl+f
+stable_case 0 open
+case_badge_normal="$case_chrome"
+xdotool key --clearmodifiers ctrl+shift+f
+stable_case 0 open
+[[ "$case_chrome" != "$case_badge_normal" ]]
+xdotool key --clearmodifiers ctrl+f
+stable_case 0 open
+[[ "$case_chrome" == "$case_badge_normal" ]]
+xdotool type --clearmodifiers amber
+stable_case 7 open
+xdotool key --clearmodifiers ctrl+shift+f
+stable_case 5 open
+# Repeated invocations select the same mode, not a toggle. These are discrete
+# chords from xdotool, not a claim that Xvfb generated an OS repeat event.
+xdotool key --clearmodifiers ctrl+shift+f ctrl+shift+f
+stable_case 5 open
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers AMBER
+stable_case 2 open
+xdotool key --clearmodifiers ctrl+f
+stable_case 7 open
+xdotool key --clearmodifiers Escape
+stable_case 0 closed
+[[ "$(case_requests)" == 1 ]]
+xdotool key --clearmodifiers j
+wait_title 'Find Case Page Focus Restored'
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+echo "Native Find at 320px visibly selected Match case and kept the query across explicit mode changes."
 # Observe an actual loading subresource while leaving the main document committed.
 button_pixels() { python3 "$colors" "$window" load-button; }
 reload_pixels="$(button_pixels)"

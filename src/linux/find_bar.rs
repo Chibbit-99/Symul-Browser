@@ -18,12 +18,30 @@ const NEXT_ID: i32 = 134;
 const PREVIOUS_ID: i32 = 135;
 const CLOSE_ID: i32 = 136;
 const PANEL_ID: i32 = 137;
+pub(super) const OPEN_FIND_CASE: i32 = 138;
 const MAX_QUERY_CHARS: usize = 256;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) enum Mode {
+    #[default]
+    IgnoreCase,
+    MatchCase,
+}
+
+impl Mode {
+    fn field_name(self) -> &'static str {
+        match self {
+            Self::IgnoreCase => "Find on this page",
+            Self::MatchCase => "Find (match case)",
+        }
+    }
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum Command {
     Find {
         text: String,
+        mode: Mode,
         forward: bool,
         next: bool,
     },
@@ -60,6 +78,30 @@ impl Badge {
         }
     }
 
+    fn captions(&self, mode: Mode) -> (String, String) {
+        let full = self.label();
+        if mode == Mode::IgnoreCase {
+            return (full.clone(), full);
+        }
+        let visible = match self {
+            Self::Blank => "Aa".into(),
+            Self::Pending => "Aa …".into(),
+            Self::Unavailable => "Aa ?".into(),
+            Self::Matches { count, .. } if *count > 999 => "Aa 999+".into(),
+            Self::Matches {
+                count,
+                ordinal: Some(ordinal),
+            } => format!("Aa {ordinal}/{count}"),
+            Self::Matches { count, .. } => format!("Aa {count}"),
+        };
+        let accessible = if full.is_empty() {
+            "Match case".into()
+        } else {
+            format!("Match case, {full}")
+        };
+        (visible, accessible)
+    }
+
     fn can_step(&self) -> bool {
         matches!(self, Self::Matches { count, .. } if *count > 0)
             || matches!(self, Self::Unavailable)
@@ -69,6 +111,7 @@ impl Badge {
 #[derive(Debug)]
 struct Pending {
     text: String,
+    mode: Mode,
     observed_id: Option<i32>,
 }
 
@@ -76,6 +119,7 @@ struct Pending {
 struct Session {
     browser: i32,
     desired: String,
+    mode: Mode,
     badge: Badge,
     pending: Option<Pending>,
 }
@@ -96,19 +140,29 @@ struct FindState {
 }
 
 impl FindState {
-    fn open(&mut self, browser: i32) -> bool {
-        match &self.session {
-            Some(session) => session.browser == browser,
-            None => {
-                self.session = Some(Session {
-                    browser,
-                    desired: String::new(),
-                    badge: Badge::Blank,
-                    pending: None,
-                });
-                true
-            }
+    fn open(&mut self, browser: i32, mode: Mode) -> Result<Option<Command>, ()> {
+        let Some(session) = &mut self.session else {
+            self.session = Some(Session {
+                browser,
+                desired: String::new(),
+                mode,
+                badge: Badge::Blank,
+                pending: None,
+            });
+            return Ok(None);
+        };
+        if session.browser != browser {
+            return Err(());
         }
+        if session.mode == mode {
+            return Ok(None); // Repeating an explicit mode neither toggles it nor repeats Find.
+        }
+        session.mode = mode;
+        if session.desired.is_empty() || session.pending.is_some() {
+            return Ok(None);
+        }
+        let track = self.correlation.entry(browser).or_default();
+        Ok(Some(Self::start(session, track, true, false)))
     }
 
     fn abandon(session: &mut Session, track: &mut Correlation) {
@@ -145,11 +199,13 @@ impl FindState {
             session.badge = Badge::Pending;
             session.pending = Some(Pending {
                 text: text.clone(),
+                mode: session.mode,
                 observed_id: None,
             });
         }
         Command::Find {
             text,
+            mode: session.mode,
             forward,
             next,
         }
@@ -213,7 +269,7 @@ impl FindState {
         if !final_update {
             return None;
         }
-        let superseded = pending.text != session.desired;
+        let superseded = pending.text != session.desired || pending.mode != session.mode;
         session.pending = None;
         track.last_completed = Some(identifier);
         if superseded {
@@ -260,8 +316,7 @@ impl FindBar {
         let mut editor = FindEditor::new(Rc::downgrade(&state));
         let input = textfield_create(Some(&mut editor))?;
         input.set_id(FIELD_ID);
-        input.set_accessible_name(Some(&CefString::from("Find on this page")));
-        input.set_placeholder_text(Some(&CefString::from("Find on this page")));
+        set_field_mode(&input, Mode::IgnoreCase);
         let mut view = View::from(&input);
         panel.add_child_view(Some(&mut view));
         row.set_flex_for_view(Some(&mut view), 1);
@@ -291,10 +346,11 @@ impl FindBar {
     pub(super) fn attach(&self, window: &Window) {
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(OPEN_FIND, KEY_F, 0, 1, 0, 1);
+        window.set_accelerator(OPEN_FIND_CASE, KEY_F, 1, 1, 0, 1);
     }
 
     /// The host also keeps this shortcut out of the title switcher's controls.
-    pub(super) fn open(&self, window: &Window) -> bool {
+    pub(super) fn open(&self, window: &Window, mode: Mode) -> bool {
         if window
             .focused_view()
             .is_some_and(|view| view.id() != FIELD_ID && view.as_textfield().is_some())
@@ -302,19 +358,26 @@ impl FindBar {
             // Allow native text editing (especially uncommitted address drafts).
             return false;
         }
-        let Some((_, browser)) = active(window) else {
+        let Some((_, browser)) = active(window).filter(|(_, browser)| browser.is_valid() != 0)
+        else {
             return false;
         };
         let Some(field) = input(window) else {
             return false;
         };
-        if !self.state.borrow_mut().open(browser.identifier()) {
+        let Ok(change) = self.state.borrow_mut().open(browser.identifier(), mode) else {
             return false;
+        };
+        set_field_mode(&field, mode);
+        if self.panel.is_visible() == 0 {
+            self.panel.set_visible(1);
+            window.layout();
         }
-        self.panel.set_visible(1);
-        window.layout();
         sync_controls(window, &self.state);
-        field.request_focus();
+        if field.has_focus() == 0 {
+            field.request_focus();
+        }
+        dispatch(&browser, change);
         true
     }
 
@@ -361,24 +424,36 @@ fn input(window: &Window) -> Option<Textfield> {
     window.view_for_id(FIELD_ID)?.as_textfield()
 }
 
+fn set_field_mode(field: &Textfield, mode: Mode) {
+    let name = CefString::from(mode.field_name());
+    field.set_accessible_name(Some(&name));
+    field.set_placeholder_text(Some(&name));
+}
+
 fn sync_controls(window: &Window, state: &RefCell<FindState>) {
-    let (label, step) = {
+    let ((label, accessible), step) = {
         let state = state.borrow();
-        state
-            .session
-            .as_ref()
-            .map_or((String::new(), false), |session| {
-                (session.badge.label(), session.badge.can_step())
-            })
+        state.session.as_ref().map_or_else(
+            || (Badge::Blank.captions(Mode::IgnoreCase), false),
+            |session| {
+                (
+                    session.badge.captions(session.mode),
+                    session.badge.can_step(),
+                )
+            },
+        )
     };
     if let Some(status) = window
         .view_for_id(STATUS_ID)
         .and_then(|view| view.as_button())
         .and_then(|button| button.as_label_button())
     {
-        let label = CefString::from(label.as_str());
-        status.set_text(Some(&label));
-        status.set_accessible_name(Some(&label));
+        if CefString::from(&status.text()).to_string() != label {
+            status.set_text(Some(&CefString::from(label.as_str())));
+        }
+        let accessible = CefString::from(accessible.as_str());
+        status.set_accessible_name(Some(&accessible));
+        status.set_tooltip_text(Some(&accessible));
     }
     for id in [PREVIOUS_ID, NEXT_ID] {
         if let Some(button) = window.view_for_id(id) {
@@ -394,11 +469,17 @@ fn dispatch(browser: &Browser, command: Option<Command>) {
     match command {
         Command::Find {
             text,
+            mode,
             forward,
             next,
         } => {
             let query = CefString::from(text.as_str());
-            host.find(Some(&query), i32::from(forward), 0, i32::from(next));
+            host.find(
+                Some(&query),
+                i32::from(forward),
+                i32::from(mode == Mode::MatchCase),
+                i32::from(next),
+            );
         }
         Command::Stop => host.stop_finding(1),
     }
@@ -432,6 +513,7 @@ fn dismiss(window: &Window, state: &RefCell<FindState>, restore_page_focus: bool
 fn hide(window: &Window, state: &RefCell<FindState>) {
     if let Some(field) = input(window) {
         field.set_text(Some(&CefString::from("")));
+        set_field_mode(&field, Mode::IgnoreCase);
     }
     if let Some(panel) = window.view_for_id(PANEL_ID) {
         panel.set_visible(0);
@@ -559,6 +641,7 @@ mod tests {
     fn find(text: &str, forward: bool, next: bool) -> Command {
         Command::Find {
             text: text.into(),
+            mode: Mode::IgnoreCase,
             forward,
             next,
         }
@@ -571,13 +654,13 @@ mod tests {
     #[test]
     fn closing_a_background_browser_does_not_clear_the_visible_search() {
         let mut state = FindState::default();
-        assert!(state.open(10));
+        assert!(state.open(10, Mode::IgnoreCase).is_ok());
         assert_eq!(
             state.edit(10, "previous".into()),
             Some(find("previous", true, false))
         );
         assert_eq!(state.close(), Some(10));
-        assert!(state.open(20));
+        assert!(state.open(20, Mode::IgnoreCase).is_ok());
         assert_eq!(
             state.edit(20, "visible".into()),
             Some(find("visible", true, false))
@@ -593,7 +676,7 @@ mod tests {
     #[test]
     fn rapid_edits_coalesce_and_never_publish_superseded_counts() {
         let mut state = FindState::default();
-        assert!(state.open(10));
+        assert!(state.open(10, Mode::IgnoreCase).is_ok());
         assert_eq!(state.edit(10, "a".into()), Some(find("a", true, false)));
         assert_eq!(state.edit(10, "ab".into()), None);
         assert_eq!(state.edit(10, "abc".into()), None);
@@ -613,11 +696,11 @@ mod tests {
     #[test]
     fn stopping_pending_request_suppresses_ambiguous_counts_on_reopen() {
         let mut state = FindState::default();
-        assert!(state.open(10));
+        assert!(state.open(10, Mode::IgnoreCase).is_ok());
         let _ = state.edit(10, "old".into());
         assert_eq!(state.close(), Some(10));
         assert_eq!(state.result(10, 7, 12, 1, true), None);
-        assert!(state.open(10));
+        assert!(state.open(10, Mode::IgnoreCase).is_ok());
         assert_eq!(state.edit(10, "new".into()), Some(find("new", true, false)));
         assert_eq!(state.result(10, 7, 12, 1, true), None);
         assert_eq!(state.result(10, 8, 2, 1, true), None);
@@ -630,8 +713,8 @@ mod tests {
     #[test]
     fn results_are_bound_to_the_selected_browser_and_final_update() {
         let mut state = FindState::default();
-        assert!(state.open(11));
-        assert!(!state.open(99));
+        assert!(state.open(11, Mode::IgnoreCase).is_ok());
+        assert!(state.open(99, Mode::IgnoreCase).is_err());
         let _ = state.edit(11, "page".into());
         assert_eq!(state.result(99, 1, 30, 1, true), None);
         assert_eq!(state.result(11, 2, 3, -1, false), None);
@@ -650,16 +733,75 @@ mod tests {
     #[test]
     fn inconsistent_ids_and_negative_totals_do_not_invent_a_count() {
         let mut state = FindState::default();
-        assert!(state.open(12));
+        assert!(state.open(12, Mode::IgnoreCase).is_ok());
         let _ = state.edit(12, "page".into());
         let _ = state.result(12, 9, 4, 0, false);
         let _ = state.result(12, 10, 3, 1, true);
         assert_eq!(badge(&state), &Badge::Unavailable);
         let _ = state.close();
-        assert!(state.open(13));
+        assert!(state.open(13, Mode::IgnoreCase).is_ok());
         let _ = state.edit(13, "page".into());
         let _ = state.result(13, 11, -1, -1, true);
         assert_eq!(badge(&state), &Badge::Unavailable);
+    }
+
+    #[test]
+    fn changing_case_with_pending_text_discards_old_counts_and_starts_fresh() {
+        let mut state = FindState::default();
+        assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
+        assert_eq!(state.edit(7, "amber".into()), Some(find("amber", true, false)));
+        assert_eq!(state.result(7, 1, 3, 3, false), None);
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(badge(&state), &Badge::Pending);
+        assert_eq!(
+            state.result(7, 1, 3, 3, true),
+            Some(Command::Find {
+                text: "amber".into(),
+                mode: Mode::MatchCase,
+                forward: true,
+                next: false,
+            })
+        );
+        assert_eq!(state.result(7, 1, 9, 1, true), None);
+        assert_eq!(badge(&state), &Badge::Pending);
+        assert_eq!(state.result(7, 2, 2, 1, true), None);
+        assert_eq!(
+            badge(&state).captions(Mode::MatchCase),
+            ("Aa 1/2".into(), "Match case, 1 of 2".into())
+        );
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(
+            state.open(7, Mode::IgnoreCase),
+            Ok(Some(find("amber", true, false)))
+        );
+    }
+
+    #[test]
+    fn case_mode_is_per_session_and_steps_keep_the_current_mode() {
+        let mut state = FindState::default();
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(
+            badge(&state).captions(Mode::MatchCase),
+            ("Aa".into(), "Match case".into())
+        );
+        let _ = state.edit(7, "AMBER".into());
+        let _ = state.result(7, 2, 1, 1, true);
+        assert_eq!(
+            state.step(7, false),
+            Some(Command::Find {
+                text: "AMBER".into(),
+                mode: Mode::MatchCase,
+                forward: false,
+                next: true,
+            })
+        );
+        assert_eq!(state.close(), Some(7));
+        assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
+        assert_eq!(
+            badge(&state).captions(Mode::IgnoreCase),
+            (String::new(), String::new())
+        );
     }
 
     #[test]
