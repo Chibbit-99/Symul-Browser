@@ -81,6 +81,12 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
+            "/symul-keyboard-editor": (
+                b'<!doctype html><title>Shortcut Editor Loading</title><h1>Shortcut editor</h1>'
+                b'<input aria-label="Shortcut test field" autofocus '
+                b'onfocus="document.title = \'Shortcut Editor Ready\'" '
+                b'oninput="if (this.value === \'safe\') document.title = \'Web Editor Retained\'">'
+            ),
             "/symul-session-link": b"<!doctype html><title>Session Link Ready</title><h1>Opened only by explicit choice</h1>",
             "/symul-link-menu-source": (
                 b'<!doctype html><meta charset="utf-8"><title>Link Menu Fixture Loading</title>'
@@ -438,6 +444,37 @@ xdotool mousemove --window "$window" 27 23 click 1
 wait_title 'Local Navigation Ready'
 [[ "$(other_tab_requests)" == "$narrow_other_before" ]]
 echo "The narrow native address field accepted a new URL and compact Back restored the prior page."
+
+# App shortcuts apply to a focused page, not to either text editor.
+xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers alt+Right
+wait_title 'Narrow Address Ready'
+xdotool keydown Alt_L keydown Home
+sleep 1.2
+xdotool keyup Home keyup Alt_L
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers alt+Left
+wait_title 'Narrow Address Ready'
+# A single Back leaves Start; additional Home history entries would fail this.
+xdotool key --clearmodifiers alt+Left
+wait_title 'Local Navigation Ready'
+
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "xhttp://127.0.0.1:$port/symul-keyboard-editor"
+xdotool key --clearmodifiers alt+Left alt+Right alt+Home
+wait_title 'Local Navigation Ready'
+# Ordinary Home/Right and BackSpace must edit the unsent draft normally.
+xdotool key --clearmodifiers Home Right BackSpace Return
+wait_title 'Shortcut Editor Ready'
+[[ "$(grep -cF '"GET /symul-keyboard-editor HTTP/' "$scratch/fixture.log")" == 1 ]]
+xdotool key --clearmodifiers alt+Left alt+Right alt+Home
+xdotool type --clearmodifiers safe
+wait_title 'Web Editor Retained'
+xdotool mousemove --window "$window" 160 290 click 1
+xdotool key --clearmodifiers alt+Left
+wait_title 'Local Navigation Ready'
+[[ "$(other_tab_requests)" == "$narrow_other_before" ]]
+echo "Native page Alt shortcuts navigated at 320px, preserved both text editors, and left other tabs alone."
 cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 # At six live tabs and 320px, direct addition stays entirely local.
 session_link_hits() { awk '/GET \/symul-session-link\?manual=yes HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
