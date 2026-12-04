@@ -1,0 +1,282 @@
+//! Native controls for Symul's single browser view.
+
+use cef::*;
+use url::Url;
+
+const WEB_VIEW: i32 = 101;
+const ADDRESS: i32 = 102;
+const BACK: i32 = 103;
+const FORWARD: i32 = 104;
+const RELOAD: i32 = 105;
+pub(super) const FOCUS_ADDRESS: i32 = 106;
+
+const KEY_ENTER: i32 = 13;
+const KEY_ESCAPE: i32 = 27;
+const KEY_L: i32 = 76;
+const MAX_ADDRESS_BYTES: usize = 16 * 1024;
+
+pub(super) fn install(window: &Window, webview: &BrowserView) -> Option<()> {
+    let toolbar = panel_create(None)?;
+    let mut address_delegate = AddressEditor::new();
+    let address = textfield_create(Some(&mut address_delegate))?;
+    address.set_id(ADDRESS);
+    address.set_accessible_name(Some(&CefString::from("Address")));
+    address.set_placeholder_text(Some(&CefString::from("Enter a web address")));
+
+    let row = toolbar.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 6,
+        inside_border_insets: Insets {
+            top: 6,
+            left: 8,
+            bottom: 6,
+            right: 8,
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
+
+    for (id, title) in [(BACK, "Back"), (FORWARD, "Forward"), (RELOAD, "Reload")] {
+        let mut delegate = NavigationButton::new();
+        let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
+        button.set_id(id);
+        button.set_enabled(i32::from(id == RELOAD));
+        toolbar.add_child_view(Some(&mut View::from(&button)));
+    }
+    let mut field = View::from(&address);
+    toolbar.add_child_view(Some(&mut field));
+    row.set_flex_for_view(Some(&mut field), 1);
+
+    let column = window.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
+    window.add_child_view(Some(&mut View::from(&toolbar)));
+    let mut content = View::from(webview);
+    content.set_id(WEB_VIEW);
+    window.add_child_view(Some(&mut content));
+    column.set_flex_for_view(Some(&mut content), 1);
+    window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
+
+    if let Some(browser) = webview.browser() {
+        sync_address(&address, &browser);
+        sync_buttons(window, browser.can_go_back(), browser.can_go_forward());
+    }
+    Some(())
+}
+
+pub(super) fn focus_address(window: &Window) -> bool {
+    let Some(field) = address_field(window) else {
+        return false;
+    };
+    field.request_focus();
+    field.select_all(0);
+    true
+}
+
+pub(super) fn address_changed(
+    browser: Option<&mut Browser>,
+    frame: Option<&mut Frame>,
+    url: Option<&CefString>,
+) {
+    if !frame.is_some_and(|frame| frame.is_main() != 0) {
+        return;
+    }
+    let Some(window) = window_for_browser(browser) else {
+        return;
+    };
+    let Some(field) = address_field(&window) else {
+        return;
+    };
+    if field.has_focus() == 0 {
+        let url = url.map(ToString::to_string).unwrap_or_default();
+        set_address(&field, &visible_address(&url));
+    }
+}
+
+pub(super) fn loading_changed(browser: Option<&mut Browser>, can_back: i32, can_forward: i32) {
+    if let Some(window) = window_for_browser(browser) {
+        sync_buttons(&window, can_back, can_forward);
+    }
+}
+
+fn window_for_browser(browser: Option<&mut Browser>) -> Option<Window> {
+    browser_view_get_for_browser(browser)?.window()
+}
+
+fn address_field(window: &Window) -> Option<Textfield> {
+    window.view_for_id(ADDRESS)?.as_textfield()
+}
+
+fn content_view(window: &Window) -> Option<BrowserView> {
+    window.view_for_id(WEB_VIEW)?.as_browser_view()
+}
+
+fn sync_buttons(window: &Window, can_back: i32, can_forward: i32) {
+    for (id, enabled) in [(BACK, can_back), (FORWARD, can_forward)] {
+        if let Some(button) = window.view_for_id(id) {
+            button.set_enabled(enabled);
+        }
+    }
+}
+
+fn set_address(field: &Textfield, url: &str) {
+    field.set_text(Some(&CefString::from(url)));
+}
+
+fn sync_address(field: &Textfield, browser: &Browser) {
+    let address = browser
+        .main_frame()
+        .map(|frame| CefString::from(&frame.url()).to_string())
+        .unwrap_or_default();
+    set_address(field, &visible_address(&address));
+}
+
+fn supported_url(text: &str) -> Option<Url> {
+    let url = Url::parse(text).ok()?;
+    (matches!(url.scheme(), "http" | "https")
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then_some(url)
+}
+
+fn visible_address(text: &str) -> String {
+    supported_url(text).map_or_else(String::new, |url| url.to_string())
+}
+
+fn input_destination(input: &str) -> Option<Url> {
+    let input = input.trim();
+    if input.is_empty()
+        || input.len() > MAX_ADDRESS_BYTES
+        || input.chars().any(char::is_whitespace)
+        || input.chars().any(char::is_control)
+    {
+        return None;
+    }
+    if input.contains("://") {
+        return supported_url(input);
+    }
+    if input.starts_with(['/', '#', '?', '\\']) {
+        return None;
+    }
+    let url = supported_url(&format!("https://{input}"))?;
+    let host = url.host_str()?;
+    (host.eq_ignore_ascii_case("localhost") || host.contains('.') || host.starts_with('['))
+        .then_some(url)
+}
+
+wrap_button_delegate! {
+    struct NavigationButton {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 76, height: 34 }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let Some(button) = button else { return };
+            let Some(window) = button.window() else { return };
+            let Some(webview) = content_view(&window) else { return };
+            let Some(browser) = webview.browser() else { return };
+            match button.id() {
+                BACK if browser.can_go_back() != 0 => browser.go_back(),
+                FORWARD if browser.can_go_forward() != 0 => browser.go_forward(),
+                RELOAD => browser.reload(),
+                _ => return,
+            }
+            webview.request_focus();
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct AddressEditor {}
+
+    impl ViewDelegate {
+        fn on_blur(&self, view: Option<&mut View>) {
+            let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
+            let Some(window) = field.window() else { return };
+            let Some(browser) = content_view(&window).and_then(|view| view.browser()) else { return };
+            sync_address(&field, &browser);
+        }
+    }
+
+    impl TextfieldDelegate {
+        fn on_key_event(&self, textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+            let (Some(field), Some(event)) = (textfield, event) else { return 0 };
+            if !matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN) {
+                return 0;
+            }
+            let Some(window) = field.window() else { return 0 };
+            let Some(webview) = content_view(&window) else { return 0 };
+            let Some(browser) = webview.browser() else { return 0 };
+            match event.windows_key_code {
+                KEY_ENTER => {
+                    let text = CefString::from(&field.text()).to_string();
+                    let Some(target) = input_destination(&text) else {
+                        field.select_all(0);
+                        return 1;
+                    };
+                    if let Some(frame) = browser.main_frame() {
+                        frame.load_url(Some(&CefString::from(target.as_str())));
+                        webview.request_focus();
+                    }
+                    1
+                }
+                KEY_ESCAPE => {
+                    sync_address(field, &browser);
+                    webview.request_focus();
+                    1
+                }
+                _ => 0,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_http_and_safe_bare_hosts_are_navigable() {
+        for (typed, expected) in [
+            (
+                "http://127.0.0.1:8000/local?q=fixture",
+                "http://127.0.0.1:8000/local?q=fixture",
+            ),
+            ("  Example.test/path  ", "https://example.test/path"),
+            ("localhost:4321", "https://localhost:4321/"),
+        ] {
+            assert_eq!(input_destination(typed).unwrap().as_str(), expected);
+        }
+    }
+
+    #[test]
+    fn never_turns_text_into_remote_search_or_a_privileged_navigation() {
+        for typed in [
+            "a search query",
+            "javascript:alert(1)",
+            "file:///tmp/sample",
+            "data:text/html,example",
+            "//example.test",
+            "https://name:secret@example.test/",
+            "help",
+        ] {
+            assert!(input_destination(typed).is_none(), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn address_display_represents_only_supported_current_pages() {
+        assert_eq!(
+            visible_address("HTTPS://Example.test"),
+            "https://example.test/"
+        );
+        assert!(visible_address("data:text/html,Symul").is_empty());
+        assert!(visible_address("https://name:secret@example.test/").is_empty());
+    }
+}

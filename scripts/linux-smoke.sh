@@ -27,12 +27,22 @@ import sys
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path != "/symul-smoke":
+        if self.path == "/symul-redirect":
+            self.send_response(302)
+            self.send_header("Location", "/symul-second")
+            self.end_headers()
+            return
+        pages = {
+            "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
+            "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
+        }
+        body = pages.get(self.path)
+        if body is None:
             self.send_error(404)
             return
-        body = b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>"
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -65,6 +75,51 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
 grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-redirect"
+xdotool key --clearmodifiers Return
+navigated=''
+for _ in {1..80}; do
+  if ! kill -0 "$browser_pid" 2>/dev/null; then
+    wait "$browser_pid"
+    echo "Symul exited during toolbar navigation." >&2
+    exit 1
+  fi
+  if xdotool getwindowname "$window" 2>/dev/null | grep -qF 'Local Navigation Ready'; then
+    navigated=yes
+    break
+  fi
+  sleep 0.25
+done
+[[ "$navigated" == yes ]] || { echo "The address field did not navigate to the redirected local fixture." >&2; exit 1; }
+grep -F '"GET /symul-redirect HTTP/' "$scratch/fixture.log"
+grep -F '"GET /symul-second HTTP/' "$scratch/fixture.log"
+wait_title() {
+  local title="$1"
+  for _ in {1..60}; do
+    if xdotool getwindowname "$window" 2>/dev/null | grep -qF "$title"; then
+      return 0
+    fi
+    sleep 0.25
+  done
+  echo "The native toolbar did not reach window title: $title" >&2
+  return 1
+}
+# These are window-client coordinates at the smoke display's scale of one.
+xdotool mousemove --window "$window" 46 23 click 1
+wait_title 'Local Fixture Ready'
+xdotool mousemove --window "$window" 128 23 click 1
+wait_title 'Local Navigation Ready'
+before_reload="$(grep -cF '"GET /symul-second HTTP/' "$scratch/fixture.log")"
+xdotool mousemove --window "$window" 210 23 click 1
+for _ in {1..60}; do
+  after_reload="$(grep -cF '"GET /symul-second HTTP/' "$scratch/fixture.log")"
+  (( after_reload > before_reload )) && break
+  sleep 0.25
+done
+(( after_reload > before_reload )) || { echo "Reload did not request the current local page again." >&2; exit 1; }
+wait_title 'Local Navigation Ready'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then
