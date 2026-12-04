@@ -52,15 +52,21 @@ enum Cycle {
     Ambiguous,
 }
 
+struct ConfirmedFailure {
+    address: String,
+    frame: MainFrame,
+    is_error_document: bool,
+}
+
 #[derive(Default)]
 pub(super) struct PageStatus {
     cycle: Cycle,
-    visible: bool,
+    confirmed: Option<ConfirmedFailure>,
 }
 
 impl PageStatus {
     pub(super) fn reset(&mut self, loading: bool) {
-        self.visible = false;
+        self.confirmed = None;
         self.cycle = if loading {
             Cycle::Ambiguous
         } else {
@@ -69,7 +75,17 @@ impl PageStatus {
     }
 
     pub(super) fn visible(&self) -> bool {
-        self.visible
+        self.confirmed.is_some()
+    }
+
+    fn retain_current_error(&mut self, current: Option<&MainFrame>, address: Option<&str>) {
+        if self.confirmed.as_ref().is_some_and(|confirmed| {
+            !confirmed.is_error_document
+                || current != Some(&confirmed.frame)
+                || address.is_some_and(|address| address != confirmed.address)
+        }) {
+            self.confirmed = None;
+        }
     }
 
     pub(super) fn before_browse(
@@ -78,7 +94,14 @@ impl PageStatus {
         address: &str,
         prior: Option<MainFrame>,
     ) {
-        self.visible = false;
+        // A previous confirmed Chromium error document is still on display
+        // during an exact same-address retry. Keep that notice, but grant no
+        // trust to the retry. This also applies to an explicit same-URL retry.
+        if redirect {
+            self.confirmed = None;
+        } else {
+            self.retain_current_error(prior.as_ref(), Some(address));
+        }
         let loading = match self.cycle {
             Cycle::Idle => false,
             Cycle::Observing {
@@ -103,8 +126,8 @@ impl PageStatus {
         };
     }
 
-    pub(super) fn loading_started(&mut self) {
-        self.visible = false;
+    pub(super) fn loading_started(&mut self, current: Option<&MainFrame>) {
+        self.retain_current_error(current, None);
         match &mut self.cycle {
             Cycle::Idle => {
                 self.cycle = Cycle::Observing {
@@ -124,13 +147,21 @@ impl PageStatus {
         reported: Option<MainFrame>,
         current: Option<MainFrame>,
     ) {
+        self.retain_current_error(current.as_ref(), Some(address));
+        if self
+            .confirmed
+            .as_ref()
+            .is_some_and(|confirmed| reported.as_ref() != Some(&confirmed.frame))
+        {
+            self.confirmed = None;
+        }
         let Cycle::Observing {
             loading: true,
             attempt: Some(attempt),
         } = &mut self.cycle
         else {
             // An unrelated or out-of-order error must never bless a new attempt.
-            self.reset(true);
+            self.cycle = Cycle::Ambiguous;
             return;
         };
         if !aborted_or_unknown
@@ -144,20 +175,37 @@ impl PageStatus {
         {
             attempt.failure = Some(current);
         } else {
-            self.reset(true);
+            self.cycle = Cycle::Ambiguous;
         }
     }
 
     pub(super) fn loading_finished(&mut self, still_loading: bool, current: Option<MainFrame>) {
         let cycle = std::mem::take(&mut self.cycle);
-        self.visible = !still_loading
-            && current.is_some()
-            && matches!(cycle, Cycle::Observing {
-                loading: true,
-                attempt: Some(Attempt { failure: Some(failed), .. }),
-            } if current.as_ref() == Some(&failed));
+        // A notice over a verified unchanged prior page is allowed once below,
+        // but not retained across another load or recertified from an abort.
+        self.retain_current_error(current.as_ref(), None);
         if still_loading {
             self.cycle = Cycle::Ambiguous;
+            return;
+        }
+        if let Cycle::Observing {
+            loading: true,
+            attempt:
+                Some(Attempt {
+                    address,
+                    prior,
+                    failure: Some(frame),
+                }),
+        } = cycle
+            && current.as_ref() == Some(&frame)
+        {
+            let is_error_document = frame.address == CHROMIUM_ERROR_PAGE
+                || (frame != prior && frame.address == address);
+            self.confirmed = Some(ConfirmedFailure {
+                address,
+                frame,
+                is_error_document,
+            });
         }
     }
 }
@@ -213,7 +261,7 @@ mod tests {
 
     fn begin(status: &mut PageStatus) {
         status.before_browse(false, FAILING, frame("original", PRIOR));
-        status.loading_started();
+        status.loading_started(frame("original", PRIOR).as_ref());
     }
 
     fn fail(status: &mut PageStatus) {
@@ -230,7 +278,7 @@ mod tests {
         for loading_first in [false, true] {
             let mut status = PageStatus::default();
             if loading_first {
-                status.loading_started();
+                status.loading_started(frame("original", PRIOR).as_ref());
                 status.before_browse(false, FAILING, frame("original", PRIOR));
             } else {
                 begin(&mut status);
@@ -338,6 +386,81 @@ mod tests {
         assert!(status.visible());
     }
 
+    fn confirmed_error(status: &mut PageStatus) {
+        begin(status);
+        // Locked CEF exposes this committed error page using the failed URL.
+        status.failed(
+            false,
+            FAILING,
+            frame("error", FAILING),
+            frame("error", FAILING),
+        );
+        status.loading_finished(false, frame("error", FAILING));
+        assert!(status.visible());
+    }
+
+    #[test]
+    fn same_document_retry_retains_only_an_already_confirmed_notice() {
+        for already_confirmed in [false, true] {
+            let mut status = PageStatus::default();
+            if already_confirmed {
+                confirmed_error(&mut status);
+            }
+            // CEF's automatic reloads can emit outer loading before the
+            // exact same destination, then abort without changing the document.
+            for loading_first in [true, false] {
+                if loading_first {
+                    status.loading_started(frame("error", FAILING).as_ref());
+                    status.before_browse(false, FAILING, frame("error", FAILING));
+                } else {
+                    status.before_browse(false, FAILING, frame("error", FAILING));
+                    status.loading_started(frame("error", FAILING).as_ref());
+                }
+                assert_eq!(status.visible(), already_confirmed);
+                status.failed(
+                    true,
+                    FAILING,
+                    frame("error", FAILING),
+                    frame("error", FAILING),
+                );
+                status.loading_finished(false, frame("error", FAILING));
+                assert_eq!(status.visible(), already_confirmed);
+            }
+        }
+    }
+
+    #[test]
+    fn a_different_target_document_commit_or_foreground_handoff_clears_the_notice() {
+        for scenario in 0..5 {
+            let mut status = PageStatus::default();
+            confirmed_error(&mut status);
+            match scenario {
+                0 => status.before_browse(false, NEWER, frame("error", FAILING)),
+                1 => status.loading_started(frame("other-frame", FAILING).as_ref()),
+                2 => status.loading_finished(false, None),
+                3 => status.before_browse(false, FAILING, frame("error", NEWER)),
+                _ => status.reset(true),
+            }
+            assert!(!status.visible());
+        }
+    }
+
+    #[test]
+    fn an_error_over_an_unchanged_working_document_is_not_retained_on_retry() {
+        let mut status = PageStatus::default();
+        begin(&mut status);
+        status.failed(
+            false,
+            FAILING,
+            frame("original", PRIOR),
+            frame("original", PRIOR),
+        );
+        status.loading_finished(false, frame("original", PRIOR));
+        assert!(status.visible());
+        status.loading_started(frame("original", PRIOR).as_ref());
+        assert!(!status.visible());
+    }
+
     #[test]
     fn untracked_and_credentialed_destinations_remain_neutral() {
         for candidate in [
@@ -347,7 +470,7 @@ mod tests {
         ] {
             let mut status = PageStatus::default();
             status.before_browse(false, candidate, frame("original", PRIOR));
-            status.loading_started();
+            status.loading_started(frame("original", PRIOR).as_ref());
             status.failed(
                 false,
                 candidate,

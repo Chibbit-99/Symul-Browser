@@ -431,13 +431,13 @@ wrap_load_handler! {
             {
                 let mut browser = browser;
                 tabs.observe_page_status(self.id, browser.as_deref_mut(), |status, browser| {
+                    let current = browser
+                        .main_frame()
+                        .as_ref()
+                        .and_then(page_status::MainFrame::read);
                     if loading != 0 {
-                        status.loading_started();
+                        status.loading_started(current.as_ref());
                     } else {
-                        let current = browser
-                            .main_frame()
-                            .as_ref()
-                            .and_then(page_status::MainFrame::read);
                         status.loading_finished(browser.is_loading() != 0, current);
                     }
                 });
