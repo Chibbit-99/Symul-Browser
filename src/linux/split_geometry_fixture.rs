@@ -234,7 +234,7 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
 pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) != 0 {
         TRACK_PARENTS.with(|track| track.set(false));
-        PROGRESS.with(|state| drop(state.borrow_mut().take()));
+        PROGRESS.with(|state| *state.borrow_mut() = None);
         PHASE.with(|state| {
             if let Phase::Primary(mut phase) = state.get()
                 && phase.attached
@@ -480,7 +480,7 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
     state.next += 1;
     let finished = state.next == GATES.len();
     if !finished {
-        drop(PROGRESS.with(|progress| progress.replace(Some(state))));
+        PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
     }
     Some(finished)
 }
