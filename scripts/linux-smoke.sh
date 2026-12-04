@@ -233,6 +233,86 @@ wait_menu() {
   printf 'The menu did not reach %s: origin/light/dark=%s, baseline=%s\n' "$mode" "$last" "$menu_origin" >&2
   return 1
 }
+# Capture a bounded strip of the owned Xvfb fixture. The rightmost probe
+# follows the blank web edge even when the six-row live picker is tall.
+recent_paint() {
+  python3 - "$window" "$(width_now)" "$menu_origin" <<'PY'
+import collections
+import ctypes
+import os
+import sys
+
+window, width, origin = map(int, sys.argv[1:])
+if not os.environ.get("DISPLAY") or not 300 <= width <= 332 or not 44 <= origin < 160:
+    raise SystemExit("recent picker probe needs the narrow Xvfb window")
+
+x = ctypes.CDLL("libX11.so.6")
+pointer, xid, integer, unsigned = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ctypes.c_char_p], pointer
+x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [pointer], integer
+x.XGetImage.argtypes = [pointer, xid, integer, integer, unsigned, unsigned, xid, integer]
+x.XGetImage.restype = pointer
+x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], xid
+x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("could not open the dedicated display")
+
+def samples(left, top, w, h):
+    image = x.XGetImage(display, window, left, top, w, h, xid(-1), 2)
+    if not image:
+        raise SystemExit("could not read the owned Symul fixture")
+    try:
+        return [[x.XGetPixel(image, a, b) & 0xffffff for a in range(w)] for b in range(h)]
+    finally:
+        x.XDestroyImage(image)
+
+try:
+    stripe = samples(width - 24, origin, 4, 280)
+    viewport = next((n for n in range(len(stripe) - 11)
+                     if all(pixel == 0xffffff for row in stripe[n:n+12] for pixel in row)), None)
+    if viewport is None:
+        raise SystemExit("white fixture edge did not paint")
+
+    # Sample well inside the first candidate, avoiding the panel border.
+    # Count high-contrast glyph pixels against the modal row background.
+    candidate = samples(52, origin + 45, width - 104, 16)
+    colors = collections.Counter(pixel for row in candidate for pixel in row)
+    background, _ = colors.most_common(1)[0]
+
+    def distant(color):
+        return max(abs(((color >> sh) & 255) - ((background >> sh) & 255))
+                   for sh in (0, 8, 16)) >= 40
+
+    ink = sum(count for color, count in colors.items() if distant(color))
+    print(viewport, ink)
+finally:
+    x.XCloseDisplay(display)
+PY
+}
+wait_recent_paint() {
+  local mode="$1" last="not painted" height ink stable=0
+  for _ in {1..40}; do
+    if last="$(recent_paint 2>"$scratch/recent-paint.log")"; then
+      read -r height ink <<< "$last"
+      case "$mode" in
+        full-live) (( height >= 185 )) && stable=$((stable + 1)) || stable=0 ;;
+        fresh-live) (( height >= 63 && height <= 86 )) && stable=$((stable + 1)) || stable=0 ;;
+        two-recent) (( height >= 82 && height <= 116 && ink >= 32 )) &&
+          stable=$((stable + 1)) || stable=0 ;;
+        empty-recent) (( height >= 33 && height <= 55 )) && stable=$((stable + 1)) || stable=0 ;;
+        *) return 1 ;;
+      esac
+      (( stable >= 2 )) && return 0
+    else
+      stable=0
+    fi
+    sleep 0.15
+  done
+  printf 'Recent fixture did not paint %s: edge/glyph pixels=%s\n' "$mode" "$last" >&2
+  cat "$scratch/recent-paint.log" >&2
+  return 1
+}
 wait_title() {
   local title="$1"
   for _ in {1..60}; do
@@ -473,6 +553,56 @@ xdotool type --clearmodifiers "Local Navigation Ready"
 xdotool key --clearmodifiers Return
 wait_title 'Local Navigation Ready'
 echo "The narrow Menu closed only the active tab and the confirmed page reopened in the same window."
+# Put a disposable Start tab in the slot left by a real, confirmed close.
+# The cap check then leaves all six original live tabs in their prior order.
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Symul Extra Tab 6"
+xdotool key --clearmodifiers Return
+wait_title 'Symul Extra Tab 6'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 5'
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Symul Extra Tab 5'
+
+capped_recent_total="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+capped_recent_exact="$(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log")"
+menu_baseline
+xdotool key --clearmodifiers ctrl+shift+a
+wait_recent_paint full-live
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_recent_paint two-recent
+# The first visible recent row is Extra 6. At cap its native button is
+# disabled: clicking it cannot close the panel or navigate any fixture.
+xdotool mousemove --window "$window" 150 "$((menu_origin + 54))" click 1
+wait_recent_paint two-recent
+wait_title 'Symul Extra Tab 5'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$capped_recent_total" ]]
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Start"
+xdotool key --clearmodifiers Return
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 5'
+# Offline Start is not captured. Reopen the retained first recent entry
+# using the picker itself, not the newest-only keyboard shortcut.
+menu_baseline
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab space
+wait_recent_paint two-recent
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_title 'Symul Extra Tab 6'
+(( $(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log") == capped_recent_exact + 1 ))
+(( $(grep -cF 'GET /symul-' "$scratch/fixture.log") == capped_recent_total + 1 ))
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool key --clearmodifiers ctrl+shift+a
+xdotool type --clearmodifiers "Local Navigation Ready"
+xdotool key --clearmodifiers Return
+wait_title 'Local Navigation Ready'
+echo "At narrow width, a painted capped Recently closed list did not open a new tab; freeing a Start slot preserved its exact entry."
 other_tab_requests() { grep -Ec 'GET /symul-(extra-[2-6]|third) HTTP/' "$scratch/fixture.log"; }
 narrow_other_before="$(other_tab_requests)"
 xdotool mousemove --window "$window" 244 23 click 1
@@ -675,6 +805,23 @@ reopen_fresh_hits="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 xdotool key --clearmodifiers ctrl+shift+t
 wait_title 'Local Fixture Ready'
 [[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$reopen_fresh_hits" ]]
+# A separate new process shows a genuine empty Recent view, not merely an
+# inert reopen command: distinguish its compact header from one live row.
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+menu_baseline
+xdotool key --clearmodifiers ctrl+shift+a
+wait_recent_paint fresh-live
+xdotool key --clearmodifiers --delay 100 Tab space
+wait_recent_paint empty-recent
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Local Fixture Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$reopen_fresh_hits" ]]
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+echo "A fresh process painted an empty Recently closed picker at narrow width and made no navigation."
 colors="$(dirname "$0")/linux-chrome-colors.py"
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
