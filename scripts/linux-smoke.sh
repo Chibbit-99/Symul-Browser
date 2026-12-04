@@ -598,6 +598,37 @@ for index in 6 5 4 3; do
   xdotool key --clearmodifiers ctrl+w
   wait_title "Symul Extra Tab $((index-1))"
 done
+# At 320px, the second recent row is not the Ctrl+Shift+T (newest) entry.
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+recent_four_before="$(grep -cF '"GET /symul-extra-4 HTTP/' "$scratch/fixture.log")"
+recent_three_before="$(grep -cF '"GET /symul-extra-3 HTTP/' "$scratch/fixture.log")"
+recent_noop_hits="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+menu_baseline
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab space
+# Neither opening Recent nor Escape is a navigation.
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+wait_title 'Symul Extra Tab 2'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$recent_noop_hits" ]]
+# Escape restored the summary. Space opens ordinary live search again.
+xdotool key --clearmodifiers --delay 100 space Tab space
+# Focus remains on the mode control; Tab twice chooses the older Extra 4.
+xdotool key --clearmodifiers --delay 100 Tab Tab space
+wait_title 'Symul Extra Tab 4'
+recent_four_after="$(grep -cF '"GET /symul-extra-4 HTTP/' "$scratch/fixture.log")"
+(( recent_four_after == recent_four_before + 1 )) || {
+  echo "The older selected recent page did not fetch exactly once." >&2
+  exit 1
+}
+[[ "$(grep -cF '"GET /symul-extra-3 HTTP/' "$scratch/fixture.log")" == "$recent_three_before" ]]
+[[ "$(xdotool getactivewindow)" == "$window" ]]
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 2'
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+echo "The narrow Recently closed picker reopened the exact older choice, not the newest one."
+
 # Once a slot is available, use the retained manual address in a new tab.
 menu_baseline
 xdotool key --clearmodifiers alt+f

@@ -4,10 +4,11 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use symul_chrome::TabId;
-use url::Url;
+use url::{Position, Url};
 
 const MAX_CLOSED: usize = 6;
 const MAX_URL_BYTES: usize = 2048;
+const MAX_LABEL_CHARS: usize = 38;
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) struct Owner {
@@ -33,6 +34,20 @@ pub(super) struct ReopenEntry(Rc<str>);
 impl ReopenEntry {
     pub(super) fn url(&self) -> &str {
         &self.0
+    }
+
+    pub(super) fn label(&self) -> String {
+        let Ok(url) = Url::parse(self.url()) else {
+            return String::new();
+        };
+        // Use serialized host/port/path only; never decode or display a
+        // query, fragment, title, or the exact serialized reopen target.
+        let mut remaining = url[Position::BeforeHost..Position::AfterPath].chars();
+        let mut label: String = remaining.by_ref().take(MAX_LABEL_CHARS).collect();
+        if remaining.next().is_some() {
+            label.push('…');
+        }
+        label
     }
 }
 
@@ -147,17 +162,29 @@ impl ClosedPages {
         self.entries.back().cloned()
     }
 
-    /// Remove exactly the peeked entry once the host has verified a fresh slot
-    /// actually opened. A failed or full open cannot consume the entry.
+    pub(super) fn newest_first(&self) -> Vec<ReopenEntry> {
+        self.entries.iter().rev().cloned().collect()
+    }
+
+    /// A displayed row retains its exact identity even for duplicate URLs.
+    /// Recheck it before allocating a native slot, not just when removing it.
+    pub(super) fn contains(&self, selected: &ReopenEntry) -> bool {
+        self.entry_index(selected).is_some()
+    }
+
+    fn entry_index(&self, selected: &ReopenEntry) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| Rc::ptr_eq(&entry.0, &selected.0))
+    }
+
+    /// Remove exactly the selected entry once a fresh native slot opened.
+    /// A failed or full open cannot consume the entry.
     pub(super) fn consume_opened(&mut self, selected: &ReopenEntry, opened: bool) -> bool {
         if !opened {
             return false;
         }
-        let Some(index) = self
-            .entries
-            .iter()
-            .position(|entry| Rc::ptr_eq(&entry.0, &selected.0))
-        else {
+        let Some(index) = self.entry_index(selected) else {
             return false;
         };
         self.entries.remove(index).is_some()
@@ -329,5 +356,55 @@ mod tests {
             validated_url("HTTPS://Example.test").as_deref(),
             Some("https://example.test/")
         );
+    }
+
+    #[test]
+    fn non_latest_duplicate_closes_keep_separate_identities_and_capacity_noops() {
+        let mut stack = ClosedPages::default();
+        let (owner, _) = owners();
+        for _ in 0..3 {
+            add_closed(&mut stack, owner, PAGE);
+        }
+        let entries = stack.newest_first();
+        let oldest = &entries[2];
+        let latest = &entries[0];
+        assert_eq!(oldest.url(), latest.url());
+        assert!(!Rc::ptr_eq(&oldest.0, &latest.0));
+        assert!(stack.contains(oldest));
+        assert!(!stack.consume_opened(oldest, false));
+        assert!(stack.contains(oldest));
+        assert!(stack.consume_opened(oldest, true));
+        assert!(!stack.contains(oldest));
+        assert!(stack.contains(latest));
+        assert_eq!(stack.newest_first().len(), 2);
+
+        for _ in 0..7 {
+            add_closed(&mut stack, owner, PAGE);
+        }
+        assert_eq!(stack.newest_first().len(), MAX_CLOSED);
+        assert!(!stack.contains(latest));
+        assert!(!stack.consume_opened(latest, true));
+        stack.clear_window();
+        assert!(stack.newest_first().is_empty());
+    }
+
+    #[test]
+    fn short_public_labels_do_not_decode_or_disclose_query_or_fragment() {
+        let exact = "http://[::1]:4567/a%2Fb?private=query#secret";
+        let mut stack = ClosedPages::default();
+        let (owner, _) = owners();
+        add_closed(&mut stack, owner, exact);
+        let entry = stack.peek().unwrap();
+        assert_eq!(entry.url(), exact);
+        assert_eq!(entry.label(), "[::1]:4567/a%2Fb");
+
+        let long = format!("https://localhost/{}?masked#hidden", "x".repeat(70));
+        add_closed(&mut stack, owner, &long);
+        let newest = stack.peek().unwrap();
+        assert_eq!(newest.url(), long);
+        assert_eq!(newest.label().chars().count(), MAX_LABEL_CHARS + 1);
+        assert!(newest.label().ends_with('…'));
+        assert!(!newest.label().contains("masked"));
+        assert!(!newest.label().contains("hidden"));
     }
 }
