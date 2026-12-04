@@ -32,9 +32,11 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Check the independent library model
-        run: |
-          cargo +stable generate-lockfile --offline
-          cargo +stable fmt --all -- --check
-          cargo +stable clippy --locked --offline --all-targets -- -D warnings
-          cargo +stable test --locked --offline
+      - name: Generate the offline lockfile
+        run: cargo +stable generate-lockfile --offline
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the independent library model
+        run: cargo +stable test --locked --offline
