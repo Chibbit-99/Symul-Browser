@@ -309,45 +309,64 @@ for _ in {1..50}; do
   sleep 0.20
 done
 [[ -n "$metrics" ]] || { cat "$scratch/find-metrics.log" >&2; exit 1; }
-read -r origin baseline_hits original_marker <<< "$metrics"
+read -r origin baseline_hits baseline_marker baseline_active baseline_span <<< "$metrics"
 (( baseline_hits == 0 ))
 xdotool mousemove --window "$window" 360 360 click 1
 xdotool key --clearmodifiers ctrl+f
 xdotool type --clearmodifiers amber
+stable_find_marker() {
+  local expected="$1" matches=0 current hits shape active span metrics
+  for _ in {1..60}; do
+    if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+      read -r current hits shape active span <<< "$metrics"
+      if (( current >= origin + 18 && hits >= 12 && active >= expected - 2 && active <= expected + 2 && span >= 48 )); then
+        matches=$((matches + 1))
+        (( matches >= 4 )) && return 0
+      else
+        matches=0
+      fi
+    fi
+    sleep 0.20
+  done
+  echo "The active Find marker never settled on the expected fixture row." >&2
+  return 1
+}
 first=''
 for _ in {1..60}; do
   if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 )); then first="$shape"; break; fi
+    read -r current hits shape active span <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 && active >= current && span >= 48 )); then first="$active"; break; fi
   fi
   sleep 0.20
 done
 [[ -n "$first" ]] || { cat "$scratch/find-metrics.log" >&2; echo "Find did not reveal native controls and real highlights." >&2; exit 1; }
+stable_find_marker "$first"
 xdotool key --clearmodifiers Return
 moved=''
 for _ in {1..60}; do
   if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 )) && [[ "$shape" != "$first" ]]; then moved="$shape"; break; fi
+    read -r current hits shape active span <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 && active >= first + 24 && span >= 48 )); then moved="$active"; break; fi
   fi
   sleep 0.20
 done
 [[ -n "$moved" ]] || { echo "Native next did not move the visible match." >&2; exit 1; }
+stable_find_marker "$moved"
 xdotool key --clearmodifiers shift+Return
 back=''
 for _ in {1..60}; do
   if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape <<< "$metrics"
-    if (( current >= origin + 18 && hits >= 12 )) && [[ "$shape" == "$first" ]]; then back=yes; break; fi
+    read -r current hits shape active span <<< "$metrics"
+    if (( current >= origin + 18 && hits >= 12 && active >= first - 4 && active <= first + 4 && span >= 48 )); then back=yes; break; fi
   fi
   sleep 0.20
 done
-[[ "$back" == yes ]] || { echo "Native previous did not restore the first visible match." >&2; exit 1; }
+[[ "$back" == yes ]] || { echo "Native previous did not restore the first active marker." >&2; exit 1; }
 xdotool key --clearmodifiers Escape
 cleared=''
 for _ in {1..60}; do
   if metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
-    read -r current hits shape <<< "$metrics"
+    read -r current hits shape active span <<< "$metrics"
     if (( current == origin && hits == 0 )); then cleared=yes; break; fi
   fi
   sleep 0.20

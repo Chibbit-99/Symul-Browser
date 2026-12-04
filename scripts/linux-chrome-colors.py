@@ -73,14 +73,20 @@ try:
                 raise SystemExit("the green synthetic Find page hasn't painted")
             checksum = hashlib.blake2b(digest_size=8)
             hits = 0
+            active_pixels = []
             for b in range(origin, min(height.value, 390), 2):
                 for a in range(16, min(width.value - 40, 370), 2):
                     rgb = pixel(a, b)
+                    if rgb == 0xff9632:
+                        active_pixels.append((a, b))
                     red, green, blue = rgb >> 16, (rgb >> 8) & 255, rgb & 255
                     if red >= 190 and green >= 70 and blue <= 140 and red >= green - 8 and red > blue + 50:
                         checksum.update(f"{a}:{b}:{rgb};".encode("ascii"))
                         hits += 1
-            print(origin, hits, checksum.hexdigest())
+            active_top = min((b for _, b in active_pixels), default=-1)
+            active_span = (max(a for a, _ in active_pixels) - min(a for a, _ in active_pixels)
+                           if active_pixels else 0)
+            print(origin, hits, checksum.hexdigest(), active_top, active_span)
         finally:
             x.XDestroyImage(image)
         raise SystemExit(0)
