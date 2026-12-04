@@ -273,9 +273,7 @@ fn close(window: &Window, driver: &Driver, restore_source: bool) -> bool {
         field.set_text(Some(&CefString::from("")));
     }
     window.layout();
-    if restore_source
-        && let (Some(tabs), Some(owner)) = (driver.tabs.upgrade(), owner)
-    {
+    if restore_source && let (Some(tabs), Some(owner)) = (driver.tabs.upgrade(), owner) {
         tabs.restore_web_search_focus(window, owner);
     }
     true
@@ -350,7 +348,10 @@ fn submit(window: &Window, driver: &Driver) {
     let outcome = tabs.submit_web_search(window, attempt.owner, submission);
     {
         let mut state = driver.state.borrow_mut();
-        let Some(active) = state.active.as_mut().filter(|active| active.serial == attempt.serial)
+        let Some(active) = state
+            .active
+            .as_mut()
+            .filter(|active| active.serial == attempt.serial)
         else {
             return;
         };

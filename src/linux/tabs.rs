@@ -436,11 +436,15 @@ impl Tabs {
         if window.is_active() == 0 || !self.tab_closes.borrow().is_empty() {
             return;
         }
-        let Some((owner, _)) = self.web_search_owner(id).filter(|(key, _)| key.browser == browser)
+        let Some((owner, _)) = self
+            .web_search_owner(id)
+            .filter(|(key, _)| key.browser == browser)
         else {
             return;
         };
-        let Some(search) = self.web_search() else { return };
+        let Some(search) = self.web_search() else {
+            return;
+        };
         if search.is_open() {
             return;
         }
@@ -453,7 +457,9 @@ impl Tabs {
 
     pub(super) fn restore_web_search_focus(&self, window: &Window, owner: SearchOwner) {
         if window.is_active() != 0
-            && let Some((_, view)) = self.web_search_owner(owner.tab).filter(|(key, _)| *key == owner)
+            && let Some((_, view)) = self
+                .web_search_owner(owner.tab)
+                .filter(|(key, _)| *key == owner)
         {
             view.request_focus();
         }
@@ -467,7 +473,9 @@ impl Tabs {
     ) -> SearchOutcome {
         if window.is_active() == 0
             || !self.tab_closes.borrow().is_empty()
-            || !self.web_search_owner(owner.tab).is_some_and(|(key, _)| key == owner)
+            || !self
+                .web_search_owner(owner.tab)
+                .is_some_and(|(key, _)| key == owner)
         {
             return SearchOutcome::Stale;
         }
@@ -476,7 +484,10 @@ impl Tabs {
         }
         let destination = submission.into_url();
         if self.open(window, destination.as_str()).is_none() {
-            return if self.web_search_owner(owner.tab).is_some_and(|(key, _)| key == owner) {
+            return if self
+                .web_search_owner(owner.tab)
+                .is_some_and(|(key, _)| key == owner)
+            {
                 SearchOutcome::Unavailable
             } else {
                 SearchOutcome::Stale
