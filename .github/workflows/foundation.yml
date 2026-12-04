@@ -19,12 +19,12 @@ jobs:
     name: Ubuntu Rust and CEF launch
     runs-on: ubuntu-22.04
     timeout-minutes: 35
-    env:
-      CEF_PATH: ${{ runner.temp }}/symul-cef
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
       - name: Resolve the initial lockfile
