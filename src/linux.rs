@@ -14,6 +14,7 @@ use symul_chrome::TabId;
 
 mod app_menu;
 mod appearance;
+mod closed_pages;
 mod find_bar;
 mod link_shelf;
 mod navigation;
@@ -367,11 +368,12 @@ wrap_life_span_handler! {
             }
         }
 
-        fn do_close(&self, _browser: Option<&mut Browser>) -> i32 {
+        fn do_close(&self, browser: Option<&mut Browser>) -> i32 {
+            let identifier = browser.as_ref().map(|browser| browser.identifier());
             i32::from(
                 self.tabs
                     .upgrade()
-                    .is_some_and(|tabs| tabs.allow_tab_teardown(self.id)),
+                    .is_some_and(|tabs| tabs.allow_tab_teardown(self.id, identifier)),
             )
         }
 

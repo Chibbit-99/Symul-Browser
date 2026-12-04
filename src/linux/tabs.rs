@@ -13,6 +13,7 @@ use super::{
     APP_NAME, PageClient, PageViewStyle,
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
+    closed_pages::{ClosedPages, Owner as CloseOwner},
     find_bar::{self, FindBar},
     link_shelf::{self, LinkShelf},
     navigation,
@@ -64,12 +65,34 @@ fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
     };
     Some(tabs[(active + offset) % tabs.len()].id())
 }
+fn reopen_address(browser: &Browser) -> Option<String> {
+    if browser.is_valid() == 0 || browser.is_loading() != 0 {
+        return None;
+    }
+    let entry = browser.host()?.visible_navigation_entry()?;
+    if entry.is_valid() == 0 || entry.has_post_data() != 0 {
+        return None;
+    }
+    let status = entry.http_status_code();
+    if !(200..300).contains(&status) || matches!(status, 204 | 205) {
+        return None;
+    }
+    let frame = browser.main_frame()?;
+    if frame.is_valid() == 0 || frame.is_main() == 0 {
+        return None;
+    }
+    let url = CefString::from(&frame.url()).to_string();
+    let entry_url = CefString::from(&entry.url()).to_string();
+    (url == entry_url).then_some(url)
+}
+
 const TAB_STRIP: i32 = 110;
 const CONTENT_DECK: i32 = 111;
 const NEW_TAB: i32 = 112;
 const CYCLE_TAB: i32 = 113;
 const CLOSE_TAB: i32 = 114;
 const CYCLE_PREVIOUS: i32 = 119;
+const REOPEN_CLOSED_PAGE: i32 = 153;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabClose {
@@ -94,6 +117,7 @@ pub(super) struct Tabs {
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
+    closed_pages: RefCell<ClosedPages>,
     status_tab: Cell<Option<TabId>>,
     page_status: RefCell<PageStatus>,
     strip_width: Cell<u32>,
@@ -162,6 +186,7 @@ impl Tabs {
         window.set_accelerator(CYCLE_TAB, 9, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_PREVIOUS, 9, 1, 1, 0, 1);
         window.set_accelerator(CLOSE_TAB, 87, 0, 1, 0, 1);
+        window.set_accelerator(REOPEN_CLOSED_PAGE, 84, 1, 1, 0, 1);
 
         self.open(window, initial_address)
     }
@@ -186,6 +211,10 @@ impl Tabs {
             }
             tab_switcher::TOGGLE => {
                 self.toggle_switcher(window);
+                true
+            }
+            REOPEN_CLOSED_PAGE => {
+                self.reopen_closed_page(window);
                 true
             }
             NEW_TAB => {
@@ -450,37 +479,58 @@ impl Tabs {
         }
     }
 
+    fn reopen_closed_page(self: &Rc<Self>, window: &Window) {
+        if !self.can_open_tab() {
+            return;
+        }
+        let entry = self.closed_pages.borrow().peek();
+        if let Some(entry) = entry {
+            let opened = self.open(window, entry.url()).is_some();
+            self.closed_pages
+                .borrow_mut()
+                .consume_opened(&entry, opened);
+        }
+    }
+
     fn request_tab_close(&self, window: &Window) {
         let Some(id) = self.model.borrow().view(u32::MAX).active else {
             return;
         };
-        let (live_tabs, host) = {
+        let (live_tabs, browser) = {
             let tabs = self.views.borrow();
-            let host = tabs
+            let browser = tabs
                 .iter()
                 .find(|tab| tab.id == id)
-                .and_then(|tab| tab.view.browser())
-                .and_then(|browser| browser.host());
-            (tabs.len(), host)
+                .and_then(|tab| tab.view.browser());
+            (tabs.len(), browser)
         };
         if live_tabs == 1 {
             // The last tab follows the usual window-close path, including
             // any beforeunload dialog and the existing CEF shutdown gate.
             window.close();
-        } else if let Some(host) = host {
+        } else if let Some(browser) = browser
+            && let Some(host) = browser.host()
+        {
             let previous = self.tab_closes.borrow().get(&id).copied();
             if previous != Some(TabClose::Ready) {
                 self.tab_closes.borrow_mut().insert(id, TabClose::Requested);
-                // A cancelled beforeunload never calls DoClose. It is safe
-                // to repeat this normal request if the user presses Ctrl+W again.
+                let armed = CloseOwner::new(id, browser.identifier()).filter(|owner| {
+                    reopen_address(&browser)
+                        .is_some_and(|url| self.closed_pages.borrow_mut().arm(*owner, &url))
+                });
+                // The existing native close permission flow is unchanged.
+                // A later async DoClose cannot qualify this capture.
                 host.close_browser(0);
+                if let Some(owner) = armed {
+                    self.closed_pages.borrow_mut().disarm(owner);
+                }
             }
         }
     }
 
     /// An Alloy DoClose is the browser's permission to continue after
     /// beforeunload. Default handling would close the entire native window.
-    pub(super) fn allow_tab_teardown(self: &Rc<Self>, id: TabId) -> bool {
+    pub(super) fn allow_tab_teardown(self: &Rc<Self>, id: TabId, browser: Option<i32>) -> bool {
         let previous = self.tab_closes.borrow().get(&id).copied();
         match previous {
             Some(TabClose::Ready) => true,
@@ -488,6 +538,9 @@ impl Tabs {
                 self.tab_closes.borrow_mut().insert(id, TabClose::Ready);
                 let mut task = FinishTabClose::new(Rc::downgrade(self), id);
                 if post_task(ThreadId::UI, Some(&mut task)) != 0 {
+                    if let Some(owner) = browser.and_then(|browser| CloseOwner::new(id, browser)) {
+                        self.closed_pages.borrow_mut().note_ready(owner);
+                    }
                     true
                 } else {
                     // If the UI thread is shutting down, let CEF take its
@@ -529,6 +582,17 @@ impl Tabs {
             };
             views.remove(index)
         };
+        if let Some(browser) = tab.view.browser()
+            && let Some(owner) = CloseOwner::new(id, browser.identifier())
+        {
+            let eligible = self.closed_pages.borrow().needs_snapshot(owner);
+            if eligible {
+                let address = reopen_address(&browser);
+                self.closed_pages
+                    .borrow_mut()
+                    .mark_detached(owner, address.as_deref());
+            }
+        }
         if self.is_active(id) {
             self.dismiss_find(&window);
         }
@@ -609,6 +673,13 @@ impl Tabs {
             self.dismiss_shelf(window);
         }
         let tab_teardown = self.tab_closes.borrow_mut().remove(&id) == Some(TabClose::Ready);
+        {
+            let mut recent = self.closed_pages.borrow_mut();
+            if let Some(owner) = browser.and_then(|browser| CloseOwner::new(id, browser)) {
+                recent.confirm_closed(owner, tab_teardown && !self.destroyed.get());
+            }
+            recent.forget_pending_tab(id);
+        }
         self.browsers.borrow_mut().remove(&id);
         self.model.borrow_mut().close_tab(id);
         let removed = {
@@ -633,6 +704,7 @@ impl Tabs {
     pub(super) fn can_close_window(&self) -> bool {
         // A genuine host-window close supersedes every individual-tab intent.
         // Any already queued tab tasks will see that their intent is gone.
+        self.closed_pages.borrow_mut().cancel_pending();
         self.tab_closes.borrow_mut().clear();
         let hosts: Vec<_> = self
             .views
@@ -651,6 +723,7 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        self.closed_pages.borrow_mut().clear_window();
         self.status_tab.set(None);
         self.page_status.borrow_mut().reset(false);
         self.tab_closes.borrow_mut().clear();
