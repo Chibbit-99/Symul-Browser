@@ -92,7 +92,11 @@ mod tests {
         assert_eq!(shortcut(&event, true), None);
         event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
         assert_eq!(shortcut(&event, false), Some(AudioKey::IgnoreRepeat));
-        for phase in [KeyEventType::KEYUP, KeyEventType::KEYDOWN, KeyEventType::CHAR] {
+        for phase in [
+            KeyEventType::KEYUP,
+            KeyEventType::KEYDOWN,
+            KeyEventType::CHAR,
+        ] {
             event.type_ = phase;
             assert_eq!(shortcut(&event, false), None);
         }
