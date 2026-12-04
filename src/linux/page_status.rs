@@ -4,6 +4,7 @@ use cef::*;
 
 const NOTICE_ID: i32 = 115;
 const NOTICE: &str = "Page didn’t load";
+const NOTICE_BACKGROUND: u32 = 0xff7a_251a;
 const CHROMIUM_ERROR_PAGE: &str = "chrome-error://chromewebdata/";
 
 #[derive(PartialEq, Eq)]
@@ -213,9 +214,9 @@ impl PageStatus {
 pub(super) fn attach(window: &Window) -> Option<()> {
     // Put the full-width notice fill on an ordinary Panel, the same native
     // paint surface as the tab strip. The inactive label only renders text.
-    let row = panel_create(None)?;
+    let mut row_theme = NoticePanelTheme::new();
+    let row = panel_create(Some(&mut row_theme))?;
     row.set_id(NOTICE_ID);
-    row.set_background_color(0xff7a_251a);
     row.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
         inside_border_insets: Insets {
@@ -243,8 +244,26 @@ pub(super) fn show(window: &Window, visible: bool) {
         && (view.is_visible() != 0) != visible
     {
         view.set_visible(i32::from(visible));
+        if visible {
+            view.set_background_color(NOTICE_BACKGROUND);
+        }
         window.layout();
     }
+}
+
+wrap_panel_delegate! {
+    struct NoticePanelTheme {}
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            // CEF clears pre-attach backgrounds when it applies the window's
+            // theme. Restore our status color after that and later theme changes.
+            if let Some(view) = view {
+                view.set_background_color(NOTICE_BACKGROUND);
+            }
+        }
+    }
+    impl PanelDelegate {}
 }
 
 wrap_button_delegate! {
