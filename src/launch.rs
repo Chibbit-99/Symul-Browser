@@ -91,6 +91,7 @@ const WELCOME_HTML: &str = r#"<!doctype html>
         <div><dt>Open the browser menu</dt><dd><kbd>Alt + F</kbd></dd></div>
         <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
         <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
+        <div><dt>Choose a tab by position while the page has focus</dt><dd><kbd>Ctrl + 1–6</kbd></dd></div>
         <div><dt>Move this tab earlier or later while the page has focus</dt><dd><kbd>Ctrl + Shift + Page Up / Page Down</kbd></dd></div>
         <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
         <div><dt>Find matching case</dt><dd><kbd>Ctrl + Shift + F</kbd></dd></div>
@@ -215,6 +216,8 @@ mod tests {
         assert!(address.contains("%3Ctitle%3EStart%3C%2Ftitle%3E"));
         assert!(address.contains("Browser%20shortcuts"));
         assert!(WELCOME_HTML.contains("Ctrl + Shift + Page Up / Page Down"));
+        assert!(WELCOME_HTML.contains("Choose a tab by position while the page has focus"));
+        assert!(WELCOME_HTML.contains("Ctrl + 1–6"));
         assert!(
             address.len() < 8 * 1024,
             "keep the built-in URL within the native main-frame observation bound"
