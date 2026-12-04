@@ -149,6 +149,27 @@ class Fixture(BaseHTTPRequestHandler):
                 b"document.title = 'Focus Owner Two Confirmed';"
                 b"});</script>"
             ),
+            "/symul-product-history-alpha": (
+                b'<!doctype html><title>History Loading</title><style>html{background:#17ac79}</style>'
+                b'<script>addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Alpha"));</script>'
+            ),
+            "/symul-product-history-beta": (
+                b'<!doctype html><title>History Loading</title><style>html{background:#17ac79}</style>'
+                b'<script>addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Beta"));</script>'
+            ),
+            "/symul-product-history-gamma": (
+                b'<!doctype html><title>History Loading</title><style>html{background:#17ac79}</style>'
+                b'<script>addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Gamma"));</script>'
+            ),
+            "/symul-product-history-current": (
+                b'<!doctype html><title>History Loading</title>'
+                b'<style>html{background:#17ac79}button{position:fixed;left:16px;top:10px;width:150px;height:36px}</style>'
+                b'<button id="arm">Change fixture fragment</button><script>'
+                b'addEventListener("load",()=>requestAnimationFrame(()=>document.title="History Current"));'
+                b'document.getElementById("arm").onclick=()=>{document.title="History Current Armed";'
+                b'setTimeout(()=>{location.hash="same-document";document.title="History Current Changed"},9000);};'
+                b'</script>'
+            ),
             "/symul-content-deck-one": (
                 b"<!doctype html><title>Content Deck One</title><style>html{background:#1d7358}</style>"
             ),
@@ -1812,3 +1833,129 @@ echo 'A missing numeric slot kept page focus, and the native address draft submi
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated live keyboard focus ownership'
 echo 'Physical forward cycling delivered the next key to the live target; reverse cycling and the discarded address draft remained separate.'
+
+# Product (not fixture executable) history labels and filter, in the real window.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Start$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 320 590
+for _ in {1..40}; do
+  [[ "$(width_now)" == 320 ]] && break
+  sleep 0.15
+done
+[[ "$(width_now)" == 320 ]]
+host_navigate "http://127.0.0.1:$port/symul-product-history-alpha?private-marker-history"
+wait_title 'History Alpha'
+host_navigate "http://localhost:$port/symul-product-history-beta"
+wait_title 'History Beta'
+host_navigate "http://127.0.0.1:$port/symul-product-history-gamma"
+wait_title 'History Gamma'
+host_navigate "http://localhost:$port/symul-product-history-current"
+wait_title 'History Current'
+product_history_counts() {
+  local expected="$1" count
+  count="$(grep -cF '"GET /symul-product-history-' "$scratch/fixture.log" || true)"
+  [[ "$count" == "$expected" ]] || {
+    echo 'Product History unexpectedly fetched a fixture page.' >&2
+    return 1
+  }
+}
+product_history_counts 4
+for path in 'alpha?private-marker-history' beta gamma current; do
+  [[ "$(grep -cF "\"GET /symul-product-history-$path HTTP/" "$scratch/fixture.log")" == 1 ]]
+done
+history_probe="$(dirname "$0")/linux-history-text.py"
+history_edge() { python3 "$history_probe" "$window" edge; }
+wait_history_text() {
+  local phase="$1" edge="" previous="" stable=0
+  for _ in {1..36}; do
+    if edge="$(history_edge 2>"$scratch/history-probe.log")" &&
+      python3 "$history_probe" "$window" "$edge" "$phase" 2>"$scratch/history-probe.log"; then
+      if [[ "$edge" == "$previous" ]]; then stable=$((stable + 1))
+      else stable=1; previous="$edge"; fi
+      if (( stable >= 2 )); then printf '%s\n' "$edge"; return 0; fi
+    else stable=0; fi
+    sleep 0.15
+  done
+  cat "$scratch/history-probe.log" >&2
+  printf 'Product History did not render the expected %s phase.\n' "$phase" >&2
+  return 1
+}
+click_history_menu_item() {
+  wait_menu menu-light
+  local menu_edge light dark
+  read -r menu_edge light dark <<< "$(menu_metrics)"
+  (( menu_edge >= menu_origin + 54 ))
+  xdotool mousemove --window "$window" 175 "$((menu_edge - 18))" click 1
+  xdotool mousemove --window "$window" 20 410
+}
+menu_baseline
+xdotool key --clearmodifiers alt+f
+click_history_menu_item
+history_all="$(wait_history_text all)"
+echo 'Product History painted the exact three prior labels in order.'
+xdotool type --clearmodifiers 'Beta'
+history_beta="$(wait_history_text beta)"
+(( history_all - history_beta == 52 ))
+xdotool key --clearmodifiers Return
+[[ "$(wait_history_text beta)" == "$history_beta" ]]
+wait_title 'History Current'
+product_history_counts 4
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers 'private-marker-history'
+history_none="$(wait_history_text none)"
+(( history_beta - history_none == 26 ))
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers 'History Current'
+[[ "$(wait_history_text none)" == "$history_none" ]]
+wait_title 'History Current'
+product_history_counts 4
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+# Escape restores the exact Menu trigger. A fresh open clears the query.
+xdotool key --clearmodifiers space
+click_history_menu_item
+[[ "$(wait_history_text all)" == "$history_all" ]]
+xdotool mousemove --window "$window" 125 "$((history_all - 64))" click 1
+wait_title 'History Current'
+product_history_counts 4
+xdotool key --clearmodifiers ctrl+l
+wait_menu menu-hidden
+wait_title 'History Current'
+product_history_counts 4
+# An actual same-document address change must discard a displayed snapshot
+# even while focus remains in the browser-owned History filter.
+base_edge="$(history_edge)"
+xdotool mousemove --window "$window" 85 "$((base_edge + 25))" click 1
+wait_title 'History Current Armed'
+menu_baseline
+xdotool key --clearmodifiers alt+f
+click_history_menu_item
+wait_history_text all >/dev/null
+wait_title 'History Current Changed'
+wait_menu menu-hidden
+product_history_counts 4
+echo 'Product History cleared when the actual current page changed its fragment.'
+# A fresh confirmed page in a separate tab has no earlier eligible visits.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-product-history-beta"
+wait_title 'History Beta'
+product_history_counts 5
+menu_baseline
+xdotool key --clearmodifiers alt+f
+click_history_menu_item
+wait_history_text empty >/dev/null
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+product_history_counts 5
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated read-only product tab history'
+echo 'Product History verified painted ordering, filter counts, no raw query or current result, focus reset, fresh-tab emptiness, and no navigation.'

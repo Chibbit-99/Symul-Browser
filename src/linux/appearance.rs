@@ -38,8 +38,8 @@ impl ChromeAppearance {
 
     pub(super) const fn tab_bar_label(self) -> &'static str {
         match self.theme {
-            Theme::Light => "Tab bar appearance: Light",
-            Theme::Dark => "Tab bar appearance: Dark",
+            Theme::Light => "Tab bar: Light",
+            Theme::Dark => "Tab bar: Dark",
         }
     }
 
@@ -78,8 +78,8 @@ mod tests {
             theme: Theme::Light,
         };
         let dark = light.toggled();
-        assert_eq!(light.tab_bar_label(), "Tab bar appearance: Light");
-        assert_eq!(dark.tab_bar_label(), "Tab bar appearance: Dark");
+        assert_eq!(light.tab_bar_label(), "Tab bar: Light");
+        assert_eq!(dark.tab_bar_label(), "Tab bar: Dark");
         assert!(light.tab_bar_action_name().ends_with("Switch to dark."));
         assert!(dark.tab_bar_action_name().ends_with("Switch to light."));
         assert_eq!(dark.toggled().theme, Theme::Light);
