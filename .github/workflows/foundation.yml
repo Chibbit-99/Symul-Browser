@@ -1,0 +1,62 @@
+name: Symul foundation CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-foundation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Ubuntu Rust and CEF launch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      CEF_PATH: ${{ runner.temp }}/symul-cef
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Resolve the initial lockfile
+        run: |
+          if [[ ! -f Cargo.lock ]]; then
+            cargo +stable generate-lockfile
+            echo 'SYMUL_LOCKFILE_START'
+            cat Cargo.lock
+            echo 'SYMUL_LOCKFILE_END'
+          fi
+      - name: Test the library-only foundation
+        run: cargo +stable test --locked --no-default-features
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool xvfb
+      - name: Build the native executable
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Validate formatting and lint
+        run: |
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run the real browser under Xvfb
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          if [[ "${#libraries[@]}" != 1 ]]; then
+            printf 'Expected one CEF runtime, found %s.\n' "${#libraries[@]}" >&2
+            exit 1
+          fi
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul"

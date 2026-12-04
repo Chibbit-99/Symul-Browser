@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Run inside a private Xvfb display. Uses no external site or existing profile.
+set -euo pipefail
+scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-smoke.XXXXXX")"
+wm_pid='' fixture_pid='' browser_pid=''
+cleanup() {
+  local rc=$?
+  if (( rc != 0 )); then
+    for log in browser.log fixture.log window-manager.log; do
+      if [[ -f "$scratch/$log" ]]; then tail -40 "$scratch/$log" >&2; fi
+    done
+  fi
+  for pid in "$browser_pid" "$fixture_pid" "$wm_pid"; do
+    [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$scratch"
+  return "$rc"
+}
+trap cleanup EXIT
+export TMPDIR="$scratch"
+openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
+wm_pid=$!
+python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import sys
+
+class Fixture(BaseHTTPRequestHandler):
+    def do_GET(self):
+        if self.path != "/symul-smoke":
+            self.send_error(404)
+            return
+        body = b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+    Path(sys.argv[1]).write_text(str(server.server_port), encoding="ascii")
+    server.serve_forever()
+PY
+fixture_pid=$!
+for _ in {1..100}; do
+  [[ -s "$scratch/fixture.port" ]] && break
+  sleep 0.05
+done
+port="$(cat "$scratch/fixture.port")"
+[[ "$port" =~ ^[0-9]+$ ]]
+"$1" "--start-url=http://127.0.0.1:$port/symul-smoke" >"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..120}; do
+  if ! kill -0 "$browser_pid" 2>/dev/null; then
+    wait "$browser_pid"
+    echo "Symul exited without opening its local fixture." >&2
+    exit 1
+  fi
+  window="$(xdotool search --onlyvisible --name 'Symul.*Local Fixture Ready' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
+grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+for _ in {1..80}; do
+  if ! kill -0 "$browser_pid" 2>/dev/null; then
+    wait "$browser_pid"
+    browser_pid=''
+    echo "Symul opened a real local CEF page and closed normally under Xvfb."
+    exit 0
+  fi
+  sleep 0.25
+done
+echo "Symul did not close normally after the window close event." >&2
+exit 1
