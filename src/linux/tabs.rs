@@ -853,7 +853,9 @@ impl Tabs {
         let observation = event.read(browser);
         let change = {
             let mut views = self.views.borrow_mut();
-            let Some(tab) = views.iter_mut().find(|tab| tab.id == id) else { return };
+            let Some(tab) = views.iter_mut().find(|tab| tab.id == id) else {
+                return;
+            };
             tab.site_receipt.observe(observation)
         };
         let host = match &change {
