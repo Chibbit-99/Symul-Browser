@@ -1,0 +1,26 @@
+name: Official CEF archive header (diagnostic)
+
+on:
+  push:
+    branches: [dot/cef-archive-header-diagnostic]
+
+permissions: {}
+
+jobs:
+  official-header:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    steps:
+      - name: Read only the exact pinned official archive response header
+        run: |
+          set -euo pipefail
+          host='https://cef-builds.spotifycdn.com'
+          name='cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          curl --proto '=https' --path-as-is --head --silent --show-error --fail --connect-timeout 8 --max-time 18             -H 'Accept-Encoding: identity' "$host/$name" |
+            awk 'BEGIN { status=0; n=0; }
+                 { sub(/\r$/, ""); }
+                 /^HTTP\// { status=$2; n=0; }
+                 tolower($1)=="content-length:" && $2 ~ /^[0-9]+$/ { bytes=$2; n++; }
+                 END { if (status==200 && n==1 && bytes>0) {
+                       printf "official_archive_advertised_compressed_bytes=%s\n", bytes;
+                     } else { print "official_archive_compressed_size=not_verified"; exit 1; } }'
