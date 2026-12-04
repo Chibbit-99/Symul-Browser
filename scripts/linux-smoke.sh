@@ -23,6 +23,7 @@ wm_pid=$!
 python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+import socket
 import sys
 
 class Fixture(BaseHTTPRequestHandler):
@@ -52,7 +53,10 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-with HTTPServer(("127.0.0.1", 0), Fixture) as server:
+# Reserving an unlistened loopback port makes the fixture refuse connections.
+with socket.socket(socket.AF_INET) as refusal, HTTPServer(("127.0.0.1", 0), Fixture) as server:
+    refusal.bind(("127.0.0.1", 0))
+    Path(sys.argv[1]).with_name("refused.port").write_text(str(refusal.getsockname()[1]), encoding="ascii")
     Path(sys.argv[1]).write_text(str(server.server_port), encoding="ascii")
     server.serve_forever()
 PY
@@ -295,5 +299,43 @@ done
 [[ -n "$window" ]] || { echo "No fresh Symul window for the last-tab test." >&2; exit 1; }
 xdotool mousemove --window "$window" 350 170
 python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" dark
+colors="$(dirname "$0")/linux-chrome-colors.py"
+python3 "$colors" "$window" neutral
+refusal="$(cat "$scratch/refused.port")"
+[[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$refusal/symul-refused"
+xdotool key --clearmodifiers Return
+found_failure=''
+for _ in {1..60}; do
+  if python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1; then
+    found_failure=yes
+    break
+  fi
+  sleep 0.25
+done
+[[ "$found_failure" == yes ]] || {
+  cat "$scratch/status-check.log" >&2
+  echo "No visible native page-load failure for the refused main-frame fixture." >&2
+  exit 1
+}
+cat "$scratch/status-check.log"
+recover_before="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-smoke"
+xdotool key --clearmodifiers Return
+recovered=''
+for _ in {1..60}; do
+  requests="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
+  if (( requests > recover_before )) && python3 "$colors" "$window" neutral >"$scratch/status-check.log" 2>&1; then
+    recovered=yes
+    break
+  fi
+  sleep 0.25
+done
+[[ "$recovered" == yes ]] || { echo "The next real page did not clear the native failure notice." >&2; exit 1; }
+wait_title 'Local Fixture Ready'
+cat "$scratch/status-check.log"
+echo "Native failure status appeared for a refused loopback page and cleared on real recovery."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
