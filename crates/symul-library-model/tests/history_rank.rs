@@ -56,7 +56,10 @@ fn clocks_extremes_and_stable_ties_cannot_distort_the_ranking() {
 
 #[test]
 fn shortlist_enforces_the_cap_and_emits_duplicate_ids_only_once() {
-    let mut visits: Vec<_> = (0..256).rev().map(|id| row(id, "site.test", 1, 0)).collect();
+    let mut visits: Vec<_> = (0..256)
+        .rev()
+        .map(|id| row(id, "site.test", 1, 0))
+        .collect();
     visits.push(row(250, "site.test/new", u32::MAX, 100));
     let results = rank_visits(&visits, "site", 100, usize::MAX);
     assert_eq!(results.len(), MAX_RETURNED_VISITS);
