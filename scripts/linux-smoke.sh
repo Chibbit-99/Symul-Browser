@@ -535,21 +535,6 @@ done
   echo "The native window did not reach the summary-only test width: $width" >&2
   exit 1
 }
-# Native digits use current logical slots, not the strip's fitted chips.
-tab_digit() {
-  xdotool mousemove --window "$window" 165 280 click 1
-  xdotool key --clearmodifiers "ctrl+$1"
-  wait_title "$2"
-}
-tab_digit 5 'Symul Extra Tab 5'
-tab_digit 1 'Local Navigation Ready'
-tab_digit 6 'Symul Extra Tab 6'
-tab_digit 2 'Symul Extra Tab 2'
-tab_digit 4 'Symul Extra Tab 4'
-tab_digit 3 'Symul Extra Tab 3'
-tab_digit 1 'Local Navigation Ready'
-[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
-echo 'Native Control plus 1–6 selected the ordered six live tabs at compact width without new requests.'
 # Reverse cycling uses stable logical order even when all chips are hidden.
 for index in 6 5 4 3 2; do
   xdotool key --clearmodifiers ctrl+shift+Tab
@@ -599,6 +584,21 @@ wait_title 'Local Navigation Ready'
   echo "Native tab cycling, the picker, or the menu reloaded a page." >&2
   exit 1
 }
+# Native digits use current logical slots, not the strip's fitted chips.
+tab_digit() {
+  xdotool mousemove --window "$window" 165 280 click 1
+  xdotool key --clearmodifiers "ctrl+$1"
+  wait_title "$2"
+}
+tab_digit 5 'Symul Extra Tab 5'
+tab_digit 1 'Local Navigation Ready'
+tab_digit 6 'Symul Extra Tab 6'
+tab_digit 2 'Symul Extra Tab 2'
+tab_digit 4 'Symul Extra Tab 4'
+tab_digit 3 'Symul Extra Tab 3'
+tab_digit 1 'Local Navigation Ready'
+[[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
+echo 'Native Control plus 1–6 selected the ordered six live tabs at compact width without new requests.'
 # Keep six mounted tabs. Moving at an outer edge must not wrap.
 xdotool mousemove --window "$window" 160 290 click 1
 xdotool key --clearmodifiers ctrl+shift+Prior
