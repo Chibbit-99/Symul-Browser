@@ -38,6 +38,8 @@ jobs:
           cargo +stable generate-lockfile --offline --manifest-path "$manifest"
           cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
           cargo +stable test --offline --locked --manifest-path "$manifest"
+      - name: Check preview launcher validation on synthetic files
+        run: scripts/test-run-linux-preview.sh
       - name: Install the isolated Linux test dependencies
         run: |
           sudo apt-get update

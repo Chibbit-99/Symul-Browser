@@ -8,7 +8,19 @@ Use the dependency setup in [foundation.yml](../.github/workflows/foundation.yml
 
 ## Launch with the verified runtime ordering
 
-On the runner, the raw binary loaded libc ahead of CEF and CEF stopped before opening a window with `close symbol missing`. The smoke successfully launched the browser by putting **only the exact CEF library from the locked build** first, scoped to the Symul process tree. If you already have a trusted matching build and runtime, the equivalent invocation in a Linux graphical session is:
+On the runner, the raw binary loaded libc ahead of CEF and CEF stopped before opening a window with `close symbol missing`. The smoke successfully launched the browser by putting **only the exact CEF library from the locked build** first, scoped to the Symul process tree.
+
+For a trusted, already built Linux x86-64 preview, run the optional helper as your normal user from the checkout. Launch requires an X11 display; `--check` does not:
+
+```bash
+runtime=/absolute/path/to/the/locked/cef/runtime
+./scripts/run-linux-preview.sh --check "$PWD/target/debug/symul" "$runtime"
+./scripts/run-linux-preview.sh "$PWD/target/debug/symul" "$runtime"
+```
+
+Point at the directory that contains `libcef.so`, `archive.json` and the resource files, not the parent CEF cache. The helper requires system Python 3 and a private build path; it refuses inherited loader/sandbox overrides and ambiguous loader paths. `--check` does not run the browser. The archive name and SHA-1 are compared to the [locked CEF download receipt](https://github.com/tauri-apps/cef-rs/actions/runs/45964142721/job/140388680820). This checks local metadata consistency, not the current ELF digest, authenticity, or ABI compatibility. Use a trusted shell and the runtime from your own locked build. The helper installs and downloads nothing and does not disable the CEF sandbox.
+
+The unchanged manual invocation is:
 
 ```bash
 runtime=/absolute/path/to/the/locked/cef/runtime
