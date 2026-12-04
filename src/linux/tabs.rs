@@ -15,6 +15,7 @@ use super::{
     appearance::ChromeAppearance,
     closed_pages::{ClosedPages, Owner as CloseOwner},
     find_bar::{self, FindBar},
+    link_menu::LinkMenu,
     link_shelf::{self, LinkShelf},
     navigation,
     page_status::{self, PageStatus},
@@ -113,6 +114,8 @@ pub(super) struct Tabs {
     picker: RefCell<Option<Picker>>,
     app_menu: RefCell<Option<AppMenu>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
+    link_menu: LinkMenu,
+    link_generation: Cell<u64>,
     find_bar: RefCell<Option<FindBar>>,
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
@@ -315,6 +318,40 @@ impl Tabs {
         if let Some(bar) = self.find_bar() {
             bar.dismiss(window, false);
         }
+    }
+
+    pub(super) fn link_menu_handler(self: &Rc<Self>, id: TabId) -> ContextMenuHandler {
+        self.link_menu.handler(Rc::downgrade(self), id)
+    }
+
+    fn advance_link_generation(&self) {
+        let generation = self.link_generation.get();
+        self.link_generation.set(generation.saturating_add(1));
+    }
+
+    pub(super) fn invalidate_link_context(&self, id: TabId) {
+        if self.is_active(id) {
+            self.advance_link_generation();
+        }
+    }
+
+    pub(super) fn link_menu_owner(&self, id: TabId) -> Option<(Browser, u64)> {
+        let generation = self.link_generation.get();
+        if generation == u64::MAX || !self.is_active(id) || !self.can_open_tab() {
+            return None;
+        }
+        let browser = self
+            .views
+            .borrow()
+            .iter()
+            .find(|entry| entry.id == id)?
+            .view
+            .browser()?;
+        (browser.is_valid() != 0).then_some((browser, generation))
+    }
+
+    pub(super) fn open_link_menu_target(self: &Rc<Self>, window: &Window, target: &str) {
+        let _ = self.open(window, target);
     }
 
     pub(super) fn find_handler(&self) -> Option<FindHandler> {
@@ -749,6 +786,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.advance_link_generation();
             let loading = views
                 .iter()
                 .find(|(id, _)| Some(*id) == active)
