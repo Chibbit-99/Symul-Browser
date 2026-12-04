@@ -41,7 +41,13 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     };
     let startup_error = StartupError::default();
     let mut app = SymulApp::new(destination, Rc::clone(&startup_error));
-    if initialize(Some(main_args), Some(&settings), Some(&mut app), ptr::null_mut()) != 1 {
+    if initialize(
+        Some(main_args),
+        Some(&settings),
+        Some(&mut app),
+        ptr::null_mut(),
+    ) != 1
+    {
         return Err(io::Error::other("Could not initialize CEF with the sandbox enabled").into());
     }
 

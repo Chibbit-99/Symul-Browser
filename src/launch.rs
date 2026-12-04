@@ -44,7 +44,10 @@ where
         if arg == OsStr::new(START_OPTION) {
             return Err(LaunchError::MissingAddress);
         }
-        if let Some(value) = arg.to_str().and_then(|arg| arg.strip_prefix("--start-url=")) {
+        if let Some(value) = arg
+            .to_str()
+            .and_then(|arg| arg.strip_prefix("--start-url="))
+        {
             if requested.is_some() {
                 return Err(LaunchError::DuplicateAddress);
             }
@@ -113,9 +116,15 @@ mod tests {
                 Err(LaunchError::InvalidAddress)
             );
         }
-        assert_eq!(destination(["--start-url"]), Err(LaunchError::MissingAddress));
         assert_eq!(
-            destination(["--start-url=https://one.test", "--start-url=https://two.test"]),
+            destination(["--start-url"]),
+            Err(LaunchError::MissingAddress)
+        );
+        assert_eq!(
+            destination([
+                "--start-url=https://one.test",
+                "--start-url=https://two.test"
+            ]),
             Err(LaunchError::DuplicateAddress)
         );
     }
