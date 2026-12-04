@@ -19,13 +19,12 @@ impl Frame {
     fn from_edges(left: f64, top: f64, right: f64, bottom: f64) -> Option<Self> {
         let width = right - left;
         let height = bottom - top;
-        (width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0)
-            .then_some(Self {
-                left,
-                top,
-                right,
-                bottom,
-            })
+        (width.is_finite() && width > 0.0 && height.is_finite() && height > 0.0).then_some(Self {
+            left,
+            top,
+            right,
+            bottom,
+        })
     }
 
     pub fn edges(self) -> [f64; 4] {
@@ -136,11 +135,7 @@ impl FromStr for SplitFraction {
 
 /// Split drawable space without integer rounding. An invalid gap or one that
 /// leaves no room for both panes is rejected; a zero gap is allowed.
-pub fn horizontal_split(
-    viewport: Frame,
-    gap: f64,
-    fraction: SplitFraction,
-) -> Option<[Frame; 2]> {
+pub fn horizontal_split(viewport: Frame, gap: f64, fraction: SplitFraction) -> Option<[Frame; 2]> {
     let width = viewport.width();
     if !gap.is_finite() || gap < 0.0 || gap >= width {
         return None;

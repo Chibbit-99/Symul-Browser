@@ -49,11 +49,17 @@ fn overlay_uses_rank_then_intersections_and_stable_ties() {
             frame: frame(7.75, 6.0, 3.25, 4.0),
         },
     ];
-    assert_eq!(overlay_bounds(viewport, &regions).unwrap().edges(), [0.0, 4.5, 11.0, 10.0]);
+    assert_eq!(
+        overlay_bounds(viewport, &regions).unwrap().edges(),
+        [0.0, 4.5, 11.0, 10.0]
+    );
     assert!(overlay_bounds(viewport, &[]).is_none());
 
     let a = regions[0];
-    let b = OverlayRegion { priority: a.priority, frame: regions[1].frame };
+    let b = OverlayRegion {
+        priority: a.priority,
+        frame: regions[1].frame,
+    };
     assert_eq!(overlay_bounds(viewport, &[a, b]), Some(a.frame));
     assert_eq!(
         overlay_bounds(viewport, &[b, a]).unwrap().edges(),
@@ -65,14 +71,23 @@ fn overlay_uses_rank_then_intersections_and_stable_ties() {
 fn split_fraction_parses_clamps_and_has_a_stable_default() {
     assert_eq!(" 0.375 ".parse::<SplitFraction>().unwrap().get(), 0.375);
     assert_eq!("6.25e-1".parse::<SplitFraction>().unwrap().get(), 0.625);
-    assert_eq!(SplitFraction::bounded(-4.0).unwrap().get(), MIN_SPLIT_FRACTION);
-    assert_eq!(SplitFraction::bounded(7.0).unwrap().get(), MAX_SPLIT_FRACTION);
+    assert_eq!(
+        SplitFraction::bounded(-4.0).unwrap().get(),
+        MIN_SPLIT_FRACTION
+    );
+    assert_eq!(
+        SplitFraction::bounded(7.0).unwrap().get(),
+        MAX_SPLIT_FRACTION
+    );
     for malformed in ["", "40%", "0,4", "NaN", "inf", "-inf", "1e999"] {
         let value = malformed.parse::<SplitFraction>();
         assert!(value.is_err(), "{malformed}");
         assert_eq!(value.unwrap_or_default().get(), 0.5);
     }
-    assert_eq!(SplitFraction::bounded(0.375).unwrap().mirrored().get(), 0.625);
+    assert_eq!(
+        SplitFraction::bounded(0.375).unwrap().mirrored().get(),
+        0.625
+    );
 }
 
 #[test]
