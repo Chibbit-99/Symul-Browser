@@ -10,7 +10,7 @@ use cef::*;
 use symul_chrome::TabId;
 use symul_layout::split_pair::{MIN_PANE_WIDTH, SPLIT_GUTTER, SplitPair, SplitProjection};
 
-use super::{content_deck, navigation::ACTIVE_VIEW_ID, tabs::Tabs};
+use super::{content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, tabs::Tabs};
 
 const PORT_ENV: &str = "SYMUL_TEST_SPLIT_LOOPBACK_PORT";
 const APPLY_BUTTON: i32 = 9_061;
@@ -60,6 +60,8 @@ const GATES: [Gate; 7] = [
 enum Verdict {
     Ready,
     Applying,
+    GeometryDone,
+    FocusStarted,
     Failed,
     Verified,
 }
@@ -235,10 +237,14 @@ pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) != 0 {
         TRACK_PARENTS.with(|track| track.set(false));
         PROGRESS.with(|state| *state.borrow_mut() = None);
+        let focused = split_focus_fixture::retire() && PARENT_NOTIFICATIONS.with(Cell::get) == 0;
         PHASE.with(|state| {
             if let Phase::Primary(mut phase) = state.get()
                 && phase.attached
             {
+                if phase.verdict == Verdict::FocusStarted && focused {
+                    phase.verdict = Verdict::Verified;
+                }
                 phase.closed = true;
                 state.set(Phase::Primary(phase));
             }
@@ -564,14 +570,96 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
     }
     state.next += 1;
     let finished = state.next == GATES.len();
-    if !finished {
-        PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
-    }
+    PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
     Some(finished)
 }
 
-fn press(tabs: &Tabs, button: &Button) {
+pub(super) fn finish_focus_parent_gate() -> bool {
+    if PARENT_NOTIFICATIONS.with(Cell::get) != 0 {
+        return false;
+    }
+    TRACK_PARENTS.with(|track| track.set(false));
+    true
+}
+
+fn reveal_focus_pair(window: &Window, tabs: &Tabs) -> bool {
+    let result = (|| {
+        let Phase::Primary(phase) = PHASE.with(Cell::get) else {
+            return None;
+        };
+        if phase.verdict != Verdict::FocusStarted || PARENT_NOTIFICATIONS.with(Cell::get) != 0 {
+            return None;
+        }
+        let members = tabs.split_fixture_members(window)?;
+        let state = PROGRESS.with(|progress| progress.borrow_mut().take())?;
+        if state.next != GATES.len() || identities(window, &members, phase.port)? != state.identities {
+            return None;
+        }
+        apply_projection(&state, &members, GATES[GATES.len() - 1])?;
+        PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
+        // Retain existing layout height; ordinary native control rows are
+        // disabled only in this fixture to avoid chrome dispatch.
+        for index in (0..window.child_view_count()).filter_map(|index| i32::try_from(index).ok()) {
+            if let Some(view) = window.child_view_at(index)
+                && !same(&view, &View::from(&members.deck))
+            {
+                view.set_enabled(0);
+            }
+        }
+        Some(())
+    })();
+    result.is_some()
+}
+
+fn start_focus_phase(tabs: &Rc<Tabs>, button: &Button) -> bool {
+    let result = (|| {
+        let window = verified_apply_window(button)?;
+        let members = tabs.split_fixture_members(&window)?;
+        if members.deck.bounds().width != GATES[0].width
+            || members.active != members.members[0].0
+            || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+        {
+            return None;
+        }
+        let spacer = members.deck.child_view_at(1)?;
+        if spacer.id() != SPACER_ID {
+            return None;
+        }
+        spacer.set_visible(0);
+        members.members[1].1.set_visible(0);
+        members.deck.layout();
+        split_focus_fixture::start(&window, button, Rc::downgrade(tabs), reveal_focus_pair)
+            .then_some(())
+    })();
+    result.is_some()
+}
+
+fn press(tabs: &Rc<Tabs>, button: &Button) {
     if currently_on(ThreadId::UI) == 0 || button.is_enabled() == 0 {
+        return;
+    }
+    let focus_requested = PHASE.with(|mode| {
+        let Phase::Primary(mut phase) = mode.get() else {
+            return false;
+        };
+        if !phase.attached || phase.closed || phase.verdict != Verdict::GeometryDone {
+            return false;
+        }
+        phase.verdict = Verdict::FocusStarted;
+        mode.set(Phase::Primary(phase));
+        true
+    });
+    if focus_requested {
+        if !start_focus_phase(tabs, button) {
+            eprintln!("Split fixture: exact single-pane focus start rejected.");
+            PHASE.with(|mode| {
+                if let Phase::Primary(mut phase) = mode.get() {
+                    phase.verdict = Verdict::Failed;
+                    mode.set(Phase::Primary(phase));
+                }
+            });
+            button.set_enabled(0);
+        }
         return;
     }
     let port = PHASE.with(|mode| {
@@ -606,11 +694,11 @@ fn press(tabs: &Tabs, button: &Button) {
         }
         phase.verdict = match result {
             Some(false) => Verdict::Ready,
-            Some(true) => Verdict::Verified,
+            Some(true) => Verdict::GeometryDone,
             None => Verdict::Failed,
         };
         mode.set(Phase::Primary(phase));
-        if phase.verdict != Verdict::Ready {
+        if phase.verdict == Verdict::Failed {
             TRACK_PARENTS.with(|track| track.set(false));
             button.set_enabled(0);
         }
