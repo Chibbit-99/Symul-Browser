@@ -15,6 +15,7 @@ use symul_chrome::TabId;
 mod app_menu;
 mod appearance;
 mod find_bar;
+mod link_shelf;
 mod navigation;
 mod page_status;
 mod tab_switcher;
@@ -227,6 +228,7 @@ wrap_window_delegate! {
             let Some(window) = window else { return 0 };
             i32::from(if command == navigation::FOCUS_ADDRESS {
                 self.tabs.dismiss_menu(window);
+                self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
                 navigation::focus_address(window)
             } else {

@@ -81,11 +81,12 @@ class Fixture(BaseHTTPRequestHandler):
             "/symul-smoke": b"<!doctype html><title>Local Fixture Ready</title><h1>Symul smoke fixture</h1>",
             "/symul-find": b"<!doctype html><title>Find Fixture Ready</title><style>html{background:#17ac79}body{margin:0;font:32px/56px sans-serif;color:#101010}p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style><p>amber</p><p>amber</p><p>amber</p><p>cobalt</p>",
             "/symul-narrow-address": b"<!doctype html><title>Narrow Address Ready</title><h1>Typed at 320 pixels</h1>",
+            "/symul-session-link": b"<!doctype html><title>Session Link Ready</title><h1>Opened only by explicit choice</h1>",
             "/symul-stop": b'<!doctype html><title>Held Resource Ready</title><img src="/symul-held-image" alt="">',
             "/symul-second": b"<!doctype html><title>Local Navigation Ready</title><h1>Symul second fixture</h1>",
             "/symul-third": b"<!doctype html><title>Second Live Tab Ready</title><h1>Symul independent tab fixture</h1>",
         }
-        body = pages.get(self.path)
+        body = pages.get(self.path.split("?", 1)[0])
         extra = {f"/symul-extra-{index}": index for index in range(2, 7)}
         if self.path in extra:
             index = extra[self.path]
@@ -405,6 +406,25 @@ wait_title 'Local Navigation Ready'
 [[ "$(other_tab_requests)" == "$narrow_other_before" ]]
 echo "The narrow native address field accepted a new URL and compact Back restored the prior page."
 cycle_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
+# At six live tabs and 320px, direct addition stays entirely local.
+session_link_hits() { awk '/GET \/symul-session-link\?manual=yes HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
+[[ "$(session_link_hits)" == 0 ]]
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+# New is disabled at capacity; focus starts on Find, before Tabs and Links.
+xdotool key --clearmodifiers Tab Tab space
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-session-link?manual=yes#reviewed"
+xdotool key --clearmodifiers Tab space
+xdotool key --clearmodifiers shift+Tab
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-session-link?manual=yes#reviewed"
+xdotool key --clearmodifiers Tab space
+# An explicit Open still cannot allocate a seventh tab.
+xdotool key --clearmodifiers Tab space
+wait_title 'Local Navigation Ready'
+[[ "$(session_link_hits)" == 0 ]]
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
 xdotool windowsize "$window" 1000 720
 for _ in {1..40}; do
   width="$(width_now)"
@@ -452,6 +472,19 @@ for index in 6 5 4 3; do
   xdotool key --clearmodifiers ctrl+w
   wait_title "Symul Extra Tab $((index-1))"
 done
+# Once a slot is available, use the retained manual address in a new tab.
+menu_baseline
+xdotool key --clearmodifiers alt+f
+wait_menu menu-light
+xdotool key --clearmodifiers Tab Tab Tab space
+# Focus starts on the shelf input; skip Add to the selected link’s Open control.
+xdotool key --clearmodifiers Tab Tab space
+wait_title 'Session Link Ready'
+[[ "$(session_link_hits)" == 1 ]]
+grep -qF 'GET /symul-session-link?manual=yes HTTP/' "$scratch/fixture.log"
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul Extra Tab 2'
+echo "Session Links added locally at 320px, respected tab capacity, and opened only on explicit selection."
 wait_browser_exit() {
   local method="$1"
   for _ in {1..80}; do
