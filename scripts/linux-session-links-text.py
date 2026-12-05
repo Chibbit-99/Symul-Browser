@@ -20,7 +20,7 @@ ocr = importlib.util.module_from_spec(module_spec)
 module_spec.loader.exec_module(ocr)
 
 
-def read_line(xid, origin, slot):
+def read_line(xid, origin, slot, *, entry_only=False):
     x11 = ct.CDLL("libX11.so.6")
     ptr, window = ct.c_void_p, ct.c_ulong
     x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ct.c_char_p], ptr
@@ -58,6 +58,10 @@ def read_line(xid, origin, slot):
             x11.XDestroyImage(image)
     finally:
         x11.XCloseDisplay(display)
+    if entry_only:
+        # The middle label is separated from Prev/Next by 50px controls and
+        # 6px gaps. Mask the neighbors before recognizing the exact count.
+        pixels = [[0xFFFFFF] * 56 + row[56:-56] + [0xFFFFFF] * 56 for row in pixels]
     return ocr.optical_line(pixels, dict(os.environ, OMP_THREAD_LIMIT="1"))
 
 
@@ -84,4 +88,13 @@ if __name__ == "__main__":
             line,
         )
     if f" {phrase} " not in f" {line} ":
+        if sys.argv[3] == "3" and re.fullmatch(r"[1-6] [1-6]", phrase):
+            try:
+                entry = read_line(*(int(s) for s in sys.argv[1:4]), entry_only=True)
+            except (OSError, subprocess.SubprocessError, UnicodeError):
+                raise SystemExit("native Session Links count witness did not run") from None
+            prefix = re.match(r"^([1-6il]) *([1-6il])\b", entry)
+            if prefix and " ".join(prefix.groups()).translate(str.maketrans("il", "11")) == phrase:
+                raise SystemExit(0)
+            raise SystemExit(f"Expected count {phrase!r}, saw {line!r}; isolated label {entry!r}")
         raise SystemExit(f"Expected synthetic phrase {phrase!r}, saw {line!r}")
