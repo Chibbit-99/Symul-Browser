@@ -164,7 +164,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $cl.Source /nologo /std:c++20 /W4 /WX /MT /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$obj" $cpp
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo "+$env:RUST_VERSION" rustc --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- -C link-arg=/DELAYLOAD:libcef.dll -C "link-arg=$obj" -C link-arg=/INCLUDE:symul_cef_contract_anchor_main -C link-arg=/INCLUDE:symul_cef_contract_anchor_child -C "link-arg=/MAP:$map"
+          cargo "+$env:RUST_VERSION" rustc --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- -C link-arg=/DELAYLOAD:libcef.dll -C "link-arg=$obj" -C link-arg=wintrust.lib -C link-arg=/INCLUDE:symul_cef_contract_anchor_main -C link-arg=/INCLUDE:symul_cef_contract_anchor_child -C "link-arg=/MAP:$map"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $linkMap = Get-Content -LiteralPath $map
           foreach ($anchor in @('symul_cef_contract_anchor_main', 'symul_cef_contract_anchor_child')) {
@@ -175,7 +175,7 @@ jobs:
           foreach ($method in @('LoadInMainAssert', 'LoadInSubProcessAssert')) {
             $methodPattern = [regex]::Escape($method) + '@CefScopedLibraryLoader'
             $resolved = $linkMap | Select-String -Pattern $methodPattern |
-              Where-Object { $_.Line -match 'cef_scoped_library_loader_win[.]obj|libcef_dll_wrapper' }
+              Where-Object { $_.Line -match 'cef_scoped_library_loader_win(?:[.]cc)?[.]obj|libcef_dll_wrapper' }
             if (-not $resolved) { throw "The official wrapper origin was not proved in the map: $method" }
             $resolved | ForEach-Object { Write-Host $_.Line.Trim() }
           }
