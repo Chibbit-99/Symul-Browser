@@ -23,7 +23,10 @@ const PLACEHOLDER_NAMES: [&str; 4] = [
 ];
 
 fn require_spec(fragment: &str) {
-    assert!(SPEC.contains(fragment), "specification is missing: {fragment}");
+    assert!(
+        SPEC.contains(fragment),
+        "specification is missing: {fragment}"
+    );
 }
 
 #[test]
