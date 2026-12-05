@@ -14,6 +14,7 @@ import os
 import re
 import subprocess
 import sys
+from typing import NamedTuple
 
 SCALE = 3
 PAD = 12
@@ -82,10 +83,16 @@ def pixels_to_pgm(pixel_at, width, height, inverted=False):
     return f"P5\n{wide} {tall}\n255\n".encode("ascii") + blank + b"".join(rows) + blank
 
 
-def read_ocr(image, segmentation=11):
+def read_ocr(image, segmentation=11, letters_only=False):
+    arguments = [
+        "tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(segmentation), "--dpi", "300",
+    ]
+    if letters_only:
+        arguments.extend((
+            "-c", "tessedit_char_whitelist=ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz",
+        ))
     p = subprocess.run(
-        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(segmentation),
-         "--dpi", "300", "tsv"],
+        [*arguments, "tsv"],
         input=image,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
@@ -134,6 +141,209 @@ def choose(words, width, height, wanted):
     # An isolated pair on the button row is required. "Leave" from the
     # heading, an invisible button, or a changed widget cannot satisfy it.
     return label_pair(candidates)[0 if wanted == "cancel" else 1]
+
+
+WARNING_TOKENS = ("changes", "you", "made", "may", "not", "be", "saved")
+BUTTON_NAMES = ("cancel", "leave")
+
+
+class Ink(NamedTuple):
+    label: str
+    left: int
+    top: int
+    right: int
+    bottom: int
+    confidence: float
+
+    @property
+    def center(self):
+        return (self.left + self.right) // 2, (self.top + self.bottom) // 2
+
+
+def word_ink(word, label, x_offset=0, y_offset=0):
+    confidence = float(word["conf"])
+    left = int(word["left"]) - PAD
+    top = int(word["top"]) - PAD
+    right = left + int(word["width"])
+    bottom = top + int(word["height"])
+    return Ink(
+        label, x_offset + left // SCALE, y_offset + top // SCALE,
+        x_offset + (right + SCALE - 1) // SCALE,
+        y_offset + (bottom + SCALE - 1) // SCALE, confidence,
+    )
+
+
+def warning_bottom(words, width, height):
+    positioned = []
+    for word in words:
+        token = re.findall(r"[a-z]+", word["text"].lower())
+        if len(token) == 1:
+            positioned.append(word_ink(word, token[0]))
+    matches = []
+    for i in range(len(positioned) - len(WARNING_TOKENS) + 1):
+        phrase = positioned[i:i + len(WARNING_TOKENS)]
+        if tuple(item.label for item in phrase) != WARNING_TOKENS:
+            continue
+        top = min(item.top for item in phrase)
+        bottom = max(item.bottom for item in phrase)
+        if (
+            all(0 <= item.left < item.right <= width for item in phrase)
+            and 0 <= top < bottom < height
+            and bottom - top <= 56
+        ):
+            matches.append(bottom)
+    if len(matches) != 1:
+        raise UnreadableButtons("no unique positioned beforeunload warning to anchor the actions")
+    return matches[0]
+
+
+def button_ink(words, x_offset=0, y_offset=0):
+    # Only allowlisted labels are retained for diagnostics; no raw OCR text.
+    result = []
+    for word in words:
+        token = re.findall(r"[a-z]+", word["text"].lower())
+        if len(token) == 1 and token[0] in BUTTON_NAMES:
+            result.append(word_ink(word, token[0], x_offset, y_offset))
+            if len(result) > 12:
+                raise ValueError("too many painted control label candidates")
+    return result
+
+
+def in_action_band(ink, band, width, height):
+    return (
+        7 <= ink.left < ink.right <= width - 7
+        and band <= ink.top < ink.bottom <= height - 4
+        and 12 <= ink.right - ink.left <= 110
+        and 6 <= ink.bottom - ink.top <= 34
+    )
+
+
+def pair_geometry(first, second):
+    left, right = sorted((first, second), key=lambda item: item.left)
+    first_height = first.bottom - first.top
+    second_height = second.bottom - second.top
+    overlap_y = min(first.bottom, second.bottom) - max(first.top, second.top)
+    return (
+        right.left - left.right >= 7  # distinct text regions, no overlapping clicks
+        and overlap_y >= max(2, min(first_height, second_height) // 4)
+        and abs(first.bottom - second.bottom) <= max(4, min(first_height, second_height) // 2)
+    )
+
+
+def glyph_overlap(first, second):
+    return (
+        first.label == second.label
+        and abs(first.center[0] - second.center[0]) <= 5
+        and abs(first.center[1] - second.center[1]) <= 4
+    )
+
+
+def diverse_inks(inks):
+    seen = []
+    for ink in sorted(inks, key=lambda item: -item.confidence):
+        if not any(glyph_overlap(ink, prior) for prior in seen):
+            seen.append(ink)
+    return seen
+
+
+def ink_pairs(inks):
+    return [
+        (first, second)
+        for first in inks if first.label == "cancel"
+        for second in inks if second.label == "leave"
+        if pair_geometry(first, second)
+    ]
+
+
+def cropped_label(pixels, seed, band, width, height, trace):
+    # The crop is pinned to an OCR-proposed glyph box, never assumed widget
+    # coordinates. It cannot include the warning or a second action label.
+    left = max(0, seed.left - 4)
+    top = max(band, seed.top - 4)
+    right = min(width, seed.right + 4)
+    bottom = min(height, seed.bottom + 4)
+    gray = sorted(
+        (77 * (p >> 16) + 150 * ((p >> 8) & 255) + 29 * (p & 255)) >> 8
+        for row in pixels[top:bottom] for p in row[left:right]
+    )
+    invert = gray[len(gray) // 2] < 150
+    for segmentation in (8, 7):
+        image = pixels_to_pgm(
+            lambda x, y: pixels[top + y][left + x],
+            right - left, bottom - top, inverted=invert,
+        )
+        words = read_ocr(image, segmentation, letters_only=segmentation == 7)
+        trace[f"crop-{seed.label}-{segmentation}"] = button_ink(words, left, top)
+        # Ignore standalone line/border punctuation, not other alphabetic
+        # words or a misspelled label. This must be a new exact OCR receipt.
+        lexical = [word for word in words if re.search(r"[a-z]", word["text"], re.IGNORECASE)]
+        if len(lexical) != 1 or lexical[0]["text"].strip().lower() != seed.label:
+            continue
+        fresh = word_ink(lexical[0], seed.label, left, top)
+        if (
+            fresh.confidence >= 45
+            and in_action_band(fresh, band, width, height)
+            and glyph_overlap(seed, fresh)
+        ):
+            return fresh
+    return None
+
+
+def witnessed_action_pair(pixels, width, height, words, trace):
+    trace["whole"] = button_ink(words)
+    band = max(3 * height // 8, warning_bottom(words, width, height) + 5)
+    if band > height - 18:
+        raise UnreadableButtons("there is no bounded action row below the warning")
+    trace["band-top"] = band
+
+    inks = [
+        item for item in trace["whole"] if in_action_band(item, band, width, height)
+    ]
+    if not ink_pairs(inks):
+        # One measured lower-band pass can recover an exact seed that sparse
+        # whole-window OCR missed. No left/right screen coordinates are fixed.
+        left = 7
+        crop = pixels_to_pgm(
+            lambda x, y: pixels[band + y][left + x],
+            width - 2 * left, height - band - 3,
+        )
+        trace["action-band"] = button_ink(read_ocr(crop, 11), left, band)
+        inks.extend(
+            item for item in trace["action-band"] if in_action_band(item, band, width, height)
+        )
+
+    plausible = ink_pairs(diverse_inks(inks))
+    if not plausible:
+        raise UnreadableButtons("no two exact labels share the witnessed action row")
+    if len(plausible) != 1:
+        raise ValueError("ambiguous painted labels within the witnessed action row")
+    first, second = plausible[0]
+    if first.right + 8 > second.left and second.right + 8 > first.left:
+        raise UnreadableButtons("the label verification crops would overlap")
+    verified = [
+        cropped_label(pixels, seed, band, width, height, trace) for seed in (first, second)
+    ]
+    if any(item is None for item in verified):
+        raise UnreadableButtons("both action labels lack independent exact glyph receipts")
+    first, second = verified
+    if not pair_geometry(first, second):
+        raise UnreadableButtons("independently read controls do not occupy distinct aligned boxes")
+    trace["verified"] = [first, second]
+    return first.center, second.center
+
+
+def show_known_bounds(trace):
+    for kind, value in trace.items():
+        if isinstance(value, int):
+            print(f"beforeunload {kind}={value}", file=sys.stderr)
+            continue
+        for item in value:
+            print(
+                f"beforeunload {kind} {item.label} "
+                f"box=({item.left},{item.top})-({item.right},{item.bottom}) "
+                f"confidence={item.confidence:.1f}",
+                file=sys.stderr,
+            )
 
 
 def colored_button_bounds(pixels, width, height):
@@ -532,18 +742,25 @@ def main():
         or not os.environ.get("DISPLAY")
     ):
         raise SystemExit("usage: linux-beforeunload-witness.py OWNED_MODAL_XID cancel|leave")
+    trace = {}
     try:
         width, height, pixels = capture(int(sys.argv[1]))
         image = pixels_to_pgm(lambda x, y: pixels[y][x], width, height)
         words = read_ocr(image)
+        trace["whole"] = button_ink(words)
         if not owns_prompt(words):
             raise ValueError("the expected beforeunload prompt text was not painted")
         desired = sys.argv[2]
         try:
             x, y = choose(words, width, height, desired)
         except UnreadableButtons:
-            x, y = color_label_pair(pixels, width, height)[0 if desired == "cancel" else 1]
+            try:
+                pair = witnessed_action_pair(pixels, width, height, words, trace)
+            except UnreadableButtons:
+                pair = color_label_pair(pixels, width, height)
+            x, y = pair[0 if desired == "cancel" else 1]
     except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+        show_known_bounds(trace)
         raise SystemExit(f"Default beforeunload paint was not verified: {error}") from None
     print(x, y)
 
