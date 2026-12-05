@@ -3,5 +3,6 @@
 #![forbid(unsafe_code)]
 
 pub mod bookmark_candidates;
+pub mod bookmark_tree;
 pub mod history_rank;
 pub mod tab_history;
