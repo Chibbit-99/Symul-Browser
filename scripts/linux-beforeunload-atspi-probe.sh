@@ -29,10 +29,20 @@ env -u LD_LIBRARY_PATH -u LD_PRELOAD "$preview" --check "$product" "$runtime" >/
 # The pinned dynamic artifact is the input. A direct dependency and a
 # transitive/dynamically loaded bridge are distinct, so log both observations
 # but do not infer AT-SPI registration from the dependency list.
-dynamic="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 3 readelf -d "$libcef")" ||
+if dynamic="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout -k 2s 20s readelf -d "$libcef" 2>/dev/null)"; then
+  printf 'BEFOREUNLOAD_AX_PREFLIGHT readelf_status=0\n'
+else
+  readelf_status=$?
+  printf 'BEFOREUNLOAD_AX_PREFLIGHT readelf_status=%d\n' "$readelf_status" >&2
   refuse 'PINNED_RUNTIME_DYNAMIC_TABLE_UNAVAILABLE'
-loader="$(env -u LD_PRELOAD LD_LIBRARY_PATH="$runtime" timeout 5 ldd "$libcef")" ||
+fi
+if loader="$(env -u LD_PRELOAD LD_LIBRARY_PATH="$runtime" timeout -k 2s 20s ldd "$libcef" 2>/dev/null)"; then
+  printf 'BEFOREUNLOAD_AX_PREFLIGHT ldd_status=0\n'
+else
+  ldd_status=$?
+  printf 'BEFOREUNLOAD_AX_PREFLIGHT ldd_status=%d\n' "$ldd_status" >&2
   refuse 'PINNED_RUNTIME_DEPENDENCIES_UNAVAILABLE'
+fi
 if grep -q 'not found' <<< "$loader"; then refuse 'PINNED_RUNTIME_DEPENDENCY_MISSING'; fi
 atk_direct=no bridge_resolved=no
 if grep -q 'NEEDED.*libatk-1\.0\.so' <<< "$dynamic"; then atk_direct=yes; fi
