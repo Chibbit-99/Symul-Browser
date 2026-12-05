@@ -1,0 +1,86 @@
+name: TEMP diagnostics (remove before merge)
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  diagnostics:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Report rustfmt changes
+        run: |
+          emit() {
+            local kind="$1" title="$2" file="$3" body
+            [[ -s "$file" ]] || return 0
+            split -l 70 -d "$file" "$file.part."
+            for part in "$file".part.*; do
+              body="$(cat "$part")"
+              body="${body//'%'/'%25'}"
+              body="${body//$'\r'/'%0D'}"
+              body="${body//$'\n'/'%0A'}"
+              echo "::$kind title=$title::$body"
+            done
+          }
+          cargo +stable fmt --all || true
+          (cd crates/symul-chrome && cargo +stable fmt --all) || true
+          git diff > "$RUNNER_TEMP/fmt.diff" || true
+          emit warning rustfmt "$RUNNER_TEMP/fmt.diff"
+      - name: Run checks and report failures
+        run: |
+          emit() {
+            local title="$1" file="$2" body
+            tail -n 280 "$file" > "$file.tail"
+            split -l 70 -d "$file.tail" "$file.part."
+            for part in "$file".part.*; do
+              body="$(cat "$part")"
+              body="${body//'%'/'%25'}"
+              body="${body//$'\r'/'%0D'}"
+              body="${body//$'\n'/'%0A'}"
+              echo "::error title=$title::$body"
+            done
+          }
+          run() {
+            local title="$1"; shift
+            local log="$RUNNER_TEMP/$title.log"
+            if ! "$@" > "$log" 2>&1; then
+              emit "$title" "$log"
+              return 1
+            fi
+          }
+          git checkout -- .
+          status=0
+          run chrome-clippy bash -c 'cd crates/symul-chrome && cargo +stable generate-lockfile --offline && cargo +stable clippy --locked --offline --all-targets -- -D warnings' || status=1
+          run chrome-test bash -c 'cd crates/symul-chrome && cargo +stable test --locked --offline' || status=1
+          run foundation-test cargo +stable test --locked --no-default-features || status=1
+          sudo apt-get update > /dev/null
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool xvfb > /dev/null
+          run native-build cargo +stable build --locked --bin symul --features desktop || exit 1
+          run native-clippy cargo +stable clippy --locked --all-targets --all-features -- -D warnings || status=1
+          libcef="$(find "$CEF_PATH" -type f -name libcef.so -print | head -n 1)"
+          runtime="$(dirname "$libcef")"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          native_test_json="$(cargo +stable test --locked --features desktop --bin symul --no-run --message-format=json)"
+          native_test="$(printf '%s\n' "$native_test_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("profile",{}).get("test") and o.get("target",{}).get("name")=="symul"]; print(paths[0])')"
+          run native-unit env LD_PRELOAD="$libcef" "$native_test" || status=1
+          run smoke xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "$libcef" || status=1
+          if [[ -f "$RUNNER_TEMP/smoke.log" ]]; then
+            grep -E '^(Address suggestions|Escape hid|Enter without|A pointer click|Symul opened)' "$RUNNER_TEMP/smoke.log" > "$RUNNER_TEMP/smoke-ok.log" || true
+            if [[ -s "$RUNNER_TEMP/smoke-ok.log" ]]; then
+              body="$(cat "$RUNNER_TEMP/smoke-ok.log")"
+              echo "::notice title=smoke-receipts::${body//$'\n'/'%0A'}"
+            fi
+          fi
+          exit "$status"
