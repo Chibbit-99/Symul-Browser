@@ -28,6 +28,8 @@ mod navigation;
 mod page_status;
 mod site_receipt;
 #[cfg(test)]
+mod split_focus_fixture;
+#[cfg(test)]
 pub(super) mod split_geometry_fixture;
 mod tab_audio;
 mod tab_history;
@@ -274,6 +276,10 @@ wrap_window_delegate! {
 
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
+            #[cfg(test)]
+            if split_focus_fixture::exclusive(window) {
+                return 1;
+            }
             i32::from(if command == navigation::FOCUS_ADDRESS {
                 self.tabs.dismiss_history(false);
                 self.tabs.dismiss_menu(window);
@@ -342,7 +348,20 @@ wrap_client! {
         }
 
         fn input_handler(&self) -> Option<InputHandler> {
+            #[cfg(test)]
+            if let Some(handler) = split_focus_fixture::input_handler(self.id) {
+                return Some(handler);
+            }
             Some(navigation::shortcut_handler(self.tabs.clone(), self.id))
+        }
+
+        fn focus_handler(&self) -> Option<FocusHandler> {
+            #[cfg(test)]
+            {
+                split_focus_fixture::focus_handler(self.id)
+            }
+            #[cfg(not(test))]
+            None
         }
 
         fn download_handler(&self) -> Option<DownloadHandler> {
@@ -352,6 +371,10 @@ wrap_client! {
         }
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
+            #[cfg(test)]
+            if split_focus_fixture::participating(self.id) {
+                return Some(SplitFixtureContextMenu::new());
+            }
             self.tabs
                 .upgrade()
                 .map(|tabs| tabs.link_menu_handler(self.id))
@@ -645,6 +668,25 @@ wrap_load_handler! {
                         current,
                     );
                 });
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+wrap_context_menu_handler! {
+    struct SplitFixtureContextMenu {}
+
+    impl ContextMenuHandler {
+        fn on_before_context_menu(
+            &self,
+            _browser: Option<&mut Browser>,
+            _frame: Option<&mut Frame>,
+            _params: Option<&mut ContextMenuParams>,
+            model: Option<&mut MenuModel>,
+        ) {
+            if let Some(model) = model {
+                model.clear();
             }
         }
     }

@@ -40,11 +40,14 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(404)
             return
         title, color = page
+        marker, key = ("#f9d65c", "j") if title.endswith(" A") else ("#ef72a7", "k")
         body = (
             '<!doctype html><meta charset=utf-8><title>Fixture loading</title>'
-            f'<style>html{{background:{color}}}</style>'
-            '<script>addEventListener("load",()=>requestAnimationFrame(()=>'
-            f'document.title={title!r}));</script>'
+            f'<style>html{{background:{color}}}i{{position:fixed;left:22px;top:80px;width:18px;height:18px}}</style>'
+            '<i id="marker"></i><script>addEventListener("load",()=>requestAnimationFrame(()=>'
+            f'document.title={title!r}));addEventListener("keydown",e=>{{'
+            f'if(e.isTrusted&&e.key==={key!r}&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey)'
+            f'document.getElementById("marker").style.backgroundColor={marker!r};}});</script>'
         ).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -141,6 +144,46 @@ apply_gate 487 487 0
 apply_gate 320 320 0
 apply_gate 488 240 240
 apply_gate 1000 496 496
+edge="$(python3 "$probe" "$window" edge)"
+[[ "$edge" =~ ^[0-9]+$ ]]
+# A new physical Apply begins the fixture-only stale/cancelled/rearm phase.
+xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+wait_split_log() {
+  for _ in {1..60}; do
+    if grep -xFq -- "$1" "$scratch/browser.log"; then return 0; fi
+    kill -0 "$browser_pid" 2>/dev/null
+    sleep 0.15
+  done
+  printf 'Expected split phase was not reached: %s\n' "$1" >&2
+  return 1
+}
+wait_split_log 'Split focus: cancelled barrier rejected without reveal.'
+wait_split_log 'Split focus: posted legacy focus verified before reveal.'
+python3 "$probe" "$window" 1000 496 496 >/dev/null
+edge="$(python3 "$probe" "$window" edge)"
+marker_probe="$(dirname "$0")/linux-split-focus-marker.py"
+wait_markers() {
+  local phase="$1"
+  for _ in {1..35}; do
+    if python3 "$marker_probe" "$window" "$edge" "$phase" 2>"$scratch/focus-marker.log"; then return 0; fi
+    sleep 0.15
+  done
+  cat "$scratch/focus-marker.log" >&2
+  return 1
+}
+wait_markers initial
+xdotool mousemove --window "$window" 752 "$((edge + 130))" click 1
+wait_split_log 'Split focus: right native owner witnessed.'
+xdotool key --clearmodifiers k
+wait_split_log 'Split focus: nonowner native focus blocked.'
+wait_markers right
+xdotool mousemove --window "$window" 248 "$((edge + 130))" click 1
+wait_split_log 'Split focus: left native owner witnessed again.'
+xdotool key --clearmodifiers j
+wait_split_log 'Split focus: ordered native owner key path verified.'
+wait_markers both
+count_fixture_requests
+echo 'Dedicated Ubuntu CEF split focus verified physical ownership, stale-barrier rejection and trusted keys in both test panes.'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then break; fi
