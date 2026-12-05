@@ -68,6 +68,11 @@ fn site_label(address: &str) -> String {
     bounded(site.as_deref().unwrap_or(address), MAX_SITE_CHARS)
 }
 
+/// Insets and row gaps use the same color as the rows themselves.
+fn list_background() -> u32 {
+    Theme::Light.chrome_palette().bar.to_opaque_argb()
+}
+
 fn stepped(state: &mut AddressSuggestions, step: Step) -> Outcome {
     if state.step(step) {
         Outcome::Consumed
@@ -105,7 +110,8 @@ pub(super) struct SuggestionList {
 
 impl SuggestionList {
     pub(super) fn build(tabs: Weak<Tabs>) -> Option<Rc<Self>> {
-        let panel = panel_create(None)?;
+        let mut theme = SuggestionPanelTheme::new();
+        let panel = panel_create(Some(&mut theme))?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
             between_child_spacing: 2,
@@ -118,7 +124,7 @@ impl SuggestionList {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
-        panel.set_background_color(Theme::Light.chrome_palette().bar.to_opaque_argb());
+        panel.set_background_color(list_background());
         let mut rows = Vec::with_capacity(MAX_ROWS);
         for index in 0..MAX_ROWS {
             let mut delegate = SuggestionRow::new(tabs.clone(), index);
@@ -230,11 +236,29 @@ impl SuggestionList {
         }
         let visible = !rows.is_empty();
         let changed = (self.panel.is_visible() != 0) != visible;
+        if visible {
+            self.panel.set_background_color(list_background());
+        }
         self.panel.set_visible(i32::from(visible));
         if changed || visible {
             window.layout();
         }
     }
+}
+
+wrap_panel_delegate! {
+    struct SuggestionPanelTheme {}
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            // CEF clears pre-attach backgrounds when it applies the window's
+            // theme; restore the list color after that and later changes.
+            if let Some(view) = view {
+                view.set_background_color(list_background());
+            }
+        }
+    }
+    impl PanelDelegate {}
 }
 
 wrap_button_delegate! {
