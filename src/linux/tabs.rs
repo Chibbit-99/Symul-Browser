@@ -577,6 +577,18 @@ impl Tabs {
         (actual.is_same(Some(&mut supplied_view)) != 0).then_some((owner, id))
     }
 
+    pub(super) fn owned_page_audio_browser(&self, window: &Window) -> Option<Browser> {
+        let (owner, expected) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        let browser = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        (browser.is_valid() != 0 && browser.identifier() == expected).then_some(browser)
+    }
+
     // Read only an exact currently mounted browser. This does not consult the
     // omnibox, a captured Window handle, another tab, or a global active window.
     pub(super) fn normal_window_source(&self) -> Option<(Window, i32)> {
