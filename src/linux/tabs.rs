@@ -7,10 +7,13 @@ use std::{
 };
 
 use cef::*;
-use symul_chrome::{Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove};
+use symul_chrome::{
+    Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove, address_suggestions::OpenTab,
+};
 
 use super::{
     APP_NAME, PageClient, PageViewStyle,
+    address_suggestions::{Key as SuggestionKey, Outcome as SuggestionOutcome, SuggestionList},
     app_menu::{self, Action as MenuAction, AppMenu},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
@@ -115,6 +118,9 @@ const CLOSE_TAB: i32 = 114;
 const CYCLE_PREVIOUS: i32 = 119;
 const REOPEN_CLOSED_PAGE: i32 = 153;
 
+/// A live tab's id, title and displayed address for local suggestions.
+type AddressCandidate = (TabId, String, String);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TabClose {
     Requested,
@@ -133,6 +139,7 @@ pub(super) struct Tabs {
     appearance: Cell<ChromeAppearance>,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
+    address_suggestions: RefCell<Option<Rc<SuggestionList>>>,
     app_menu: RefCell<Option<AppMenu>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
     history: RefCell<Option<HistoryPanel>>,
@@ -152,7 +159,8 @@ pub(super) struct Tabs {
 
 impl Tabs {
     pub(super) fn install(self: &Rc<Self>, window: &Window, initial_address: &str) -> Option<()> {
-        let navigation = navigation::toolbar(window)?;
+        let navigation = navigation::toolbar(window, Rc::downgrade(self))?;
+        let suggestions = SuggestionList::build(Rc::downgrade(self))?;
         let strip = panel_create(None)?;
         strip.set_id(TAB_STRIP);
         strip.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -195,6 +203,8 @@ impl Tabs {
             ..BoxLayoutSettings::default()
         }))?;
         window.add_child_view(Some(&mut View::from(&navigation)));
+        suggestions.attach(window);
+        *self.address_suggestions.borrow_mut() = Some(suggestions);
         window.add_child_view(Some(&mut View::from(&strip)));
         picker.attach(window, &strip);
         *self.picker.borrow_mut() = Some(picker);
@@ -293,6 +303,115 @@ impl Tabs {
                 true
             }
             _ => false,
+        }
+    }
+
+    fn suggestions(&self) -> Option<Rc<SuggestionList>> {
+        self.address_suggestions.borrow().clone()
+    }
+
+    pub(super) fn address_focused(&self, window: &Window, text: &str) {
+        if let Some(list) = self.suggestions() {
+            list.focused(window, text);
+        }
+    }
+
+    pub(super) fn address_blurred(&self, window: &Window, text: &str) {
+        if let Some(list) = self.suggestions() {
+            list.dismiss(window, Some(text));
+        }
+    }
+
+    /// Match typed address text against the other live tabs in this window.
+    /// Reads only in-memory titles and current main-frame addresses.
+    pub(super) fn address_edited(&self, window: &Window, text: &str) {
+        if self.destroyed.get() {
+            return;
+        }
+        let Some(list) = self.suggestions() else {
+            return;
+        };
+        let (active, entries) = self.address_candidates();
+        let candidates: Vec<_> = entries
+            .iter()
+            .map(|(id, title, address)| OpenTab {
+                id: *id,
+                title,
+                address,
+            })
+            .collect();
+        list.edited(window, text, active, &candidates);
+    }
+
+    fn address_candidates(&self) -> (Option<TabId>, Vec<AddressCandidate>) {
+        let (Ok(model), Ok(views), Ok(closes)) = (
+            self.model.try_borrow(),
+            self.views.try_borrow(),
+            self.tab_closes.try_borrow(),
+        ) else {
+            return (None, Vec::new());
+        };
+        let strip = model.view(u32::MAX);
+        let entries = strip
+            .visible_tabs
+            .iter()
+            .filter(|tab| !closes.contains_key(&tab.id()))
+            .map(|tab| {
+                // Placeholder pages such as Start have no displayed address.
+                let address = views
+                    .iter()
+                    .find(|view| view.id == tab.id())
+                    .and_then(|view| view.view.browser())
+                    .filter(|browser| browser.is_valid() != 0)
+                    .map(|browser| navigation::displayed_address(&browser))
+                    .unwrap_or_default();
+                (tab.id(), tab.title().to_owned(), address)
+            })
+            .collect();
+        (strip.active, entries)
+    }
+
+    /// Returns true when the visible suggestion list consumed the key.
+    pub(super) fn address_key(&self, window: &Window, key: SuggestionKey) -> bool {
+        let Some(list) = self.suggestions() else {
+            return false;
+        };
+        match list.key(window, key) {
+            SuggestionOutcome::Consumed => true,
+            SuggestionOutcome::Continue => false,
+            SuggestionOutcome::SwitchTo(id) => {
+                self.switch_to_suggestion(window, id);
+                true
+            }
+        }
+    }
+
+    pub(super) fn choose_address_suggestion(&self, window: &Window, index: usize) {
+        let chosen = self
+            .suggestions()
+            .and_then(|list| list.choose(window, index));
+        if let Some(id) = chosen {
+            self.switch_to_suggestion(window, id);
+        }
+    }
+
+    /// Explicit acceptance only: activate an existing live tab, never load.
+    fn switch_to_suggestion(&self, window: &Window, id: TabId) {
+        if self.destroyed.get()
+            || window.is_closed() != 0
+            || self.is_active(id)
+            || self.tab_closes.borrow().contains_key(&id)
+        {
+            return;
+        }
+        let browser = self
+            .views
+            .borrow()
+            .iter()
+            .find(|tab| tab.id == id)
+            .and_then(|tab| tab.view.browser());
+        if browser.is_some_and(|browser| browser.is_valid() != 0) {
+            self.activate(window, id);
         }
     }
 
@@ -1305,6 +1424,8 @@ impl Tabs {
         drop(menu); // the destroyed CEF window has already revoked its accelerators
         let picker = self.picker.borrow_mut().take();
         drop(picker);
+        let suggestions = self.address_suggestions.borrow_mut().take();
+        drop(suggestions);
         let find_bar = self.find_bar.borrow_mut().take();
         drop(find_bar);
         let views = std::mem::take(&mut *self.views.borrow_mut());
@@ -1344,6 +1465,10 @@ impl Tabs {
         }
         self.update_labels(window);
         navigation::synchronize(window);
+        // A tab switch, open or close replaces the displayed address.
+        if let Some(list) = self.suggestions() {
+            list.dismiss(window, navigation::address_text(window).as_deref());
+        }
         if focus {
             let request = self.model.borrow_mut().take_focus_request();
             match request {

@@ -33,3 +33,10 @@ path = "src/linux_split_geometry_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-offline-save-fixture"
+path = "src/linux_offline_save_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
