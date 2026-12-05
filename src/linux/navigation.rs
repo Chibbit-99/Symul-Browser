@@ -31,6 +31,8 @@ const KEY_DOWN: i32 = 40;
 const KEY_ONE: i32 = 0x31;
 const KEY_SIX: i32 = 0x36;
 const KEY_L: i32 = 76;
+const KEY_R: i32 = 82;
+const KEY_F5: i32 = 116;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
 const WIDE_BUTTON_WIDTH: i32 = 76;
@@ -460,6 +462,7 @@ fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
 #[derive(Debug, Eq, PartialEq)]
 enum Shortcut {
     Run(PageNavigation),
+    Reload,
     ToggleAudio,
     MoveTab(TabMove),
     SelectTab(usize),
@@ -488,12 +491,15 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         return None;
     }
 
+    let ordinary_key =
+        event.is_system_key == 0 && event.modifiers & EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0 == 0;
     // Chromium uses Windows-equivalent key codes on Linux. A matching Alt
     // chord can legitimately be classified as a system key.
     let action = match (event.modifiers & KEYBOARD_MODIFIERS, event.windows_key_code) {
         (ALT, 37) => Shortcut::Run(PageNavigation::Back),
         (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
+        (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         (CTRL, key @ KEY_ONE..=KEY_SIX) => {
@@ -552,6 +558,26 @@ wrap_input_handler! {
                 }
                 Shortcut::Run(navigation) => {
                     navigation.run(&active);
+                }
+                Shortcut::Reload => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    let Some((actual, owner_browser)) = tabs.normal_window_source() else {
+                        return 0;
+                    };
+                    let mut current_window = View::from(&window);
+                    let mut current_browser = active.clone();
+                    if owner_browser != identifier
+                        || actual.is_same(Some(&mut current_window)) == 0
+                        || browser.is_same(Some(&mut current_browser)) == 0
+                        || !tabs.is_active(self.id)
+                    {
+                        return 0;
+                    }
+                    // This gesture is only Reload, never Stop or a typed load.
+                    // CEF owns the regular reload and any repost confirmation.
+                    if active.is_loading() == 0 && active.has_document() != 0 {
+                        active.reload();
+                    }
                 }
                 Shortcut::ToggleAudio => {
                     let Some(tabs) = self.tabs.upgrade().filter(|tabs| tabs.is_active(self.id))
@@ -861,6 +887,47 @@ mod tests {
             event.type_ = other;
             assert_eq!(page_shortcut(&event, false), None);
         }
+    }
+
+    #[test]
+    fn ordinary_reload_keys_require_exact_non_editing_initial_presses() {
+        let control = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        let wrong_modifiers = [
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+        ];
+
+        for (key, mods) in [(KEY_R, control), (KEY_F5, 0)] {
+            let mut event = shortcut_event(key);
+            event.modifiers = mods;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::Reload));
+            assert_eq!(page_shortcut(&event, true), None);
+            for extra in wrong_modifiers {
+                event.modifiers = mods | extra.0;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+            event.modifiers = mods;
+            event.is_system_key = 1;
+            assert_eq!(page_shortcut(&event, false), None);
+            event.is_system_key = 0;
+            event.modifiers = mods | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+            assert_eq!(page_shortcut(&event, true), None);
+            event.modifiers = mods;
+            for event_type in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+                event.type_ = event_type;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+        }
+        let mut event = shortcut_event(KEY_R);
+        event.modifiers = 0;
+        assert_eq!(page_shortcut(&event, false), None);
+        let mut event = shortcut_event(KEY_F5);
+        event.modifiers = control;
+        assert_eq!(page_shortcut(&event, false), None);
     }
 
     #[test]
