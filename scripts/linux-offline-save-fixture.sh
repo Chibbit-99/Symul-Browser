@@ -66,6 +66,7 @@ cleanup() {
 trap cleanup EXIT
 
 echo "=== Step 0: Symul product boundary checks ==="
+: >"$scratch/boundaries.log"
 if [[ -x "$symul_bin" ]]; then
   set +e
   launcher_out="$(env -u LD_LIBRARY_PATH -u LD_PRELOAD bash scripts/run-linux-preview.sh --check "$symul_bin" "$runtime" --start-url="$control_file_url" 2>&1)"
@@ -75,10 +76,10 @@ if [[ -x "$symul_bin" ]]; then
   set -e
   (( launcher_rc != 0 ))
   (( cli_rc != 0 ))
-  echo "BOUNDARY launcher_file_url rc=$launcher_rc message=$(printf '%s' "$launcher_out" | tr '\n' ' ')"
-  echo "BOUNDARY product_cli_file_url rc=$cli_rc message=$(printf '%s' "$cli_out" | tr '\n' ' ')"
+  echo "BOUNDARY launcher_file_url rc=$launcher_rc message=$(printf '%s' "$launcher_out" | tr '\n' ' ')" | tee -a "$scratch/boundaries.log"
+  echo "BOUNDARY product_cli_file_url rc=$cli_rc message=$(printf '%s' "$cli_out" | tr '\n' ' ')" | tee -a "$scratch/boundaries.log"
 fi
-echo "BOUNDARY complete_page_save status=unimplemented note=\"Symul implements portable filename suggestion only (symul_content_primitives::html_export_leaf); no complete-HTML save writer or Save command exists.\""
+echo "BOUNDARY complete_page_save status=unimplemented note=\"Symul implements portable filename suggestion only (symul_content_primitives::html_export_leaf); no complete-HTML save writer or Save command exists.\"" | tee -a "$scratch/boundaries.log"
 
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
@@ -298,5 +299,57 @@ close_and_verify "$browser_pid" "$scratch/http-reopen.log" 'http-and-reopen'
 
 echo "=== HTTP fixture server log ==="
 cat "$scratch/http-server.log"
+
+if [[ -n "${GITHUB_ACTIONS:-}" ]]; then
+  python3 - "$scratch" "$runtime" <<'PY'
+import os, pathlib, subprocess, sys
+
+scratch = pathlib.Path(sys.argv[1])
+runtime = pathlib.Path(sys.argv[2])
+
+def escape_notice(text: str) -> str:
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+def cmd_out(args):
+    try:
+        return subprocess.check_output(args, text=True, stderr=subprocess.STDOUT).strip()
+    except Exception as exc:
+        return str(exc)
+
+archive = (runtime / "archive.json").read_text(encoding="utf-8").strip() if (runtime / "archive.json").is_file() else "missing"
+env_text = "\n".join([
+    f"uname={cmd_out(['uname', '-srvmo'])}",
+    f"rustc={cmd_out(['rustc', '+stable', '-V'])}",
+    f"cargo={cmd_out(['cargo', '+stable', '-V'])}",
+    f"python3={cmd_out(['python3', '--version'])}",
+    f"archive_json={archive}",
+])
+boundaries = (scratch / "boundaries.log").read_text(encoding="utf-8").strip()
+direct_lines = [
+    line for line in (scratch / "direct-control.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith(("OFFLINE_SAVE_OBSERVATION ", "OFFLINE_SAVE_CONSOLE "))
+]
+reopen_lines = [
+    line for line in (scratch / "http-reopen.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith(("OFFLINE_SAVE_OBSERVATION ", "OFFLINE_SAVE_CONSOLE "))
+]
+http_srv = (scratch / "http-server.log").read_text(encoding="utf-8", errors="replace").strip()
+
+print(f"::notice title=offline-save-env::{escape_notice(env_text)}")
+print(f"::notice title=offline-save-boundaries::{escape_notice(boundaries)}")
+print(f"::notice title=offline-save-direct::{escape_notice(chr(10).join(direct_lines))}")
+print(f"::notice title=offline-save-reopen::{escape_notice(chr(10).join(reopen_lines))}")
+print(f"::notice title=offline-save-http-log::{escape_notice(http_srv)}")
+
+summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
+if summary_path:
+    with open(summary_path, "a", encoding="utf-8") as handle:
+        handle.write("## Offline Save Fixture Receipts\n\n```text\n")
+        handle.write(env_text + "\n\n" + boundaries + "\n\n")
+        handle.write("\n".join(direct_lines) + "\n\n")
+        handle.write("\n".join(reopen_lines) + "\n\n")
+        handle.write(http_srv + "\n```\n")
+PY
+fi
 
 echo "Dedicated Ubuntu CEF offline save fixture verified local control, live HTTP, address-bar policy, CEF frame reopen, negative control, and normal shutdown."
