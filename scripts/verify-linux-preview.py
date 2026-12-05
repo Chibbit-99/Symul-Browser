@@ -48,7 +48,8 @@ HARNESS_SHA256 = {
     "linux-chrome-colors.py": "0bb1926b651684094264d462778b1c5749c1db0d75817de5982c299226fe13cf",
     # Exact synthetic Session Links caption crop, reviewed Git blob 6ba3aa64c2a7247e44cf4043016eee52f07c0a28.
     "linux-session-links-text.py": "dbff68ed00176dbb270c8862a8b51a51358b5a17577e7cb0cd91e7f762998364",
-    "linux-session-bulk-smoke.sh": "b07a72c3d3e8d4991834c3fb955a243898c2565e47f87c405df73f352f7c596e",
+    # Bound-port fixture only, reviewed Git blob 4108ef4f3ab7e10855588eeb45dea669c7c83ea9.
+    "linux-session-bulk-smoke.sh": "07a4918b34b64841ed38d54e16790cd582bf5194dfe866a289cb416aeebc3e29",
     "linux-deck-paint.py": "a5316e10d0d5c6f35d18e6c9352a1c0e77be3779f6650afd3e9740de8d0455dd",
     "linux-history-text.py": "45e92351a018ee26ce4faca47bfc2c63b7b863bb1dd8604a0c9aa0c367607227",
 }
