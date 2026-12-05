@@ -12,6 +12,7 @@ use cef::*;
 use symul::launch;
 use symul_chrome::TabId;
 
+mod address_suggestions;
 mod app_menu;
 mod appearance;
 mod blocked_attachment;
@@ -25,14 +26,14 @@ mod history_panel;
 mod link_menu;
 mod link_shelf;
 mod navigation;
+#[cfg(test)]
+pub(super) mod offline_save_fixture;
 mod page_status;
 mod site_receipt;
 #[cfg(test)]
 mod split_focus_fixture;
 #[cfg(test)]
 pub(super) mod split_geometry_fixture;
-#[cfg(test)]
-mod split_pointer_fixture;
 mod tab_audio;
 mod tab_history;
 mod tab_switcher;
@@ -59,12 +60,13 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination =
-        if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
-            launch::destination([] as [&str; 0])?
-        } else {
-            launch::destination(env::args_os().skip(1))?
-        };
+    let destination = if let Some(initial) = offline_save_fixture::prepare_primary()? {
+        initial
+    } else if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
+        launch::destination([] as [&str; 0])?
+    } else {
+        launch::destination(env::args_os().skip(1))?
+    };
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -252,6 +254,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             let installed = installed.filter(|_| {
                 history_fixture::attach(window, &self.tabs)
+                    && offline_save_fixture::attach(window, &self.tabs)
                     && split_geometry_fixture::attach(window, &self.tabs)
             });
             if installed.is_none() {
@@ -272,8 +275,6 @@ wrap_window_delegate! {
 
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
             if let Some(window) = window {
-                #[cfg(test)]
-                split_pointer_fixture::invalidate_pending(window);
                 self.tabs.window_resized(window);
             }
         }
@@ -281,9 +282,7 @@ wrap_window_delegate! {
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
             #[cfg(test)]
-            if split_focus_fixture::exclusive(window)
-                || split_pointer_fixture::blocks_accelerator(window, command)
-            {
+            if split_focus_fixture::exclusive(window) {
                 return 1;
             }
             i32::from(if command == navigation::FOCUS_ADDRESS {
@@ -292,12 +291,7 @@ wrap_window_delegate! {
                 self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
                 self.tabs.dismiss_recent_picker(window);
-                let focused = navigation::focus_address(window);
-                #[cfg(test)]
-                if focused {
-                    split_pointer_fixture::note_address_focus(window);
-                }
-                focused
+                navigation::focus_address(window)
             } else {
                 self.tabs.on_accelerator(window, command)
             })
@@ -308,10 +302,6 @@ wrap_window_delegate! {
         }
 
         fn can_close(&self, window: Option<&mut Window>) -> i32 {
-            #[cfg(test)]
-            if let Some(window) = window.as_deref() {
-                split_pointer_fixture::invalidate_pending(window);
-            }
             self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
             i32::from(self.tabs.can_close_window())
@@ -319,10 +309,6 @@ wrap_window_delegate! {
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
             if active == 0 {
-                #[cfg(test)]
-                if let Some(window) = window.as_deref() {
-                    split_pointer_fixture::invalidate_pending(window);
-                }
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
             }
@@ -332,6 +318,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             {
                 history_fixture::note_window_destroyed();
+                offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();
             }
             if self.tabs.window_destroyed() {
@@ -368,9 +355,7 @@ wrap_client! {
 
         fn input_handler(&self) -> Option<InputHandler> {
             #[cfg(test)]
-            if let Some(handler) = split_pointer_fixture::input_handler(self.id)
-                .or_else(|| split_focus_fixture::input_handler(self.id))
-            {
+            if let Some(handler) = split_focus_fixture::input_handler(self.id) {
                 return Some(handler);
             }
             Some(navigation::shortcut_handler(self.tabs.clone(), self.id))
@@ -379,8 +364,7 @@ wrap_client! {
         fn focus_handler(&self) -> Option<FocusHandler> {
             #[cfg(test)]
             {
-                split_pointer_fixture::focus_handler(self.id)
-                    .or_else(|| split_focus_fixture::focus_handler(self.id))
+                split_focus_fixture::focus_handler(self.id)
             }
             #[cfg(not(test))]
             None
@@ -394,7 +378,7 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             #[cfg(test)]
-            if split_focus_fixture::participating(self.id) || split_pointer_fixture::participating(self.id) {
+            if split_focus_fixture::participating(self.id) {
                 return Some(SplitFixtureContextMenu::new());
             }
             self.tabs
@@ -572,6 +556,21 @@ wrap_display_handler! {
                 let title = title.map(ToString::to_string).unwrap_or_default();
                 tabs.title_changed(self.id, &title, window.as_ref());
             }
+        }
+
+        fn on_console_message(
+            &self,
+            browser: Option<&mut Browser>,
+            level: LogSeverity,
+            message: Option<&CefString>,
+            source: Option<&CefString>,
+            line: i32,
+        ) -> i32 {
+            #[cfg(test)]
+            offline_save_fixture::note_console_message(browser, level, message, source, line);
+            #[cfg(not(test))]
+            let _ = (browser, level, message, source, line);
+            0
         }
     }
 }
