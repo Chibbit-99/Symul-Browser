@@ -28,4 +28,14 @@ SYMUL_CEF_RESOURCES="$runtime" LD_LIBRARY_PATH="$runtime" \
   LD_PRELOAD="$runtime/libcef.so" ./target/debug/symul
 ```
 
-Use only a trusted build directory, never a downloaded loose library or one from a shared writable location. The preload is not a sandbox setting. Do not export it system-wide. The current preview opens a temporary profile; no existing browser profile should be copied or passed in. The optional `--start-url=https://example.test/` selects an initial address instead of the built-in Start page. Real desktop sessions outside the CI setup and a distributable launcher have not yet been verified.
+Use only a trusted build directory, never a downloaded loose library or one from a shared writable location. The preload is not a sandbox setting. Do not export it system-wide. The current preview opens a temporary profile; no existing browser profile should be copied or passed in. The optional `--start-url=https://example.test/` selects an initial address instead of the built-in Start page.
+
+For this launch only, `--home-url=https://example.test/` changes what the
+primary normal window's Home button or Alt+Home opens. It does not load the Home
+URL at launch, change the Start page, or carry the override into new windows.
+You can pass one explicit flag of each kind to the preview launcher. Without
+`--start-url`, launch still starts offline. No Home setting is saved. Do not
+put secrets, access tokens, or private query values in either URL: command-line
+arguments can appear in shell history and process listings.
+
+Real desktop sessions outside the CI setup and a distributable launcher have not yet been verified.
