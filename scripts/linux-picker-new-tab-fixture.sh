@@ -97,7 +97,12 @@ class Page(BaseHTTPRequestHandler):
             return
         document = '''<!doctype html><meta charset=utf-8><title>TITLE_TOKEN</title>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
-<style>html{background:#1d7358;color:white}</style>
+<style>
+html{background:#1d7358;color:white}
+/* Keep the fixture controls out of the exact left and right paint strips. */
+label{position:absolute;left:40px;right:40px;top:36px;overflow:hidden}
+input{max-width:100%;box-sizing:border-box}
+</style>
 <label>Synthetic draft <input id="draft"></label>
 <script>
 const field = document.getElementById("draft");
