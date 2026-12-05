@@ -46,7 +46,7 @@ mod window_lifetime_host;
 
 use tabs::Tabs;
 use window_lifetime::BrowserTicket;
-use window_lifetime_host::{ProcessLifetime, WindowOwner, inconsistent};
+use window_lifetime_host::{OwnedWindows, ProcessLifetime, WindowOwner, inconsistent};
 
 const APP_NAME: &str = "Symul";
 const FIRST_TAB_ERROR: &str = "Could not prepare the first tab";
@@ -87,8 +87,9 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         locales_dir_path: cef_path(&runtime.join("locales"))?,
         ..Settings::default()
     };
-    let lifetime = Rc::new(ProcessLifetime::default());
-    let mut app = SymulApp::new(destination, Rc::clone(&lifetime), Rc::default());
+    let owners = Rc::new(OwnedWindows::default());
+    let lifetime = Rc::new(ProcessLifetime::new(&owners));
+    let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
     if initialize(
         Some(main_args),
         Some(&settings),
@@ -107,6 +108,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     }
     shutdown();
     drop(app);
+    drop(owners);
     if let Some(error) = lifetime.error() {
         return Err(io::Error::other(error).into());
     }
@@ -154,7 +156,6 @@ wrap_app! {
     struct SymulApp {
         destination: String,
         lifetime: Rc<ProcessLifetime>,
-        tabs: Rc<Tabs>,
     }
 
     impl App {
@@ -162,7 +163,6 @@ wrap_app! {
             Some(FirstWindow::new(
                 self.destination.clone(),
                 Rc::clone(&self.lifetime),
-                Rc::clone(&self.tabs),
             ))
         }
 
@@ -182,20 +182,16 @@ wrap_browser_process_handler! {
     struct FirstWindow {
         destination: String,
         lifetime: Rc<ProcessLifetime>,
-        tabs: Rc<Tabs>,
     }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
             let owner = self.lifetime.primary();
-            self.tabs.bind_window_owner(Rc::clone(&owner));
+            let tabs = owner.pin_fresh_tabs();
             #[cfg(test)]
             window_lifetime_fixture::register_primary(owner.fixture_id());
-            let mut window_delegate = HostWindow::new(
-                self.destination.clone(),
-                Rc::clone(&owner),
-                Rc::clone(&self.tabs),
-            );
+            let mut window_delegate =
+                HostWindow::new(self.destination.clone(), Rc::clone(&owner), tabs);
             let window = window_create_top_level(Some(&mut window_delegate));
             if window.is_none() {
                 owner.create_aborted();

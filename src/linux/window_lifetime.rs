@@ -9,6 +9,7 @@ use std::{
 };
 
 const MAX_WINDOWS: usize = 8;
+const NORMAL_WINDOW_LIMIT: usize = 2;
 const MAX_BROWSERS_PER_WINDOW: usize = 6;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -96,8 +97,36 @@ impl WindowLifetime {
         Some(id)
     }
 
-    /// Reserve a secondary slot only for an existing installed source owner.
-    /// Which owner initiated the action is a native caller proof, not a fallback.
+    pub(crate) fn can_reserve_normal_window(&self, source: WindowId, browser_id: i32) -> bool {
+        let Some(browser_id) = positive_id(browser_id) else {
+            return false;
+        };
+        !self.shutdown_taken
+            && self.startup == Startup::Ready
+            && self.windows.len() < NORMAL_WINDOW_LIMIT
+            && self.windows.get(&source).is_some_and(|window| {
+                window.phase == WindowPhase::Installed
+                    && window
+                        .browsers
+                        .values()
+                        .any(|phase| *phase == BrowserPhase::Bound(browser_id))
+            })
+    }
+
+    /// A pending or draining native slot counts against the product cap until
+    /// genuine collection, even if it has never become a visible window.
+    pub(crate) fn reserve_normal_window(
+        &mut self,
+        source: WindowId,
+        browser_id: i32,
+    ) -> Option<WindowId> {
+        if !self.can_reserve_normal_window(source, browser_id) {
+            return None;
+        }
+        self.reserve()
+    }
+
+    /// Fixture reservation is independent of the normal product action gate.
     #[cfg(test)]
     pub(crate) fn reserve_secondary(&mut self, source: WindowId) -> Option<WindowId> {
         if self.startup != Startup::Ready || !self.is_usable(source) {
@@ -358,6 +387,36 @@ mod tests {
         assert_eq!(registry.take_shutdown(), Some(Shutdown::StartupFailed));
         assert_eq!(registry.take_shutdown(), None);
         assert_eq!(registry.reserve_primary(), None);
+    }
+
+    #[test]
+    fn ordinary_new_window_requires_exact_source_and_caps_pending_or_draining_slots() {
+        let mut registry = WindowLifetime::default();
+        let first = registry.reserve_primary().unwrap();
+        assert!(!registry.can_reserve_normal_window(first, 10));
+        let first_tab = install(&mut registry, first, 10);
+        assert!(!registry.can_reserve_normal_window(first, 11));
+
+        let failed = registry.reserve_normal_window(first, 10).unwrap();
+        assert!(registry.reserve_normal_window(first, 10).is_none());
+        assert!(registry.window_create_aborted(failed));
+        assert_eq!(registry.take_shutdown(), None);
+        assert!(registry.can_reserve_normal_window(first, 10));
+
+        let second = registry.reserve_normal_window(first, 10).unwrap();
+        assert_ne!(failed, second);
+        let second_tab = install(&mut registry, second, 20);
+        assert!(registry.reserve_normal_window(second, 20).is_none());
+        assert!(registry.window_destroyed(first));
+        assert!(registry.reserve_normal_window(second, 20).is_none());
+        assert!(registry.browser_closed(first_tab, 10));
+        assert!(!registry.can_reserve_normal_window(first, 10));
+        assert!(!registry.can_reserve_normal_window(second, 10));
+        assert!(registry.can_reserve_normal_window(second, 20));
+        assert_eq!(registry.take_shutdown(), None);
+        assert!(registry.browser_closed(second_tab, 20));
+        assert!(registry.window_destroyed(second));
+        assert_eq!(registry.take_shutdown(), Some(Shutdown::Normal));
     }
 
     #[test]

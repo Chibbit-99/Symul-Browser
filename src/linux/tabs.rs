@@ -521,7 +521,10 @@ impl Tabs {
                 self.dismiss_shelf(window);
                 self.dismiss_find(window);
                 self.dismiss_switcher(window);
-                menu.open(window, self.can_open_tab());
+                let can_open_window = self
+                    .normal_window_request_source(window)
+                    .is_some_and(|(owner, id)| owner.can_request_normal_window(window, id));
+                menu.open(window, self.can_open_tab(), can_open_window);
             }
             return;
         }
@@ -540,6 +543,12 @@ impl Tabs {
         let command = match action {
             MenuAction::Toggle | MenuAction::TabBarAppearance => return,
             MenuAction::NewTab => NEW_TAB,
+            MenuAction::NewWindow => {
+                if let Some((owner, id)) = self.normal_window_request_source(window) {
+                    owner.request_normal_window(window, id);
+                }
+                return;
+            }
             MenuAction::Find => find_bar::OPEN_FIND,
             MenuAction::CloseTab => CLOSE_TAB,
             MenuAction::TabSwitcher => tab_switcher::TOGGLE,
@@ -551,6 +560,60 @@ impl Tabs {
             }
         };
         self.on_accelerator(window, command);
+    }
+
+    fn normal_window_request_source(&self, supplied: &Window) -> Option<(&Rc<WindowOwner>, i32)> {
+        let owner = self.window_owner.get()?;
+        let (actual, id) = self.normal_window_source()?;
+        let mut supplied_view = View::from(supplied);
+        (actual.is_same(Some(&mut supplied_view)) != 0).then_some((owner, id))
+    }
+
+    // Read only an exact currently mounted browser. This does not consult the
+    // omnibox, a captured Window handle, another tab, or a global active window.
+    pub(super) fn normal_window_source(&self) -> Option<(Window, i32)> {
+        if currently_on(ThreadId::UI) == 0 || self.destroyed.get() {
+            return None;
+        }
+        let id = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        if self.tab_closes.try_borrow().ok()?.contains_key(&id)
+            || !self.browsers.try_borrow().ok()?.contains(&id)
+        {
+            return None;
+        }
+        let view = self
+            .views
+            .try_borrow()
+            .ok()?
+            .iter()
+            .find(|entry| entry.id == id)?
+            .view
+            .clone();
+        if view.is_valid() == 0 || view.is_attached() == 0 || view.is_drawn() == 0 {
+            return None;
+        }
+        let window = view.window()?;
+        if window.is_valid() == 0 || window.is_closed() != 0 || window.is_active() == 0 {
+            return None;
+        }
+        let mut actual_view = View::from(&view);
+        let mut deck = window.view_for_id(CONTENT_DECK)?;
+        if view.parent_view()?.is_same(Some(&mut deck)) == 0
+            || window
+                .view_for_id(navigation::ACTIVE_VIEW_ID)?
+                .is_same(Some(&mut actual_view))
+                == 0
+        {
+            return None;
+        }
+        let mut browser = view.browser()?;
+        if browser.is_valid() == 0
+            || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut actual_view))
+                == 0
+        {
+            return None;
+        }
+        Some((window, browser.identifier()))
     }
 
     fn find_bar(&self) -> Option<FindBar> {

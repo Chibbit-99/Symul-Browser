@@ -1,34 +1,87 @@
-//! UI-thread adapter for the application's one existing native host window.
+//! UI-thread adapter for ordinary host windows and their exact close receipts.
 
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    collections::BTreeMap,
+    rc::{Rc, Weak},
 };
 
 use cef::*;
 
-use super::window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime};
+use super::{
+    HostWindow, Tabs,
+    window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
+};
 
-#[derive(Default)]
+pub(super) type OwnedWindows = RefCell<BTreeMap<WindowId, Rc<Tabs>>>;
+
 pub(super) struct ProcessLifetime {
     state: RefCell<WindowLifetime>,
+    // The run loop owns this registry. Each Tabs strongly owns its WindowOwner
+    // and hence the ProcessLifetime; keep only a weak link in the other direction.
+    owned: Weak<OwnedWindows>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
 }
 
 impl ProcessLifetime {
+    pub(super) fn new(owned: &Rc<OwnedWindows>) -> Self {
+        Self {
+            state: RefCell::default(),
+            owned: Rc::downgrade(owned),
+            pending_error: Cell::default(),
+            finished: Cell::default(),
+        }
+    }
+
+    fn owned(&self) -> Rc<OwnedWindows> {
+        self.owned
+            .upgrade()
+            .unwrap_or_else(|| inconsistent("the application lost its tab owner registry"))
+    }
+
+    fn pinned_tabs(&self, id: WindowId) -> Option<Rc<Tabs>> {
+        self.owned().borrow().get(&id).cloned()
+    }
+
+    fn open_normal_window(self: &Rc<Self>, source: WindowId, browser_id: i32) {
+        let id = self
+            .state
+            .borrow_mut()
+            .reserve_normal_window(source, browser_id);
+        let Some(id) = id else {
+            return;
+        };
+        let owner = self.make_owner(id, OwnerKind::Secondary);
+        let tabs = owner.pin_fresh_tabs();
+        let mut delegate = HostWindow::new(
+            symul::launch::start_page().to_owned(),
+            Rc::clone(&owner),
+            tabs,
+        );
+        if window_create_top_level(Some(&mut delegate)).is_none() {
+            owner.create_aborted();
+        }
+    }
+
     pub(super) fn primary(self: &Rc<Self>) -> Rc<WindowOwner> {
         let Some(id) = self.state.borrow_mut().reserve_primary() else {
             inconsistent("could not reserve the primary window");
         };
+        self.make_owner(id, OwnerKind::Primary)
+    }
+
+    fn make_owner(self: &Rc<Self>, id: WindowId, kind: OwnerKind) -> Rc<WindowOwner> {
         let Some(marker) = id.native_view_id() else {
-            inconsistent("the primary window has no native identity");
+            inconsistent("a reserved window has no native identity");
         };
         Rc::new(WindowOwner {
             process: Rc::clone(self),
             id,
             marker,
+            kind,
             destroying: Cell::new(false),
+            queued_open: Cell::new(false),
         })
     }
 
@@ -43,6 +96,9 @@ impl ProcessLifetime {
     fn maybe_quit(&self) {
         let receipt = self.state.borrow_mut().take_shutdown();
         if let Some(receipt) = receipt {
+            if !self.owned().borrow().is_empty() {
+                inconsistent("the lifetime ended before its tabs were released");
+            }
             if receipt == Shutdown::StartupFailed && self.pending_error.get().is_none() {
                 self.pending_error
                     .set(Some("The first window did not become ready"));
@@ -53,16 +109,89 @@ impl ProcessLifetime {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum OwnerKind {
+    Primary,
+    Secondary,
+    #[cfg(test)]
+    FixtureSecondary,
+}
+
 /// The native window delegate and Tabs share this owner, but it retains neither
 /// of them nor any native Window/Browser handles.
 pub(super) struct WindowOwner {
     process: Rc<ProcessLifetime>,
     id: WindowId,
     marker: i32,
+    kind: OwnerKind,
     destroying: Cell<bool>,
+    queued_open: Cell<bool>,
 }
 
 impl WindowOwner {
+    pub(super) fn pin_fresh_tabs(self: &Rc<Self>) -> Rc<Tabs> {
+        let tabs = Rc::new(Tabs::default());
+        tabs.bind_window_owner(Rc::clone(self));
+        let old = self
+            .process
+            .owned()
+            .borrow_mut()
+            .insert(self.id, Rc::clone(&tabs));
+        if old.is_some() {
+            inconsistent("tabs were already registered to the native window");
+        }
+        tabs
+    }
+
+    fn release_drained_tabs(&self) {
+        if self.process.state.borrow().retains_window(self.id) {
+            return;
+        }
+        // Explicit separate statement: destruction must not run Drop callbacks
+        // while the app registry or lifetime reducer is mutably borrowed.
+        let tabs = self.process.owned().borrow_mut().remove(&self.id);
+        drop(tabs);
+    }
+
+    pub(super) fn can_request_normal_window(&self, window: &Window, browser_id: i32) -> bool {
+        self.owns(window)
+            && !self.destroying.get()
+            && !self.queued_open.get()
+            && window.is_closed() == 0
+            && window.is_active() != 0
+            && self
+                .process
+                .state
+                .borrow()
+                .can_reserve_normal_window(self.id, browser_id)
+    }
+
+    pub(super) fn request_normal_window(self: &Rc<Self>, window: &Window, browser_id: i32) {
+        if !self.can_request_normal_window(window, browser_id) {
+            return;
+        }
+        self.queued_open.set(true);
+        let mut task = OpenNormalWindow::new(Rc::downgrade(self), browser_id);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.queued_open.set(false);
+        }
+    }
+
+    fn handle_normal_window_request(&self, browser_id: i32) {
+        if !self.queued_open.replace(false) {
+            return;
+        }
+        let Some(tabs) = self.process.pinned_tabs(self.id) else {
+            return;
+        };
+        let Some((window, current)) = tabs.normal_window_source() else {
+            return;
+        };
+        if current == browser_id && self.can_request_normal_window(&window, browser_id) {
+            self.process.open_normal_window(self.id, browser_id);
+        }
+    }
+
     #[cfg(test)]
     pub(super) fn fixture_id(&self) -> WindowId {
         self.id
@@ -71,15 +200,7 @@ impl WindowOwner {
     #[cfg(test)]
     pub(super) fn fixture_secondary(&self) -> Option<Rc<Self>> {
         let id = self.process.state.borrow_mut().reserve_secondary(self.id)?;
-        let Some(marker) = id.native_view_id() else {
-            inconsistent("the fixture window has no native identity");
-        };
-        Some(Rc::new(Self {
-            process: Rc::clone(&self.process),
-            id,
-            marker,
-            destroying: Cell::new(false),
-        }))
+        Some(self.process.make_owner(id, OwnerKind::FixtureSecondary))
     }
 
     pub(super) fn created(&self, window: &Window) {
@@ -112,9 +233,12 @@ impl WindowOwner {
         {
             inconsistent("native window creation failed after registering a window");
         }
-        self.process
-            .pending_error
-            .set(Some("Could not create the main window"));
+        if self.kind == OwnerKind::Primary {
+            self.process
+                .pending_error
+                .set(Some("Could not create the main window"));
+        }
+        self.release_drained_tabs();
         self.process.maybe_quit();
     }
 
@@ -136,7 +260,9 @@ impl WindowOwner {
         {
             inconsistent("could not record native window installation failure");
         }
-        self.process.pending_error.set(Some(message));
+        if self.kind == OwnerKind::Primary {
+            self.process.pending_error.set(Some(message));
+        }
     }
 
     pub(super) fn begin_destroy(&self, window: &Window) -> bool {
@@ -147,6 +273,7 @@ impl WindowOwner {
             inconsistent("native window destruction did not match its registered owner");
         }
         self.destroying.set(true);
+        self.queued_open.set(false);
         true
     }
 
@@ -156,6 +283,7 @@ impl WindowOwner {
         }
         #[cfg(test)]
         super::window_lifetime_fixture::window_destroyed(self.id);
+        self.release_drained_tabs();
         self.process.maybe_quit();
     }
 
@@ -190,6 +318,7 @@ impl WindowOwner {
         {
             inconsistent("could not cancel an uncreated browser reservation");
         }
+        self.release_drained_tabs();
         self.process.maybe_quit();
     }
 
@@ -216,7 +345,23 @@ impl WindowOwner {
 
     /// Called only after all native work associated with this close callback.
     pub(super) fn browser_close_cleanup_complete(&self) {
+        self.release_drained_tabs();
         self.process.maybe_quit();
+    }
+}
+
+wrap_task! {
+    struct OpenNormalWindow {
+        source: Weak<WindowOwner>,
+        browser_id: i32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(source) = self.source.upgrade() {
+                source.handle_normal_window_request(self.browser_id);
+            }
+        }
     }
 }
 
