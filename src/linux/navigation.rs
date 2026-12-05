@@ -975,7 +975,11 @@ mod tests {
         event.is_system_key = 0;
         assert_eq!(page_shortcut(&event, false), None);
         event.is_system_key = 1;
-        for event_type in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+        for event_type in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
             event.type_ = event_type;
             assert_eq!(page_shortcut(&event, false), None);
         }
