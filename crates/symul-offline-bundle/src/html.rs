@@ -626,6 +626,15 @@ fn rewrite_hyperlink_href(
     }
 }
 
+fn is_stripped_link_attr(lower: &str) -> bool {
+    matches!(lower, "integrity" | "crossorigin" | "ping")
+        || matches!(lower, "imagesrcset" | "imagesizes")
+}
+
+fn is_smil_tag(lower: &str) -> bool {
+    matches!(lower, "set" | "animate" | "animatetransform" | "animatemotion")
+}
+
 fn emit_link_tag(
     tag: &ParsedStartTag,
     base: &CanonicalUrl,
@@ -683,10 +692,7 @@ fn emit_link_tag(
             bundler.report.stripped_event_attributes += 1;
             continue;
         }
-        if matches!(
-            lower.as_str(),
-            "integrity" | "crossorigin" | "ping" | "imagesrcset" | "imagesizes"
-        ) {
+        if is_stripped_link_attr(&lower) {
             continue;
         }
         if lower == "href" {
@@ -723,10 +729,7 @@ fn emit_sanitized_start_tag(
 
     let is_anchor = matches!(tag.lower_name.as_str(), "a" | "area");
     let is_form = tag.lower_name == "form";
-    let is_smil = matches!(
-        tag.lower_name.as_str(),
-        "set" | "animate" | "animatetransform" | "animatemotion"
-    );
+    let is_smil = is_smil_tag(&tag.lower_name);
 
     for attr in &tag.attrs {
         let lower = attr.name.to_ascii_lowercase();

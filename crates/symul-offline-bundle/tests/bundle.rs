@@ -390,26 +390,20 @@ fn writer_never_overwrites_existing_files_or_directories() {
 #[test]
 fn limits_and_url_policy_reject_invalid_inputs() {
     let file_doc = BundleInput::new("file:///tmp/index.html", "<p>x</p>", &[]);
-    assert!(matches!(
-        build_bundle(&file_doc),
-        Err(BundleError::InvalidDocumentUrl)
-    ));
+    let file_err = build_bundle(&file_doc).unwrap_err();
+    assert!(matches!(file_err, BundleError::InvalidDocumentUrl));
 
     let cred_doc = BundleInput::new("https://user:secret@example.com/", "<p>x</p>", &[]);
-    assert!(matches!(
-        build_bundle(&cred_doc),
-        Err(BundleError::InvalidDocumentUrl)
-    ));
+    let cred_err = build_bundle(&cred_doc).unwrap_err();
+    assert!(matches!(cred_err, BundleError::InvalidDocumentUrl));
 
     let dup = vec![
         SuppliedResource::css("https://example.com:443/a.css", "p {}"),
         SuppliedResource::css("https://EXAMPLE.com/a.css", "p {}"),
     ];
     let dup_input = BundleInput::new("https://example.com/", "<p>x</p>", &dup);
-    assert!(matches!(
-        build_bundle(&dup_input),
-        Err(BundleError::DuplicateResourceUrl(_))
-    ));
+    let dup_err = build_bundle(&dup_input).unwrap_err();
+    assert!(matches!(dup_err, BundleError::DuplicateResourceUrl(_)));
 
     let bad_utf8 = vec![SuppliedResource::new(
         "https://example.com/bad.css",
@@ -418,18 +412,14 @@ fn limits_and_url_policy_reject_invalid_inputs() {
     )];
     let bad_html = "<link rel=\"stylesheet\" href=\"/bad.css\">";
     let bad_input = BundleInput::new("https://example.com/", bad_html, &bad_utf8);
-    assert!(matches!(
-        build_bundle(&bad_input),
-        Err(BundleError::InvalidUtf8Resource(_))
-    ));
+    let bad_err = build_bundle(&bad_input).unwrap_err();
+    assert!(matches!(bad_err, BundleError::InvalidUtf8Resource(_)));
 
     let mut small_limits = BundleInput::new("https://example.com/", "<p>0123456789</p>", &[]);
     small_limits.limits = BundleLimits {
         max_html_bytes: 5,
         ..BundleLimits::default()
     };
-    assert!(matches!(
-        build_bundle(&small_limits),
-        Err(BundleError::LimitExceeded("HTML byte size"))
-    ));
+    let limit_err = build_bundle(&small_limits).unwrap_err();
+    assert!(matches!(limit_err, BundleError::LimitExceeded("HTML byte size")));
 }

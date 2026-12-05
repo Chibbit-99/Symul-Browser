@@ -188,15 +188,9 @@ impl fmt::Display for BundleError {
             Self::InvalidResourceUrl(url) => {
                 write!(f, "invalid supplied resource HTTP(S) URL: {url}")
             }
-            Self::DuplicateResourceUrl(url) => {
-                write!(f, "duplicate supplied resource URL: {url}")
-            }
-            Self::InvalidUtf8Resource(url) => {
-                write!(f, "text resource is not valid UTF-8: {url}")
-            }
-            Self::LimitExceeded(bound) => {
-                write!(f, "offline bundle limit exceeded: {bound}")
-            }
+            Self::DuplicateResourceUrl(url) => write!(f, "duplicate supplied resource URL: {url}"),
+            Self::InvalidUtf8Resource(url) => write!(f, "text resource is not valid UTF-8: {url}"),
+            Self::LimitExceeded(bound) => write!(f, "offline bundle limit exceeded: {bound}"),
             Self::InvalidDestination(reason) => {
                 write!(f, "invalid offline bundle destination: {reason}")
             }
