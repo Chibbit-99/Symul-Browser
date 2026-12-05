@@ -40,6 +40,8 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
+#[cfg(test)]
+mod window_lifetime;
 
 use tabs::Tabs;
 
