@@ -533,7 +533,10 @@ fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
         restarted.match_artifact_measurement(&offer, ARTIFACT, NOW),
         Err(Reject::StaleOffer)
     );
-    assert_eq!(restarted.evaluate(&ten, SIGNATURE, NOW), Err(Reject::Replay));
+    assert_eq!(
+        restarted.evaluate(&ten, SIGNATURE, NOW),
+        Err(Reject::Replay)
+    );
     assert_eq!(
         restarted.evaluate(&older, SIGNATURE, NOW),
         Err(Reject::SequenceRollback)
