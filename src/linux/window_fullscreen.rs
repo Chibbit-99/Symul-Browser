@@ -329,13 +329,17 @@ mod tests {
     #[test]
     fn both_receipts_gate_entry_and_exit_to_original_bounds() {
         let mut state = TransitionState::default();
-        let entry = state.begin(owner(1), owner(17), false, NORMAL, MONITOR).unwrap();
+        let entry = state
+            .begin(owner(1), owner(17), false, NORMAL, MONITOR)
+            .unwrap();
         assert!(!state.confirm(entry.ticket, owner(17), true, MONITOR));
         state.note_cef(entry.ticket);
         assert!(!state.confirm(entry.ticket, owner(17), true, NORMAL));
         assert!(!state.confirm(entry.ticket, owner(17), false, MONITOR));
         assert!(state.confirm(entry.ticket, owner(17), true, MONITOR));
-        let exit = state.begin(owner(1), owner(17), true, MONITOR, MONITOR).unwrap();
+        let exit = state
+            .begin(owner(1), owner(17), true, MONITOR, MONITOR)
+            .unwrap();
         assert_ne!(entry.ticket, exit.ticket);
         state.note_cef(exit.ticket);
         assert!(!state.confirm(exit.ticket, owner(17), false, MONITOR));
@@ -345,12 +349,18 @@ mod tests {
     #[test]
     fn exact_owner_rejects_foreign_and_stale_receipts_and_reentry() {
         let mut state = TransitionState::default();
-        let entry = state.begin(owner(1), owner(17), false, NORMAL, MONITOR).unwrap();
+        let entry = state
+            .begin(owner(1), owner(17), false, NORMAL, MONITOR)
+            .unwrap();
         let foreign = TransitionTicket {
             owner: owner(2),
             ..entry.ticket
         };
-        assert!(state.begin(owner(1), owner(17), false, NORMAL, MONITOR).is_none());
+        assert!(
+            state
+                .begin(owner(1), owner(17), false, NORMAL, MONITOR)
+                .is_none()
+        );
         state.note_cef(foreign);
         assert!(!state.confirm(entry.ticket, owner(17), true, MONITOR));
         state.note_cef(entry.ticket);
@@ -363,18 +373,32 @@ mod tests {
     #[test]
     fn timeout_does_not_turn_a_late_event_into_a_receipt() {
         let mut state = TransitionState::default();
-        let entry = state.begin(owner(1), owner(17), false, NORMAL, MONITOR).unwrap();
+        let entry = state
+            .begin(owner(1), owner(17), false, NORMAL, MONITOR)
+            .unwrap();
         state.expire(entry.ticket);
         state.note_cef(entry.ticket);
         assert!(!state.confirm(entry.ticket, owner(17), true, MONITOR));
-        assert!(state.begin(owner(1), owner(17), false, NORMAL, MONITOR).is_none());
+        assert!(
+            state
+                .begin(owner(1), owner(17), false, NORMAL, MONITOR)
+                .is_none()
+        );
     }
 
     #[test]
     fn refuses_external_fullscreen_and_geometry_already_at_monitor_size() {
         let mut state = TransitionState::default();
-        assert!(state.begin(owner(1), owner(17), true, MONITOR, MONITOR).is_none());
-        assert!(state.begin(owner(1), owner(17), false, MONITOR, MONITOR).is_none());
+        assert!(
+            state
+                .begin(owner(1), owner(17), true, MONITOR, MONITOR)
+                .is_none()
+        );
+        assert!(
+            state
+                .begin(owner(1), owner(17), false, MONITOR, MONITOR)
+                .is_none()
+        );
     }
 
     #[test]

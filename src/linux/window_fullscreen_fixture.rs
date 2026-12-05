@@ -187,11 +187,7 @@ impl Fixture {
 
 /// Called before the ordinary PageInput key dispatch. Editable content stays
 /// out of scope. The harness opens no overlay and verifies native focus.
-pub(super) fn page_key(
-    browser: &mut Browser,
-    event: &KeyboardInputEvent,
-    editable: bool,
-) -> bool {
+pub(super) fn page_key(browser: &mut Browser, event: &KeyboardInputEvent, editable: bool) -> bool {
     let Some(fixture) = fixture() else {
         return false;
     };
@@ -217,7 +213,10 @@ pub(super) fn page_key(
     if !fixture.editor_confirmed.get() || fixture.stage.get() >= 2 {
         return true;
     }
-    if let Some(ticket) = fixture.adapter.request(&window, &window, browser, event, true) {
+    if let Some(ticket) = fixture
+        .adapter
+        .request(&window, &window, browser, event, true)
+    {
         fixture.pending.set(Some(Pending {
             ticket,
             deadline: Instant::now() + WITNESS_TIMEOUT,
@@ -235,7 +234,10 @@ pub(super) fn address_key(window: &Window, field: &Textfield, event: &KeyEvent) 
     };
     if fixture.owns(window)
         && field.has_focus() != 0
-        && matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN)
+        && matches!(
+            event.type_,
+            KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN
+        )
         && matches!(event.windows_key_code, KEY_FULLSCREEN | KEY_DRAFT_PROBE)
         && event.modifiers & CEF_MODIFIERS == 0
         && CefString::from(&field.text()).to_string() == fixture.config.draft
@@ -338,7 +340,10 @@ mod tests {
     fn witness_requires_exact_xid_stage_mode_and_bounds() {
         let (mode, bounds) = decode_witness("400002 1 on 0 0 1024 768\n", "400002", 1).unwrap();
         assert!(mode);
-        assert_eq!((bounds.x, bounds.y, bounds.width, bounds.height), (0, 0, 1024, 768));
+        assert_eq!(
+            (bounds.x, bounds.y, bounds.width, bounds.height),
+            (0, 0, 1024, 768)
+        );
         for raw in [
             "400009 1 on 0 0 1024 768\n",
             "400002 2 on 0 0 1024 768\n",
