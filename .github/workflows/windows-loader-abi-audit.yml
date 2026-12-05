@@ -182,7 +182,7 @@ jobs:
           }
 
       - name: Require an exact delayed import and no eager CEF import without loading DLL
-        run: |
+        run: &inspect_inert_pe |
           $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
           if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
             throw 'Expected x64 Release DLL is missing; no debug fallback.'
@@ -192,9 +192,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Attribute the CRT directive without loading the linked DLL
-        run: |
+        env:
+          SYMUL_CRT_AUDIT_DIR: swabi
+        run: &inspect_inert_crt |
           # This attribution pass is independent of the successful inert PE check.
-          $dir = Join-Path $env:RUNNER_TEMP 'swabi'
+          if ($env:SYMUL_CRT_AUDIT_DIR -cnotin @('swabi', 'swabi-static')) {
+            throw 'Only the two guarded local ABI audit paths are supported.'
+          }
+          $dir = Join-Path $env:RUNNER_TEMP $env:SYMUL_CRT_AUDIT_DIR
           $contract = Join-Path $dir 'contract.obj'
           $map = Join-Path $dir 'link.map'
           $toolDir = $env:SYMUL_ABI_MSVC_BIN
@@ -297,6 +302,10 @@ jobs:
                 -not ($directives -match 'File Type:\s*COFF OBJECT')) {
               throw "Could not inspect directives for the exact object: $($object.name)"
             }
+            if ($env:SYMUL_CRT_AUDIT_DIR -ceq 'swabi-static' -and
+                ($directives -match 'RuntimeLibrary=(?:MD_|MTd_)|/DEFAULTLIB:"?(?:msvcrt|msvcrtd|msvcprt|msvcprtd|libcmtd|libcpmtd|ucrt|ucrtd|libucrtd|vcruntime|vcruntimed|libvcruntimed)(?:\.lib)?"?(?:\s|$)')) {
+              throw "Selected B object requests a dynamic or debug CRT: $($object.name)"
+            }
             Write-Host "Exact object: $($object.name)"
             Get-FileHash -LiteralPath $object.path -Algorithm SHA256
             $crt = @($directives | Where-Object { $_ -match '/DEFAULTLIB:|/FAILIFMISMATCH:.*RuntimeLibrary' })
@@ -312,3 +321,147 @@ jobs:
           }
           Write-Host "Direct LIBCMT attributed to retained official member(s): $($officialLibcmt -join ', ')"
           Write-Host 'Object provenance only: no CRT compatibility, DLL load, signer, launch, or sandbox claim.'
+
+      - name: B — link the same inert x64 client with target-wide static Rust CRT
+        run: |
+          # All default A checks precede this. Reuse its exact manifest, SDK
+          # and /MT COFF contract, not any A target/CMake output.
+          if (-not $env:CEF_PATH -or -not $env:DELAY_PROBE_MANIFEST -or
+              -not $env:SYMUL_ABI_MSVC_BIN -or $env:TARGET -cne 'x86_64-pc-windows-msvc') {
+            throw 'Verified inputs from the completed A control are required.'
+          }
+          foreach ($key in @('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS',
+                              'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS')) {
+            if (Test-Path "Env:$key") { throw "Competing Rust flag environment is set: $key" }
+          }
+          $a = Join-Path $env:RUNNER_TEMP 'swabi'
+          $b = Join-Path $env:RUNNER_TEMP 'swabi-static'
+          $target = Join-Path $env:RUNNER_TEMP 'swt-static'
+          $priorTarget = $env:CARGO_TARGET_DIR
+          if ($priorTarget -cne (Join-Path $env:RUNNER_TEMP 'swt') -or
+              (Test-Path -LiteralPath $b) -or (Test-Path -LiteralPath $target)) {
+            throw 'B requires the exact A control and fresh, separate B outputs.'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or @($vs).Count -ne 1 -or
+              -not (Test-Path -LiteralPath $vs -PathType Container)) {
+            throw 'Cannot identify exactly one installed Microsoft x64 toolchain.'
+          }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll') -ErrorAction Stop
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          if ((Split-Path -Parent $cl.Source) -cne $env:SYMUL_ABI_MSVC_BIN) {
+            throw 'B must reuse the exact native compiler selected by A.'
+          }
+          if (-not $env:VCToolsInstallDir -or -not $env:WindowsSdkDir -or
+              -not $env:WindowsSDKLibVersion -or -not $env:LIB) {
+            throw 'Existing x64 MSVC and Windows SDK library roots are not configured.'
+          }
+
+          function Require-Library([string]$Directory, [string]$Name) {
+            $expected = [IO.Path]::GetFullPath($Directory).TrimEnd('\')
+            $active = @($env:LIB -split ';' | Where-Object { $_ } | ForEach-Object {
+              [IO.Path]::GetFullPath($_).TrimEnd('\')
+            })
+            $instances = @($active | Where-Object {
+              Test-Path -LiteralPath (Join-Path $_ $Name) -PathType Leaf
+            } | Select-Object -Unique)
+            if ($instances.Count -ne 1 -or $instances[0] -ine $expected) {
+              throw "No unique approved x64 SDK/toolchain library: $Name"
+            }
+            $file = Get-Item -LiteralPath (Join-Path $expected $Name) -ErrorAction Stop
+            if ($file.Length -le 0 -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+              throw "Not a regular library input: $Name"
+            }
+            Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256
+          }
+
+          $vc = Join-Path $env:VCToolsInstallDir 'lib\x64'
+          $sdk = Join-Path $env:WindowsSdkDir ('Lib\' + $env:WindowsSDKLibVersion.TrimEnd('\'))
+          foreach ($name in @('libcmt.lib', 'libcpmt.lib', 'libvcruntime.lib', 'delayimp.lib')) {
+            Require-Library $vc $name
+          }
+          Require-Library (Join-Path $sdk 'ucrt\x64') 'libucrt.lib'
+          Require-Library (Join-Path $sdk 'um\x64') 'wintrust.lib'
+
+          $baseline = @(rustc "+$env:RUST_VERSION" --target $env:TARGET --print cfg)
+          if ($LASTEXITCODE -ne 0 -or $baseline -contains 'target_feature="crt-static"') {
+            throw 'The pinned compiler default CRT is not verified distinct from B.'
+          }
+          New-Item -ItemType Directory -Path $b | Out-Null
+          $obj = Join-Path $b 'contract.obj'
+          $sourceObj = Join-Path $a 'contract.obj'
+          Copy-Item -LiteralPath $sourceObj -Destination $obj
+          if ((Get-FileHash -LiteralPath $sourceObj).Hash -cne (Get-FileHash -LiteralPath $obj).Hash) {
+            throw 'B must link a byte-identical copy of the exact A /MT diagnostic object.'
+          }
+          $map = Join-Path $b 'link.map'
+          $log = Join-Path $b 'rust-link.log'
+
+          $env:CARGO_TERM_COLOR = 'never'
+          $env:CARGO_TARGET_DIR = $target
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          try {
+            cargo "+$env:RUST_VERSION" rustc -vv --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- --print link-args -C link-arg=/DELAYLOAD:libcef.dll -C "link-arg=$obj" -C link-arg=wintrust.lib -C link-arg=/INCLUDE:symul_cef_contract_anchor_main -C link-arg=/INCLUDE:symul_cef_contract_anchor_child -C "link-arg=/MAP:$map" 2>&1 |
+              Tee-Object -FilePath $log
+            $status = $LASTEXITCODE
+          } finally {
+            Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS
+            $env:CARGO_TARGET_DIR = $priorTarget
+          }
+          if ($status -ne 0) { exit $status }
+
+          $lines = @(Get-Content -LiteralPath $log)
+          if ($lines -match '\bLNK(?:4098|2038)\b') {
+            throw 'The static B link still reported a CRT conflict.'
+          }
+          $targetRustc = @($lines | ForEach-Object {
+            $match = [regex]::Match($_, '\bRunning\b.*\brustc(?:\.exe)?["]?\s+(?<args>.*)$')
+            if ($match.Success) {
+              $argsOnly = $match.Groups['args'].Value
+              if ($argsOnly -match ' --target(?:=|\s+)["]?x86_64-pc-windows-msvc(?:["\s]|$)') {
+                $argsOnly
+              }
+            }
+          })
+          foreach ($crate in @('cef_dll_sys', 'cef', 'symul_windows_preview')) {
+            $crateArg = '--crate-name\s+' + [regex]::Escape($crate) + '(?:["\s]|$)'
+            if (-not ($targetRustc -match $crateArg)) {
+              throw "B target invocation could not be verified for $crate."
+            }
+          }
+          foreach ($invocation in $targetRustc) {
+            $featureArgs = [regex]::Matches($invocation, 'target-feature=(?<v>[+a-zA-Z0-9,._-]+)')
+            $crt = @($featureArgs | ForEach-Object { $_.Groups['v'].Value -split ',' } |
+              Where-Object { $_ -in @('+crt-static', '-crt-static') })
+            if ($crt.Count -ne 1 -or $crt[0] -cne '+crt-static') {
+              throw 'A target Rust crate did not receive exactly the B static CRT selection.'
+            }
+          }
+
+          $link = @($lines | Where-Object {
+            $_ -match '(?:^|["\\/])link\.exe(?:["\s]|$)' -and $_ -match '/DELAYLOAD:libcef\.dll' -and
+            $_ -match '/OUT:"?[^"]*symul_windows_preview\.dll' -and $_ -match '/INCLUDE:symul_cef_contract_anchor_main'
+          })
+          if ($link.Count -ne 1 -or
+              $link[0] -notmatch '(?:[/-]defaultlib:"?libcmt(?:\.lib)?|[\s"\\/]libcmt\.lib)(?=["\s]|$)' -or
+              $link[0] -match '[/-](?:nodefaultlib|ignore)(?=[:\s"]|$)') {
+            throw 'Final B linker selection is missing, ambiguous or not the expected Release static CRT.'
+          }
+          $mixed = '(?i)(?:[/-]defaultlib:|[\\/"\s])(?:msvcrt|msvcrtd|msvcprt|msvcprtd|libcmtd|libcpmtd|ucrt|ucrtd|libucrtd|vcruntime|vcruntimed|libvcruntimed)(?:\.lib)?(?=["\s]|$)'
+          if ($link[0] -match $mixed) {
+            throw 'The final B linker arguments still request a dynamic or debug CRT library.'
+          }
+          Write-Host 'Static B target/library selection witnessed. Inert PE and object checks still follow.'
+
+      - name: B — apply the unchanged inert PE import and export gate
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}\swt-static
+        run: *inspect_inert_pe
+
+      - name: B — attribute retained official CRT directives without loading code
+        env:
+          CARGO_TARGET_DIR: ${{ runner.temp }}\swt-static
+          SYMUL_CRT_AUDIT_DIR: swabi-static
+        run: *inspect_inert_crt
