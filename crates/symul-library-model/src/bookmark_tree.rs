@@ -139,7 +139,10 @@ impl BookmarkTree {
     /// gives None. The scan is capped by MAX_ENTRIES.
     pub fn children(&self, parent: Option<FolderId>) -> Option<impl Iterator<Item = &Row>> {
         if let Some(folder) = parent
-            && !self.rows.iter().any(|row| row.id == EntryId::Folder(folder))
+            && !self
+                .rows
+                .iter()
+                .any(|row| row.id == EntryId::Folder(folder))
         {
             return None;
         }
