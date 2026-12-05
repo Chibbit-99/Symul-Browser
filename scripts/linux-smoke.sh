@@ -407,10 +407,7 @@ wait_recent_paint() {
         empty-recent) (( height >= 33 && height <= 55 )) && stable=$((stable + 1)) || stable=0 ;;
         *) return 1 ;;
       esac
-      if (( stable >= 2 )); then
-        printf 'omni paint %s: %s\n' "$mode" "$last"
-        return 0
-      fi
+      (( stable >= 2 )) && return 0
     else
       stable=0
     fi
@@ -2133,10 +2130,7 @@ wait_omni_paint() {
   for _ in {1..40}; do
     if last="$(omni_paint "$mode" 2>&1)"; then
       stable=$((stable + 1))
-      if (( stable >= 2 )); then
-        printf 'omni paint %s: %s\n' "$mode" "$last"
-        return 0
-      fi
+      (( stable >= 2 )) && return 0
     else
       stable=0
     fi
