@@ -1,7 +1,10 @@
+use std::num::NonZeroU32;
+use symul_update_policy::ReleaseVersion::Stable;
 use symul_update_policy::{
     Architecture, ArtifactKind, ArtifactMeasurement, Channel, Checkpoint, CheckpointStore,
     CheckpointWriteError, Decision, MANIFEST_BYTES, MAX_ARTIFACT_BYTES, MAX_LIFETIME_SECONDS,
-    MAX_SIGNATURE_BYTES, ManifestAuthenticator, Offer, Platform, Policy, Reject, Target, Version,
+    MAX_SIGNATURE_BYTES, ManifestAuthenticator, Offer, PREVIEW_MANIFEST_BYTES, Platform, Policy,
+    Reject, ReleaseVersion, Target, Version,
 };
 
 const TARGET: Target = Target {
@@ -9,6 +12,10 @@ const TARGET: Target = Target {
     architecture: Architecture::X86_64,
     channel: Channel::Stable,
     artifact: ArtifactKind::Deb,
+};
+const PREVIEW_TARGET: Target = Target {
+    channel: Channel::Preview,
+    ..TARGET
 };
 const INSTALLED: Version = Version(1, 1, 9);
 const LATER: Version = Version(1, 2, 0);
@@ -40,7 +47,26 @@ fn manifest(seq: u64, version: Version) -> [u8; MANIFEST_BYTES] {
     b
 }
 
-struct FixtureOnly(Vec<[u8; MANIFEST_BYTES]>);
+fn preview(base: Version, ordinal: u32) -> ReleaseVersion {
+    ReleaseVersion::Preview(base, NonZeroU32::new(ordinal).unwrap())
+}
+
+fn preview_manifest(seq: u64, base: Version, ordinal: u32) -> [u8; PREVIEW_MANIFEST_BYTES] {
+    let mut b = [0; PREVIEW_MANIFEST_BYTES];
+    b[..MANIFEST_BYTES].copy_from_slice(&manifest(seq, base));
+    b[..8].copy_from_slice(b"SYMUPD2\0");
+    b[10] = 2;
+    b[MANIFEST_BYTES..].copy_from_slice(&ordinal.to_be_bytes());
+    b
+}
+
+struct FixtureOnly(Vec<Vec<u8>>);
+
+impl FixtureOnly {
+    fn from_payloads<T: AsRef<[u8]>>(payloads: impl IntoIterator<Item = T>) -> Self {
+        Self(payloads.into_iter().map(|p| p.as_ref().to_vec()).collect())
+    }
+}
 
 impl ManifestAuthenticator for FixtureOnly {
     fn authenticate(&self, exact_manifest: &[u8], signature: &[u8]) -> bool {
@@ -68,9 +94,9 @@ impl CheckpointStore for FixtureStore {
 fn policy(input: &[[u8; MANIFEST_BYTES]]) -> Policy<FixtureOnly, FixtureStore> {
     Policy::new(
         TARGET,
-        INSTALLED,
+        Stable(INSTALLED),
         None,
-        FixtureOnly(input.to_vec()),
+        FixtureOnly::from_payloads(input),
         FixtureStore::default(),
     )
     .unwrap()
@@ -87,7 +113,7 @@ fn available(result: Result<Decision, Reject>) -> Offer {
 fn denied_by_default_and_mutated_bytes_cannot_advance_state() {
     let original = manifest(10, LATER);
     let mut unconfigured =
-        Policy::new(TARGET, INSTALLED, None, (), FixtureStore::default()).unwrap();
+        Policy::new(TARGET, Stable(INSTALLED), None, (), FixtureStore::default()).unwrap();
     assert_eq!(
         unconfigured.evaluate(&original, SIGNATURE, NOW),
         Err(Reject::Unauthenticated)
@@ -106,7 +132,7 @@ fn denied_by_default_and_mutated_bytes_cannot_advance_state() {
     assert_eq!(policy.checkpoint(), None);
     assert_eq!(
         available(policy.evaluate(&original, SIGNATURE, NOW)).version(),
-        LATER
+        Stable(LATER)
     );
 }
 
@@ -120,7 +146,7 @@ fn parser_and_signature_bounds_are_checked_before_the_boundary() {
     }
     let mut policy = Policy::new(
         TARGET,
-        INSTALLED,
+        Stable(INSTALLED),
         None,
         PanicIfUsed,
         FixtureStore::default(),
@@ -129,17 +155,27 @@ fn parser_and_signature_bounds_are_checked_before_the_boundary() {
     let m = manifest(10, LATER);
     let mut appended = m.to_vec();
     appended.push(0);
-    for invalid in [&m[..MANIFEST_BYTES - 1], appended.as_slice()] {
+    let preview = preview_manifest(10, LATER, 2);
+    let mut appended_preview = preview.to_vec();
+    appended_preview.push(0);
+    for invalid in [
+        &m[..MANIFEST_BYTES - 1],
+        appended.as_slice(),
+        &preview[..PREVIEW_MANIFEST_BYTES - 1],
+        appended_preview.as_slice(),
+    ] {
         assert_eq!(
             policy.evaluate(invalid, SIGNATURE, NOW),
             Err(Reject::PayloadLength)
         );
     }
-    for invalid in [&[][..], &[0; MAX_SIGNATURE_BYTES + 1][..]] {
-        assert_eq!(
-            policy.evaluate(&m, invalid, NOW),
-            Err(Reject::SignatureLength)
-        );
+    for payload in [m.as_slice(), preview.as_slice()] {
+        for invalid in [&[][..], &[0; MAX_SIGNATURE_BYTES + 1][..]] {
+            assert_eq!(
+                policy.evaluate(payload, invalid, NOW),
+                Err(Reject::SignatureLength)
+            );
+        }
     }
 }
 
@@ -162,7 +198,7 @@ fn parser_rejects_unknown_or_incoherent_manifest_encodings() {
 
 #[test]
 fn verification_is_scoped_to_exact_product_target() {
-    for (index, value) in [(9, 2), (10, 2), (11, 2)] {
+    for (index, value) in [(9, 2), (11, 2)] {
         let mut m = manifest(10, LATER);
         m[index] = value;
         assert_eq!(
@@ -184,9 +220,9 @@ fn verification_is_scoped_to_exact_product_target() {
     };
     let mut valid = Policy::new(
         target,
-        INSTALLED,
+        Stable(INSTALLED),
         None,
-        FixtureOnly(vec![windows]),
+        FixtureOnly::from_payloads([windows]),
         FixtureStore::default(),
     )
     .unwrap();
@@ -230,9 +266,9 @@ fn checkpoint_denies_replay_and_rollback_after_restart() {
     let c = first.checkpoint().unwrap();
     let mut reopened = Policy::new(
         TARGET,
-        INSTALLED,
+        Stable(INSTALLED),
         Some(c),
-        FixtureOnly(vec![accepted, low_seq, same_seq, low_version, refresh]),
+        FixtureOnly::from_payloads([accepted, low_seq, same_seq, low_version, refresh]),
         FixtureStore(Some(c)),
     )
     .unwrap();
@@ -261,7 +297,7 @@ fn checkpoint_must_be_valid_and_for_the_same_exact_target() {
     let valid = Checkpoint {
         target: TARGET,
         sequence: 7,
-        version: LATER,
+        version: Stable(LATER),
         artifact: ARTIFACT,
         checked_at: NOW,
     };
@@ -304,7 +340,13 @@ fn checkpoint_must_be_valid_and_for_the_same_exact_target() {
         },
     ] {
         assert!(matches!(
-            Policy::new(TARGET, INSTALLED, Some(bad), (), FixtureStore::default()),
+            Policy::new(
+                TARGET,
+                Stable(INSTALLED),
+                Some(bad),
+                (),
+                FixtureStore::default()
+            ),
             Err(Reject::InvalidCheckpoint)
         ));
     }
@@ -426,9 +468,9 @@ fn failed_or_uncertain_storage_never_exposes_a_new_decision() {
     ] {
         let mut p = Policy::new(
             TARGET,
-            INSTALLED,
+            Stable(INSTALLED),
             None,
-            FixtureOnly(vec![first, second]),
+            FixtureOnly::from_payloads([first, second]),
             FailAt(11, error),
         )
         .unwrap();
@@ -475,22 +517,22 @@ fn concurrent_winner_cannot_be_overwritten_and_must_be_reloaded() {
     let store = Shared::default();
     let mut left = Policy::new(
         TARGET,
-        INSTALLED,
+        Stable(INSTALLED),
         None,
-        FixtureOnly(vec![first]),
+        FixtureOnly::from_payloads([first]),
         store.clone(),
     )
     .unwrap();
     let mut right = Policy::new(
         TARGET,
-        INSTALLED,
+        Stable(INSTALLED),
         None,
-        FixtureOnly(vec![second]),
+        FixtureOnly::from_payloads([second]),
         store.clone(),
     )
     .unwrap();
     let winner = available(right.evaluate(&second, SIGNATURE, NOW));
-    assert_eq!(winner.version(), FUTURE_VERSION);
+    assert_eq!(winner.version(), Stable(FUTURE_VERSION));
     assert_eq!(
         left.evaluate(&first, SIGNATURE, NOW),
         Err(Reject::CheckpointWrite(CheckpointWriteError::Conflict))
@@ -537,20 +579,20 @@ fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
             TARGET,
             installed,
             store.0.get(),
-            FixtureOnly(vec![ten, older, expired, fresh, current, downgrade]),
+            FixtureOnly::from_payloads([ten, older, expired, fresh, current, downgrade]),
             store.clone(),
         )
         .unwrap()
     };
 
-    let mut first = reopen(app_1_0);
+    let mut first = reopen(Stable(app_1_0));
     let offer = available(first.evaluate(&ten, SIGNATURE, NOW));
-    assert_eq!(offer.version(), app_1_1);
+    assert_eq!(offer.version(), Stable(app_1_1));
     let accepted = store.0.get().unwrap();
-    assert_eq!((accepted.sequence, accepted.version), (10, app_1_1));
+    assert_eq!((accepted.sequence, accepted.version), (10, Stable(app_1_1)));
     drop(first);
 
-    let mut restarted = reopen(app_1_0);
+    let mut restarted = reopen(Stable(app_1_0));
     assert_eq!(
         restarted.match_artifact_measurement(&offer, ARTIFACT, NOW),
         Err(Reject::StaleOffer)
@@ -569,22 +611,25 @@ fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
     );
     assert_eq!(store.0.get(), Some(accepted));
     let retry = available(restarted.evaluate(&fresh, SIGNATURE, NOW + 2));
-    assert_eq!(retry.version(), app_1_1);
+    assert_eq!(retry.version(), Stable(app_1_1));
     assert_eq!(retry.expires_at(), EXPIRES + 2);
     assert_eq!(store.0.get().unwrap().sequence, 12);
     drop(restarted);
 
     // Simulate the observed installed version only; nothing is installed here.
-    let mut upgraded = reopen(app_1_1);
+    let mut upgraded = reopen(Stable(app_1_1));
     assert_eq!(
         upgraded.evaluate(&current, SIGNATURE, NOW + 3),
         Ok(Decision::NoUpdate)
     );
     let high_water = store.0.get().unwrap();
-    assert_eq!((high_water.sequence, high_water.version), (13, app_1_1));
+    assert_eq!(
+        (high_water.sequence, high_water.version),
+        (13, Stable(app_1_1))
+    );
     drop(upgraded);
 
-    let mut rolled_back_app = reopen(app_1_0);
+    let mut rolled_back_app = reopen(Stable(app_1_0));
     assert_eq!(rolled_back_app.checkpoint(), Some(high_water));
     assert_eq!(
         rolled_back_app.evaluate(&current, SIGNATURE, NOW + 4),
@@ -600,45 +645,47 @@ fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
 #[test]
 fn same_bytes_and_release_metadata_do_not_make_offers_interchangeable_across_targets() {
     let primary_manifest = manifest(10, LATER);
+    let preview_payload = preview_manifest(10, LATER, 1);
+    let mut appimage_payload = primary_manifest;
+    appimage_payload[11] = 2;
     let scopes = [
         (
-            Target {
-                channel: Channel::Preview,
-                ..TARGET
-            },
-            10,
+            PREVIEW_TARGET,
+            preview_payload.as_slice(),
+            preview(INSTALLED, 1),
+            preview(LATER, 1),
         ),
         (
             Target {
                 artifact: ArtifactKind::AppImage,
                 ..TARGET
             },
-            11,
+            appimage_payload.as_slice(),
+            Stable(INSTALLED),
+            Stable(LATER),
         ),
     ];
 
-    for (secondary_target, target_offset) in scopes {
-        // Change only the signed channel or artifact-kind marker. Both records describe
-        // the same version, sequence, validity interval, length and digest.
-        let mut secondary_manifest = primary_manifest;
-        secondary_manifest[target_offset] = 2;
+    for (secondary_target, secondary_manifest, installed, release) in scopes {
+        // Both records describe the same base version, timing, length and digest.
         let mut primary = policy(&[primary_manifest]);
         let mut secondary = Policy::new(
             secondary_target,
-            INSTALLED,
+            installed,
             None,
-            FixtureOnly(vec![secondary_manifest]),
+            FixtureOnly::from_payloads([secondary_manifest]),
             FixtureStore::default(),
         )
         .unwrap();
         let primary_offer = available(primary.evaluate(&primary_manifest, SIGNATURE, NOW));
-        let secondary_offer = available(secondary.evaluate(&secondary_manifest, SIGNATURE, NOW));
+        let secondary_offer = available(secondary.evaluate(secondary_manifest, SIGNATURE, NOW));
         let primary_checkpoint = primary.checkpoint().unwrap();
         let secondary_checkpoint = secondary.checkpoint().unwrap();
         assert_eq!(primary_checkpoint.target, TARGET);
         assert_eq!(secondary_checkpoint.target, secondary_target);
         assert_eq!(primary_checkpoint.sequence, secondary_checkpoint.sequence);
-        assert_eq!(primary_offer.version(), secondary_offer.version());
+        assert_eq!(primary_offer.version(), Stable(LATER));
+        assert_eq!(secondary_offer.version(), release);
         assert_eq!(primary_offer.expires_at(), secondary_offer.expires_at());
 
         assert_eq!(
@@ -704,9 +751,9 @@ fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
     let reopen = || {
         Policy::new(
             TARGET,
-            INSTALLED,
+            Stable(INSTALLED),
             store.0.get().0,
-            FixtureOnly(vec![
+            FixtureOnly::from_payloads([
                 initial,
                 digest_changed,
                 size_changed,
@@ -758,7 +805,7 @@ fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
     }
     let retry = available(restarted.evaluate(&refreshed, SIGNATURE, NOW + 5));
     let refresh_checkpoint = restarted.checkpoint().unwrap();
-    assert_eq!(retry.version(), LATER);
+    assert_eq!(retry.version(), Stable(LATER));
     assert_eq!(retry.expires_at(), EXPIRES + 5);
     assert_eq!(refresh_checkpoint.sequence, 13);
     assert_eq!(refresh_checkpoint.artifact, ARTIFACT);
@@ -772,7 +819,7 @@ fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
     let mut next = reopen();
     let accepted_newer = available(next.evaluate(&newer, SIGNATURE, NOW + 6));
     let new_checkpoint = next.checkpoint().unwrap();
-    assert_eq!(accepted_newer.version(), FUTURE_VERSION);
+    assert_eq!(accepted_newer.version(), Stable(FUTURE_VERSION));
     assert_eq!(new_checkpoint.artifact, replacement);
     assert_eq!(store.0.get(), (Some(new_checkpoint), 3));
     assert_eq!(
@@ -796,4 +843,289 @@ fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
     );
     assert_eq!(final_session.checkpoint(), Some(new_checkpoint));
     assert_eq!(store.0.get(), (Some(new_checkpoint), 3));
+}
+
+#[test]
+fn stable_v1_keeps_the_exact_existing_bytes() {
+    let payload = manifest(10, LATER);
+    let prefix: [u8; 50] = [
+        83, 89, 77, 85, 80, 68, 49, 0, 1, 1, 1, 1, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0,
+        0, 0, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 4, 76, 0, 0, 0, 0, 0, 0, 0, 123,
+    ];
+    assert_eq!(payload.len(), 82);
+    assert_eq!(payload[..50], prefix);
+    assert_eq!(payload[50..], ARTIFACT.sha256);
+    assert_eq!(
+        available(policy(&[payload]).evaluate(&payload, SIGNATURE, NOW)).version(),
+        Stable(LATER)
+    );
+}
+
+#[test]
+fn preview_wire_cannot_alias_v1_or_bypass_exact_byte_authentication() {
+    let stable = manifest(10, LATER);
+    let p2 = preview_manifest(10, LATER, 2);
+    let p10 = preview_manifest(10, LATER, 10);
+    let max = preview_manifest(10, LATER, u32::MAX);
+    assert_eq!(&p2[..8], b"SYMUPD2\0");
+    assert_eq!(&p2[82..], &[0, 0, 0, 2]);
+    assert_eq!(&p10[82..], &[0, 0, 0, 10]);
+    assert_eq!(&max[82..], &[255; 4]);
+
+    let mut old_preview = stable;
+    old_preview[10] = 2;
+    let mut wrongly_stable = p2;
+    wrongly_stable[10] = 1;
+    let zero = preview_manifest(10, LATER, 0);
+    let mut padded_v1 = [0; PREVIEW_MANIFEST_BYTES];
+    padded_v1[..MANIFEST_BYTES].copy_from_slice(&stable);
+    let truncated = &p2[..MANIFEST_BYTES];
+    let auth = FixtureOnly::from_payloads([
+        stable.as_slice(),
+        old_preview.as_slice(),
+        wrongly_stable.as_slice(),
+        zero.as_slice(),
+        padded_v1.as_slice(),
+        truncated,
+        p2.as_slice(),
+    ]);
+    let mut preview_policy = Policy::new(
+        PREVIEW_TARGET,
+        preview(INSTALLED, 1),
+        None,
+        auth,
+        FixtureStore::default(),
+    )
+    .unwrap();
+    for (payload, reject) in [
+        (stable.as_slice(), Reject::TargetMismatch),
+        (old_preview.as_slice(), Reject::UnsupportedVersionEncoding),
+        (
+            wrongly_stable.as_slice(),
+            Reject::UnsupportedVersionEncoding,
+        ),
+        (zero.as_slice(), Reject::Malformed),
+        (padded_v1.as_slice(), Reject::Malformed),
+        (truncated, Reject::Malformed),
+        (p10.as_slice(), Reject::Unauthenticated),
+    ] {
+        assert_eq!(
+            preview_policy.evaluate(payload, SIGNATURE, NOW),
+            Err(reject)
+        );
+        assert_eq!(preview_policy.checkpoint(), None);
+    }
+    assert_eq!(
+        available(preview_policy.evaluate(&p2, SIGNATURE, NOW)).version(),
+        preview(LATER, 2)
+    );
+
+    let mut stable_policy = Policy::new(
+        TARGET,
+        Stable(INSTALLED),
+        None,
+        FixtureOnly::from_payloads([p2.as_slice(), old_preview.as_slice()]),
+        FixtureStore::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        stable_policy.evaluate(&p2, SIGNATURE, NOW),
+        Err(Reject::TargetMismatch)
+    );
+    assert_eq!(
+        stable_policy.evaluate(&old_preview, SIGNATURE, NOW),
+        Err(Reject::UnsupportedVersionEncoding)
+    );
+    assert_eq!(stable_policy.checkpoint(), None);
+
+    let mut max_policy = Policy::new(
+        PREVIEW_TARGET,
+        preview(INSTALLED, 1),
+        None,
+        FixtureOnly::from_payloads([max]),
+        FixtureStore::default(),
+    )
+    .unwrap();
+    assert_eq!(
+        available(max_policy.evaluate(&max, SIGNATURE, NOW)).version(),
+        preview(LATER, u32::MAX)
+    );
+}
+
+#[test]
+fn preview_order_and_immutable_artifact_binding_survive_restart() {
+    let one = preview_manifest(10, LATER, 1);
+    let mut two = preview_manifest(11, LATER, 2);
+    two[50] ^= 1;
+    let mut ten = preview_manifest(12, LATER, 10);
+    let ten_artifact = ArtifactMeasurement {
+        bytes: ARTIFACT.bytes + 1,
+        sha256: [0x3c; 32],
+    };
+    ten[42..50].copy_from_slice(&ten_artifact.bytes.to_be_bytes());
+    ten[50..82].copy_from_slice(&ten_artifact.sha256);
+    let installed = preview(INSTALLED, u32::MAX);
+    let mut first = Policy::new(
+        PREVIEW_TARGET,
+        installed,
+        None,
+        FixtureOnly::from_payloads([one, two, ten]),
+        FixtureStore::default(),
+    )
+    .unwrap();
+    for (payload, ordinal) in [(&one, 1), (&two, 2)] {
+        assert_eq!(
+            available(first.evaluate(payload, SIGNATURE, NOW)).version(),
+            preview(LATER, ordinal)
+        );
+    }
+    let offer = available(first.evaluate(&ten, SIGNATURE, NOW + 1));
+    assert_eq!(offer.version(), preview(LATER, 10));
+    let checkpoint = first.checkpoint().unwrap();
+    assert_eq!(checkpoint.artifact, ten_artifact);
+    assert_eq!(checkpoint.version, preview(LATER, 10));
+    drop(first);
+
+    let mut lower = two;
+    lower[18..26].copy_from_slice(&13u64.to_be_bytes());
+    let mut wrong_digest = ten;
+    wrong_digest[18..26].copy_from_slice(&14u64.to_be_bytes());
+    wrong_digest[50] ^= 1;
+    let mut wrong_size = ten;
+    wrong_size[18..26].copy_from_slice(&15u64.to_be_bytes());
+    wrong_size[42..50].copy_from_slice(&(ten_artifact.bytes + 1).to_be_bytes());
+    let mut fresh = ten;
+    fresh[18..26].copy_from_slice(&16u64.to_be_bytes());
+    fresh[26..34].copy_from_slice(&(NOW + 3).to_be_bytes());
+    fresh[34..42].copy_from_slice(&(EXPIRES + 3).to_be_bytes());
+    let mut expired = fresh;
+    expired[18..26].copy_from_slice(&17u64.to_be_bytes());
+    expired[34..42].copy_from_slice(&(NOW + 4).to_be_bytes());
+    let stable = manifest(18, LATER);
+    let mut legacy_preview = stable;
+    legacy_preview[10] = 2;
+
+    let mut restarted = Policy::new(
+        PREVIEW_TARGET,
+        installed,
+        Some(checkpoint),
+        FixtureOnly::from_payloads([
+            ten.as_slice(),
+            lower.as_slice(),
+            wrong_digest.as_slice(),
+            wrong_size.as_slice(),
+            fresh.as_slice(),
+            expired.as_slice(),
+            stable.as_slice(),
+            legacy_preview.as_slice(),
+        ]),
+        FixtureStore(Some(checkpoint)),
+    )
+    .unwrap();
+    assert_eq!(
+        restarted.match_artifact_measurement(&offer, ten_artifact, NOW + 2),
+        Err(Reject::StaleOffer)
+    );
+    for (payload, reject) in [
+        (ten, Reject::Replay),
+        (lower, Reject::VersionRollback),
+        (wrong_digest, Reject::ArtifactIdentityConflict),
+        (wrong_size, Reject::ArtifactIdentityConflict),
+    ] {
+        assert_eq!(
+            restarted.evaluate(&payload, SIGNATURE, NOW + 2),
+            Err(reject)
+        );
+        assert_eq!(restarted.checkpoint(), Some(checkpoint));
+    }
+    assert_eq!(
+        restarted.evaluate(&stable, SIGNATURE, NOW + 2),
+        Err(Reject::TargetMismatch)
+    );
+    assert_eq!(
+        restarted.evaluate(&legacy_preview, SIGNATURE, NOW + 2),
+        Err(Reject::UnsupportedVersionEncoding)
+    );
+    assert_eq!(restarted.checkpoint(), Some(checkpoint));
+    let retry = available(restarted.evaluate(&fresh, SIGNATURE, NOW + 3));
+    assert_eq!(retry.version(), preview(LATER, 10));
+    assert_eq!(retry.expires_at(), EXPIRES + 3);
+    assert_eq!(
+        restarted.match_artifact_measurement(&retry, ten_artifact, NOW + 3),
+        Ok(())
+    );
+    let accepted = restarted.checkpoint().unwrap();
+    assert_eq!(accepted.sequence, 16);
+    assert_eq!(accepted.artifact, ten_artifact);
+    assert_eq!(
+        restarted.evaluate(&expired, SIGNATURE, NOW + 4),
+        Err(Reject::Expired)
+    );
+    assert_eq!(restarted.checkpoint(), Some(accepted));
+}
+
+#[test]
+fn installed_and_checkpoint_versions_must_explicitly_match_their_channel() {
+    for (target, installed) in [(PREVIEW_TARGET, Stable(LATER)), (TARGET, preview(LATER, 2))] {
+        assert!(matches!(
+            Policy::new(target, installed, None, (), FixtureStore::default()),
+            Err(Reject::InvalidInstalledVersion)
+        ));
+    }
+    let target = Target {
+        platform: Platform::Windows,
+        ..PREVIEW_TARGET
+    };
+    assert!(matches!(
+        Policy::new(target, preview(LATER, 2), None, (), FixtureStore::default()),
+        Err(Reject::InvalidTarget)
+    ));
+    for (target, installed, wrong) in [
+        (PREVIEW_TARGET, preview(LATER, 2), Stable(LATER)),
+        (TARGET, Stable(LATER), preview(LATER, 2)),
+    ] {
+        let checkpoint = Checkpoint {
+            target,
+            sequence: 7,
+            version: wrong,
+            artifact: ARTIFACT,
+            checked_at: NOW,
+        };
+        assert!(matches!(
+            Policy::new(
+                target,
+                installed,
+                Some(checkpoint),
+                (),
+                FixtureStore(Some(checkpoint))
+            ),
+            Err(Reject::InvalidCheckpoint)
+        ));
+    }
+
+    let lower = preview_manifest(20, LATER, 1);
+    let installed = preview_manifest(21, LATER, 2);
+    let higher = preview_manifest(22, LATER, 10);
+    let mut policy = Policy::new(
+        PREVIEW_TARGET,
+        preview(LATER, 2),
+        None,
+        FixtureOnly::from_payloads([lower, installed, higher]),
+        FixtureStore::default(),
+    )
+    .unwrap();
+    for (payload, ordinal) in [(&lower, 1), (&installed, 2)] {
+        assert_eq!(
+            policy.evaluate(payload, SIGNATURE, NOW),
+            Ok(Decision::NoUpdate)
+        );
+        assert_eq!(
+            policy.checkpoint().unwrap().version,
+            preview(LATER, ordinal)
+        );
+    }
+    assert_eq!(
+        available(policy.evaluate(&higher, SIGNATURE, NOW)).version(),
+        preview(LATER, 10)
+    );
 }
