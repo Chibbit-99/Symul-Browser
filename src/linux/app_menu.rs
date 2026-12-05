@@ -235,7 +235,8 @@ impl AppMenu {
         } else {
             "A new normal window is not currently available"
         };
-        self.new_window.set_tooltip_text(Some(&CefString::from(hint)));
+        self.new_window
+            .set_tooltip_text(Some(&CefString::from(hint)));
         self.panel.set_visible(1);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();

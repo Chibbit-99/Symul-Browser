@@ -608,7 +608,8 @@ impl Tabs {
         }
         let mut browser = view.browser()?;
         if browser.is_valid() == 0
-            || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut actual_view)) == 0
+            || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut actual_view))
+                == 0
         {
             return None;
         }

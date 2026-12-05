@@ -54,8 +54,11 @@ impl ProcessLifetime {
         };
         let owner = self.make_owner(id, OwnerKind::Secondary);
         let tabs = owner.pin_fresh_tabs();
-        let mut delegate =
-            HostWindow::new(symul::launch::start_page().to_owned(), Rc::clone(&owner), tabs);
+        let mut delegate = HostWindow::new(
+            symul::launch::start_page().to_owned(),
+            Rc::clone(&owner),
+            tabs,
+        );
         if window_create_top_level(Some(&mut delegate)).is_none() {
             owner.create_aborted();
         }
