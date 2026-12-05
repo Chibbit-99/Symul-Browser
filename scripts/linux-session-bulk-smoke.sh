@@ -5,6 +5,7 @@
 
 bulk_session_fixture() {
   python3 -u - "$scratch/bulk-fixture.port" >"$scratch/bulk-fixture.log" 2>&1 <<'PY' &
+from errno import EADDRINUSE
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
@@ -76,7 +77,25 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http:
+class BulkLoopbackServer(ThreadingHTTPServer):
+    # A live socket from another fixture must never share this endpoint.
+    allow_reuse_port = False
+
+
+def bind_bulk_fixture():
+    # Avoid the observed 8/0-to-6 OCR substitutions on arbitrary ephemeral
+    # ports. Keep exact port text in every native assertion; never relax OCR.
+    for port in (53723, 57293):
+        try:
+            return BulkLoopbackServer(("127.0.0.1", port), Fixture)
+        except OSError as error:
+            if error.errno != EADDRINUSE:
+                raise
+    raise SystemExit("No owned Session Links fixture port was available.")
+
+
+with bind_bulk_fixture() as http:
+    # The exact already-bound/listening socket stays owned for the entire run.
     Path(sys.argv[1]).write_text(str(http.server_port), encoding="ascii")
     http.serve_forever()
 PY
