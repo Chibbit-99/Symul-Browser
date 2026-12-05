@@ -9,6 +9,10 @@ The source repository and its checklist stay separate from this project's record
 
 Native completion remains gated on an actual editor trace establishing an ordinary insertion, known selection and composition status, invalidation when the tab or editor changes, and no navigation on preview or acceptance alone.
 
+## Arena branch handoff
+
+The changes from [#76](https://github.com/Chibbit-99/Symul-Browser/pull/76) and [#77](https://github.com/Chibbit-99/Symul-Browser/pull/77) were integrated through [#78](https://github.com/Chibbit-99/Symul-Browser/pull/78) and verified on Ubuntu main. This history-only reconciliation records both original branch heads as ancestors so GitHub can recognize the original PRs. It does not reapply their changes, restore the temporary diagnostics workflow, or expand either feature's verified scope.
+
 ## Full migration queue
 
 Use the old default branch at `799b9c2afe7fa1a87e1b9e36a218c285ed0c21a5` plus the six handoffs below as evidence, not ancestry. Group its feature ledger by user-visible Symul behavior; do not carry over original file checkmarks. Apply the older CI reports only to their original snapshots. Review each compatible reuse separately for provenance, effective permission, and dependencies; implement missing or uncleared behavior independently.
