@@ -16,6 +16,9 @@ cleanup() {
   trap - EXIT
   if (( rc )); then
     printf 'Page sound fixture stopped at: %s\n' "$phase" >&2
+    if [[ -n ${first:-} ]] && owned "$first"; then
+      printf 'Owned primary client title: %s\n' "$(xdo getwindowname "$first" 2>/dev/null || true)" >&2
+    fi
     for log in paint.log requests browser.log wm.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 20 "$scratch/$log" >&2
     done
@@ -82,15 +85,23 @@ label{position:absolute;left:40px;right:40px;top:36px;overflow:hidden}
 input{max-width:100%;box-sizing:border-box}</style>
 <label>Disposable draft <input id="edit"></label>
 <script>
-const field = document.querySelector("input");
-field.addEventListener("input", e => {
-  if (e.isTrusted && field.value === "draft stays") document.title = "Page A draft ready";
-});
-addEventListener("keydown", e => {
-  if (!e.isTrusted || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.target === field) return;
-  if (e.key === "j") field.focus();
-  if (e.key === "k" && field.value === "draft stays") document.title = "Page A draft kept";
-});
+if (location.pathname === "/a") {
+  const field = document.querySelector("input");
+  field.addEventListener("input", e => {
+    if (!e.isTrusted) return;
+    document.title = field.value === "draft stays" ? "Page A draft ready" : "Page A draft input pending";
+  });
+  addEventListener("keydown", e => {
+    if (!e.isTrusted || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.target === field) return;
+    if (e.key === "j") {
+      // Do not deliver the focus key's default character into the just-focused field.
+      e.preventDefault();
+      field.focus();
+      if (document.activeElement === field) document.title = "Page A draft focused";
+    }
+    if (e.key === "k" && field.value === "draft stays") document.title = "Page A draft kept";
+  });
+}
 </script>'''.replace("TITLE", pages[self.path]).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -237,12 +248,18 @@ close_at() { key "$1" Escape && wait_for 8 restore_edge "$1"; }
 wait_for 25 find_title Earlier || fail 'Missing the exact source window.'
 first=$found
 go "$first" a && wait_for 12 title "$first" 'Page A' || fail 'Missing source A.'
-phase='seed second same-origin tab and an independent normal window'
+phase='seed the second same-origin tab'
 page_key "$first" ctrl+t && wait_for 8 title "$first" Start &&
   go "$first" b && wait_for 8 title "$first" 'Page B' || fail 'Missing source B.'
 page_key "$first" ctrl+1 && wait_for 8 title "$first" 'Page A' || fail 'Could not select A.'
-page_key "$first" j && xdo type --clearmodifiers 'draft stays' &&
+phase='paint the original narrow document and physically focus its draft'
+narrow "$first" && title "$first" 'Page A' || fail 'The exact narrow source did not paint.'
+page_key "$first" j && wait_for 8 title "$first" 'Page A draft focused' ||
+  fail 'The trusted page key did not focus the original input.'
+phase='type the exact original draft after its focus receipt'
+at "$first" && xdo type --clearmodifiers 'draft stays' &&
   wait_for 8 title "$first" 'Page A draft ready' || fail 'Could not seed the original draft.'
+phase='seed the independent normal window'
 open_at "$first" Mute || fail 'Missing the available Mute menu label.'
 point "$first" 64 "$((base + 18))" && wait_for 8 find_title Start || fail 'New window did not open.'
 other=$found
