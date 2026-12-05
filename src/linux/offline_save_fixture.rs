@@ -17,18 +17,34 @@ const MODE_ENV: &str = "SYMUL_TEST_OFFLINE_SAVE_MODE";
 const PORT_ENV: &str = "SYMUL_TEST_OFFLINE_SAVE_LOOPBACK_PORT";
 const CONTROL_FILE_ENV: &str = "SYMUL_TEST_OFFLINE_SAVE_CONTROL_FILE";
 const HTTP_FILE_ENV: &str = "SYMUL_TEST_OFFLINE_SAVE_HTTP_FILE";
+const BUNDLE_HTML_ENV: &str = "SYMUL_TEST_OFFLINE_SAVE_BUNDLE_HTML";
 const FIXTURE_BUTTON: i32 = 9_081;
 const EXPECTED_COLOR: &str = "rgb(12, 34, 56)";
+const EXPECTED_NESTED_BG: &str = "rgb(21, 43, 65)";
 
 const PROBE_SCRIPT: &str = r#"(() => {
   const target = document.getElementById('saved-archive');
+  const nested = document.getElementById('nested-card');
+  const img = document.getElementById('bundle-img');
   return {
     href: location.href,
+    baseURI: document.baseURI,
     protocol: location.protocol,
     readyState: document.readyState,
     title: document.title,
     targetPresent: !!target,
     color: target ? getComputedStyle(target).color : null,
+    nestedBgColor: nested ? getComputedStyle(nested).backgroundColor : null,
+    nestedBgImage: nested ? getComputedStyle(nested).backgroundImage : null,
+    imageLoaded: !!(img && img.complete && img.naturalWidth === 24),
+    scriptCount: document.scripts.length,
+    noScripts: document.scripts.length === 0,
+    activeScriptRan: !!(
+      window.__activeScriptRan ||
+      window.__inlineHandlerRan ||
+      window.__jsHrefRan ||
+      window.__svgScriptRan
+    ),
     stylesheets: Array.from(
       document.querySelectorAll('link[rel~="stylesheet"]'),
       link => ({
@@ -44,6 +60,7 @@ const PROBE_SCRIPT: &str = r#"(() => {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Step {
     DirectControl,
+    MovedBundle,
     LiveHttp,
     AddressBarReopen,
     LoadControlFile,
@@ -57,6 +74,7 @@ impl Step {
     fn label(self) -> &'static str {
         match self {
             Self::DirectControl => "direct-control",
+            Self::MovedBundle => "moved-bundle",
             Self::LiveHttp => "live-http",
             Self::AddressBarReopen => "address-bar-reopen",
             Self::LoadControlFile => "load-control-file",
@@ -80,6 +98,7 @@ struct Config {
     control_url: String,
     control_css_url: String,
     unrewritten_url: Option<String>,
+    assets_url_prefix: Option<String>,
 }
 
 struct PendingProbe {
@@ -108,11 +127,17 @@ enum Phase {
 
 struct Observation {
     href: String,
+    base_uri: String,
     protocol: String,
     ready_state: String,
     title: String,
     target_present: bool,
     color: Option<String>,
+    nested_bg_color: Option<String>,
+    nested_bg_image: Option<String>,
+    image_loaded: bool,
+    no_scripts: bool,
+    active_script_ran: bool,
     stylesheets: Vec<(String, String)>,
     probe_script_present: bool,
 }
@@ -194,6 +219,29 @@ fn canonical_html_and_css(var: &str) -> io::Result<(String, String)> {
     Ok((html_url.into(), css_url.into()))
 }
 
+fn canonical_bundle_entry(var: &str) -> io::Result<(String, String, String)> {
+    let raw = env::var_os(var).ok_or_else(input_error)?;
+    let html = PathBuf::from(raw).canonicalize()?;
+    if !html.is_file() {
+        return Err(input_error());
+    }
+    let parent = html.parent().ok_or_else(input_error)?;
+    let assets_dir = parent.join("assets").canonicalize()?;
+    if !assets_dir.is_dir() {
+        return Err(input_error());
+    }
+    let main_css = assets_dir.join("res-0001.css").canonicalize()?;
+    if !main_css.is_file() {
+        return Err(input_error());
+    }
+    let html_url = Url::from_file_path(&html).map_err(|()| input_error())?;
+    let css_url = Url::from_file_path(&main_css).map_err(|()| input_error())?;
+    let dir = &assets_dir;
+    let dir_url = Url::from_directory_path(dir).map_err(|()| input_error())?;
+    let prefix = format!("{dir_url}res-");
+    Ok((html_url.into(), css_url.into(), prefix))
+}
+
 fn parse_port() -> io::Result<u16> {
     let raw = env::var(PORT_ENV).map_err(|_| input_error())?;
     if raw.len() > 5 {
@@ -228,8 +276,22 @@ pub(super) fn prepare_primary() -> io::Result<Option<String>> {
                     control_url,
                     control_css_url,
                     unrewritten_url: None,
+                    assets_url_prefix: None,
                 };
                 (initial, config, Step::DirectControl)
+            }
+            "moved-bundle" => {
+                let (control_url, control_css_url, prefix) =
+                    canonical_bundle_entry(BUNDLE_HTML_ENV)?;
+                let initial = control_url.clone();
+                let config = Config {
+                    port: None,
+                    control_url,
+                    control_css_url,
+                    unrewritten_url: None,
+                    assets_url_prefix: Some(prefix),
+                };
+                (initial, config, Step::MovedBundle)
             }
             "http-and-reopen" => {
                 let port = parse_port()?;
@@ -242,6 +304,7 @@ pub(super) fn prepare_primary() -> io::Result<Option<String>> {
                     control_url,
                     control_css_url,
                     unrewritten_url: Some(unrewritten_url),
+                    assets_url_prefix: None,
                 };
                 (initial, config, Step::LiveHttp)
             }
@@ -503,6 +566,15 @@ fn dict_bool(dict: &DictionaryValue, key: &str) -> Option<bool> {
     Some(dict.bool(Some(&cef_key)) != 0)
 }
 
+fn dict_opt_string(dict: &DictionaryValue, key: &str) -> Option<Option<String>> {
+    let cef_key = CefString::from(key);
+    match dict.get_type(Some(&cef_key)) {
+        ValueType::STRING => Some(dict_string(dict, key)),
+        ValueType::NULL => Some(None),
+        _ => None,
+    }
+}
+
 fn parse_observation(raw_json: &str) -> Option<Observation> {
     let cef_json = CefString::from(raw_json);
     let root = parse_json(Some(&cef_json), JsonParserOptions::RFC)?;
@@ -513,18 +585,18 @@ fn parse_observation(raw_json: &str) -> Option<Observation> {
     let val = remote.dictionary(Some(&value_key))?;
 
     let href = dict_string(&val, "href")?;
+    let base_uri = dict_string(&val, "baseURI")?;
     let protocol = dict_string(&val, "protocol")?;
     let ready_state = dict_string(&val, "readyState")?;
     let title = dict_string(&val, "title")?;
     let target_present = dict_bool(&val, "targetPresent")?;
+    let image_loaded = dict_bool(&val, "imageLoaded")?;
+    let no_scripts = dict_bool(&val, "noScripts")?;
+    let active_script_ran = dict_bool(&val, "activeScriptRan")?;
     let probe_script_present = dict_bool(&val, "probeScriptPresent")?;
-
-    let color_key = CefString::from("color");
-    let color = match val.get_type(Some(&color_key)) {
-        ValueType::STRING => dict_string(&val, "color"),
-        ValueType::NULL => None,
-        _ => return None,
-    };
+    let color = dict_opt_string(&val, "color")?;
+    let nested_bg_color = dict_opt_string(&val, "nestedBgColor")?;
+    let nested_bg_image = dict_opt_string(&val, "nestedBgImage")?;
 
     let sheets_key = CefString::from("stylesheets");
     let list = val.list(Some(&sheets_key))?;
@@ -538,18 +610,50 @@ fn parse_observation(raw_json: &str) -> Option<Observation> {
 
     Some(Observation {
         href,
+        base_uri,
         protocol,
         ready_state,
         title,
         target_present,
         color,
+        nested_bg_color,
+        nested_bg_image,
+        image_loaded,
+        no_scripts,
+        active_script_ran,
         stylesheets,
         probe_script_present,
     })
 }
 
 fn check_step(step: Step, config: &Config, obs: &Observation) -> bool {
-    if obs.ready_state != "complete" || !obs.target_present || !obs.probe_script_present {
+    if obs.ready_state != "complete" || !obs.target_present {
+        return false;
+    }
+    if step == Step::MovedBundle {
+        let Some(prefix) = config.assets_url_prefix.as_deref() else {
+            return false;
+        };
+        let sheet_attr = "assets/res-0001.css".to_owned();
+        let expected_sheet = (sheet_attr, config.control_css_url.clone());
+        let bg_ok = obs
+            .nested_bg_image
+            .as_deref()
+            .is_some_and(|bg| bg.contains(prefix) && bg.contains(".svg"));
+        return obs.href == config.control_url
+            && obs.base_uri == config.control_url
+            && obs.protocol == "file:"
+            && obs.title == "Moved offline bundle"
+            && obs.color.as_deref() == Some(EXPECTED_COLOR)
+            && obs.nested_bg_color.as_deref() == Some(EXPECTED_NESTED_BG)
+            && bg_ok
+            && obs.image_loaded
+            && obs.no_scripts
+            && !obs.active_script_ran
+            && !obs.probe_script_present
+            && obs.stylesheets == [expected_sheet];
+    }
+    if !obs.probe_script_present {
         return false;
     }
     match step {
@@ -585,7 +689,7 @@ fn check_step(step: Step, config: &Config, obs: &Observation) -> bool {
                 && obs.color.as_deref().is_some_and(|c| c != EXPECTED_COLOR)
                 && obs.stylesheets == [expected_sheet]
         }
-        Step::LoadControlFile | Step::LoadUnrewrittenFile | Step::Done => false,
+        _ => false,
     }
 }
 
@@ -623,7 +727,7 @@ fn finish_probe(message_id: i32, success: bool, result: Option<&[u8]>) {
             return Some(label);
         }
         match step {
-            Step::DirectControl => {
+            Step::DirectControl | Step::MovedBundle => {
                 primary.step = Step::Done;
                 primary.verdict = Verdict::Verified;
             }

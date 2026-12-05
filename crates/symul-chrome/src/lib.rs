@@ -7,6 +7,7 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 pub mod address_completion;
 pub mod address_suggestions;
 pub mod appearance;
+pub mod tab_pins;
 
 pub const PRODUCT_NAME: &str = "Symul";
 const UNNAMED_TAB: &str = "Untitled tab";
