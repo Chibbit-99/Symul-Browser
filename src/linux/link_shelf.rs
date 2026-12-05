@@ -387,7 +387,12 @@ struct ChoiceView {
 }
 
 impl ChoiceView {
-    fn resolve(&self, window: &WindowKey, links: &SessionLinks, hit: &ChoiceTarget) -> Option<usize> {
+    fn resolve(
+        &self,
+        window: &WindowKey,
+        links: &SessionLinks,
+        hit: &ChoiceTarget,
+    ) -> Option<usize> {
         if hit.scope != self.scope
             || hit.epoch != self.epoch
             || self.scope != Scope::new(window, links.parent)
@@ -583,7 +588,14 @@ impl LinkShelf {
         add_flexible(&header, &header_layout, View::from(&heading));
         // Put the optional trigger before Folders/Close, not before Open in
         // the ordinary forward traversal from the URL field.
-        let choose = control(&driver, appearance, Action::ChooseLink, CHOOSE_LINK, "List", 46)?;
+        let choose = control(
+            &driver,
+            appearance,
+            Action::ChooseLink,
+            CHOOSE_LINK,
+            "List",
+            46,
+        )?;
         let name = CefString::from("Choose link");
         choose.set_accessible_name(Some(&name));
         choose.set_tooltip_text(Some(&name));
@@ -1743,7 +1755,10 @@ mod tests {
         assert_eq!(links.add("https://x.test/unfiled"), Status::Added);
         assert_eq!(links.create_folder("Plan"), Status::FolderCreated);
         assert!(links.choose_scope(true));
-        assert_eq!(links.add("https://x.test/a?private=1#secret"), Status::Added);
+        assert_eq!(
+            links.add("https://x.test/a?private=1#secret"),
+            Status::Added
+        );
         assert_eq!(links.add("https://x.test/b"), Status::Added);
         assert_eq!(links.add("https://x.test/a?private=2"), Status::Added);
         let ids = links.scoped().iter().map(|row| row.id).collect::<Vec<_>>();
@@ -1760,7 +1775,10 @@ mod tests {
         };
         let label = choice_caption(1, &links.scoped()[0].address);
         assert_eq!(label, "1. https://x.test/a");
-        assert_eq!(choice_caption(3, &links.scoped()[2].address), "3. https://x.test/a");
+        assert_eq!(
+            choice_caption(3, &links.scoped()[2].address),
+            "3. https://x.test/a"
+        );
         assert_eq!(active.resolve(&owner, &links, &chosen), Some(0));
         assert_eq!(active.resolve(&other, &links, &chosen), None);
         assert_eq!(
