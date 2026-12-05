@@ -11,11 +11,10 @@ use cef::*;
 use symul_chrome::{
     TabId,
     address_suggestions::{AddressSuggestions, Enter, Escape, MAX_ROWS, OpenTab, Step},
-    appearance::Theme,
 };
 use url::Url;
 
-use super::tabs::Tabs;
+use super::{appearance::ChromeAppearance, tabs::Tabs};
 
 const ROW_HEIGHT: i32 = 28;
 const MAX_TITLE_CHARS: usize = 60;
@@ -68,11 +67,6 @@ fn site_label(address: &str) -> String {
     bounded(site.as_deref().unwrap_or(address), MAX_SITE_CHARS)
 }
 
-/// Insets and row gaps use the same color as the rows themselves.
-fn list_background() -> u32 {
-    Theme::Light.chrome_palette().bar.to_opaque_argb()
-}
-
 fn stepped(state: &mut AddressSuggestions, step: Step) -> Outcome {
     if state.step(step) {
         Outcome::Consumed
@@ -103,6 +97,7 @@ fn project(state: &AddressSuggestions) -> Vec<RowText> {
 }
 
 pub(super) struct SuggestionList {
+    appearance: ChromeAppearance,
     panel: Panel,
     rows: Vec<LabelButton>,
     state: RefCell<AddressSuggestions>,
@@ -110,7 +105,10 @@ pub(super) struct SuggestionList {
 
 impl SuggestionList {
     pub(super) fn build(tabs: Weak<Tabs>) -> Option<Rc<Self>> {
-        let mut theme = SuggestionPanelTheme::new();
+        // The window seed that the tab strip, Menu and Session Links start
+        // from. Like the Menu, the list keeps it when only the tab bar toggles.
+        let appearance = ChromeAppearance::default();
+        let mut theme = SuggestionPanelTheme::new(appearance);
         let panel = panel_create(Some(&mut theme))?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -124,7 +122,7 @@ impl SuggestionList {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
-        panel.set_background_color(list_background());
+        appearance.apply_suggestion_list(&panel);
         let mut rows = Vec::with_capacity(MAX_ROWS);
         for index in 0..MAX_ROWS {
             let mut delegate = SuggestionRow::new(tabs.clone(), index);
@@ -139,6 +137,7 @@ impl SuggestionList {
         }
         panel.set_visible(0);
         Some(Rc::new(Self {
+            appearance,
             panel,
             rows,
             state: RefCell::default(),
@@ -215,18 +214,11 @@ impl SuggestionList {
 
     fn render(&self, window: &Window) {
         let rows = project(&self.state.borrow());
-        let palette = Theme::Light.chrome_palette();
         for (index, button) in self.rows.iter().enumerate() {
             if let Some(row) = rows.get(index) {
                 button.set_text(Some(&CefString::from(row.caption.as_str())));
                 button.set_accessible_name(Some(&CefString::from(row.accessible_name.as_str())));
-                let background = if row.selected {
-                    palette.selected_tab
-                } else {
-                    palette.bar
-                };
-                button.set_background_color(background.to_opaque_argb());
-                button.set_enabled_text_colors(palette.text.to_opaque_argb());
+                self.appearance.apply_suggestion_row(button, row.selected);
                 button.set_visible(1);
             } else {
                 button.set_text(Some(&CefString::from("")));
@@ -237,7 +229,7 @@ impl SuggestionList {
         let visible = !rows.is_empty();
         let changed = (self.panel.is_visible() != 0) != visible;
         if visible {
-            self.panel.set_background_color(list_background());
+            self.appearance.apply_suggestion_list(&self.panel);
         }
         self.panel.set_visible(i32::from(visible));
         if changed || visible {
@@ -247,14 +239,16 @@ impl SuggestionList {
 }
 
 wrap_panel_delegate! {
-    struct SuggestionPanelTheme {}
+    struct SuggestionPanelTheme {
+        appearance: ChromeAppearance,
+    }
 
     impl ViewDelegate {
         fn on_theme_changed(&self, view: Option<&mut View>) {
             // CEF clears pre-attach backgrounds when it applies the window's
             // theme; restore the list color after that and later changes.
-            if let Some(view) = view {
-                view.set_background_color(list_background());
+            if let Some(view) = view.and_then(|view| view.as_panel()) {
+                self.appearance.apply_suggestion_list(&view);
             }
         }
     }

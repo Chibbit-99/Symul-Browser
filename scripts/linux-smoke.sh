@@ -2142,6 +2142,26 @@ wait_title 'Omni Charlie Ready'
 # Keep the pointer over the page so no row is hovered while sampling paint.
 xdotool mousemove --window "$window" 500 560
 omni_requests() { grep -cF 'GET /symul-omni-' "$scratch/fixture.log" || true; }
+# Every fixture request, including favicons, once late page requests settle.
+settled_requests() {
+  local previous='' current
+  for _ in {1..20}; do
+    current="$(grep -cF '"GET /' "$scratch/fixture.log" || true)"
+    [[ "$current" == "$previous" ]] && { printf '%s\n' "$current"; return 0; }
+    previous="$current"
+    sleep 0.5
+  done
+  echo 'Fixture requests did not settle before the suggestion checks.' >&2
+  return 1
+}
+expect_no_new_requests() {
+  local count
+  count="$(grep -cF '"GET /' "$scratch/fixture.log" || true)"
+  [[ "$count" == "$1" ]] || {
+    printf 'Address suggestions fetched while previewing: expected %s requests, saw %s.\n' "$1" "$count" >&2
+    exit 1
+  }
+}
 expect_omni_requests() {
   local count
   count="$(omni_requests)"
@@ -2160,13 +2180,15 @@ still_title() {
 }
 # Sample the owned Xvfb window just below the 46 px toolbar. A row spans the
 # full width; the tab strip's selected chip is too narrow to look like one.
+# The palette follows the window's seeded chrome theme (light by default).
+omni_theme=light
 omni_paint() {
-  python3 - "$window" "$(width_now)" "$1" <<'PY'
+  python3 - "$window" "$(width_now)" "$1" "$omni_theme" <<'PY'
 import ctypes
 import os
 import sys
 
-window, width, mode = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+window, width, mode, theme = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3], sys.argv[4]
 if not os.environ.get("DISPLAY") or not 600 <= width <= 1100:
     raise SystemExit("suggestion probe needs a wide Xvfb window")
 
@@ -2183,7 +2205,7 @@ if not display:
     raise SystemExit("could not open the dedicated display")
 
 TOP, BAND, LEFT = 40, 200, 12
-WHITE, SELECTED = 0xFFFFFF, 0xE7DEF4
+ROW, SELECTED = {"light": (0xFFFFFF, 0xE7DEF4), "dark": (0x24212F, 0x392E50)}[theme]
 try:
     span = width - 2 * LEFT
     image = x.XGetImage(display, window, LEFT, TOP, span, BAND, xid(-1), 2)
@@ -2193,9 +2215,9 @@ try:
         lines, dominant = [], []
         for row in range(BAND):
             pixels = [x.XGetPixel(image, column, row) & 0xFFFFFF for column in range(0, span, 2)]
-            white = sum(pixel == WHITE for pixel in pixels) / len(pixels)
+            plain = sum(pixel == ROW for pixel in pixels) / len(pixels)
             selected = sum(pixel == SELECTED for pixel in pixels) / len(pixels)
-            lines.append("W" if white >= 0.55 else "S" if selected >= 0.55 else "-")
+            lines.append("W" if plain >= 0.55 else "S" if selected >= 0.55 else "-")
             common = max(set(pixels), key=pixels.count)
             dominant.append(f"{common:06x}@{100 * pixels.count(common) // len(pixels)}")
     finally:
@@ -2258,6 +2280,7 @@ wait_omni_paint hidden
 expect_omni_requests 3
 
 # Typing shows only the other matching tab; arrows highlight without a switch.
+quiet_requests="$(settled_requests)"
 xdotool key --clearmodifiers ctrl+l
 xdotool type --clearmodifiers 'OMNI BRAVO'
 wait_omni_paint 1:none
@@ -2270,6 +2293,7 @@ wait_omni_paint 1:0
 sleep 0.5
 still_title 'Omni Charlie Ready'
 expect_omni_requests 3
+expect_no_new_requests "$quiet_requests"
 xdotool key --clearmodifiers Return
 wait_title 'Omni Bravo Ready'
 wait_omni_paint hidden
@@ -2349,3 +2373,70 @@ done
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated local open-tab address suggestions'
 echo 'Address suggestions matched only other open tabs and never navigated on preview.'
+
+# The dark window seed paints the same list in the dark chrome palette. Only
+# colors change: highlighting, Escape, Enter and requests stay identical.
+omni_base="$(omni_requests)"
+env SYMUL_CHROME_THEME=dark LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-omni-alpha" \
+  >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Omni Alpha Ready$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-omni-bravo"
+wait_title 'Omni Bravo Ready'
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-omni-charlie"
+wait_title 'Omni Charlie Ready'
+xdotool mousemove --window "$window" 500 560
+omni_theme=dark
+wait_omni_paint hidden
+expect_omni_requests "$((omni_base + 3))"
+quiet_requests="$(settled_requests)"
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers 'omni'
+wait_omni_paint 2:none
+# The visible list is not painted with the light row colors.
+omni_theme=light
+omni_paint hidden >/dev/null || {
+  echo 'Dark address suggestions still used the light row palette.' >&2
+  exit 1
+}
+omni_theme=dark
+xdotool key --clearmodifiers Down
+wait_omni_paint 2:0
+xdotool key --clearmodifiers Down
+wait_omni_paint 2:1
+xdotool key --clearmodifiers Down
+wait_omni_paint 2:none
+xdotool key --clearmodifiers Up
+wait_omni_paint 2:1
+sleep 0.5
+still_title 'Omni Charlie Ready'
+expect_no_new_requests "$quiet_requests"
+xdotool key --clearmodifiers Escape
+wait_omni_paint hidden
+still_title 'Omni Charlie Ready'
+xdotool type --clearmodifiers ' alpha'
+wait_omni_paint 1:none
+xdotool key --clearmodifiers Down
+wait_omni_paint 1:0
+sleep 0.5
+still_title 'Omni Charlie Ready'
+expect_no_new_requests "$quiet_requests"
+xdotool key --clearmodifiers Return
+wait_title 'Omni Alpha Ready'
+wait_omni_paint hidden
+expect_omni_requests "$((omni_base + 3))"
+omni_theme=light
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated dark open-tab address suggestions'
+echo 'Dark address suggestions painted the dark palette; highlighting made no request and Enter switched to the highlighted tab.'
