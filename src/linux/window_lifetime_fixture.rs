@@ -99,7 +99,7 @@ pub(crate) enum Exit {
     Failed,
 }
 
-pub(crate) fn run() -> Exit {
+pub(crate) fn run(start: impl FnOnce() -> Result<i32, Box<dyn std::error::Error>>) -> Exit {
     if !PHASE.with(|phase| {
         if !matches!(phase.get(), Phase::Off) {
             return false;
@@ -110,7 +110,7 @@ pub(crate) fn run() -> Exit {
         return Exit::Failed;
     }
 
-    let result = super::run();
+    let result = start();
     let witness = PHASE.with(|phase| phase.replace(Phase::Off));
     SECONDARY_TABS.with(|slot| drop(slot.take()));
     match (result, witness) {
@@ -312,4 +312,22 @@ pub(super) fn window_destroyed(owner: WindowId) {
         slot.destroyed = true;
         true
     });
+}
+
+#[test]
+fn helper_dispatch_is_exclusive_and_failure_resets_fixture_state() {
+    let helper = run(|| {
+        assert!(matches!(PHASE.with(Cell::get), Phase::Dispatching));
+        assert!(matches!(
+            run(|| panic!("nested fixture dispatch must not start")),
+            Exit::Failed
+        ));
+        Ok(7)
+    });
+    assert!(matches!(helper, Exit::Helper(7)));
+    assert!(matches!(PHASE.with(Cell::get), Phase::Off));
+
+    let failed = run(|| Err(io::Error::other("synthetic launch failed").into()));
+    assert!(matches!(failed, Exit::Failed));
+    assert!(matches!(PHASE.with(Cell::get), Phase::Off));
 }
