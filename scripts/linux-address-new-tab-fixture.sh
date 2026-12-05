@@ -388,6 +388,15 @@ def report_once(marker):
         print(marker)
 
 
+def matches_held_alt_return(flags, effective, origin, device_id, source_id):
+    master, initial_source = origin
+    # XTEST's initial event reaches the master with the slave source ID.
+    # The XKB server timer constructs its own event on that master and can
+    # stamp its source ID with the master ID instead. No other source qualifies.
+    return (bool(flags & key_repeat) and effective == 0x8 and device_id == master
+            and source_id in (initial_source, master))
+
+
 while repeats < 2:
     next_event(display, c.byref(event))
     cookie = event.cookie
@@ -423,9 +432,8 @@ while repeats < 2:
                             report_once("XI2_REPEAT_MASTER_RESTAMP")
                         else:
                             report_once("XI2_REPEAT_OTHER_SOURCE")
-                    # Keep the exact acceptance threshold unchanged: only a
-                    # server-marked alt-only repeat of the original source.
-                    if effective == 0x8 and source == (key.deviceid, key.sourceid):
+                    if matches_held_alt_return(key.flags, effective, source,
+                                               key.deviceid, key.sourceid):
                         repeats += 1
                         print("XI2_ALT_RETURN_REPEAT")
     finally:
