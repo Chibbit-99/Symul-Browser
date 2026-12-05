@@ -158,7 +158,9 @@ impl State {
             request_context_create_context(Some(&RequestContextSettings::default()), None)?;
         let mut global = request_context_get_global_context()?;
         if context.is_global() != 0
-            || !CefString::from(&context.cache_path()).to_string().is_empty()
+            || !CefString::from(&context.cache_path())
+                .to_string()
+                .is_empty()
             || context.is_same(Some(&mut global)) != 0
             || sharing(&context, &global)
         {
@@ -344,7 +346,10 @@ impl State {
             return None;
         }
         let own = mounts.iter_mut().find(|m| m.slot == slot)?;
-        if own.witnessed_browser.is_some_and(|prior| prior != identifier) {
+        if own
+            .witnessed_browser
+            .is_some_and(|prior| prior != identifier)
+        {
             return None;
         }
         own.witnessed_browser = Some(identifier);
@@ -352,7 +357,9 @@ impl State {
     }
 
     fn on_title(self: &Rc<Self>, slot: Slot, browser: &mut Browser, title: &CefString) {
-        let Phase::Page(case) = self.phase.get() else { return };
+        let Phase::Page(case) = self.phase.get() else {
+            return;
+        };
         if slot != case.slot() || self.failed.get() || self.queued_page.get() {
             return;
         }
@@ -428,20 +435,17 @@ impl State {
         let identifier = browser.map(|browser| browser.identifier());
         let accepted = {
             let mut mounts = self.mounts.borrow_mut();
-            mounts
-                .iter_mut()
-                .find(|m| m.slot == slot)
-                .is_some_and(|m| {
-                    if !self.close_slots().contains(&slot)
-                        || m.browser_closed
-                        || identifier.is_none()
-                        || identifier != m.witnessed_browser
-                    {
-                        return false;
-                    }
-                    m.browser_closed = true;
-                    true
-                })
+            mounts.iter_mut().find(|m| m.slot == slot).is_some_and(|m| {
+                if !self.close_slots().contains(&slot)
+                    || m.browser_closed
+                    || identifier.is_none()
+                    || identifier != m.witnessed_browser
+                {
+                    return false;
+                }
+                m.browser_closed = true;
+                true
+            })
         };
         if accepted {
             self.post(Work::Drain);
@@ -453,21 +457,17 @@ impl State {
     fn note_window_destroyed(self: &Rc<Self>, slot: Slot, window: Option<&mut Window>) {
         let accepted = {
             let mut mounts = self.mounts.borrow_mut();
-            mounts
-                .iter_mut()
-                .find(|m| m.slot == slot)
-                .is_some_and(|m| {
-                    if !self.close_slots().contains(&slot)
-                        || m.window_destroyed
-                        || !window.is_some_and(|window| {
-                            window.is_same(Some(&mut View::from(&m.window))) != 0
-                        })
-                    {
-                        return false;
-                    }
-                    m.window_destroyed = true;
-                    true
-                })
+            mounts.iter_mut().find(|m| m.slot == slot).is_some_and(|m| {
+                if !self.close_slots().contains(&slot)
+                    || m.window_destroyed
+                    || !window
+                        .is_some_and(|window| window.is_same(Some(&mut View::from(&m.window))) != 0)
+                {
+                    return false;
+                }
+                m.window_destroyed = true;
+                true
+            })
         };
         if accepted {
             self.post(Work::Drain);
@@ -783,7 +783,9 @@ fn run_primary(main_args: &MainArgs) -> Option<Exit> {
     if port == 0 || port.to_string() != raw {
         return None;
     }
-    let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?).canonicalize().ok()?;
+    let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
+        .canonicalize()
+        .ok()?;
     let locales = runtime.join("locales");
     if !runtime.join("resources.pak").is_file() || !locales.is_dir() {
         return None;
@@ -829,5 +831,9 @@ fn run_primary(main_args: &MainArgs) -> Option<Exit> {
         && state.fresh.borrow().is_none();
     shutdown();
     drop(app);
-    Some(if verified { Exit::Verified } else { Exit::Failed })
+    Some(if verified {
+        Exit::Verified
+    } else {
+        Exit::Failed
+    })
 }
