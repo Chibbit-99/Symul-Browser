@@ -10,8 +10,10 @@ use symul_offline_bundle::{BundleInput, ResourceKind, SuppliedResource, build_bu
 
 fn run() -> Result<(), String> {
     let mut args = env::args_os().skip(1);
-    let initial_dir = PathBuf::from(args.next().ok_or("missing initial_dir argument")?);
-    let moved_dir = PathBuf::from(args.next().ok_or("missing moved_dir argument")?);
+    let raw_initial = args.next().ok_or("missing initial_dir argument")?;
+    let raw_moved = args.next().ok_or("missing moved_dir argument")?;
+    let initial_dir = PathBuf::from(raw_initial);
+    let moved_dir = PathBuf::from(raw_moved);
     if args.next().is_some() {
         return Err(String::from("expected exactly two directory arguments"));
     }

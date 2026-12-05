@@ -66,11 +66,10 @@ fn parse_authority(scheme: &str, raw: &str) -> Option<String> {
     if host_part.is_empty() {
         return None;
     }
-    if !host_part.starts_with('[')
-        && host_part
-            .bytes()
-            .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b':'))
-    {
+    let bad_host = host_part
+        .bytes()
+        .any(|b| matches!(b, b'/' | b'\\' | b'?' | b'#' | b':'));
+    if !host_part.starts_with('[') && bad_host {
         return None;
     }
 

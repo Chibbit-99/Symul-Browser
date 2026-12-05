@@ -6,12 +6,15 @@ use std::path::{Component, Path, PathBuf};
 
 use super::{ASSETS_DIR_NAME, BundleError, ENTRY_FILE_NAME, OfflineBundle, WrittenBundle};
 
+fn is_safe_leaf_byte(byte: u8) -> bool {
+    byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'.')
+}
+
 fn is_safe_generated_leaf(name: &str) -> bool {
     if name.is_empty() || name.starts_with('.') || name.len() > 64 {
         return false;
     }
-    name.bytes()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'.'))
+    name.bytes().all(is_safe_leaf_byte)
 }
 
 fn validate_target_path(bundle_dir: &Path) -> Result<PathBuf, BundleError> {

@@ -73,13 +73,9 @@ pub(crate) fn decode_html_entities(input: &str) -> String {
 fn decode_one_entity(input: &str, amp_pos: usize) -> Option<(char, usize)> {
     let after = &input[amp_pos + 1..];
     if let Some(num_part) = after.strip_prefix('#') {
-        let (is_hex, digits_str, prefix_len) = if let Some(h) = num_part
-            .strip_prefix('x')
-            .or_else(|| num_part.strip_prefix('X'))
-        {
-            (true, h, 3)
-        } else {
-            (false, num_part, 2)
+        let (is_hex, digits_str, prefix_len) = match num_part.strip_prefix(['x', 'X']) {
+            Some(h) => (true, h, 3),
+            None => (false, num_part, 2),
         };
         let radix = if is_hex { 16 } else { 10 };
         let mut count = 0;
@@ -211,11 +207,7 @@ fn parse_end_tag(input: &str, start: usize) -> Option<(String, String, usize)> {
             quote = Some(ch);
             pos += 1;
         } else if ch == '>' {
-            return Some((
-                raw_name.to_owned(),
-                raw_name.to_ascii_lowercase(),
-                pos + 1,
-            ));
+            return Some((raw_name.to_owned(), raw_name.to_ascii_lowercase(), pos + 1));
         } else {
             pos += ch.len_utf8();
         }
@@ -650,11 +642,10 @@ fn emit_link_tag(
     let mut is_stylesheet = false;
     let mut is_icon = false;
     for token in rel_decoded.split_ascii_whitespace() {
+        let is_touch = token.eq_ignore_ascii_case("apple-touch-icon");
         if token.eq_ignore_ascii_case("stylesheet") {
             is_stylesheet = true;
-        } else if token.eq_ignore_ascii_case("icon")
-            || token.eq_ignore_ascii_case("apple-touch-icon")
-        {
+        } else if token.eq_ignore_ascii_case("icon") || is_touch {
             is_icon = true;
         }
     }
@@ -816,10 +807,14 @@ fn emit_sanitized_start_tag(
         if is_smil && matches!(lower.as_str(), "to" | "from" | "values" | "by") {
             let raw_val = attr.value.as_deref().unwrap_or("");
             let decoded = decode_html_entities(raw_val);
-            let bad = decoded
-                .split(';')
-                .any(|part| matches!(resolve_reference(base, part), ResolvedRef::DangerousScheme));
-            if bad {
+            let mut has_dangerous = false;
+            for part in decoded.split(';') {
+                if matches!(resolve_reference(base, part), ResolvedRef::DangerousScheme) {
+                    has_dangerous = true;
+                    break;
+                }
+            }
+            if has_dangerous {
                 bundler.report.neutralized_urls += 1;
                 continue;
             }

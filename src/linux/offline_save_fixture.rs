@@ -236,7 +236,8 @@ fn canonical_bundle_entry(var: &str) -> io::Result<(String, String, String)> {
     }
     let html_url = Url::from_file_path(&html).map_err(|()| input_error())?;
     let css_url = Url::from_file_path(&main_css).map_err(|()| input_error())?;
-    let dir_url = Url::from_directory_path(&assets_dir).map_err(|()| input_error())?;
+    let dir = &assets_dir;
+    let dir_url = Url::from_directory_path(dir).map_err(|()| input_error())?;
     let prefix = format!("{dir_url}res-");
     Ok((html_url.into(), css_url.into(), prefix))
 }
@@ -633,7 +634,8 @@ fn check_step(step: Step, config: &Config, obs: &Observation) -> bool {
         let Some(prefix) = config.assets_url_prefix.as_deref() else {
             return false;
         };
-        let expected_sheet = ("assets/res-0001.css".to_owned(), config.control_css_url.clone());
+        let sheet_attr = "assets/res-0001.css".to_owned();
+        let expected_sheet = (sheet_attr, config.control_css_url.clone());
         let bg_ok = obs
             .nested_bg_image
             .as_deref()
@@ -687,7 +689,7 @@ fn check_step(step: Step, config: &Config, obs: &Observation) -> bool {
                 && obs.color.as_deref().is_some_and(|c| c != EXPECTED_COLOR)
                 && obs.stylesheets == [expected_sheet]
         }
-        Step::MovedBundle | Step::LoadControlFile | Step::LoadUnrewrittenFile | Step::Done => false,
+        _ => false,
     }
 }
 
