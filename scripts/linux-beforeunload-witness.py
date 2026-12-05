@@ -8,6 +8,7 @@ helper deliberately refuses to guess if it cannot prove both rendered buttons.
 from collections import Counter, deque
 import csv
 import ctypes as ct
+import hashlib
 import io
 import os
 import re
@@ -18,7 +19,7 @@ SCALE = 3
 PAD = 12
 
 
-def capture(xid):
+def capture(xid, diagnostic=False):
     x11 = ct.CDLL("libX11.so.6")
     ptr, wid = ct.c_void_p, ct.c_ulong
     x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ct.c_char_p], ptr
@@ -47,7 +48,8 @@ def capture(xid):
         ):
             raise ValueError("the owned transient geometry is unavailable")
         width, height = width.value, height.value
-        if not 180 <= width <= 660 or not 65 <= height <= 340 or depth.value != 24:
+        max_width, max_height = (1024, 768) if diagnostic else (660, 340)
+        if not 180 <= width <= max_width or not 65 <= height <= max_height or depth.value != 24:
             raise ValueError("the owned transient has unexpected Xvfb geometry")
         pixmap = x11.XGetImage(display, xid, 0, 0, width, height, wid(-1), 2)
         if not pixmap:
@@ -216,7 +218,193 @@ def color_label_pair(pixels, width, height):
     return label_pair(candidates)
 
 
+XID_HEX = re.compile(r"\b0x[0-9a-fA-F]{1,8}\b")
+X11_PROPS = (
+    "_NET_WM_PID", "WM_TRANSIENT_FOR", "WM_CLASS", "_NET_WM_NAME",
+    "WM_NAME", "WM_WINDOW_ROLE", "_NET_WM_WINDOW_TYPE", "_NET_WM_STATE",
+)
+SAFE_LABELS = {
+    "Symul | Beforeunload Ready", "Symul | Beforeunload Trusted Arm",
+    "Symul | Beforeunload Survived One Attempt", "Leave site?", "Leave app?",
+    "Symul", "symul", "CEF", "cef", "Chromium", "chromium", "Chrome",
+    "chrome", "Openbox", "openbox", "browser", "dialog", "pop-up", "popup",
+}
+
+
+def command(*arguments):
+    try:
+        result = subprocess.run(
+            arguments, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=0.55, text=True, errors="replace", check=False,
+        )
+        return result.stdout[:8000] if result.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def unique_xids(values, limit):
+    unique = []
+    for value in values:
+        if 0 < value <= 0xffffffff and value not in unique:
+            unique.append(value)
+            if len(unique) == limit:
+                break
+    return unique
+
+
+def xids_in(text):
+    return [int(match, 16) for match in XID_HEX.findall(text)]
+
+
+def redact_label(value):
+    if value in SAFE_LABELS:
+        return value
+    body = value.encode("utf-8", errors="replace")
+    return f"redacted(len={len(body)},sha256={hashlib.sha256(body).hexdigest()[:16]})"
+
+
+def extract_properties(text):
+    properties = {}
+    for line in text.splitlines():
+        name = line.split("(", 1)[0].split(":", 1)[0].strip()
+        if name not in X11_PROPS:
+            continue
+        if name == "_NET_WM_PID":
+            match = re.search(r"=\s*(\d{1,10})\s*$", line)
+            if match:
+                properties[name] = int(match[1])
+        elif name == "WM_TRANSIENT_FOR":
+            ids = xids_in(line)
+            if ids:
+                properties[name] = ids[0]
+        elif name in ("_NET_WM_WINDOW_TYPE", "_NET_WM_STATE"):
+            atoms = re.findall(r"\b_NET_WM_(?:STATE|WINDOW_TYPE)_[A-Z_]{1,32}\b", line)
+            properties[name] = atoms[:8]
+        else:
+            # xprop escapes strings. Never reproduce arbitrary title/class
+            # text from a window simply because it happens to be on Xvfb.
+            raw = re.findall(r'"([^"]{0,320})"', line)[:2]
+            if raw:
+                properties[name] = [redact_label(value) for value in raw]
+    return properties
+
+
+def extract_geometry(text):
+    names = {
+        "Absolute upper-left X": "x", "Absolute upper-left Y": "y",
+        "Width": "width", "Height": "height", "Depth": "depth",
+        "Border width": "border", "Map State": "map",
+    }
+    facts = []
+    for line in text.splitlines():
+        key, sep, value = line.strip().partition(":")
+        value = value.strip()
+        if sep and key in names and re.fullmatch(
+            r"-?[0-9]{1,6}|IsViewable|IsUnViewable|IsUnmapped", value
+        ):
+            facts.append(f"{names[key]}={value}")
+    return ",".join(facts) or "unavailable"
+
+
+def diagnose_pixels(xid):
+    width, height, pixels = capture(xid, diagnostic=True)
+    digest = hashlib.sha256(f"{width}x{height}:".encode("ascii"))
+    for row in pixels:
+        digest.update(b"".join(pixel.to_bytes(3, "big") for pixel in row))
+    print(f"diag pixels xid={xid} size={width}x{height} rgb_sha256={digest.hexdigest()}", flush=True)
+    try:
+        image = pixels_to_pgm(lambda x, y: pixels[y][x], width, height)
+        words = read_ocr(image)
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        print(f"diag OCR xid={xid} unavailable={type(error).__name__}", flush=True)
+        return
+    tokens = re.findall(r"[a-z]+", " ".join(w["text"] for w in words).lower())
+    print(
+        f"diag OCR xid={xid} expected-warning={owns_prompt(words)} "
+        f"cancel-word={'cancel' in tokens} leave-word={'leave' in tokens} "
+        f"arm-page-words={'arm synthetic unload' in ' '.join(tokens)} "
+        f"survivor-page-words={'witness still here' in ' '.join(tokens)}",
+        flush=True,
+    )
+
+
+def diagnose(original, browser_pid, last):
+    root_text = command(
+        "xprop", "-root", "_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST", "_NET_CLIENT_LIST_STACKING"
+    )
+    root_ids = {}
+    for line in root_text.splitlines():
+        key = line.split("(", 1)[0].split(":", 1)[0].strip()
+        if key in ("_NET_ACTIVE_WINDOW", "_NET_CLIENT_LIST", "_NET_CLIENT_LIST_STACKING"):
+            root_ids[key] = unique_xids(xids_in(line), 16)
+    root_xinfo = command("xwininfo", "-root")
+    root_xid = [
+        xid for line in root_xinfo.splitlines() if "Window id:" in line
+        for xid in xids_in(line)
+    ]
+    live_active = command("xdotool", "getactivewindow").strip()
+    live_active = int(live_active) if re.fullmatch(r"[0-9]{1,10}", live_active) else 0
+    print(
+        f"diag display root={root_xid[:1]} original={original} browserPID={browser_pid} "
+        f"lastActive={last} currentActive={live_active} rootGeometry={extract_geometry(root_xinfo)} "
+        f"rootClientIDs={root_ids}",
+        flush=True,
+    )
+
+    owned_visible = command(
+        "xdotool", "search", "--all", "--onlyvisible", "--pid", str(browser_pid), "--name", ".+"
+    )
+    named_visible = command(
+        "xdotool", "search", "--onlyvisible", "--name", "^Leave (site|app)[?]$"
+    )
+    owned = [int(item) for item in owned_visible.split() if re.fullmatch(r"[0-9]{1,10}", item)]
+    named = [int(item) for item in named_visible.split() if re.fullmatch(r"[0-9]{1,10}", item)]
+    print(f"diag visible owned={unique_xids(owned, 12)} named={unique_xids(named, 12)}", flush=True)
+    candidates = unique_xids(
+        [original, last, live_active, *root_ids.get("_NET_ACTIVE_WINDOW", []),
+         *named, *owned, *root_ids.get("_NET_CLIENT_LIST_STACKING", []),
+         *root_ids.get("_NET_CLIENT_LIST", [])],
+        8,
+    )
+    snapshots = []
+    for xid in candidates:
+        props = extract_properties(command("xprop", "-id", str(xid), *X11_PROPS))
+        geom = extract_geometry(command("xwininfo", "-id", str(xid)))
+        owner_match = props.get("_NET_WM_PID") == browser_pid
+        transient_match = props.get("WM_TRANSIENT_FOR") == original
+        title_match = any(
+            "Leave site?" in props.get(key, []) for key in ("_NET_WM_NAME", "WM_NAME")
+        )
+        print(
+            f"diag candidate={xid} sameOriginal={xid == original} pidMatch={owner_match} "
+            f"transientMatch={transient_match} titleMatch={title_match} {geom} props={props}",
+            flush=True,
+        )
+        # Only capture a currently viewable window owned by the exact PID
+        # started in this synthetic-only Xvfb; never capture the root screen.
+        if owner_match and "map=IsViewable" in geom:
+            snapshots.append(xid)
+    snapshots = unique_xids(
+        [xid for xid in (last, original, *snapshots) if xid in snapshots], 2
+    )
+    for xid in snapshots:
+        try:
+            diagnose_pixels(xid)
+        except (OSError, ValueError) as error:
+            print(f"diag pixels xid={xid} unavailable={type(error).__name__}", flush=True)
+
+
 def main():
+    if len(sys.argv) == 5 and sys.argv[1] == "--diagnose":
+        if not os.environ.get("DISPLAY") or not all(
+            re.fullmatch(r"[0-9]{1,10}", value) for value in sys.argv[2:]
+        ):
+            raise SystemExit("diagnostics require a private Xvfb and numeric fixture identities")
+        original, browser_pid, last = map(int, sys.argv[2:])
+        if original <= 0 or browser_pid <= 0:
+            raise SystemExit("diagnostics require a known owned process and window")
+        diagnose(original, browser_pid, last)
+        return
     if (
         len(sys.argv) != 3
         or not re.fullmatch(r"[1-9][0-9]{0,9}", sys.argv[1])

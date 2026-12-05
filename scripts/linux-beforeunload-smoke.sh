@@ -12,9 +12,26 @@ scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
 wm_pid=''
+window=''
+diag_phase='startup'
+diag_previous=''
+diag_last=''
+diag_original_active=0
+diag_other_active=0
+diag_owned=0
+diag_ocr_failed=0
+diag_ocr_passed=0
 cleanup() {
   local result=$?
   trap - EXIT
+  if (( result != 0 )) && [[ -n "$browser_pid" && -n "$window" ]]; then
+    # Exactly one failure snapshot, before the process/window we own can
+    # disappear during cleanup. The diagnostic never supplies a click.
+    printf 'Beforeunload failed phase=%s original=%s last=%s previous=%s sameSamples=%s otherSamples=%s ownerPass=%s ocrFail=%s ocrPass=%s\n' \
+      "$diag_phase" "$window" "${diag_last:-none}" "${diag_previous:-none}" \
+      "$diag_original_active" "$diag_other_active" "$diag_owned" "$diag_ocr_failed" "$diag_ocr_passed" >&2
+    timeout 12 python3 "$witness" --diagnose "$window" "$browser_pid" "${diag_last:-0}" >&2 || true
+  fi
   for pid in "$browser_pid" "$fixture_pid" "$wm_pid"; do
     if [[ -n "$pid" ]]; then
       if jobs -p | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
@@ -129,7 +146,6 @@ wait_page_title() {
   return 1
 }
 
-window=''
 for _ in {1..96}; do
   mapfile -t matches < <(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Beforeunload Ready$' 2>/dev/null || true)
   if (( ${#matches[@]} == 1 )); then window="${matches[0]}"; break; fi
@@ -170,14 +186,32 @@ native_dialog_owner() {
 
 wait_and_click_dialog() {
   local desired="$1" previous="$2" active='' point mx my
+  diag_phase="waiting-$desired"
+  diag_previous="$previous"
+  diag_last=''
+  diag_original_active=0
+  diag_other_active=0
+  diag_owned=0
+  diag_ocr_failed=0
+  diag_ocr_passed=0
   for _ in {1..62}; do
     if ! kill -0 "$browser_pid" 2>/dev/null || ! same_window; then
       echo "The browser closed before the verified default $desired dialog; no decision proved." >&2
       return 1
     fi
     active="$(xdotool getactivewindow 2>/dev/null || true)"
+    if [[ "$active" =~ ^[0-9]{1,10}$ ]]; then
+      diag_last="$active"
+      if [[ "$active" == "$window" ]]; then
+        diag_original_active=$((diag_original_active + 1))
+      else
+        diag_other_active=$((diag_other_active + 1))
+      fi
+    fi
     if [[ -n "$active" && "$active" != "$previous" ]] && native_dialog_owner "$active"; then
+      diag_owned=$((diag_owned + 1))
       if point="$(python3 "$witness" "$active" "$desired" 2>"$scratch/modal.log")"; then
+        diag_ocr_passed=$((diag_ocr_passed + 1))
         read -r mx my <<< "$point"
         [[ "$mx" =~ ^[0-9]{1,4}$ && "$my" =~ ^[0-9]{1,4}$ ]] || return 1
         same_window || return 1
@@ -190,6 +224,7 @@ wait_and_click_dialog() {
         clicked_dialog="$active"
         return 0
       fi
+      diag_ocr_failed=$((diag_ocr_failed + 1))
     fi
     sleep 0.15
   done
@@ -198,6 +233,7 @@ wait_and_click_dialog() {
   return 1
 }
 
+diag_phase='arm'
 physical_page_click "$((height / 3))"
 wait_page_title 'Beforeunload Trusted Arm'
 exact_get
@@ -207,6 +243,7 @@ xdotool key --clearmodifiers alt+F4
 clicked_dialog=''
 wait_and_click_dialog cancel ''
 cancel_dialog="$clicked_dialog"
+diag_phase='after-cancel-click'
 # The modal must be gone and the same owned document must then handle a
 # fresh physical site click that reports exactly one beforeunload delivery.
 for _ in {1..72}; do
@@ -227,6 +264,7 @@ same_window
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 xdotool key --clearmodifiers alt+F4
 wait_and_click_dialog leave "$cancel_dialog"
+diag_phase='after-leave-click'
 
 for _ in {1..96}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then break; fi
