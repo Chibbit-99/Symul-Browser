@@ -1,0 +1,129 @@
+name: Windows Release PE import audit
+
+# One-shot diagnostic; do not duplicate the Windows SDK/build on PR pushes.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    name: Inspect exact Windows x64 Release DLL without loading it
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Manually dispatch from main on hosted x64 Windows.'
+          }
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc "+$env:RUST_VERSION" --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build only the locked x64 Release client DLL
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR) {
+            throw 'Verified SDK or short runner-local build path is missing.'
+          }
+          cargo "+$env:RUST_VERSION" build --lib --target $env:TARGET --release --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Reject eager libcef import in the exact Release output
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Expected x64 Release DLL is missing; no debug fallback.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          python pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
