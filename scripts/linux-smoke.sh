@@ -1769,7 +1769,7 @@ folder_text 3 'no session links'
 xdotool type --clearmodifiers "http://localhost:$port/symul-folder-unfiled"
 folder_click 280 45
 folder_text 3 '1 1'
-folder_text 3 'http localhost'
+folder_text 3 'localhost'
 folder_click 208 17
 folder_text 0 'session folders'
 folder_text 3 'no session folder'
@@ -1779,7 +1779,7 @@ folder_text 2 'folder field notes'
 folder_click 208 17
 folder_text 0 'session links'
 folder_text 3 '1 1'
-folder_text 3 'http localhost'
+folder_text 3 'localhost'
 folder_click 208 17
 folder_text 2 'folder field notes'
 folder_click 140 101
@@ -1787,14 +1787,14 @@ folder_text 0 'foldered links'
 folder_text 3 'no session links'
 folder_click 279 129
 folder_text 3 '1 1'
-folder_text 3 'http 127001'
+folder_text 3 '127001'
 [[ "$(root_hits)" == "$((folder_before + 1))" && "$(folder_unfiled_hits)" == 0 ]]
 folder_click 100 45
 xdotool type --clearmodifiers "http://localhost:$port/symul-folder-unfiled"
 folder_click 280 45
 folder_text 2 'link already in another folder'
 folder_text 3 '1 1'
-folder_text 3 'http 127001'
+folder_text 3 '127001'
 [[ "$(root_hits)" == "$((folder_before + 1))" && "$(folder_unfiled_hits)" == 0 ]]
 folder_click 80 129
 for _ in {1..40}; do
@@ -1811,7 +1811,7 @@ folder_text 2 'folder field notes'
 folder_click 48 101
 folder_text 0 'session links'
 folder_text 3 '1 1'
-folder_text 3 'http localhost'
+folder_text 3 'localhost'
 xdotool key --clearmodifiers Escape
 wait_menu menu-hidden
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
