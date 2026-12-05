@@ -1,7 +1,12 @@
 name: Windows Release PE import audit
 
-# One-shot diagnostic; do not duplicate the Windows SDK/build on PR pushes.
+# Run once when the reviewed diagnostic changes on main, never on PR pushes.
+# An explicit main-branch dispatch is available for later rechecks.
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-release-pe-audit.yml'
   workflow_dispatch:
 
 permissions:
@@ -27,7 +32,7 @@ jobs:
         run: |
           if ($env:GITHUB_REF -cne 'refs/heads/main' -or
               $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
-            throw 'Manually dispatch from main on hosted x64 Windows.'
+            throw 'Run only from main on hosted x64 Windows.'
           }
 
       # Reuse #19's exact SDK stager, crate and lock rather than copying them.
