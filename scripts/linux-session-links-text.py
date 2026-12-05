@@ -64,7 +64,7 @@ def read_line(xid, origin, slot):
 if __name__ == "__main__":
     if len(sys.argv) != 5 or not all(re.fullmatch(r"[0-9]{1,10}", s) for s in sys.argv[1:4]):
         raise SystemExit("usage: linux-session-links-text.py XID ORIGIN SLOT PHRASE")
-    if not 0 <= int(sys.argv[3]) <= 4 or not re.fullmatch(r"[a-z0-9 ]{1,56}", sys.argv[4]):
+    if not 0 <= int(sys.argv[3]) <= 6 or not re.fullmatch(r"[a-z0-9 ]{1,56}", sys.argv[4]):
         raise SystemExit("invalid synthetic row selection")
     try:
         line = read_line(*(int(s) for s in sys.argv[1:4]))
