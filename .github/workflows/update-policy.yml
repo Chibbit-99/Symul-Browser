@@ -32,8 +32,9 @@ jobs:
           persist-credentials: false
       - name: Set up Rust
         run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
-      - name: Check disconnected policy with synthetic inputs
-        run: |
-          cargo +stable fmt --all -- --check
-          cargo +stable clippy --locked --offline --all-targets -- -D warnings
-          cargo +stable test --locked --offline
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint the disconnected policy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Run synthetic policy tests
+        run: cargo +stable test --locked --offline
