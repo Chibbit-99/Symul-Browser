@@ -260,12 +260,12 @@ try:
         raise SystemExit(f"green viewport witness failed: left/right edges={edges}, "
                          f"bottom={bottom_green}, stripe green pixel counts={total_green}")
     edge = edges[0]
-    if len(sys.argv) == 4 and sys.argv[2] == "plus":
+    if len(sys.argv) == 5 and sys.argv[2] == "plus":
         # The closed edge gives the start of picker chrome. Inspect only its
         # header, between the search field and the right-hand mode label.
-        base = int(sys.argv[3])
-        if not 60 <= edge-base <= 235:
-            raise SystemExit(f"expected open live picker above chrome edge {base}, got {edge}")
+        base, expected = map(int, sys.argv[3:])
+        if edge != expected:
+            raise SystemExit(f"expected open live picker edge {expected}, got {edge}")
         left, top = 111, base+7
         centers = plus_center(pixels(left, top, 99, 30))
         if len(centers) != 1:
@@ -290,20 +290,28 @@ restored_paint() {
   edge=$(probe "$a" 2>"$scratch/edge-probe.log") || return 1
   [[ "$edge" == "$closed" ]]
 }
-opened_paint() {
-  local edge
+picker_edge() {
+  local wanted=$1 edge
   edge=$(probe "$a" 2>"$scratch/edge-probe.log") || return 1
-  if [[ ! "$edge" =~ ^[0-9]+$ ]] || (( edge - closed < 60 || edge - closed > 235 )); then
-    printf 'Expected an open picker over closed edge %s, got %s\n' "$closed" "$edge" \
-      >"$scratch/edge-probe.log"
+  if [[ "$edge" != "$wanted" ]]; then
+    printf 'Expected picker chrome/deck edge exactly %s (closed=%s), got %s\n' \
+      "$wanted" "$closed" "$edge" >"$scratch/edge-probe.log"
     return 1
   fi
   opened=$edge
+}
+# The owned narrow layout uses a 34px header, 4px/6px borders, and
+# per live result 28px + 4px spacing (see src/linux/tab_switcher.rs).
+live_picker_height() {
+  [[ "$1" =~ ^[1-6]$ ]] || return 1
+  printf '%s\n' "$((4 + 34 + 6 + (28 + 4) * $1))"
 }
 normal_menu() {
   menu_top=$(probe "$a" 2>/dev/null) && (( menu_top - closed >= 98 && menu_top - closed <= 106 ))
 }
 start_picker() {
+  local header_and_rows
+  header_and_rows=$(live_picker_height "$1") || fail 'Invalid expected live picker row count.'
   closed='' opened='' plus_x='' plus_y=''
   : >"$scratch/edge-probe.log"
   : >"$scratch/plus-probe.log"
@@ -311,11 +319,13 @@ start_picker() {
   xdo windowsize "$a" 320 620 || fail 'Could not set the owned picker client to narrow width.'
   wait_for 8 closed_paint || fail 'The closed-picker browser viewport did not pass its paint witness.'
   key "$a" ctrl+shift+a || fail 'Could not open the picker in the exact owned foreground client.'
-  wait_for 8 opened_paint || fail 'The open picker did not pass its paint witness.'
+  live_edge=$((closed + header_and_rows))
+  wait_for 8 picker_edge "$live_edge" || fail 'The live picker did not paint its exact row count.'
 }
 painted_plus() {
   local point
-  at "$a" && point=$(probe "$a" plus "$closed" 2>"$scratch/plus-probe.log") || return 1
+  at "$a" && point=$(probe "$a" plus "$closed" "$live_edge" 2>"$scratch/plus-probe.log") ||
+    return 1
   [[ "$point" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   if [[ "$point" != "$previous_plus" ]]; then previous_plus="$point"; return 1; fi
   read -r plus_x plus_y <<< "$point"
@@ -333,10 +343,6 @@ existing_tabs() {
     printf '%s\n' "${hits[@]}" | grep -Fxq -- "$a" &&
     printf '%s\n' "${hits[@]}" | grep -Fxq -- "$b"
 }
-recent_shorter() {
-  recent=$(probe "$a" 2>/dev/null) && (( opened - recent >= 85 && recent > closed ))
-}
-stable_recent() { [[ $(probe "$a" 2>/dev/null) == "$recent" ]]; }
 window_gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
@@ -358,7 +364,7 @@ baseline=$'before\noriginal\nsecond'
 request_order "$baseline"
 
 phase='320px keyboard new tab inside the live picker'
-start_picker
+start_picker 1
 key "$a" Tab && key "$a" Return
 wait_for 12 has_title "$a" Start
 existing_tabs && has_title "$b" 'Second Window Ready' && request_order "$baseline"
@@ -372,7 +378,7 @@ wait_for 8 has_title "$a" 'Original Draft Retained 1'
 baseline+=$'\nkeyboard'
 
 phase='320px live picker paints the exact + target'
-start_picker
+start_picker 2
 locate_plus
 has_title "$a" 'Original Draft Retained 1'
 phase='320px physical click on the painted + opens offline Start'
@@ -385,7 +391,7 @@ go "$a" pointer && wait_for 12 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+4
 has_title "$a" 'Pointer Tab Ready'
 phase='Escape rejects the same formerly painted + coordinates'
-start_picker
+start_picker 3
 locate_plus
 stale_x=$plus_x stale_y=$plus_y
 key "$a" Escape && wait_for 10 restored_paint
@@ -404,16 +410,19 @@ go "$a" full && wait_for 12 has_title "$a" 'Sixth Tab Ready'
 page_key "$a" ctrl+3 && wait_for 8 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+6 && wait_for 8 has_title "$a" 'Sixth Tab Ready'
 baseline+=$'\nfull'
-start_picker
+start_picker 6
 point "$a" "$stale_x" "$stale_y"
-wait_for 8 opened_paint
+wait_for 8 picker_edge "$live_edge"
 has_title "$a" 'Sixth Tab Ready'
+existing_tabs && request_order "$baseline"
 key "$a" Escape && wait_for 8 restored_paint
-start_picker
+start_picker 6
 key "$a" Tab && key "$a" Return
-wait_for 10 recent_shorter
+# No tab was closed in this owner; empty Recent has the header but no rows.
+recent_edge=$((closed + 4 + 34 + 6))
+wait_for 10 picker_edge "$recent_edge"
 point "$a" "$stale_x" "$stale_y"
-wait_for 8 stable_recent
+wait_for 8 picker_edge "$recent_edge"
 has_title "$a" 'Sixth Tab Ready' && has_title "$b" 'Second Window Ready'
 key "$a" Escape && wait_for 8 restored_paint
 existing_tabs && request_order "$baseline"
