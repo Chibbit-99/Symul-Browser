@@ -112,14 +112,8 @@ fn available(result: Result<Decision, Reject>) -> Offer {
 #[test]
 fn denied_by_default_and_mutated_bytes_cannot_advance_state() {
     let original = manifest(10, LATER);
-    let mut unconfigured = Policy::new(
-        TARGET,
-        Stable(INSTALLED),
-        None,
-        (),
-        FixtureStore::default(),
-    )
-    .unwrap();
+    let mut unconfigured =
+        Policy::new(TARGET, Stable(INSTALLED), None, (), FixtureStore::default()).unwrap();
     assert_eq!(
         unconfigured.evaluate(&original, SIGNATURE, NOW),
         Err(Reject::Unauthenticated)
@@ -346,7 +340,13 @@ fn checkpoint_must_be_valid_and_for_the_same_exact_target() {
         },
     ] {
         assert!(matches!(
-            Policy::new(TARGET, Stable(INSTALLED), Some(bad), (), FixtureStore::default()),
+            Policy::new(
+                TARGET,
+                Stable(INSTALLED),
+                Some(bad),
+                (),
+                FixtureStore::default()
+            ),
             Err(Reject::InvalidCheckpoint)
         ));
     }
@@ -849,9 +849,8 @@ fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
 fn stable_v1_keeps_the_exact_existing_bytes() {
     let payload = manifest(10, LATER);
     let prefix: [u8; 50] = [
-        83, 89, 77, 85, 80, 68, 49, 0, 1, 1, 1, 1, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0,
-        0, 10, 0, 0, 0, 0, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 4, 76, 0, 0, 0, 0, 0, 0, 0,
-        123,
+        83, 89, 77, 85, 80, 68, 49, 0, 1, 1, 1, 1, 0, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0,
+        0, 0, 0, 0, 3, 232, 0, 0, 0, 0, 0, 0, 4, 76, 0, 0, 0, 0, 0, 0, 0, 123,
     ];
     assert_eq!(payload.len(), 82);
     assert_eq!(payload[..50], prefix);
@@ -901,7 +900,10 @@ fn preview_wire_cannot_alias_v1_or_bypass_exact_byte_authentication() {
     for (payload, reject) in [
         (stable.as_slice(), Reject::TargetMismatch),
         (old_preview.as_slice(), Reject::UnsupportedVersionEncoding),
-        (wrongly_stable.as_slice(), Reject::UnsupportedVersionEncoding),
+        (
+            wrongly_stable.as_slice(),
+            Reject::UnsupportedVersionEncoding,
+        ),
         (zero.as_slice(), Reject::Malformed),
         (padded_v1.as_slice(), Reject::Malformed),
         (truncated, Reject::Malformed),
@@ -1064,10 +1066,7 @@ fn preview_order_and_immutable_artifact_binding_survive_restart() {
 
 #[test]
 fn installed_and_checkpoint_versions_must_explicitly_match_their_channel() {
-    for (target, installed) in [
-        (PREVIEW_TARGET, Stable(LATER)),
-        (TARGET, preview(LATER, 2)),
-    ] {
+    for (target, installed) in [(PREVIEW_TARGET, Stable(LATER)), (TARGET, preview(LATER, 2))] {
         assert!(matches!(
             Policy::new(target, installed, None, (), FixtureStore::default()),
             Err(Reject::InvalidInstalledVersion)
@@ -1116,8 +1115,14 @@ fn installed_and_checkpoint_versions_must_explicitly_match_their_channel() {
     )
     .unwrap();
     for (payload, ordinal) in [(&lower, 1), (&installed, 2)] {
-        assert_eq!(policy.evaluate(payload, SIGNATURE, NOW), Ok(Decision::NoUpdate));
-        assert_eq!(policy.checkpoint().unwrap().version, preview(LATER, ordinal));
+        assert_eq!(
+            policy.evaluate(payload, SIGNATURE, NOW),
+            Ok(Decision::NoUpdate)
+        );
+        assert_eq!(
+            policy.checkpoint().unwrap().version,
+            preview(LATER, ordinal)
+        );
     }
     assert_eq!(
         available(policy.evaluate(&higher, SIGNATURE, NOW)).version(),
