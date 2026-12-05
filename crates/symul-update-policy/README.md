@@ -41,6 +41,14 @@ promise and no production auto-update or automatic installation.
   measurement engine. The crate compares those facts; it does not read/hash files, guard against
   replacing a file after measurement, authenticate platform signatures, or authorize execution.
 
+**Restart before manual download:** A restarted session retains the scoped checkpoint but not its
+in-memory offer. Equal or lower metadata sequences cannot re-create the offer. If the app version
+remains eligible, the same version can be reoffered by freshly authenticated, unexpired metadata
+with a higher sequence. Installing or reverting the app must not erase the checkpoint or lower its
+recorded version. The integration test simulates multiple sessions with a shared in-memory
+checkpoint fixture; it does not prove persistent storage, signatures, download, or rollback on an
+installed app.
+
 ## Fixed synthetic payload format
 
 All numbers are unsigned, big-endian; arrays are byte-exact. The detached signature is an opaque
