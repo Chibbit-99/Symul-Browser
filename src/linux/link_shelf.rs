@@ -47,6 +47,9 @@ const BULK_PREVIOUS: i32 = 207;
 const BULK_NEXT: i32 = 208;
 const BULK_SAVE: i32 = 209;
 const BULK_ACTIONS: i32 = 210;
+const FOLDER_NAME_ROW: i32 = 211;
+const RENAME_FOLDER: i32 = 212;
+const CANCEL_RENAME: i32 = 213;
 // URL roots are ASCII. Keep even an all-wide-glyph line compact, and never
 // shorten the exact text the user is approving.
 const ROOT_LINE_BYTES: usize = 24;
@@ -67,6 +70,9 @@ enum Status {
     AlreadyAdded,
     OtherFolder,
     FolderCreated,
+    FolderRenamed,
+    FolderNameUnchanged,
+    FolderMissing,
     InvalidFolder,
     FolderExists,
     Invalid,
@@ -90,6 +96,9 @@ impl Status {
             Self::AlreadyAdded => "Link already added",
             Self::OtherFolder => "Link already in another folder",
             Self::FolderCreated => "Folder created",
+            Self::FolderRenamed => "Folder renamed",
+            Self::FolderNameUnchanged => "Name unchanged",
+            Self::FolderMissing => "No session folder",
             Self::InvalidFolder => "Use 1–20 plain characters",
             Self::FolderExists => "One session folder already exists",
             Self::Invalid => "Enter a full HTTP or HTTPS URL",
@@ -225,6 +234,20 @@ impl SessionLinks {
             Status::FolderCreated
         } else {
             Status::InvalidFolder
+        };
+        self.status
+    }
+
+    fn rename_folder(&mut self, raw: &str) -> Status {
+        self.status = match (self.folder.as_mut(), checked_folder_name(raw)) {
+            (None, _) => Status::FolderMissing,
+            (Some(_), None) => Status::InvalidFolder,
+            (Some(current), Some(name)) if current.as_str() == name => Status::FolderNameUnchanged,
+            (Some(current), Some(name)) => {
+                current.clear();
+                current.push_str(name);
+                Status::FolderRenamed
+            }
         };
         self.status
     }
@@ -419,6 +442,7 @@ impl ReviewView {
 struct Driver {
     links: RefCell<SessionLinks>,
     folders_visible: Cell<bool>,
+    renaming_folder: Cell<bool>,
     review_visible: Cell<bool>,
     review_busy: Cell<bool>,
     review_epoch: Cell<u64>,
@@ -435,7 +459,9 @@ enum Action {
     Add,
     AddSite,
     ToggleFolders,
-    CreateFolder,
+    SaveFolder,
+    BeginRename,
+    CancelRename,
     UseFolder,
     Unfiled,
     ReviewRoots,
@@ -472,6 +498,7 @@ impl LinkShelf {
         let driver = Rc::new(Driver {
             links: RefCell::new(SessionLinks::default()),
             folders_visible: Cell::new(false),
+            renaming_folder: Cell::new(false),
             review_visible: Cell::new(false),
             review_busy: Cell::new(false),
             review_epoch: Cell::new(0),
@@ -586,18 +613,41 @@ impl LinkShelf {
         let create = control(
             &driver,
             appearance,
-            Action::CreateFolder,
+            Action::SaveFolder,
             CREATE_FOLDER,
             "New folder",
             96,
         )?;
+        let cancel = control(
+            &driver,
+            appearance,
+            Action::CancelRename,
+            CANCEL_RENAME,
+            "Cancel",
+            64,
+        )?;
+        cancel.set_visible(0);
         folder_form.add_child_view(Some(&mut View::from(&create)));
+        folder_form.add_child_view(Some(&mut View::from(&cancel)));
         panel.add_child_view(Some(&mut View::from(&folder_form)));
         folder_form.set_visible(0);
 
+        let (name_row, name_layout) = row()?;
+        name_row.set_id(FOLDER_NAME_ROW);
         let folder_label = control(&driver, appearance, Action::Display, FOLDER_LABEL, "", 180)?;
-        panel.add_child_view(Some(&mut View::from(&folder_label)));
-        folder_label.set_visible(0);
+        add_flexible(&name_row, &name_layout, View::from(&folder_label));
+        let rename = control(
+            &driver,
+            appearance,
+            Action::BeginRename,
+            RENAME_FOLDER,
+            "Rename",
+            82,
+        )?;
+        rename.set_accessible_name(Some(&CefString::from("Rename session folder")));
+        name_row.add_child_view(Some(&mut View::from(&rename)));
+        panel.add_child_view(Some(&mut View::from(&name_row)));
+        name_row.set_visible(0);
 
         let (scope, _) = row()?;
         scope.set_id(FOLDER_SCOPE);
@@ -677,6 +727,12 @@ impl LinkShelf {
     }
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        // The shell passes restore_focus=true for its Escape accelerator;
+        // programmatic dismissals must still hide and discard in one call.
+        if restore_focus && self.driver.renaming_folder.get() && self.is_open() {
+            finish_rename(window, &self.driver, Status::Ready);
+            return true;
+        }
         hide(window, &self.driver, restore_focus)
     }
 }
@@ -771,6 +827,7 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     clear_editor(window, INPUT);
     clear_editor(window, FOLDER_INPUT);
     driver.folders_visible.set(false);
+    driver.renaming_folder.set(false);
     set_label(window, FOLDER_LABEL, "");
     panel.set_visible(0);
     window.layout();
@@ -830,10 +887,25 @@ fn render(window: &Window, driver: &Driver) {
     for id in [LINK_FORM, LINK_LIST, LINK_ACTIONS] {
         set_visible(window, id, !folders);
     }
-    for id in [FOLDER_LABEL, FOLDER_SCOPE] {
-        set_visible(window, id, folders);
-    }
-    set_visible(window, FOLDER_FORM, folders && folder_name.is_none());
+    let renaming = folders && driver.renaming_folder.get() && folder_name.is_some();
+    set_visible(window, FOLDER_NAME_ROW, folders);
+    set_visible(window, FOLDER_SCOPE, folders && !renaming);
+    set_visible(
+        window,
+        FOLDER_FORM,
+        folders && (folder_name.is_none() || renaming),
+    );
+    set_visible(
+        window,
+        RENAME_FOLDER,
+        folders && folder_name.is_some() && !renaming,
+    );
+    set_visible(window, CANCEL_RENAME, renaming);
+    set_label(
+        window,
+        CREATE_FOLDER,
+        if renaming { "Save name" } else { "New folder" },
+    );
     let folder_label = if folders {
         folder_name.as_ref().map_or_else(
             || "No session folder".to_owned(),
@@ -910,7 +982,7 @@ fn render_review(window: &Window, driver: &Driver) {
         LINK_LIST,
         LINK_ACTIONS,
         FOLDER_FORM,
-        FOLDER_LABEL,
+        FOLDER_NAME_ROW,
         FOLDER_SCOPE,
     ] {
         set_visible(window, id, false);
@@ -1057,8 +1129,40 @@ fn save_review(window: &Window, driver: &Driver) {
     finish_review(window, driver, status);
 }
 
+fn begin_rename(window: &Window, driver: &Driver) {
+    if window.is_active() == 0 || driver.renaming_folder.get() {
+        return;
+    }
+    let Some(name) = driver.links.borrow().folder.clone() else {
+        return;
+    };
+    let Some(input) = input_for(window, FOLDER_INPUT) else {
+        return;
+    };
+    // Any hidden or stale review belongs to the old view of the folder.
+    clear_review(window, driver);
+    driver.links.borrow_mut().status = Status::Ready;
+    driver.renaming_folder.set(true);
+    input.set_text(Some(&CefString::from(name.as_str())));
+    input.clear_edit_history();
+    render(window, driver);
+    window.layout();
+    input.request_focus();
+    input.select_all(0);
+}
+
+fn finish_rename(window: &Window, driver: &Driver, status: Status) {
+    driver.renaming_folder.set(false);
+    clear_editor(window, FOLDER_INPUT);
+    driver.links.borrow_mut().status = status;
+    render(window, driver);
+    window.layout();
+    focus_button(window, RENAME_FOLDER);
+}
+
 fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
     clear_review(window, driver);
+    driver.renaming_folder.set(false);
     clear_editor(window, INPUT);
     clear_editor(window, FOLDER_INPUT);
     driver.folders_visible.set(folders);
@@ -1108,7 +1212,23 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         return;
     }
     let folders = driver.folders_visible.get();
+    if driver.renaming_folder.get()
+        && !matches!(
+            action,
+            Action::ToggleFolders | Action::SaveFolder | Action::CancelRename
+        )
+    {
+        return;
+    }
     match action {
+        Action::BeginRename if folders => {
+            begin_rename(window, driver);
+            return;
+        }
+        Action::CancelRename if folders && driver.renaming_folder.get() => {
+            finish_rename(window, driver, Status::Ready);
+            return;
+        }
         Action::ReviewRoots if folders => {
             start_review(window, driver);
             return;
@@ -1118,11 +1238,24 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
             switch_mode(window, driver, !folders);
             return;
         }
-        Action::CreateFolder if folders => {
+        Action::SaveFolder if folders => {
             let Some(input) = input_for(window, FOLDER_INPUT) else {
                 return;
             };
             let text = CefString::from(&input.text()).to_string();
+            if driver.renaming_folder.get() {
+                if window.is_active() == 0 {
+                    return;
+                }
+                let status = driver.links.borrow_mut().rename_folder(&text);
+                if status == Status::InvalidFolder {
+                    render(window, driver);
+                    input.request_focus();
+                } else {
+                    finish_rename(window, driver, status);
+                }
+                return;
+            }
             let status = driver.links.borrow_mut().create_folder(&text);
             if status == Status::FolderCreated {
                 clear_editor(window, FOLDER_INPUT);
@@ -1197,7 +1330,9 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         }
         Action::Display
         | Action::Close
-        | Action::CreateFolder
+        | Action::SaveFolder
+        | Action::BeginRename
+        | Action::CancelRename
         | Action::UseFolder
         | Action::Unfiled
         | Action::ReviewRoots
@@ -1219,8 +1354,11 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
     }
 }
 
-fn is_registered_review_action(window: &Window, button: &Button, action: Action) -> bool {
+fn is_registered_scoped_action(window: &Window, button: &Button, action: Action) -> bool {
     let id = match action {
+        Action::BeginRename => RENAME_FOLDER,
+        Action::CancelRename => CANCEL_RENAME,
+        Action::SaveFolder => CREATE_FOLDER,
         Action::ReviewRoots => TAB_ROOTS,
         Action::BulkPrevious => BULK_PREVIOUS,
         Action::BulkNext => BULK_NEXT,
@@ -1275,7 +1413,7 @@ wrap_button_delegate! {
             if let Some(button) = button
                 && button.is_enabled() != 0
                 && let Some(window) = button.window()
-                && is_registered_review_action(&window, button, self.action)
+                && is_registered_scoped_action(&window, button, self.action)
             {
                 dispatch(&window, &self.driver, self.action);
             }
@@ -1460,6 +1598,53 @@ mod tests {
         );
         let fresh = SessionLinks::default();
         assert!(fresh.folder.is_none() && fresh.current().is_none());
+    }
+
+    #[test]
+    fn renaming_a_session_folder_preserves_its_identity_selection_and_links() {
+        let mut shelf = SessionLinks::default();
+        assert_eq!(shelf.rename_folder("No folder yet"), Status::FolderMissing);
+        assert_eq!(shelf.add("https://test.example/unfiled"), Status::Added);
+        assert_eq!(shelf.create_folder("Draft notes"), Status::FolderCreated);
+        assert!(shelf.choose_scope(true));
+        assert_eq!(shelf.add("https://test.example/first"), Status::Added);
+        assert_eq!(shelf.add("https://test.example/second"), Status::Added);
+        let before = shelf
+            .scoped()
+            .into_iter()
+            .map(|record| (record.id, record.order, record.parent))
+            .collect::<Vec<_>>();
+        let selected = shelf.selected;
+        let next_order = shelf.next_order;
+        assert_eq!(shelf.rename_folder("Unfiled"), Status::InvalidFolder);
+        assert_eq!(shelf.folder.as_deref(), Some("Draft notes"));
+        assert_eq!(
+            shelf.rename_folder("  Draft notes  "),
+            Status::FolderNameUnchanged
+        );
+        assert_eq!(shelf.rename_folder("Review pack"), Status::FolderRenamed);
+        assert_eq!(shelf.folder.as_deref(), Some("Review pack"));
+        assert_eq!(shelf.selected, selected);
+        assert_eq!(shelf.next_order, next_order);
+        assert_eq!(shelf.parent, Some(SESSION_FOLDER));
+        assert_eq!(
+            shelf
+                .scoped()
+                .into_iter()
+                .map(|record| (record.id, record.order, record.parent))
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            "https://test.example/second"
+        );
+        assert!(shelf.choose_scope(false));
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            "https://test.example/unfiled"
+        );
+        assert!(SessionLinks::default().folder.is_none());
     }
 
     #[test]
