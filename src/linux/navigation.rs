@@ -454,6 +454,10 @@ wrap_input_handler! {
             let (Some(browser), Some(event), Some(context)) = (browser, event, context) else {
                 return 0;
             };
+            #[cfg(test)]
+            if super::window_fullscreen_fixture::page_key(browser, event, context.focus_on_editable_field != 0) {
+                return 1;
+            }
             let Some(shortcut) = page_shortcut(event, context.focus_on_editable_field != 0) else {
                 return 0;
             };
@@ -630,6 +634,8 @@ wrap_textfield_delegate! {
                 return 0;
             }
             let Some(window) = field.window() else { return 0 };
+            #[cfg(test)]
+            super::window_fullscreen_fixture::address_key(&window, field, event);
             // A visible suggestion list claims plain arrows, Enter on a
             // highlighted row, and the first Escape before the usual paths.
             if field.has_focus() != 0

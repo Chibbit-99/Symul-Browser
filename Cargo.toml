@@ -54,3 +54,10 @@ path = "src/linux_window_lifetime_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-window-fullscreen-fixture"
+path = "src/linux_window_fullscreen_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
