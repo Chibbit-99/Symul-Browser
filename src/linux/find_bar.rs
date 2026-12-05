@@ -183,7 +183,11 @@ impl FindState {
     }
 
     fn toggle_mode(&mut self, browser: i32) -> Result<(Mode, Option<Command>), ()> {
-        let session = self.session.as_ref().filter(|s| s.browser == browser).ok_or(())?;
+        let session = self
+            .session
+            .as_ref()
+            .filter(|s| s.browser == browser)
+            .ok_or(())?;
         let mode = session.mode.toggled();
         Ok((mode, self.open(browser, mode)?))
     }
@@ -674,8 +678,7 @@ fn case_owner(window: &Window, button: &Button) -> Option<Browser> {
         || view.is_attached() == 0
         || view.is_drawn() == 0
         || browser.is_valid() == 0
-        || browser_view_get_for_browser(Some(&mut browser))?
-            .is_same(Some(&mut View::from(&view)))
+        || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut View::from(&view)))
             == 0
     {
         return None;
