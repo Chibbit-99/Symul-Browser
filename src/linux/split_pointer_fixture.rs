@@ -5,6 +5,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul_chrome::TabId;
 
