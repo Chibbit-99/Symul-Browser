@@ -147,18 +147,44 @@ class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
 
-    def unexpected(self):
-        record("unexpected")
+    def reject(self, category):
+        record(category)
         self.send_error(409)
 
-    do_POST = unexpected
-    do_HEAD = unexpected
-    do_OPTIONS = unexpected
+    def unexpected_method(self):
+        self.reject("reject-method")
+
+    do_POST = unexpected_method
+    do_HEAD = unexpected_method
+    do_OPTIONS = unexpected_method
+
+    def unexpected_source(self, visit, etags, dates):
+        # A bounded enum describing only our synthetic fixture request.
+        # Actual header values, addresses and body are never logged.
+        ordinal = {1: "one", 2: "two", 3: "three"}.get(visit, "later")
+        validator = (
+            "absent" if not etags else "old" if etags == [etag_old] else "other"
+        )
+        date = "present" if dates else "absent"
+        controls = [item.lower().strip() for item in self.headers.get_all("Cache-Control", [])]
+        if not controls:
+            cache = "absent"
+        elif controls == ["max-age=0"]:
+            cache = "max-age-zero"
+        elif controls == ["no-cache"]:
+            cache = "no-cache"
+        else:
+            cache = "other"
+        pragmas = [item.lower().strip() for item in self.headers.get_all("Pragma", [])]
+        pragma = "absent" if not pragmas else "no-cache" if pragmas == ["no-cache"] else "other"
+        self.reject(
+            f"reject-source:{ordinal}:etag-{validator}:date-{date}:cache-{cache}:pragma-{pragma}"
+        )
 
     def do_GET(self):
         global source_visits
         if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
-            self.unexpected()
+            self.reject("reject-host")
             return
         if self.path == "/source":
             with lock:
@@ -178,10 +204,12 @@ class Fixture(BaseHTTPRequestHandler):
             if visit == 3 and not etags and not dates and record("source-200-v2-no-validator"):
                 self.document("Source V2", etag_new)
                 return
+            self.unexpected_source(visit, etags, dates)
+            return
         elif self.path in ("/other", "/draft") and record(self.path[1:]):
             self.document(self.path[1:].capitalize(), None)
             return
-        self.unexpected()
+        self.reject("reject-favicon" if self.path == "/favicon.ico" else "reject-route")
 
     def document(self, role, etag):
         html = """<!doctype html><meta charset=utf-8>
