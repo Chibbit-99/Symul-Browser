@@ -34,6 +34,8 @@ mod site_receipt;
 mod split_focus_fixture;
 #[cfg(test)]
 pub(super) mod split_geometry_fixture;
+#[cfg(test)]
+mod split_pointer_fixture;
 mod tab_audio;
 mod tab_history;
 mod tab_switcher;
@@ -275,6 +277,8 @@ wrap_window_delegate! {
 
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
             if let Some(window) = window {
+                #[cfg(test)]
+                split_pointer_fixture::invalidate_pending(window);
                 self.tabs.window_resized(window);
             }
         }
@@ -282,7 +286,9 @@ wrap_window_delegate! {
         fn on_accelerator(&self, window: Option<&mut Window>, command: i32) -> i32 {
             let Some(window) = window else { return 0 };
             #[cfg(test)]
-            if split_focus_fixture::exclusive(window) {
+            if split_focus_fixture::exclusive(window)
+                || split_pointer_fixture::blocks_accelerator(window, command)
+            {
                 return 1;
             }
             i32::from(if command == navigation::FOCUS_ADDRESS {
@@ -291,7 +297,12 @@ wrap_window_delegate! {
                 self.tabs.dismiss_shelf(window);
                 self.tabs.dismiss_find(window);
                 self.tabs.dismiss_recent_picker(window);
-                navigation::focus_address(window)
+                let focused = navigation::focus_address(window);
+                #[cfg(test)]
+                if focused {
+                    split_pointer_fixture::note_address_focus(window);
+                }
+                focused
             } else {
                 self.tabs.on_accelerator(window, command)
             })
@@ -302,6 +313,10 @@ wrap_window_delegate! {
         }
 
         fn can_close(&self, window: Option<&mut Window>) -> i32 {
+            #[cfg(test)]
+            if let Some(window) = window.as_deref() {
+                split_pointer_fixture::invalidate_pending(window);
+            }
             self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
             i32::from(self.tabs.can_close_window())
@@ -309,6 +324,10 @@ wrap_window_delegate! {
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
             if active == 0 {
+                #[cfg(test)]
+                if let Some(window) = window.as_deref() {
+                    split_pointer_fixture::invalidate_pending(window);
+                }
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
             }
@@ -355,7 +374,9 @@ wrap_client! {
 
         fn input_handler(&self) -> Option<InputHandler> {
             #[cfg(test)]
-            if let Some(handler) = split_focus_fixture::input_handler(self.id) {
+            if let Some(handler) = split_pointer_fixture::input_handler(self.id)
+                .or_else(|| split_focus_fixture::input_handler(self.id))
+            {
                 return Some(handler);
             }
             Some(navigation::shortcut_handler(self.tabs.clone(), self.id))
@@ -364,7 +385,8 @@ wrap_client! {
         fn focus_handler(&self) -> Option<FocusHandler> {
             #[cfg(test)]
             {
-                split_focus_fixture::focus_handler(self.id)
+                split_pointer_fixture::focus_handler(self.id)
+                    .or_else(|| split_focus_fixture::focus_handler(self.id))
             }
             #[cfg(not(test))]
             None
@@ -378,7 +400,7 @@ wrap_client! {
 
         fn context_menu_handler(&self) -> Option<ContextMenuHandler> {
             #[cfg(test)]
-            if split_focus_fixture::participating(self.id) {
+            if split_focus_fixture::participating(self.id) || split_pointer_fixture::participating(self.id) {
                 return Some(SplitFixtureContextMenu::new());
             }
             self.tabs
