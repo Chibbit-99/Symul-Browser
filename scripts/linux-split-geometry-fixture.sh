@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isolated test binary with fixed synthetic views; no product split mode.
 set -euo pipefail
-[[ $# == 2 && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
+[[ ( $# == 2 || ( $# == 3 && "$3" == pointer ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
