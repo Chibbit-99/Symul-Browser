@@ -8,7 +8,10 @@ use std::{
 use cef::*;
 use symul_chrome::TabId;
 
-use super::{navigation::{ACTIVE_VIEW_ID, FOCUS_ADDRESS}, tabs::Tabs};
+use super::{
+    navigation::{ACTIVE_VIEW_ID, FOCUS_ADDRESS},
+    tabs::Tabs,
+};
 
 const APPLY_ID: i32 = 9_061;
 const GUTTER_ID: i32 = 9_062;
@@ -39,7 +42,10 @@ impl Receipt {
     }
 
     fn stationary(self, screen: [f32; 2]) -> bool {
-        screen.iter().zip(self.screen).all(|(new, old)| (new - old).abs() <= 2.0)
+        screen
+            .iter()
+            .zip(self.screen)
+            .all(|(new, old)| (new - old).abs() <= 2.0)
     }
 }
 
@@ -118,7 +124,10 @@ impl Fixture {
             && button.is_drawn() != 0
             && button.is_enabled() != 0
             && same(&View::from(button), &View::from(&self.button))
-            && self.window.view_for_id(APPLY_ID).is_some_and(|view| same(&view, &View::from(button)))
+            && self
+                .window
+                .view_for_id(APPLY_ID)
+                .is_some_and(|view| same(&view, &View::from(button)))
     }
 
     fn source(&self, id: TabId, browser: &Browser) -> Option<Side> {
@@ -131,8 +140,12 @@ impl Fixture {
     fn focused(&self, side: Side) -> bool {
         let view = &self.member(side).view;
         let other = &self.members[1 - side as usize].view;
-        view.has_focus() != 0 && other.has_focus() == 0
-            && self.window.focused_view().is_some_and(|focused| same(&focused, &View::from(view)))
+        view.has_focus() != 0
+            && other.has_focus() == 0
+            && self
+                .window
+                .focused_view()
+                .is_some_and(|focused| same(&focused, &View::from(view)))
     }
 
     fn projection(&self, side: Side) -> Option<()> {
@@ -142,7 +155,10 @@ impl Fixture {
         let members = self.tabs.upgrade()?.split_fixture_members(&self.window)?;
         let owner = self.member(side);
         if members.active != owner.id
-            || !same(&self.window.view_for_id(ACTIVE_VIEW_ID)?, &View::from(&owner.view))
+            || !same(
+                &self.window.view_for_id(ACTIVE_VIEW_ID)?,
+                &View::from(&owner.view),
+            )
             || !same(&View::from(&members.deck), &View::from(&self.deck))
             || self.deck.child_view_count() != 3
         {
@@ -169,7 +185,10 @@ impl Fixture {
                 || !same(&View::from(&view.window()?), &View::from(&self.window))
                 || !same(&View::from(view), &View::from(&known.view))
                 || !same_browser(&view.browser()?, &known.browser)
-                || !same(&self.deck.child_view_at(i32::try_from(index * 2).ok()?)?, &View::from(view))
+                || !same(
+                    &self.deck.child_view_at(i32::try_from(index * 2).ok()?)?,
+                    &View::from(view),
+                )
                 || !rect(view.bounds(), if index == 0 { 0 } else { PANE + GAP }, PANE)
             {
                 return None;
@@ -197,10 +216,17 @@ impl Fixture {
             bounds.height as f32,
         ];
         ([x, y, sx, sy].into_iter().all(f32::is_finite)
-            && x >= 0.0 && x < width && y >= 0.0 && y < height
-            && sx >= left && sx < left + width && sy >= top && sy < top + height
-            && (sx - (left + x)).abs() <= 1.0 && (sy - (top + y)).abs() <= 1.0)
-        .then_some([sx, sy])
+            && x >= 0.0
+            && x < width
+            && y >= 0.0
+            && y < height
+            && sx >= left
+            && sx < left + width
+            && sy >= top
+            && sy < top + height
+            && (sx - (left + x)).abs() <= 1.0
+            && (sy - (top + y)).abs() <= 1.0)
+            .then_some([sx, sy])
     }
 }
 
@@ -291,7 +317,8 @@ pub(super) fn restore(window: &Window, button: &Button) -> bool {
         let (fixture, phase @ Phase::LateObserved, _) = state()? else {
             return None;
         };
-        if !same(&View::from(&fixture.window), &View::from(window)) || !fixture.exact_button(button) {
+        if !same(&View::from(&fixture.window), &View::from(window)) || !fixture.exact_button(button)
+        {
             return None;
         }
         fixture.projection(Side::Left)?;
@@ -355,8 +382,10 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                 fail("down was not in the exact right root widget");
                 return;
             };
-            if event.button != MouseButtonType::LEFT || event.pointer_type != PointerType::MOUSE
-                || event.click_count != 1 || event.timestamp <= 0
+            if event.button != MouseButtonType::LEFT
+                || event.pointer_type != PointerType::MOUSE
+                || event.click_count != 1
+                || event.timestamp <= 0
                 || event.is_raw_movement_event != 0
                 || event.modifiers & (MODIFIERS | OTHER_BUTTONS | OTHER_POINTER) != 0
                 || event.modifiers & LEFT_BUTTON == 0
@@ -386,14 +415,19 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
             }
         }
         (Phase::Down(receipt), MouseInputEventType::UP) => {
-            if event.button != MouseButtonType::LEFT || event.pointer_type != PointerType::MOUSE
+            if event.button != MouseButtonType::LEFT
+                || event.pointer_type != PointerType::MOUSE
                 || event.is_raw_movement_event != 0
                 || event.modifiers & (MODIFIERS | OTHER_BUTTONS | OTHER_POINTER | LEFT_BUTTON) != 0
-                || !right().is_some_and(|screen| receipt.matches(event.pointer_id, event.timestamp, screen))
+                || !right().is_some_and(|screen| {
+                    receipt.matches(event.pointer_id, event.timestamp, screen)
+                })
                 || fixture.projection(Side::Left).is_none()
                 || !fixture.focused(Side::Right)
             {
-                fail("release failed exact receipt, left toolbar, or right native focus verification");
+                fail(
+                    "release failed exact receipt, left toolbar, or right native focus verification",
+                );
                 return;
             }
             if !advance(&fixture, phase, Phase::Up) {
@@ -408,8 +442,12 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                 fail("release projection could not be posted");
             }
         }
-        (Phase::Down(_), MouseInputEventType::LEAVE | MouseInputEventType::DOWN
-            | MouseInputEventType::CONTEXT_MENU)
+        (
+            Phase::Down(_),
+            MouseInputEventType::LEAVE
+            | MouseInputEventType::DOWN
+            | MouseInputEventType::CONTEXT_MENU,
+        )
         | (Phase::Up, MouseInputEventType::DOWN | MouseInputEventType::UP) => {
             fail("a second or ambiguous gesture invalidated the candidate");
         }
@@ -425,7 +463,10 @@ fn verify_release() {
     let target = fixture.members[1].id;
     if fixture.projection(Side::Left).is_none()
         || !fixture.focused(Side::Right)
-        || !fixture.tabs.upgrade().is_some_and(|tabs| (fixture.project)(&tabs, &fixture.window, owner, target))
+        || !fixture
+            .tabs
+            .upgrade()
+            .is_some_and(|tabs| (fixture.project)(&tabs, &fixture.window, owner, target))
         || fixture.projection(Side::Right).is_none()
         || !fixture.focused(Side::Right)
         || !advance(&fixture, phase, Phase::Right)
@@ -465,7 +506,12 @@ fn report_focus(id: TabId, browser: &Browser) {
     }
 }
 
-fn allow_key(id: TabId, browser: &Browser, event: &KeyboardInputEvent, context: &InputEventContext) -> bool {
+fn allow_key(
+    id: TabId,
+    browser: &Browser,
+    event: &KeyboardInputEvent,
+    context: &InputEventContext,
+) -> bool {
     let Some((fixture, phase, _)) = state() else {
         return false;
     };
@@ -518,11 +564,16 @@ pub(super) fn blocks_accelerator(window: &Window, command: i32) -> bool {
     if !same(&View::from(window), &View::from(&fixture.window)) {
         return false;
     }
-    if command == FOCUS_ADDRESS && phase == Phase::Right && fixture.projection(Side::Right).is_some() {
+    if command == FOCUS_ADDRESS
+        && phase == Phase::Right
+        && fixture.projection(Side::Right).is_some()
+    {
         return false;
     }
-    if command == FOCUS_ADDRESS && phase == Phase::LateObserved
-        && fixture.projection(Side::Left).is_some() && fixture.focused(Side::Right)
+    if command == FOCUS_ADDRESS
+        && phase == Phase::LateObserved
+        && fixture.projection(Side::Left).is_some()
+        && fixture.focused(Side::Right)
     {
         println!("Split pointer: native chrome action fenced while peer focus was unrelated.");
     }
@@ -568,7 +619,8 @@ pub(super) fn note_address_focus(window: &Window) {
 /// layout/window changes. Dedicated host hooks can revoke it immediately.
 pub(super) fn invalidate_pending(window: &Window) {
     if exclusive(window)
-        && state().is_some_and(|(_, phase, _)| matches!(phase, Phase::Ready | Phase::Down(_) | Phase::Up))
+        && state()
+            .is_some_and(|(_, phase, _)| matches!(phase, Phase::Ready | Phase::Down(_) | Phase::Up))
     {
         fail("native window/layout changed during the pending receipt");
     }
@@ -587,7 +639,8 @@ pub(super) fn focus_handler(id: TabId) -> Option<FocusHandler> {
 }
 
 pub(super) fn retire() -> bool {
-    RUN.with(|run| run.borrow_mut().take()).is_some_and(|run| run.phase == Phase::Verified)
+    RUN.with(|run| run.borrow_mut().take())
+        .is_some_and(|run| run.phase == Phase::Verified)
 }
 
 wrap_task! {

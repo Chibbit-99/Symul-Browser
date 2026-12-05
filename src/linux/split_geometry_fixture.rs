@@ -10,7 +10,10 @@ use cef::*;
 use symul_chrome::TabId;
 use symul_layout::split_pair::{MIN_PANE_WIDTH, SPLIT_GUTTER, SplitPair, SplitProjection};
 
-use super::{content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, split_pointer_fixture, tabs::Tabs};
+use super::{
+    content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, split_pointer_fixture,
+    tabs::Tabs,
+};
 
 const PORT_ENV: &str = "SYMUL_TEST_SPLIT_LOOPBACK_PORT";
 const APPLY_BUTTON: i32 = 9_061;

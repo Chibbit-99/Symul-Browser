@@ -30,9 +30,9 @@ mod site_receipt;
 #[cfg(test)]
 mod split_focus_fixture;
 #[cfg(test)]
-mod split_pointer_fixture;
-#[cfg(test)]
 pub(super) mod split_geometry_fixture;
+#[cfg(test)]
+mod split_pointer_fixture;
 mod tab_audio;
 mod tab_history;
 mod tab_switcher;

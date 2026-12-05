@@ -1020,7 +1020,8 @@ impl Tabs {
         }
         {
             let mut model = self.model.borrow_mut();
-            if !model.activate_tab(to) || model.take_focus_request() != Some(FocusRequest::Page(to)) {
+            if !model.activate_tab(to) || model.take_focus_request() != Some(FocusRequest::Page(to))
+            {
                 return false;
             }
         }
