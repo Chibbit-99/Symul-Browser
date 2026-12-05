@@ -77,3 +77,4 @@ jobs:
           normal_tree="$(cargo +stable tree --locked --edges normal)"
           if grep -Fq 'symul-layout' <<< "$normal_tree"; then exit 1; fi
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}" pointer

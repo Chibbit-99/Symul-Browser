@@ -1,7 +1,10 @@
 //! An in-window shelf of addresses the user explicitly added for this session.
 //! The native host, not the shelf, may open a selected address in a new tab.
 
-use std::{cell::{Cell, RefCell}, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use cef::*;
 use symul_library_model::bookmark_tree::{BookmarkId, BookmarkTree, Entry, EntryId, FolderId};
@@ -202,7 +205,9 @@ impl SessionLinks {
     }
 
     fn current(&self) -> Option<&Url> {
-        self.scoped().get(self.selected).map(|record| &record.address)
+        self.scoped()
+            .get(self.selected)
+            .map(|record| &record.address)
     }
 
     fn step(&mut self, forward: bool) {
@@ -236,9 +241,8 @@ fn checked_folder_name(raw: &str) -> Option<&str> {
         return None;
     }
     let name = raw.trim_matches(' ');
-    (name.bytes().any(|byte| byte.is_ascii_alphanumeric())
-        && !name.eq_ignore_ascii_case("Unfiled"))
-    .then_some(name)
+    (name.bytes().any(|byte| byte.is_ascii_alphanumeric()) && !name.eq_ignore_ascii_case("Unfiled"))
+        .then_some(name)
 }
 
 fn checked_url(raw: &str) -> Result<Url, Status> {
@@ -962,7 +966,10 @@ mod tests {
             assert!(shelf.folder.is_none());
         }
         assert_eq!(shelf.add("https://example.test/manual"), Status::Added);
-        assert_eq!(shelf.create_folder("  Field notes  "), Status::FolderCreated);
+        assert_eq!(
+            shelf.create_folder("  Field notes  "),
+            Status::FolderCreated
+        );
         assert_eq!(shelf.folder.as_deref(), Some("Field notes"));
         assert_eq!(shelf.parent, None);
         assert_eq!(shelf.create_folder("Other"), Status::FolderExists);

@@ -10,7 +10,10 @@ use cef::*;
 use symul_chrome::TabId;
 use symul_layout::split_pair::{MIN_PANE_WIDTH, SPLIT_GUTTER, SplitPair, SplitProjection};
 
-use super::{content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, tabs::Tabs};
+use super::{
+    content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, split_pointer_fixture,
+    tabs::Tabs,
+};
 
 const PORT_ENV: &str = "SYMUL_TEST_SPLIT_LOOPBACK_PORT";
 const APPLY_BUTTON: i32 = 9_061;
@@ -69,6 +72,7 @@ enum Verdict {
 #[derive(Clone, Copy)]
 struct Primary {
     port: u16,
+    pointer: bool,
     attached: bool,
     closed: bool,
     verdict: Verdict,
@@ -159,8 +163,14 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
         if port == 0 || port.to_string() != raw {
             return Err(input_error());
         }
+        let pointer = match env::var_os("SYMUL_TEST_SPLIT_POINTER") {
+            None => false,
+            Some(value) if value == "1" => true,
+            _ => return Err(input_error()),
+        };
         phase.set(Phase::Primary(Primary {
             port,
+            pointer,
             attached: false,
             closed: false,
             verdict: Verdict::Ready,
@@ -237,7 +247,11 @@ pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) != 0 {
         TRACK_PARENTS.with(|track| track.set(false));
         PROGRESS.with(|state| *state.borrow_mut() = None);
-        let focused = split_focus_fixture::retire() && PARENT_NOTIFICATIONS.with(Cell::get) == 0;
+        let focused = (if pointer_mode() {
+            split_pointer_fixture::retire()
+        } else {
+            split_focus_fixture::retire()
+        }) && PARENT_NOTIFICATIONS.with(Cell::get) == 0;
         PHASE.with(|state| {
             if let Phase::Primary(mut phase) = state.get()
                 && phase.attached
@@ -636,8 +650,53 @@ fn start_focus_phase(tabs: &Rc<Tabs>, button: &Button) -> bool {
     result.is_some()
 }
 
+fn pointer_mode() -> bool {
+    PHASE.with(|phase| matches!(phase.get(), Phase::Primary(p) if p.pointer))
+}
+
+fn start_pointer_phase(tabs: &Rc<Tabs>, button: &Button) -> bool {
+    (|| {
+        let Phase::Primary(primary) = PHASE.with(Cell::get) else {
+            return None;
+        };
+        let window = verified_apply_window(button)?;
+        let members = tabs.split_fixture_members(&window)?;
+        identities(&window, &members, primary.port)?;
+        (PARENT_NOTIFICATIONS.with(Cell::get) == 0
+            && split_pointer_fixture::start(
+                &window,
+                button,
+                Rc::downgrade(tabs),
+                Tabs::split_fixture_project_pointer_owner,
+            ))
+        .then_some(())
+    })()
+    .is_some()
+}
+
+fn fail_focus_phase(button: &Button) {
+    PHASE.with(|mode| {
+        if let Phase::Primary(mut phase) = mode.get() {
+            phase.verdict = Verdict::Failed;
+            mode.set(Phase::Primary(phase));
+        }
+    });
+    button.set_enabled(0);
+}
+
 fn press(tabs: &Rc<Tabs>, button: &Button) {
     if currently_on(ThreadId::UI) == 0 || button.is_enabled() == 0 {
+        return;
+    }
+    let restore_requested = PHASE.with(|mode| {
+        matches!(mode.get(), Phase::Primary(p) if p.pointer && p.attached && !p.closed && p.verdict == Verdict::FocusStarted)
+    });
+    if restore_requested {
+        if !verified_apply_window(button)
+            .is_some_and(|window| split_pointer_fixture::restore(&window, button))
+        {
+            fail_focus_phase(button);
+        }
         return;
     }
     let focus_requested = PHASE.with(|mode| {
@@ -652,15 +711,14 @@ fn press(tabs: &Rc<Tabs>, button: &Button) {
         true
     });
     if focus_requested {
-        if !start_focus_phase(tabs, button) {
-            eprintln!("Split fixture: exact single-pane focus start rejected.");
-            PHASE.with(|mode| {
-                if let Phase::Primary(mut phase) = mode.get() {
-                    phase.verdict = Verdict::Failed;
-                    mode.set(Phase::Primary(phase));
-                }
-            });
-            button.set_enabled(0);
+        let started = if pointer_mode() {
+            start_pointer_phase(tabs, button)
+        } else {
+            start_focus_phase(tabs, button)
+        };
+        if !started {
+            eprintln!("Split fixture: exact focus setup rejected.");
+            fail_focus_phase(button);
         }
         return;
     }
