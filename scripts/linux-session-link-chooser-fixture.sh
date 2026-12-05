@@ -231,7 +231,7 @@ if mode == "route":
     # OCR can split the two strokes of the small 'tt' in http. Accept
     # only that substitution, not any extra suffix after the exact path.
     caption = re.sub(r"^([1-6])h(?:it|ti)p", r"\1http", caption)
-if mode not in ("all", "route") or caption != wanted:
+if mode not in ("all", "route", "label") or caption != wanted:
     raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}")
 boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
 if not boxes or not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom
@@ -239,6 +239,9 @@ if not boxes or not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zo
     raise SystemExit("missing or clipped chooser label")
 l, t = min(x[0] for x in boxes), min(x[1] for x in boxes)
 r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
+if mode == "label" and not (2*zoom <= l < r <= (width-2)*zoom
+                            and zoom <= t < b <= (height-1)*zoom):
+    raise SystemExit("chooser header control touches crop edge")
 print(left+(l+r)//(2*zoom), top+(t+b)//(2*zoom))
 OCR
 }
@@ -252,7 +255,10 @@ trigger() { seen "$1" 119 "$(($2 + 6))" 47 list all; }
 chooser() {
   wait_for 8 trigger "$1" "$2" && point "$1" "$found_x" "$found_y" &&
     wait_for 8 choose_edge "$1" "$2" "$3" &&
-    wait_for 8 seen "$1" 8 "$(($2 + 6))" 180 chooselink all
+    # At 320px the hidden List leaves a 158px heading and 72px Back
+    # after the 6px row gap. Read these separate painted controls.
+    wait_for 8 seen "$1" 8 "$(($2 + 6))" 158 chooselink label &&
+    wait_for 8 seen "$1" 172 "$(($2 + 6))" 72 back label
 }
 heading_paint() { ocr "$1" 8 "$(($2 + 6))" "$3" '' heading; }
 stable_heading() {
@@ -339,7 +345,7 @@ chooser "$first" "$base" 3 &&
   wait_for 8 shown_row "$first" "$base" 3 c &&
   key "$first" Escape && wait_for 8 edge "$first" "$((base + 146))" &&
   wait_for 8 same_selection "$first" "$base" "$third_paint" &&
-  chooser "$first" "$base" 3 && slot "$first" 208 "$base" 0 &&
+  chooser "$first" "$base" 3 && point "$first" "$found_x" "$found_y" &&
   wait_for 8 edge "$first" "$((base + 146))" &&
   wait_for 8 same_selection "$first" "$base" "$third_paint" && requests_are "$baseline" ||
   fail 'Chooser did not show only three redacted rows or preserve selection on Escape/Back.'
