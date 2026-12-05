@@ -75,5 +75,13 @@ if __name__ == "__main__":
     if phrase == "foldered links":
         # The pinned Xvfb font sometimes makes the first o look like an a.
         line = re.sub(r"\bfaldered links\b", phrase, line)
+    if phrase in {"root 1 of 2 part 1 of 1", "root 2 of 2 part 1 of 1"}:
+        # Here only, disambiguate known 1 glyphs and OCR-joined separators.
+        # Do not normalize the 2s, root ordering, or address rows.
+        line = re.sub(
+            r"\broot ([12il]) *of +2 +part *[1il] *of *[1il]\b",
+            lambda match: f"root {match[1].translate(str.maketrans('il', '11'))} of 2 part 1 of 1",
+            line,
+        )
     if f" {phrase} " not in f" {line} ":
         raise SystemExit(f"Expected synthetic phrase {phrase!r}, saw {line!r}")
