@@ -39,6 +39,10 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
+#[cfg(test)]
+mod window_fullscreen;
+#[cfg(test)]
+pub(super) mod window_fullscreen_fixture;
 mod window_lifetime;
 #[cfg(test)]
 pub(super) mod window_lifetime_fixture;
@@ -66,7 +70,9 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination = if let Some(initial) = window_lifetime_fixture::prepare_primary()? {
+    let destination = if let Some(initial) = window_fullscreen_fixture::prepare_primary()? {
+        initial
+    } else if let Some(initial) = window_lifetime_fixture::prepare_primary()? {
         initial
     } else if let Some(initial) = offline_save_fixture::prepare_primary()? {
         initial
@@ -270,6 +276,7 @@ wrap_window_delegate! {
                 history_fixture::attach(window, &self.tabs)
                     && offline_save_fixture::attach(window, &self.tabs)
                     && split_geometry_fixture::attach(window, &self.tabs)
+                    && window_fullscreen_fixture::attach(window, &self.owner)
             });
             if installed.is_none() || !self.owner.installed() {
                 self.owner.install_failed(FIRST_TAB_ERROR);
@@ -342,6 +349,15 @@ wrap_window_delegate! {
             }
         }
 
+        #[cfg(test)]
+        fn on_window_fullscreen_transition(&self, window: Option<&mut Window>, is_completed: i32) {
+            if let Some(window) = window
+                && self.owner.owns(window)
+            {
+                window_fullscreen_fixture::cef_transition(window, is_completed != 0);
+            }
+        }
+
         fn on_window_destroyed(&self, window: Option<&mut Window>) {
             let Some(window) = window else {
                 inconsistent("native window destruction omitted its window");
@@ -354,6 +370,7 @@ wrap_window_delegate! {
                 history_fixture::note_window_destroyed();
                 offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();
+                window_fullscreen_fixture::detach(window);
             }
             self.tabs.window_destroyed();
             // Tab cleanup can synchronously emit OnBeforeClose. Those callbacks
