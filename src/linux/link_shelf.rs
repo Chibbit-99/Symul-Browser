@@ -3,14 +3,14 @@
 
 use std::{
     cell::{Cell, RefCell},
-    rc::Rc,
+    rc::{Rc, Weak},
 };
 
 use cef::*;
 use symul_library_model::bookmark_tree::{BookmarkId, BookmarkTree, Entry, EntryId, FolderId};
 use url::{Position, Url};
 
-use super::appearance::ChromeAppearance;
+use super::{appearance::ChromeAppearance, navigation::ACTIVE_VIEW_ID};
 
 pub(super) mod bulk_review;
 
@@ -411,6 +411,31 @@ impl ChoiceView {
     }
 }
 
+#[derive(Default)]
+struct PendingChoice(Cell<Option<u64>>);
+
+impl PendingChoice {
+    fn offer(&self, epoch: u64) -> bool {
+        if self.0.get().is_some() {
+            return false;
+        }
+        self.0.set(Some(epoch));
+        true
+    }
+
+    fn consume(&self, epoch: u64) -> bool {
+        if self.0.get() != Some(epoch) {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
+    fn cancel(&self) {
+        self.0.set(None);
+    }
+}
+
 fn choice_caption(ordinal: usize, address: &Url) -> String {
     format!("{ordinal}. {}", display_address(address))
 }
@@ -488,6 +513,7 @@ struct Driver {
     links: RefCell<SessionLinks>,
     choice: RefCell<Option<ChoiceView>>,
     choice_epoch: Cell<u64>,
+    pending_choice: PendingChoice,
     appearance: ChromeAppearance,
     folders_visible: Cell<bool>,
     renaming_folder: Cell<bool>,
@@ -548,6 +574,7 @@ impl LinkShelf {
             links: RefCell::new(SessionLinks::default()),
             choice: RefCell::new(None),
             choice_epoch: Cell::new(0),
+            pending_choice: PendingChoice::default(),
             appearance,
             folders_visible: Cell::new(false),
             renaming_folder: Cell::new(false),
@@ -880,6 +907,7 @@ fn visible_panel(window: &Window) -> Option<View> {
 }
 
 fn clear_choice(window: &Window, driver: &Driver) {
+    driver.pending_choice.cancel();
     let retired = driver.choice.borrow_mut().take();
     if retired.is_none() {
         return;
@@ -1143,18 +1171,48 @@ fn finish_choice(window: &Window, driver: &Driver) {
     focus_button(window, CHOOSE_LINK);
 }
 
-fn choose_row(window: &Window, driver: &Driver, hit: &ChoiceTarget) {
-    let resolved = {
-        let choice = driver.choice.borrow();
-        let links = driver.links.borrow();
-        choice
-            .as_ref()
-            .and_then(|choice| choice.resolve(&driver.window_key, &links, hit))
-    };
-    if let Some(index) = resolved {
-        driver.links.borrow_mut().selected = index;
-        finish_choice(window, driver);
+fn choice_index(driver: &Driver, hit: &ChoiceTarget) -> Option<usize> {
+    let choice = driver.choice.try_borrow().ok()?;
+    let links = driver.links.try_borrow().ok()?;
+    choice.as_ref()?.resolve(&driver.window_key, &links, hit)
+}
+
+fn attached_to(view: &View, window: &Window) -> bool {
+    view.window()
+        .is_some_and(|actual| actual.is_same(Some(&mut View::from(window))) != 0)
+}
+
+fn choice_source(window: &Window, source: &View, view_id: i32) -> bool {
+    if window.is_valid() == 0
+        || window.is_closed() != 0
+        || window.is_active() == 0
+        || visible_panel(window).is_none()
+        || source.is_valid() == 0
+        || source.is_enabled() == 0
+        || source.is_drawn() == 0
+        || !attached_to(source, window)
+    {
+        return false;
     }
+    let (Some(panel), Some(mut parent), Some(registered)) = (
+        choice_panel(window),
+        source.parent_view(),
+        window.view_for_id(view_id),
+    ) else {
+        return false;
+    };
+    panel.is_drawn() != 0
+        && panel.is_same(Some(&mut parent)) != 0
+        && registered.is_same(Some(&mut source.clone())) != 0
+}
+
+fn current_choice_page(window: &Window) -> Option<(View, i32)> {
+    let page = window.view_for_id(ACTIVE_VIEW_ID)?;
+    if page.is_valid() == 0 || page.is_drawn() == 0 || !attached_to(&page, window) {
+        return None;
+    }
+    let browser = page.as_browser_view()?.browser()?;
+    (browser.is_valid() != 0).then(|| (page, browser.identifier()))
 }
 
 fn focus_button(window: &Window, id: i32) {
@@ -1679,25 +1737,79 @@ wrap_button_delegate! {
             if currently_on(ThreadId::UI) == 0 {
                 return;
             }
-            let Some(button) = button else { return };
-            if button.is_valid() == 0 || button.is_enabled() == 0 || button.is_drawn() == 0 {
+            let Some(button) = button.filter(|button| button.is_valid() != 0) else {
+                return;
+            };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            if !choice_source(&window, &source, self.view_id)
+                || choice_index(&self.driver, &self.target).is_none()
+            {
                 return;
             }
-            let Some(window) = button.window() else { return };
-            let (Some(panel), Some(mut actual_parent), Some(registered)) = (
-                choice_panel(&window),
-                button.parent_view(),
-                window.view_for_id(self.view_id),
-            ) else { return };
-            if window.is_closed() == 0
-                && window.is_active() != 0
-                && visible_panel(&window).is_some()
-                && panel.is_drawn() != 0
-                && panel.is_same(Some(&mut actual_parent)) != 0
-                && registered.is_same(Some(&mut View::from(&*button))) != 0
-            {
-                choose_row(&window, &self.driver, &self.target);
+            let Some((page, browser_id)) = current_choice_page(&window) else {
+                return;
+            };
+            if !self.driver.pending_choice.offer(self.target.epoch) {
+                return;
             }
+            let mut task = CommitChoice::new(
+                Rc::downgrade(&self.driver),
+                self.target.clone(),
+                self.view_id,
+                window,
+                source,
+                page,
+                browser_id,
+            );
+            // CEF still uses this native button after its press delegate
+            // returns. Do not hide, reorder or remove its views on this stack.
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                self.driver.pending_choice.consume(self.target.epoch);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitChoice {
+        driver: Weak<Driver>,
+        target: ChoiceTarget,
+        view_id: i32,
+        window: Window,
+        source: View,
+        page: View,
+        browser_id: i32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some(driver) = self.driver.upgrade() else { return };
+            if !driver.pending_choice.consume(self.target.epoch)
+                || !choice_source(&self.window, &self.source, self.view_id)
+            {
+                return;
+            }
+            let Some((page, browser_id)) = current_choice_page(&self.window) else {
+                return;
+            };
+            if browser_id != self.browser_id
+                || page.is_same(Some(&mut self.page.clone())) == 0
+            {
+                return;
+            }
+            let Some(index) = choice_index(&driver, &self.target) else {
+                return;
+            };
+            let Ok(mut links) = driver.links.try_borrow_mut() else {
+                return;
+            };
+            links.selected = index;
+            drop(links);
+            finish_choice(&self.window, &driver);
         }
     }
 }
@@ -1798,6 +1910,24 @@ mod tests {
         assert!(links.choose_scope(true));
         links.remove();
         assert_eq!(active.resolve(&owner, &links, &chosen), None);
+    }
+
+    #[test]
+    fn pending_choice_preserves_first_offer_and_rejects_revoked_epochs() {
+        let pending = PendingChoice::default();
+        assert!(pending.offer(7));
+        assert!(!pending.offer(7), "same generation must not schedule twice");
+        assert!(!pending.offer(8), "first pending offer wins");
+        assert!(!pending.consume(8), "different generation cannot consume it");
+        assert!(pending.consume(7), "only the first ticket may commit");
+        assert!(!pending.consume(7), "replayed ticket is already consumed");
+
+        assert!(pending.offer(8));
+        pending.cancel();
+        assert!(pending.offer(9));
+        assert!(!pending.consume(8), "cancelled task cannot consume newer offer");
+        assert!(pending.consume(9), "a rejected post clears only its own ticket");
+        assert!(pending.offer(9), "failed queue does not wedge a live chooser");
     }
 
     #[test]
