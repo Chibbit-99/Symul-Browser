@@ -69,6 +69,7 @@ cleanup() {
   if (( result != 0 )); then
     for log_file in \
       "$scratch/direct-control.log" \
+      "$scratch/moved-bundle.log" \
       "$scratch/http-reopen.log" \
       "$scratch/http-server.log" \
       "$scratch/window-manager.log" \
@@ -351,6 +352,39 @@ click_probe "$browser_pid" "$scratch/http-reopen.log" 'cef-frame-unrewritten-neg
 
 close_and_verify "$browser_pid" "$scratch/http-reopen.log" 'http-and-reopen'
 
+echo "=== Step 3: Standalone symul-offline-bundle staged, moved on disk, and reopened in CEF ==="
+stage_helper="$repo_root/crates/symul-offline-bundle/target/debug/examples/stage_moved_bundle"
+if [[ ! -x "$stage_helper" ]]; then
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH cargo +stable build --offline \
+    --manifest-path "$repo_root/crates/symul-offline-bundle/Cargo.toml" \
+    --example stage_moved_bundle
+fi
+mkdir -p "$scratch/bundle-staging" "$scratch/bundle-relocated" "$scratch/tmp-moved"
+env -u LD_PRELOAD -u LD_LIBRARY_PATH "$stage_helper" \
+  "$scratch/bundle-staging/initial-bundle" \
+  "$scratch/bundle-relocated/moved-bundle"
+[[ ! -e "$scratch/bundle-staging/initial-bundle" ]]
+[[ -f "$scratch/bundle-relocated/moved-bundle/index.html" ]]
+
+verify_window_manager || { echo 'Lost owned Openbox before the moved-bundle fixture.' >&2; exit 1; }
+env \
+  TMPDIR="$scratch/tmp-moved" \
+  SYMUL_TEST_OFFLINE_SAVE_MODE="moved-bundle" \
+  SYMUL_TEST_OFFLINE_SAVE_BUNDLE_HTML="$scratch/bundle-relocated/moved-bundle/index.html" \
+  LD_PRELOAD="$cef_lib" \
+  "$test_bin" >"$scratch/moved-bundle.log" 2>&1 &
+browser_pid=$!
+
+find_symul_window "$browser_pid" || {
+  echo 'The owned moved-bundle Symul window did not open.' >&2
+  exit 1
+}
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 1000 650
+wait_for_title_or_settle "$browser_pid" 'Symul | Moved offline bundle'
+click_probe "$browser_pid" "$scratch/moved-bundle.log" 'moved-bundle'
+close_and_verify "$browser_pid" "$scratch/moved-bundle.log" 'moved-bundle'
+
 echo "=== HTTP fixture server log ==="
 cat "$scratch/http-server.log"
 
@@ -383,6 +417,10 @@ direct_lines = [
     line for line in (scratch / "direct-control.log").read_text(encoding="utf-8", errors="replace").splitlines()
     if line.startswith(("OFFLINE_SAVE_OBSERVATION ", "OFFLINE_SAVE_CONSOLE "))
 ]
+moved_lines = [
+    line for line in (scratch / "moved-bundle.log").read_text(encoding="utf-8", errors="replace").splitlines()
+    if line.startswith(("OFFLINE_SAVE_OBSERVATION ", "OFFLINE_SAVE_CONSOLE "))
+]
 reopen_lines = [
     line for line in (scratch / "http-reopen.log").read_text(encoding="utf-8", errors="replace").splitlines()
     if line.startswith(("OFFLINE_SAVE_OBSERVATION ", "OFFLINE_SAVE_CONSOLE "))
@@ -392,6 +430,7 @@ http_srv = (scratch / "http-server.log").read_text(encoding="utf-8", errors="rep
 print(f"::notice title=offline-save-env::{escape_notice(env_text)}")
 print(f"::notice title=offline-save-boundaries::{escape_notice(boundaries)}")
 print(f"::notice title=offline-save-direct::{escape_notice(chr(10).join(direct_lines))}")
+print(f"::notice title=offline-save-moved-bundle::{escape_notice(chr(10).join(moved_lines))}")
 print(f"::notice title=offline-save-reopen::{escape_notice(chr(10).join(reopen_lines))}")
 print(f"::notice title=offline-save-http-log::{escape_notice(http_srv)}")
 
@@ -401,9 +440,10 @@ if summary_path:
         handle.write("## Offline Save Fixture Receipts\n\n```text\n")
         handle.write(env_text + "\n\n" + boundaries + "\n\n")
         handle.write("\n".join(direct_lines) + "\n\n")
+        handle.write("\n".join(moved_lines) + "\n\n")
         handle.write("\n".join(reopen_lines) + "\n\n")
         handle.write(http_srv + "\n```\n")
 PY
 fi
 
-echo "Dedicated Ubuntu CEF offline save fixture verified local control, live HTTP, address-bar policy, CEF frame reopen, negative control, and normal shutdown."
+echo "Dedicated Ubuntu CEF offline save fixture verified local control, moved offline bundle, live HTTP, address-bar policy, CEF frame reopen, negative control, and normal shutdown."
