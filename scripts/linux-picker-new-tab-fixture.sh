@@ -19,6 +19,7 @@ cleanup() {
       [[ -n "$wid" ]] || continue
       printf 'Client %s: %s\n' "$wid" "$(xdo getwindowname "$wid" 2>/dev/null || true)" \
         >>"$scratch/windows.log"
+      xdo getwindowgeometry "$wid" >>"$scratch/windows.log" 2>&1 || true
     done
   fi
   for pid in "$browser" "$server" "$wm"; do
@@ -35,7 +36,7 @@ cleanup() {
     printf 'Picker New tab fixture failed: %s\n' "$phase" >&2
     printf 'Picker edge closed/open=%s/%s; painted + at %s %s\n' \
       "${closed:-unknown}" "${opened:-unknown}" "${plus_x:-unknown}" "${plus_y:-unknown}" >&2
-    for log in windows.log plus-probe.log requests browser.log wm.log wm-check.log; do
+    for log in windows.log edge-probe.log plus-probe.log requests browser.log wm.log wm-check.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 30 "$scratch/$log" >&2
     done
   fi
@@ -181,7 +182,7 @@ if not display:
 def pixels(left, top, width, height):
     image = x.XGetImage(display, xid, left, top, width, height, wid(-1), 2)
     if not image:
-        raise SystemExit(1)
+        raise SystemExit(f"XGetImage unavailable at {left},{top} {width}x{height}")
     try:
         return [[x.XGetPixel(image, col, row) & 0xffffff for col in range(width)]
                 for row in range(height)]
@@ -238,19 +239,21 @@ try:
     root, left, top = wid(), num(), num()
     width, height, border, depth = unsigned(), unsigned(), unsigned(), unsigned()
     geom = [root, left, top, width, height, border, depth]
-    if (not x.XGetGeometry(display, xid, *(ct.byref(item) for item in geom))
-            or width.value != wide
-            or not 500 <= height.value <= 800 or depth.value != 24):
-        raise SystemExit(1)
-    edges = []
+    if not x.XGetGeometry(display, xid, *(ct.byref(item) for item in geom)):
+        raise SystemExit(f"no XGetGeometry for owned client {xid}")
+    if width.value != wide or not 500 <= height.value <= 800 or depth.value != 24:
+        raise SystemExit(f"wrong client geometry: width={width.value} height={height.value} "
+                         f"depth={depth.value}")
+    edges, bottom_green, total_green = [], [], []
     for xoff in (4, wide - 12):
         stripe = pixels(xoff, 0, 8, 420)
         edge = next((y for y in range(42, 406) if flat_green(stripe[y:y+10])), None)
-        if edge is None or not flat_green(pixels(xoff, height.value - 12, 8, 8)):
-            raise SystemExit(1)
         edges.append(edge)
-    if edges[0] != edges[1]:
-        raise SystemExit(1)
+        bottom_green.append(flat_green(pixels(xoff, height.value - 12, 8, 8)))
+        total_green.append(sum(pixel == 0x1d7358 for row in stripe for pixel in row))
+    if edges[0] is None or edges[0] != edges[1] or not all(bottom_green):
+        raise SystemExit(f"green viewport witness failed: left/right edges={edges}, "
+                         f"bottom={bottom_green}, stripe green pixel counts={total_green}")
     edge = edges[0]
     if len(sys.argv) == 4 and sys.argv[2] == "plus":
         # The closed edge gives the start of picker chrome. Inspect only its
@@ -271,17 +274,39 @@ finally:
 PROBE
 }
 
-closed_paint() { closed=$(probe "$a" 2>/dev/null); }
-restored_paint() { [[ $(probe "$a" 2>/dev/null) == "$closed" ]]; }
+closed_paint() {
+  local edge
+  edge=$(probe "$a" 2>"$scratch/edge-probe.log") || return 1
+  [[ "$edge" =~ ^[0-9]+$ ]] || return 1
+  closed=$edge
+}
+restored_paint() {
+  local edge
+  edge=$(probe "$a" 2>"$scratch/edge-probe.log") || return 1
+  [[ "$edge" == "$closed" ]]
+}
 opened_paint() {
-  opened=$(probe "$a" 2>/dev/null) && (( opened - closed >= 60 && opened - closed <= 235 ))
+  local edge
+  edge=$(probe "$a" 2>"$scratch/edge-probe.log") || return 1
+  if [[ ! "$edge" =~ ^[0-9]+$ ]] || (( edge - closed < 60 || edge - closed > 235 )); then
+    printf 'Expected an open picker over closed edge %s, got %s\n' "$closed" "$edge" \
+      >"$scratch/edge-probe.log"
+    return 1
+  fi
+  opened=$edge
 }
 normal_menu() {
   menu_top=$(probe "$a" 2>/dev/null) && (( menu_top - closed >= 98 && menu_top - closed <= 106 ))
 }
 start_picker() {
-  foreground "$a" && xdo windowsize "$a" 320 620 && wait_for 8 closed_paint &&
-    key "$a" ctrl+shift+a && wait_for 8 opened_paint
+  closed='' opened='' plus_x='' plus_y=''
+  : >"$scratch/edge-probe.log"
+  : >"$scratch/plus-probe.log"
+  foreground "$a" || fail 'Could not foreground the exact owned picker client.'
+  xdo windowsize "$a" 320 620 || fail 'Could not set the owned picker client to narrow width.'
+  wait_for 8 closed_paint || fail 'The closed-picker browser viewport did not pass its paint witness.'
+  key "$a" ctrl+shift+a || fail 'Could not open the picker in the exact owned foreground client.'
+  wait_for 8 opened_paint || fail 'The open picker did not pass its paint witness.'
 }
 painted_plus() {
   local point
@@ -292,7 +317,9 @@ painted_plus() {
 }
 locate_plus() {
   local previous_plus=''
-  wait_for 8 painted_plus
+  wait_for 8 painted_plus || fail 'No stable unique painted + in the live picker header.'
+  [[ "$plus_x" =~ ^[0-9]+$ && "$plus_y" =~ ^[0-9]+$ ]] ||
+    fail 'Painted + probe did not return a valid target.'
 }
 existing_tabs() {
   local -a hits
@@ -340,7 +367,8 @@ wait_for 8 has_title "$a" 'Original Draft Retained 1'
 baseline+=$'\nkeyboard'
 
 phase='320px live picker paints the exact + target'
-start_picker && locate_plus
+start_picker
+locate_plus
 has_title "$a" 'Original Draft Retained 1'
 phase='320px physical click on the painted + opens offline Start'
 printf 'Owned narrow picker: closed/open edge=%s/%s, painted + at x=%s y=%s\n' \
@@ -352,9 +380,11 @@ go "$a" pointer && wait_for 12 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+4
 has_title "$a" 'Pointer Tab Ready'
 phase='Escape rejects the same formerly painted + coordinates'
-start_picker && locate_plus
+start_picker
+locate_plus
+stale_x=$plus_x stale_y=$plus_y
 key "$a" Escape && wait_for 10 restored_paint
-point "$a" "$plus_x" "$plus_y"
+point "$a" "$stale_x" "$stale_y"
 page_key "$a" ctrl+4
 has_title "$a" 'Pointer Tab Ready'
 baseline+=$'\npointer'
@@ -370,14 +400,14 @@ page_key "$a" ctrl+3 && wait_for 8 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+6 && wait_for 8 has_title "$a" 'Sixth Tab Ready'
 baseline+=$'\nfull'
 start_picker
-point "$a" "$plus_x" "$plus_y"
+point "$a" "$stale_x" "$stale_y"
 wait_for 8 opened_paint
 has_title "$a" 'Sixth Tab Ready'
 key "$a" Escape && wait_for 8 restored_paint
 start_picker
 key "$a" Tab && key "$a" Return
 wait_for 10 recent_shorter
-point "$a" "$plus_x" "$plus_y"
+point "$a" "$stale_x" "$stale_y"
 wait_for 8 stable_recent
 has_title "$a" 'Sixth Tab Ready' && has_title "$b" 'Second Window Ready'
 key "$a" Escape && wait_for 8 restored_paint
