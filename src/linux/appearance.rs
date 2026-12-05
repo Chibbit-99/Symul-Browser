@@ -138,16 +138,25 @@ mod tests {
             let (plain, plain_text) = appearance.suggestion_colors(false);
             let (selected, selected_text) = appearance.suggestion_colors(true);
             assert_eq!((plain, plain_text), (palette.bar, palette.text));
-            assert_eq!((selected, selected_text), (palette.selected_tab, palette.text));
+            assert_eq!(
+                (selected, selected_text),
+                (palette.selected_tab, palette.text)
+            );
             assert_ne!(plain, selected);
             assert!(contrast(plain, plain_text) >= 4.5, "{theme:?} row text");
-            assert!(contrast(selected, selected_text) >= 4.5, "{theme:?} highlight text");
+            assert!(
+                contrast(selected, selected_text) >= 4.5,
+                "{theme:?} highlight text"
+            );
         }
         let light = ChromeAppearance {
             theme: Theme::Light,
         };
         let dark = light.toggled();
-        assert_ne!(light.suggestion_colors(false), dark.suggestion_colors(false));
+        assert_ne!(
+            light.suggestion_colors(false),
+            dark.suggestion_colors(false)
+        );
         assert_ne!(light.suggestion_colors(true), dark.suggestion_colors(true));
     }
 
