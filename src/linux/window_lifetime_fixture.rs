@@ -138,7 +138,11 @@ pub(super) fn prepare_primary() -> io::Result<Option<String>> {
     let first = match env::var(FIRST_CLOSE).as_deref() {
         Ok("primary") => Role::Primary,
         Ok("secondary") => Role::Secondary,
-        _ => return Err(io::Error::other("Missing synthetic multiwindow close order")),
+        _ => {
+            return Err(io::Error::other(
+                "Missing synthetic multiwindow close order",
+            ));
+        }
     };
     PHASE.with(|phase| {
         phase.set(Phase::Running(Witness {
