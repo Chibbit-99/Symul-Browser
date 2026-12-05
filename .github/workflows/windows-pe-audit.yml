@@ -1,0 +1,33 @@
+name: Windows PE audit tests
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/windows-pe-import-audit.py'
+      - 'scripts/test-windows-pe-import-audit.py'
+      - '.github/workflows/windows-pe-audit.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/windows-pe-import-audit.py'
+      - 'scripts/test-windows-pe-import-audit.py'
+      - '.github/workflows/windows-pe-audit.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  synthetic:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the PE audit against inert synthetic fixtures
+        run: python -I scripts/test-windows-pe-import-audit.py
