@@ -6,13 +6,14 @@ wm_pid='' fixture_pid='' browser_pid=''
 cleanup() {
   local rc=$?
   if (( rc != 0 )); then
-    for log in browser.log fixture.log window-manager.log; do
+    for log in browser.log fixture.log bulk-fixture.log window-manager.log; do
       if [[ -f "$scratch/$log" ]]; then tail -40 "$scratch/$log" >&2; fi
     done
   fi
   for pid in "$browser_pid" "$fixture_pid" "$wm_pid"; do
     [[ -z "$pid" ]] || kill "$pid" 2>/dev/null || true
   done
+  if declare -F bulk_session_cleanup >/dev/null; then bulk_session_cleanup; fi
   rm -rf -- "$scratch"
   return "$rc"
 }
@@ -1843,6 +1844,10 @@ folder_text 3 'no session folder'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'fresh window after Session Links folder fixture'
 echo 'Native 320px Session Links folders verified explicit selection, duplicate isolation, explicit Open, and a clean fresh window.'
+
+# Independent real-browser receipt for bulk review, no product fixture bridge.
+source "$(dirname "$0")/linux-session-bulk-smoke.sh"
+linux_session_bulk_smoke "$1" "$2"
 
 # Verify that one already-mounted browser fills the entire managed deck while
 # the native window and existing controls change size.

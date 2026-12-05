@@ -22,6 +22,7 @@ enum Phase {
 pub(super) struct Receipt {
     phase: Phase,
     confirmed: Option<Token>,
+    document_revision: u64,
 }
 
 pub(super) enum Event<'a> {
@@ -59,7 +60,46 @@ impl Receipt {
             .is_some_and(|value| current == Some(value))
     }
 
+    /// Supplies only a transient address to the bulk review's exact-root validator.
+    /// A completion receipt and its live entry are required; no method is inferred.
+    pub(super) fn with_bulk_address<T>(
+        &self,
+        browser: &Browser,
+        accept_root: impl FnOnce(u64, &str) -> Option<T>,
+    ) -> Option<T> {
+        if currently_on(ThreadId::UI) == 0 || browser.is_valid() == 0 || browser.is_loading() != 0 {
+            return None;
+        }
+        let frame = browser.main_frame()?;
+        let frame_token = token(&frame)?;
+        let revision = self.bulk_revision(Some(&frame_token))?;
+        let visible = browser.host()?.visible_navigation_entry()?;
+        if visible.is_valid() == 0
+            || visible.has_post_data() != 0
+            || visible.completion_time().val <= 0
+            || !successful_status(visible.http_status_code())
+        {
+            return None;
+        }
+        let address = checked_string(&frame.url(), MAX_DOCUMENT_BYTES)?;
+        if checked_string(&visible.url(), MAX_DOCUMENT_BYTES)? != address {
+            return None;
+        }
+        accept_root(revision, &address)
+    }
+
+    fn bulk_revision(&self, current: Option<&Token>) -> Option<u64> {
+        let revision = self.document_revision;
+        (revision != 0 && revision != u64::MAX && self.matches_token(current)).then_some(revision)
+    }
+
     pub(super) fn observe(&mut self, observed: Observation) -> HostUpdate {
+        // Tabs authenticates the native owner before supplying observations.
+        // Do not reuse a stamp across reloads, even for the same address, or
+        // across history/address changes that happen to keep the same token.
+        if !matches!(&observed, Observation::Ignore) {
+            self.document_revision = self.document_revision.saturating_add(1);
+        }
         match observed {
             Observation::Begin(prior, redirected) => {
                 self.confirmed = None;
@@ -198,6 +238,45 @@ mod tests {
 
     fn prior(token: &str) -> Option<Token> {
         Some(token.into())
+    }
+
+    #[test]
+    fn bulk_stamps_are_replaced_even_when_a_new_load_confirms_the_same_host() {
+        let mut receipt = Receipt::default();
+        let old = prior("from");
+        let first = prior("first");
+        let second = prior("second");
+        begin(&mut receipt, old, first.clone());
+        receipt.observe(Observation::End("first".into(), prior("host.test")));
+        let stamp = receipt.bulk_revision(first.as_ref()).unwrap();
+
+        receipt.observe(Observation::Ignore);
+        assert_eq!(receipt.bulk_revision(first.as_ref()), Some(stamp));
+
+        begin(&mut receipt, first.clone(), second.clone());
+        assert_eq!(receipt.bulk_revision(first.as_ref()), None);
+        receipt.observe(Observation::End("second".into(), prior("host.test")));
+        let fresh = receipt.bulk_revision(second.as_ref()).unwrap();
+        assert!(fresh > stamp);
+
+        // This is an observed same-frame address change, not proof of a new load.
+        receipt.observe(Observation::Address(second.clone()));
+        assert_eq!(receipt.bulk_revision(second.as_ref()), None);
+        receipt.observe(Observation::Address(second.clone()));
+        assert_eq!(receipt.bulk_revision(second.as_ref()), None);
+    }
+
+    #[test]
+    fn exhausted_bulk_stamps_leave_existing_site_receipts_unchanged() {
+        let mut receipt = Receipt {
+            document_revision: u64::MAX - 1,
+            ..Receipt::default()
+        };
+        let current = prior("confirmed");
+        begin(&mut receipt, prior("old"), current.clone());
+        receipt.observe(Observation::End("confirmed".into(), prior("host.test")));
+        assert!(receipt.matches_token(current.as_ref()));
+        assert_eq!(receipt.bulk_revision(current.as_ref()), None);
     }
 
     fn begin(receipt: &mut Receipt, old: Option<Token>, new: Option<Token>) {

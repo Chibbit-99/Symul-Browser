@@ -64,7 +64,7 @@ def read_line(xid, origin, slot):
 if __name__ == "__main__":
     if len(sys.argv) != 5 or not all(re.fullmatch(r"[0-9]{1,10}", s) for s in sys.argv[1:4]):
         raise SystemExit("usage: linux-session-links-text.py XID ORIGIN SLOT PHRASE")
-    if not 0 <= int(sys.argv[3]) <= 4 or not re.fullmatch(r"[a-z0-9 ]{1,56}", sys.argv[4]):
+    if not 0 <= int(sys.argv[3]) <= 6 or not re.fullmatch(r"[a-z0-9 ]{1,56}", sys.argv[4]):
         raise SystemExit("invalid synthetic row selection")
     try:
         line = read_line(*(int(s) for s in sys.argv[1:4]))
@@ -75,5 +75,13 @@ if __name__ == "__main__":
     if phrase == "foldered links":
         # The pinned Xvfb font sometimes makes the first o look like an a.
         line = re.sub(r"\bfaldered links\b", phrase, line)
+    if phrase in {"root 1 of 2 part 1 of 1", "root 2 of 2 part 1 of 1"}:
+        # Here only, disambiguate known 1 glyphs and OCR-joined separators.
+        # Do not normalize the 2s, root ordering, or address rows.
+        line = re.sub(
+            r"\broot ([12il]) *of +2 +part *[1il] *of *[1il]\b",
+            lambda match: f"root {match[1].translate(str.maketrans('il', '11'))} of 2 part 1 of 1",
+            line,
+        )
     if f" {phrase} " not in f" {line} ":
         raise SystemExit(f"Expected synthetic phrase {phrase!r}, saw {line!r}")

@@ -12,6 +12,9 @@ use url::{Position, Url};
 
 use super::appearance::ChromeAppearance;
 
+pub(super) mod bulk_review;
+
+use bulk_review::{Candidate, Rejection, Review, Scope, WindowKey};
 mod eligible_site;
 
 pub(super) const CLOSE_SHELF: i32 = 152;
@@ -36,6 +39,19 @@ const LINK_ACTIONS: i32 = 197;
 const FOLDER_FORM: i32 = 198;
 const FOLDER_SCOPE: i32 = 199;
 const HEADING: i32 = 200;
+const TAB_ROOTS: i32 = 201;
+const BULK_DESTINATION: i32 = 202;
+const BULK_PROGRESS: i32 = 203;
+const BULK_LINES: [i32; 3] = [204, 205, 206];
+const BULK_PREVIOUS: i32 = 207;
+const BULK_NEXT: i32 = 208;
+const BULK_SAVE: i32 = 209;
+const BULK_ACTIONS: i32 = 210;
+// URL roots are ASCII. Keep even an all-wide-glyph line compact, and never
+// shorten the exact text the user is approving.
+const ROOT_LINE_BYTES: usize = 24;
+const ROOT_PAGE_BYTES: usize = BULK_LINES.len() * ROOT_LINE_BYTES;
+const ROOT_REVIEW_BYTES: usize = 4 * ROOT_PAGE_BYTES;
 const FOLDER_NAME_BYTES: usize = 20;
 const SESSION_FOLDER: FolderId = FolderId(1);
 const ROW_HEIGHT: i32 = 26;
@@ -59,6 +75,11 @@ enum Status {
     Removed,
     NoRoom,
     SiteUnavailable,
+    BulkUnavailable,
+    BulkChanged,
+    BulkTooLong,
+    BulkNothingNew,
+    BulkSaved,
 }
 
 impl Status {
@@ -77,6 +98,11 @@ impl Status {
             Self::Removed => "Link removed",
             Self::NoRoom => "No room for a new tab",
             Self::SiteUnavailable => "Open a loaded site root first",
+            Self::BulkUnavailable => "No verified tab roots available",
+            Self::BulkChanged => "Tabs changed. Review roots again.",
+            Self::BulkTooLong => "A root is too long to review",
+            Self::BulkNothingNew => "No new tab roots to save",
+            Self::BulkSaved => "Tab roots saved",
         }
     }
 }
@@ -149,6 +175,46 @@ impl SessionLinks {
         });
         self.selected = self.scoped().len().saturating_sub(1);
         Status::Added
+    }
+
+    fn insert_bulk(&mut self, parent: Option<FolderId>, roots: Vec<Url>) -> Status {
+        if parent != self.parent || (parent.is_some() && self.folder.is_none()) {
+            return Status::BulkChanged;
+        }
+        if roots.is_empty() {
+            return Status::BulkNothingNew;
+        }
+        if roots.len() > LIMIT.saturating_sub(self.records.len()) {
+            return Status::AtCapacity;
+        }
+        let Ok(count) = u32::try_from(roots.len()) else {
+            return Status::AtCapacity;
+        };
+        let Some(last) = self.next_order.checked_add(count) else {
+            return Status::AtCapacity;
+        };
+        if self.records.iter().any(|record| {
+            record.order > self.next_order || record.id.0 > u64::from(self.next_order)
+        }) || roots.iter().enumerate().any(|(i, root)| {
+            roots[..i].contains(root) || self.records.iter().any(|record| &record.address == root)
+        }) {
+            return Status::BulkChanged;
+        }
+        // Everything is already validated. No callbacks or per-link partial
+        // success path during the append, and existing records never move.
+        self.records.extend(
+            (self.next_order + 1..=last)
+                .zip(roots)
+                .map(|(order, address)| LinkRecord {
+                    id: BookmarkId(u64::from(order)),
+                    order,
+                    parent,
+                    address,
+                }),
+        );
+        self.next_order = last;
+        self.selected = self.scoped().len().saturating_sub(1);
+        Status::BulkSaved
     }
 
     fn create_folder(&mut self, raw: &str) -> Status {
@@ -283,11 +349,82 @@ fn display_address(address: &Url) -> String {
 
 type OpenLink = dyn Fn(&Window, &str) -> bool;
 type CaptureSite = dyn Fn(&Window) -> Option<String>;
+type CaptureBulk = dyn Fn(&Window) -> Option<Vec<Candidate>>;
 type RestoreFocus = dyn Fn(&Window);
+
+struct ReviewView {
+    review: Review,
+    page: usize,
+    seen_through: usize,
+}
+
+impl ReviewView {
+    fn new(review: Review) -> Option<Self> {
+        if !review.roots().iter().all(|root| {
+            let address = root.as_str();
+            !address.is_empty() && address.is_ascii() && address.len() <= ROOT_REVIEW_BYTES
+        }) {
+            return None;
+        }
+        Some(Self {
+            review,
+            page: 0,
+            seen_through: 0,
+        })
+    }
+
+    fn page_count(&self) -> usize {
+        self.review
+            .roots()
+            .iter()
+            .map(|root| root.as_str().len().div_ceil(ROOT_PAGE_BYTES))
+            .sum()
+    }
+
+    fn current(&self) -> Option<(usize, usize, usize, &str)> {
+        let mut offset = self.page;
+        for (root_index, root) in self.review.roots().iter().enumerate() {
+            let address = root.as_str();
+            let parts = address.len().div_ceil(ROOT_PAGE_BYTES);
+            if offset < parts {
+                let start = offset * ROOT_PAGE_BYTES;
+                let end = (start + ROOT_PAGE_BYTES).min(address.len());
+                return Some((root_index, offset, parts, &address[start..end]));
+            }
+            offset -= parts;
+        }
+        None
+    }
+
+    fn step(&mut self, forward: bool) {
+        if forward {
+            if self.has_next() {
+                self.page += 1;
+                self.seen_through = self.seen_through.max(self.page);
+            }
+        } else {
+            self.page = self.page.saturating_sub(1);
+        }
+    }
+
+    fn has_next(&self) -> bool {
+        self.page + 1 < self.page_count()
+    }
+
+    fn can_save(&self) -> bool {
+        self.seen_through + 1 == self.page_count()
+    }
+}
 
 struct Driver {
     links: RefCell<SessionLinks>,
     folders_visible: Cell<bool>,
+    review_visible: Cell<bool>,
+    review_busy: Cell<bool>,
+    review_epoch: Cell<u64>,
+    review: RefCell<Option<ReviewView>>,
+    window_key: WindowKey,
+    capture_bulk: Box<CaptureBulk>,
     open_link: Box<OpenLink>,
     capture_site: Box<CaptureSite>,
     restore_menu_focus: Box<RestoreFocus>,
@@ -301,6 +438,10 @@ enum Action {
     CreateFolder,
     UseFolder,
     Unfiled,
+    ReviewRoots,
+    BulkPrevious,
+    BulkNext,
+    BulkSave,
     Previous,
     Next,
     Open,
@@ -318,16 +459,25 @@ pub(super) struct LinkShelf {
 impl LinkShelf {
     /// The callbacks should capture only a weak handle to the native owner.
     /// A false open result keeps the shelf open and displays a fixed message.
-    /// The capture callback must only read the verified current native document.
+    /// Capture callbacks must only read verified native documents. Bulk
+    /// additionally returns an ordered, window-owned snapshot for each click.
     pub(super) fn build(
         appearance: ChromeAppearance,
         open_link: impl Fn(&Window, &str) -> bool + 'static,
         capture_site: impl Fn(&Window) -> Option<String> + 'static,
+        key: WindowKey,
+        capture_bulk: impl Fn(&Window) -> Option<Vec<Candidate>> + 'static,
         restore_menu_focus: impl Fn(&Window) + 'static,
     ) -> Option<Self> {
         let driver = Rc::new(Driver {
             links: RefCell::new(SessionLinks::default()),
             folders_visible: Cell::new(false),
+            review_visible: Cell::new(false),
+            review_busy: Cell::new(false),
+            review_epoch: Cell::new(0),
+            review: RefCell::new(None),
+            window_key: key,
+            capture_bulk: Box::new(capture_bulk),
             open_link: Box::new(open_link),
             capture_site: Box::new(capture_site),
             restore_menu_focus: Box::new(restore_menu_focus),
@@ -462,8 +612,43 @@ impl LinkShelf {
         )?;
         scope.add_child_view(Some(&mut View::from(&unfiled)));
         scope.add_child_view(Some(&mut View::from(&use_folder)));
+        // 80 + 96 + 88 + two 6px gaps + 16px panel insets = 292px.
+        let tab_roots = control(
+            &driver,
+            appearance,
+            Action::ReviewRoots,
+            TAB_ROOTS,
+            "Tab roots",
+            88,
+        )?;
+        scope.add_child_view(Some(&mut View::from(&tab_roots)));
         panel.add_child_view(Some(&mut View::from(&scope)));
         scope.set_visible(0);
+
+        for id in [BULK_DESTINATION, BULK_PROGRESS]
+            .into_iter()
+            .chain(BULK_LINES)
+        {
+            let label = control(&driver, appearance, Action::Display, id, "", 180)?;
+            if id == BULK_DESTINATION || BULK_LINES.contains(&id) {
+                label.set_font_list(Some(&CefString::from("monospace, 14px")));
+            }
+            panel.add_child_view(Some(&mut View::from(&label)));
+            label.set_visible(0);
+        }
+        let (review_actions, _) = row()?;
+        review_actions.set_id(BULK_ACTIONS);
+        for (action, id, label, width) in [
+            (Action::BulkPrevious, BULK_PREVIOUS, "Prev", 64),
+            (Action::BulkNext, BULK_NEXT, "Next", 64),
+            (Action::BulkSave, BULK_SAVE, "Save roots", 114),
+        ] {
+            let button = control(&driver, appearance, action, id, label, width)?;
+            button.set_enabled(0);
+            review_actions.add_child_view(Some(&mut View::from(&button)));
+        }
+        panel.add_child_view(Some(&mut View::from(&review_actions)));
+        review_actions.set_visible(0);
         panel.set_visible(0);
 
         Some(Self { panel, driver })
@@ -554,8 +739,32 @@ fn visible_panel(window: &Window) -> Option<View> {
         .filter(|panel| panel.is_visible() != 0)
 }
 
+fn clear_review(window: &Window, driver: &Driver) {
+    driver
+        .review_epoch
+        .set(driver.review_epoch.get().saturating_add(1));
+    let was_visible = driver.review_visible.replace(false);
+    driver.review.borrow_mut().take();
+    if !was_visible {
+        return;
+    }
+    for id in [BULK_DESTINATION, BULK_PROGRESS]
+        .into_iter()
+        .chain(BULK_LINES)
+    {
+        set_label(window, id, "");
+        set_visible(window, id, false);
+    }
+    set_label(window, BULK_SAVE, "Save roots");
+    for id in [BULK_PREVIOUS, BULK_NEXT, BULK_SAVE] {
+        set_enabled(window, id, false);
+    }
+    set_visible(window, BULK_ACTIONS, false);
+}
+
 fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     window.remove_accelerator(CLOSE_SHELF);
+    clear_review(window, driver);
     let Some(panel) = visible_panel(window) else {
         return false;
     };
@@ -571,7 +780,18 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     true
 }
 
+fn set_enabled(window: &Window, id: i32, enabled: bool) {
+    if let Some(control) = button(window, id) {
+        control.set_enabled(i32::from(enabled));
+    }
+}
+
 fn render(window: &Window, driver: &Driver) {
+    if driver.review_visible.get() {
+        render_review(window, driver);
+        return;
+    }
+    set_visible(window, STATUS, true);
     let folders = driver.folders_visible.get();
     let (label, status, previous, next, can_act, folder_name, in_folder) = {
         let links = driver.links.borrow();
@@ -638,7 +858,207 @@ fn render(window: &Window, driver: &Driver) {
     }
 }
 
+fn focus_button(window: &Window, id: i32) {
+    if let Some(control) = button(window, id).filter(|control| control.is_enabled() != 0) {
+        control.request_focus();
+    }
+}
+
+fn render_review(window: &Window, driver: &Driver) {
+    let (progress, lines, previous, next, save, count) = {
+        let borrowed = driver.review.borrow();
+        let Some(state) = borrowed.as_ref() else {
+            return;
+        };
+        let Some((root, part, parts, exact)) = state.current() else {
+            return;
+        };
+        let count = state.review.roots().len();
+        let progress = format!(
+            "Root {} of {count} · Part {} of {parts}",
+            root + 1,
+            part + 1
+        );
+        let lines: [String; BULK_LINES.len()] = std::array::from_fn(|line| {
+            let start = line * ROOT_LINE_BYTES;
+            exact
+                .get(start..(start + ROOT_LINE_BYTES).min(exact.len()))
+                .unwrap_or_default()
+                .to_owned()
+        });
+        (
+            progress,
+            lines,
+            state.page > 0,
+            state.has_next(),
+            state.can_save(),
+            count,
+        )
+    };
+    let destination = {
+        let links = driver.links.borrow();
+        let name = if links.parent.is_some() {
+            links.folder.as_deref().unwrap_or("Unavailable")
+        } else {
+            "Unfiled"
+        };
+        format!("Destination: {name}")
+    };
+    for id in [
+        LINK_FORM,
+        STATUS,
+        LINK_LIST,
+        LINK_ACTIONS,
+        FOLDER_FORM,
+        FOLDER_LABEL,
+        FOLDER_SCOPE,
+    ] {
+        set_visible(window, id, false);
+    }
+    set_label(window, FOLDER_LABEL, "");
+    set_label(window, HEADING, "Review tab roots");
+    set_label(window, MODE, "Back");
+    set_label(window, BULK_DESTINATION, &destination);
+    set_label(window, BULK_PROGRESS, &progress);
+    for (id, line) in BULK_LINES.into_iter().zip(lines) {
+        set_label(window, id, &line);
+        set_visible(window, id, true);
+    }
+    for id in [BULK_DESTINATION, BULK_PROGRESS, BULK_ACTIONS] {
+        set_visible(window, id, true);
+    }
+    let save_label = if count == 1 {
+        "Save 1 root".to_owned()
+    } else {
+        format!("Save {count} roots")
+    };
+    set_label(window, BULK_SAVE, &save_label);
+    for (id, enabled) in [
+        (BULK_PREVIOUS, previous),
+        (BULK_NEXT, next),
+        (BULK_SAVE, save),
+    ] {
+        set_enabled(window, id, enabled);
+    }
+}
+
+fn review_context(window: &Window, driver: &Driver, epoch: u64, reviewing: bool) -> bool {
+    epoch != u64::MAX
+        && driver.review_epoch.get() == epoch
+        && driver.folders_visible.get()
+        && driver.review_visible.get() == reviewing
+        && window.is_closed() == 0
+        && visible_panel(window).is_some()
+}
+
+fn rejection_status(rejection: Rejection) -> Status {
+    match rejection {
+        Rejection::AtCapacity => Status::AtCapacity,
+        Rejection::NothingToSave => Status::BulkNothingNew,
+        Rejection::TooManyCandidates
+        | Rejection::DuplicateOwner
+        | Rejection::ForeignWindow
+        | Rejection::Changed => Status::BulkChanged,
+    }
+}
+
+fn finish_review(window: &Window, driver: &Driver, status: Status) {
+    clear_review(window, driver);
+    driver.links.borrow_mut().status = status;
+    render(window, driver);
+    window.layout();
+    focus_button(window, TAB_ROOTS);
+}
+
+fn start_review(window: &Window, driver: &Driver) {
+    let epoch = driver.review_epoch.get();
+    if !review_context(window, driver, epoch, false) || window.is_active() == 0 {
+        return;
+    }
+    let parent = driver.links.borrow().parent;
+    driver.review_busy.set(true);
+    let candidates = (driver.capture_bulk)(window);
+    driver.review_busy.set(false);
+    if !review_context(window, driver, epoch, false) {
+        return;
+    }
+    if window.is_active() == 0 || driver.links.borrow().parent != parent {
+        finish_review(window, driver, Status::BulkChanged);
+        return;
+    }
+    let Some(candidates) = candidates else {
+        finish_review(window, driver, Status::BulkUnavailable);
+        return;
+    };
+    let plan = {
+        let links = driver.links.borrow();
+        let saved: Vec<_> = links.records.iter().map(|record| &record.address).collect();
+        Review::prepare(Scope::new(&driver.window_key, parent), &candidates, &saved)
+    };
+    let plan = match plan {
+        Ok(plan) => plan,
+        Err(rejection) => {
+            finish_review(window, driver, rejection_status(rejection));
+            return;
+        }
+    };
+    let Some(presentation) = ReviewView::new(plan) else {
+        finish_review(window, driver, Status::BulkTooLong);
+        return;
+    };
+    let more = presentation.has_next();
+    *driver.review.borrow_mut() = Some(presentation);
+    driver.review_visible.set(true);
+    render_review(window, driver);
+    window.layout();
+    // It must always take a separate intentional gesture to save.
+    focus_button(window, if more { BULK_NEXT } else { MODE });
+}
+
+fn save_review(window: &Window, driver: &Driver) {
+    let Some(state) = driver.review.borrow_mut().take() else {
+        return;
+    };
+    let epoch = driver.review_epoch.get();
+    if !review_context(window, driver, epoch, true) {
+        return;
+    }
+    if window.is_active() == 0 || !state.can_save() {
+        finish_review(window, driver, Status::BulkChanged);
+        return;
+    }
+    set_enabled(window, BULK_SAVE, false);
+    let parent = driver.links.borrow().parent;
+    driver.review_busy.set(true);
+    let fresh = (driver.capture_bulk)(window);
+    driver.review_busy.set(false);
+    if !review_context(window, driver, epoch, true) {
+        return;
+    }
+    if window.is_active() == 0 || driver.links.borrow().parent != parent {
+        finish_review(window, driver, Status::BulkChanged);
+        return;
+    }
+    let status = if let Some(fresh) = fresh {
+        let mut links = driver.links.borrow_mut();
+        let verified = {
+            let saved: Vec<_> = links.records.iter().map(|record| &record.address).collect();
+            state
+                .review
+                .save(&Scope::new(&driver.window_key, parent), &fresh, &saved)
+        };
+        match verified {
+            Ok(new_roots) => links.insert_bulk(parent, new_roots),
+            Err(rejection) => rejection_status(rejection),
+        }
+    } else {
+        Status::BulkChanged
+    };
+    finish_review(window, driver, status);
+}
+
 fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
+    clear_review(window, driver);
     clear_editor(window, INPUT);
     clear_editor(window, FOLDER_INPUT);
     driver.folders_visible.set(folders);
@@ -657,8 +1077,42 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
     if visible_panel(window).is_none() {
         return;
     }
+    if matches!(action, Action::Close) {
+        hide(window, driver, true);
+        return;
+    }
+    if driver.review_busy.get() {
+        return;
+    }
+    if driver.review_visible.get() {
+        match action {
+            Action::ToggleFolders => finish_review(window, driver, Status::Ready),
+            Action::BulkPrevious | Action::BulkNext => {
+                let forward = matches!(action, Action::BulkNext);
+                let (previous, next) = {
+                    let mut state = driver.review.borrow_mut();
+                    let Some(state) = state.as_mut() else { return };
+                    state.step(forward);
+                    (state.page > 0, state.has_next())
+                };
+                render_review(window, driver);
+                if forward && !next {
+                    focus_button(window, BULK_PREVIOUS);
+                } else if !forward && !previous {
+                    focus_button(window, BULK_NEXT);
+                }
+            }
+            Action::BulkSave => save_review(window, driver),
+            _ => {}
+        }
+        return;
+    }
     let folders = driver.folders_visible.get();
     match action {
+        Action::ReviewRoots if folders => {
+            start_review(window, driver);
+            return;
+        }
         Action::ToggleFolders => {
             driver.links.borrow_mut().status = Status::Ready;
             switch_mode(window, driver, !folders);
@@ -689,10 +1143,6 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
             if chosen {
                 switch_mode(window, driver, false);
             }
-            return;
-        }
-        Action::Close => {
-            hide(window, driver, true);
             return;
         }
         _ if folders => return,
@@ -745,7 +1195,15 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
                 input.request_focus();
             }
         }
-        Action::Display | Action::CreateFolder | Action::UseFolder | Action::Unfiled => return,
+        Action::Display
+        | Action::Close
+        | Action::CreateFolder
+        | Action::UseFolder
+        | Action::Unfiled
+        | Action::ReviewRoots
+        | Action::BulkPrevious
+        | Action::BulkNext
+        | Action::BulkSave => return,
     }
     render(window, driver);
     let pager_ids = match action {
@@ -759,6 +1217,22 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
     {
         opposite.request_focus();
     }
+}
+
+fn is_registered_review_action(window: &Window, button: &Button, action: Action) -> bool {
+    let id = match action {
+        Action::ReviewRoots => TAB_ROOTS,
+        Action::BulkPrevious => BULK_PREVIOUS,
+        Action::BulkNext => BULK_NEXT,
+        Action::BulkSave => BULK_SAVE,
+        _ => return true,
+    };
+    button.id() == id
+        && button.is_drawn() != 0
+        && window
+            .view_for_id(id)
+            .and_then(|view| view.as_button())
+            .is_some_and(|registered| button.is_same(Some(&mut View::from(&registered))) != 0)
 }
 
 fn control(
@@ -801,6 +1275,7 @@ wrap_button_delegate! {
             if let Some(button) = button
                 && button.is_enabled() != 0
                 && let Some(window) = button.window()
+                && is_registered_review_action(&window, button, self.action)
             {
                 dispatch(&window, &self.driver, self.action);
             }
@@ -822,7 +1297,10 @@ wrap_textfield_delegate! {
 
     impl TextfieldDelegate {
         fn on_after_user_action(&self, input: Option<&mut Textfield>) {
-            if self.driver.folders_visible.get() != self.for_folder {
+            if self.driver.review_visible.get()
+                || self.driver.review_busy.get()
+                || self.driver.folders_visible.get() != self.for_folder
+            {
                 return;
             }
             let limit = if self.for_folder { FOLDER_NAME_BYTES } else { URL_BYTES };

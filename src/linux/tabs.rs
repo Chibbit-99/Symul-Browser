@@ -23,7 +23,10 @@ use super::{
     focus_owner::CycleFocus,
     history_panel::{self, HistoryPanel},
     link_menu::LinkMenu,
-    link_shelf::{self, LinkShelf},
+    link_shelf::{
+        self, LinkShelf,
+        bulk_review::{Candidate, WindowKey},
+    },
     navigation,
     page_status::{self, PageStatus},
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
@@ -179,7 +182,10 @@ impl Tabs {
         let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
         let owner = Rc::downgrade(self);
         let capture = Rc::downgrade(self);
+        let capture_bulk = Rc::downgrade(self);
         let restore = Rc::downgrade(self);
+        let window_key = WindowKey::new();
+        let bulk_key = window_key.clone();
         let shelf = Rc::new(LinkShelf::build(
             self.appearance.get(),
             move |window, address| {
@@ -188,6 +194,12 @@ impl Tabs {
                     .is_some_and(|tabs| tabs.can_open_tab() && tabs.open(window, address).is_some())
             },
             move |window| capture.upgrade()?.capture_session_site(window),
+            window_key,
+            move |window| {
+                capture_bulk
+                    .upgrade()?
+                    .bulk_session_candidates(window, &bulk_key)
+            },
             move |_| {
                 if let Some(menu) = restore.upgrade().and_then(|tabs| tabs.menu()) {
                     menu.focus_trigger();
@@ -1175,6 +1187,89 @@ impl Tabs {
                 (second.id, second.view.clone()),
             ],
         })
+    }
+
+    /// Sample the actual mounted deck in logical tab order from an explicit
+    /// shelf action. Hidden background views need no focus or activation.
+    fn bulk_session_candidates(&self, window: &Window, key: &WindowKey) -> Option<Vec<Candidate>> {
+        if currently_on(ThreadId::UI) == 0
+            || self.destroyed.get()
+            || window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+        {
+            return None;
+        }
+        let deck = window.view_for_id(CONTENT_DECK)?.as_panel()?;
+        let mut window_view = View::from(window);
+        if deck.window()?.is_same(Some(&mut window_view)) == 0 {
+            return None;
+        }
+
+        let model = self.model.try_borrow().ok()?;
+        let strip = model.view(u32::MAX);
+        let active = strip.active?;
+        let ordered = strip.visible_tabs;
+        let views = self.views.try_borrow().ok()?;
+        let browsers = self.browsers.try_borrow().ok()?;
+        let closing = self.tab_closes.try_borrow().ok()?;
+        if ordered.is_empty()
+            || ordered.len() > MAX_TABS
+            || ordered.len() != strip.tab_count
+            || ordered.len() != views.len()
+            || ordered.len() != browsers.len()
+            || ordered.len() != deck.child_view_count()
+        {
+            return None;
+        }
+
+        let mut seen = HashSet::with_capacity(ordered.len());
+        let mut deck_view = View::from(&deck);
+        let mut candidates = Vec::with_capacity(ordered.len());
+        for tab in ordered {
+            let id = tab.id();
+            let entry = views.iter().find(|entry| entry.id == id)?;
+            let view = &entry.view;
+            if !browsers.contains(&id)
+                || view.is_valid() == 0
+                || view.is_attached() == 0
+                || view.runtime_style() != RuntimeStyle::ALLOY
+                || view.window()?.is_same(Some(&mut window_view)) == 0
+                || view.parent_view()?.is_same(Some(&mut deck_view)) == 0
+            {
+                return None;
+            }
+            let mut native_view = View::from(view);
+            if id == active
+                && window
+                    .view_for_id(navigation::ACTIVE_VIEW_ID)?
+                    .is_same(Some(&mut native_view))
+                    == 0
+            {
+                return None;
+            }
+
+            let mut browser = view.browser()?;
+            let browser_id = browser.identifier();
+            if browser.is_valid() == 0
+                || browser_id <= 0
+                || !seen.insert(browser_id)
+                || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut native_view))
+                    == 0
+            {
+                return None;
+            }
+            if !closing.contains_key(&id)
+                && let Some(candidate) = entry
+                    .site_receipt
+                    .with_bulk_address(&browser, |revision, address| {
+                        Candidate::new(key, id, browser_id, revision, address)
+                    })
+            {
+                candidates.push(candidate);
+            }
+        }
+        Some(candidates)
     }
 
     fn capture_session_site(&self, window: &Window) -> Option<String> {
