@@ -134,7 +134,7 @@ fn nested_stylesheets_resolve_relative_urls_and_break_import_cycles() {
     );
     let tokens_css = concat!(
         "#target { color: rgb(12, 34, 56); ",
-        "background-image: url(\"../../../shared/dot.svg#mark\"); }\n",
+        "background-image: url(\"../../../../shared/dot.svg#mark\"); }\n",
     );
     let cycle_a = "@import \"cycle-b.css\"; .a { font-weight: 600; }";
     let cycle_b = "@import \"cycle-a.css\"; .b { font-style: italic; }";
