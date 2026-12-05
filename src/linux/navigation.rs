@@ -11,7 +11,7 @@ use url::Url;
 use super::{tab_audio, tabs::Tabs};
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
-const ADDRESS: i32 = 102;
+pub(super) const ADDRESS: i32 = 102;
 const BACK: i32 = 103;
 const FORWARD: i32 = 104;
 const RELOAD: i32 = 105;

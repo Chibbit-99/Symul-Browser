@@ -1,0 +1,6 @@
+<!doctype html><meta charset=utf-8><title>Archive snapshot fixture</title>
+<link rel=stylesheet href="saved.css"><p id=saved-archive>A rendered archive with a subresource</p><script>
+addEventListener('load', () => {
+  if (location.protocol === 'file:') document.title = getComputedStyle(document.getElementById('saved-archive')).color === 'rgb(12, 34, 56)' ? 'Complete HTML offline' : 'Complete HTML missing style';
+});
+</script>

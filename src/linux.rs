@@ -25,6 +25,8 @@ mod history_panel;
 mod link_menu;
 mod link_shelf;
 mod navigation;
+#[cfg(test)]
+pub(super) mod offline_save_fixture;
 mod page_status;
 mod site_receipt;
 #[cfg(test)]
@@ -57,12 +59,13 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination =
-        if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
-            launch::destination([] as [&str; 0])?
-        } else {
-            launch::destination(env::args_os().skip(1))?
-        };
+    let destination = if let Some(initial) = offline_save_fixture::prepare_primary()? {
+        initial
+    } else if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
+        launch::destination([] as [&str; 0])?
+    } else {
+        launch::destination(env::args_os().skip(1))?
+    };
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -250,6 +253,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             let installed = installed.filter(|_| {
                 history_fixture::attach(window, &self.tabs)
+                    && offline_save_fixture::attach(window, &self.tabs)
                     && split_geometry_fixture::attach(window, &self.tabs)
             });
             if installed.is_none() {
@@ -313,6 +317,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             {
                 history_fixture::note_window_destroyed();
+                offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();
             }
             if self.tabs.window_destroyed() {
@@ -550,6 +555,21 @@ wrap_display_handler! {
                 let title = title.map(ToString::to_string).unwrap_or_default();
                 tabs.title_changed(self.id, &title, window.as_ref());
             }
+        }
+
+        fn on_console_message(
+            &self,
+            browser: Option<&mut Browser>,
+            level: LogSeverity,
+            message: Option<&CefString>,
+            source: Option<&CefString>,
+            line: i32,
+        ) -> i32 {
+            #[cfg(test)]
+            offline_save_fixture::note_console_message(browser, level, message, source, line);
+            #[cfg(not(test))]
+            let _ = (browser, level, message, source, line);
+            0
         }
     }
 }
