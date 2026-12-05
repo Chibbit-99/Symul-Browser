@@ -14,6 +14,13 @@ browser='' server='' wm=''
 cleanup() {
   local status=$? pid
   trap - EXIT
+  if (( status )); then
+    for wid in "${a:-}" "${b:-}"; do
+      [[ -n "$wid" ]] || continue
+      printf 'Client %s: %s\n' "$wid" "$(xdo getwindowname "$wid" 2>/dev/null || true)" \
+        >>"$scratch/windows.log"
+    done
+  fi
   for pid in "$browser" "$server" "$wm"; do
     [[ -n "$pid" ]] || continue
     if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
@@ -26,7 +33,9 @@ cleanup() {
   done
   if (( status )); then
     printf 'Picker New tab fixture failed: %s\n' "$phase" >&2
-    for log in requests browser.log wm.log wm-check.log; do
+    printf 'Picker edge closed/open=%s/%s; painted + at %s %s\n' \
+      "${closed:-unknown}" "${opened:-unknown}" "${plus_x:-unknown}" "${plus_y:-unknown}" >&2
+    for log in windows.log plus-probe.log requests browser.log wm.log wm-check.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 30 "$scratch/$log" >&2
     done
   fi
@@ -147,7 +156,7 @@ go() {
 request_order() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 probe() {
   owned "$1" || return 1
-  timeout -k 1s 3s python3 - "$1" <<'PROBE'
+  timeout -k 1s 3s python3 - "$@" <<'PROBE'
 import ctypes as ct
 import sys
 
@@ -182,6 +191,49 @@ def pixels(left, top, width, height):
 def flat_green(rectangle):
     return all(pixel == 0x1d7358 for row in rectangle for pixel in row)
 
+def plus_center(rows):
+    # Require one isolated, crossing pair of dark strokes. Button text can
+    # shift with native sizing; neighboring search/mode letters are not +.
+    ink = {(u, v) for v, row in enumerate(rows) for u, pixel in enumerate(row)
+           if max((pixel >> n) & 255 for n in (0, 8, 16)) < 176}
+    painted = ink.copy()
+    matches = []
+    while ink:
+        todo = [ink.pop()]
+        glyph = set(todo)
+        while todo:
+            u, v = todo.pop()
+            for p in ((u-1, v), (u+1, v), (u, v-1), (u, v+1)):
+                if p in ink:
+                    ink.remove(p)
+                    glyph.add(p)
+                    todo.append(p)
+        l, r = min(u for u, _ in glyph), max(u for u, _ in glyph)
+        t, b = min(v for _, v in glyph), max(v for _, v in glyph)
+        if not (4 <= r-l <= 14 and 4 <= b-t <= 14 and abs((r-l) - (b-t)) <= 3):
+            continue
+        if l < 3 or t < 2 or r >= len(rows[0])-3 or b >= len(rows)-2:
+            continue
+        if any((u, v) in painted for u in (l-3, l-2, l-1, r+1, r+2, r+3)
+               for v in range(t-1, b+2)):
+            continue
+        i, j = (l+r)//2, (t+b)//2
+        side = abs(sum(u < i-1 for u, _ in glyph) - sum(u > i+1 for u, _ in glyph))
+        upright = abs(sum(v < j-1 for _, v in glyph) - sum(v > j+1 for _, v in glyph))
+        if side > len(glyph)//3 or upright > len(glyph)//3:
+            continue
+        for u in range(i-1, i+2):
+            for v in range(j-1, j+2):
+                if (all((col, v) in glyph for col in range(l+1, r))
+                        and all((u, row) in glyph for row in range(t+1, b))
+                        and all(abs(col-u) <= 2 or abs(row-v) <= 2 for col, row in glyph)):
+                    matches.append((i, j))
+                    break
+            else:
+                continue
+            break
+    return matches
+
 try:
     root, left, top = wid(), num(), num()
     width, height, border, depth = unsigned(), unsigned(), unsigned(), unsigned()
@@ -200,7 +252,20 @@ try:
     if edges[0] != edges[1]:
         raise SystemExit(1)
     edge = edges[0]
-    print(edge)
+    if len(sys.argv) == 4 and sys.argv[2] == "plus":
+        # The closed edge gives the start of picker chrome. Inspect only its
+        # header, between the search field and the right-hand mode label.
+        base = int(sys.argv[3])
+        if not 60 <= edge-base <= 235:
+            raise SystemExit(f"expected open live picker above chrome edge {base}, got {edge}")
+        left, top = 111, base+7
+        centers = plus_center(pixels(left, top, 99, 30))
+        if len(centers) != 1:
+            raise SystemExit(f"expected a single painted + in the owned header, found {centers}")
+        u, v = centers[0]
+        print(left+u, top+v)
+    else:
+        print(edge)
 finally:
     x.XCloseDisplay(display)
 PROBE
@@ -217,6 +282,17 @@ normal_menu() {
 start_picker() {
   foreground "$a" && xdo windowsize "$a" 320 620 && wait_for 8 closed_paint &&
     key "$a" ctrl+shift+a && wait_for 8 opened_paint
+}
+painted_plus() {
+  local point
+  at "$a" && point=$(probe "$a" plus "$closed" 2>"$scratch/plus-probe.log") || return 1
+  [[ "$point" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  if [[ "$point" != "$previous_plus" ]]; then previous_plus="$point"; return 1; fi
+  read -r plus_x plus_y <<< "$point"
+}
+locate_plus() {
+  local previous_plus=''
+  wait_for 8 painted_plus
 }
 existing_tabs() {
   local -a hits
@@ -263,18 +339,22 @@ page_key "$a" k
 wait_for 8 has_title "$a" 'Original Draft Retained 1'
 baseline+=$'\nkeyboard'
 
-phase='320px pointer new tab inside the live picker, then Escape rejects stale coordinates'
-start_picker
-# 320px client, 8px trailing inset, 120px mode + 6px gap, 44px +.
-point "$a" 164 "$((closed + 21))"
+phase='320px live picker paints the exact + target'
+start_picker && locate_plus
+has_title "$a" 'Original Draft Retained 1'
+phase='320px physical click on the painted + opens offline Start'
+printf 'Owned narrow picker: closed/open edge=%s/%s, painted + at x=%s y=%s\n' \
+  "$closed" "$opened" "$plus_x" "$plus_y"
+point "$a" "$plus_x" "$plus_y"
 wait_for 12 has_title "$a" Start
 existing_tabs && has_title "$b" 'Second Window Ready' && request_order "$baseline"
 go "$a" pointer && wait_for 12 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+4
 has_title "$a" 'Pointer Tab Ready'
-start_picker
+phase='Escape rejects the same formerly painted + coordinates'
+start_picker && locate_plus
 key "$a" Escape && wait_for 10 restored_paint
-point "$a" 164 "$((closed + 21))"
+point "$a" "$plus_x" "$plus_y"
 page_key "$a" ctrl+4
 has_title "$a" 'Pointer Tab Ready'
 baseline+=$'\npointer'
@@ -290,14 +370,14 @@ page_key "$a" ctrl+3 && wait_for 8 has_title "$a" 'Pointer Tab Ready'
 page_key "$a" ctrl+6 && wait_for 8 has_title "$a" 'Sixth Tab Ready'
 baseline+=$'\nfull'
 start_picker
-point "$a" 164 "$((closed + 21))"
+point "$a" "$plus_x" "$plus_y"
 wait_for 8 opened_paint
 has_title "$a" 'Sixth Tab Ready'
 key "$a" Escape && wait_for 8 restored_paint
 start_picker
 key "$a" Tab && key "$a" Return
 wait_for 10 recent_shorter
-point "$a" 164 "$((closed + 21))"
+point "$a" "$plus_x" "$plus_y"
 wait_for 8 stable_recent
 has_title "$a" 'Sixth Tab Ready' && has_title "$b" 'Second Window Ready'
 key "$a" Escape && wait_for 8 restored_paint
