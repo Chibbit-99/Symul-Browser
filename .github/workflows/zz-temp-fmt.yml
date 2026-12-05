@@ -1,0 +1,23 @@
+name: TEMP rustfmt diff (remove before merge)
+on:
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  fmt-diff:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+      - run: rustup toolchain install stable --profile minimal --component rustfmt
+      - run: |
+          cargo +stable fmt --all
+          git diff > fmt.diff
+          python3 - <<'PY'
+          d = open("fmt.diff").read()
+          if not d:
+              print("::notice title=rustfmt::no changes")
+          for i in range(0, len(d), 3500):
+              chunk = d[i:i+3500].replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+              print(f"::warning title=rustfmt::{chunk}")
+          PY
