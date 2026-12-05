@@ -60,12 +60,14 @@ impl Target {
 }
 
 /// Atomically persist this exact scoped state in the future trusted host.
-/// Never load these values from a feed, URL, or downloaded artifact.
+/// The artifact binding is mandatory for an initialized checkpoint.
+/// Never load a checkpoint directly from a feed, URL, or downloaded artifact.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Checkpoint {
     pub target: Target,
     pub sequence: u64,
     pub version: Version,
+    pub artifact: ArtifactMeasurement,
     pub checked_at: u64,
 }
 
@@ -89,6 +91,7 @@ pub enum Reject {
     SequenceRollback,
     Replay,
     VersionRollback,
+    ArtifactIdentityConflict,
     StaleOffer,
     ArtifactMismatch,
 }
@@ -129,6 +132,12 @@ impl ManifestAuthenticator for () {
 pub struct ArtifactMeasurement {
     pub bytes: u64,
     pub sha256: [u8; 32],
+}
+
+impl ArtifactMeasurement {
+    fn is_valid(self) -> bool {
+        (1..=MAX_ARTIFACT_BYTES).contains(&self.bytes) && self.sha256 != [0; 32]
+    }
 }
 
 /// Evidence for a notice only; deliberately contains no URL, filename, or execution authority.
@@ -183,7 +192,9 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
         if !target.coherent() {
             return Err(Reject::InvalidTarget);
         }
-        if checkpoint.is_some_and(|c| c.target != target || c.sequence == 0 || c.checked_at == 0) {
+        if checkpoint.is_some_and(|c| {
+            c.target != target || c.sequence == 0 || c.checked_at == 0 || !c.artifact.is_valid()
+        }) {
             return Err(Reject::InvalidCheckpoint);
         }
         Ok(Self {
@@ -234,12 +245,16 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
             if offer.version < c.version {
                 return Err(Reject::VersionRollback);
             }
+            if offer.version == c.version && offer.artifact != c.artifact {
+                return Err(Reject::ArtifactIdentityConflict);
+            }
         }
         offer.checked_at = trusted_now;
         let next = Checkpoint {
             target: self.target,
             sequence: offer.sequence,
             version: offer.version,
+            artifact: offer.artifact,
             checked_at: trusted_now,
         };
         if let Err(error) = self.store.compare_and_store(self.checkpoint, next) {
@@ -354,7 +369,8 @@ fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
     let bytes = word(b, 42);
     let mut sha256 = [0; 32];
     sha256.copy_from_slice(&b[50..82]);
-    if !(1..=MAX_ARTIFACT_BYTES).contains(&bytes) || sha256 == [0; 32] {
+    let artifact = ArtifactMeasurement { bytes, sha256 };
+    if !artifact.is_valid() {
         return Err(Reject::InvalidArtifact);
     }
     Ok((
@@ -365,7 +381,7 @@ fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
             sequence,
             expires_at,
             checked_at: 0,
-            artifact: ArtifactMeasurement { bytes, sha256 },
+            artifact,
         },
     ))
 }
