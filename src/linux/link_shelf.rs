@@ -50,6 +50,9 @@ const BULK_ACTIONS: i32 = 210;
 const FOLDER_NAME_ROW: i32 = 211;
 const RENAME_FOLDER: i32 = 212;
 const CANCEL_RENAME: i32 = 213;
+const CHOOSE_LINK: i32 = 214;
+const CHOICE_PANEL: i32 = 215;
+const CHOICE_ROWS: [i32; 6] = [216, 217, 218, 219, 220, 221];
 // URL roots are ASCII. Keep even an all-wide-glyph line compact, and never
 // shorten the exact text the user is approving.
 const ROOT_LINE_BYTES: usize = 24;
@@ -370,6 +373,43 @@ fn display_address(address: &Url) -> String {
     label
 }
 
+#[derive(Clone)]
+struct ChoiceTarget {
+    scope: Scope,
+    epoch: u64,
+    id: BookmarkId,
+}
+
+struct ChoiceView {
+    scope: Scope,
+    epoch: u64,
+    order: Vec<BookmarkId>,
+}
+
+impl ChoiceView {
+    fn resolve(&self, window: &WindowKey, links: &SessionLinks, hit: &ChoiceTarget) -> Option<usize> {
+        if hit.scope != self.scope
+            || hit.epoch != self.epoch
+            || self.scope != Scope::new(window, links.parent)
+        {
+            return None;
+        }
+        // A row belongs to this exact snapshot. Do not reinterpret an old
+        // ordinal on a different revision of the list.
+        links
+            .scoped()
+            .iter()
+            .map(|record| record.id)
+            .eq(self.order.iter().copied())
+            .then_some(())?;
+        self.order.iter().position(|id| *id == hit.id)
+    }
+}
+
+fn choice_caption(ordinal: usize, address: &Url) -> String {
+    format!("{ordinal}. {}", display_address(address))
+}
+
 type OpenLink = dyn Fn(&Window, &str) -> bool;
 type CaptureSite = dyn Fn(&Window) -> Option<String>;
 type CaptureBulk = dyn Fn(&Window) -> Option<Vec<Candidate>>;
@@ -441,6 +481,9 @@ impl ReviewView {
 
 struct Driver {
     links: RefCell<SessionLinks>,
+    choice: RefCell<Option<ChoiceView>>,
+    choice_epoch: Cell<u64>,
+    appearance: ChromeAppearance,
     folders_visible: Cell<bool>,
     renaming_folder: Cell<bool>,
     review_visible: Cell<bool>,
@@ -468,6 +511,7 @@ enum Action {
     BulkPrevious,
     BulkNext,
     BulkSave,
+    ChooseLink,
     Previous,
     Next,
     Open,
@@ -497,6 +541,9 @@ impl LinkShelf {
     ) -> Option<Self> {
         let driver = Rc::new(Driver {
             links: RefCell::new(SessionLinks::default()),
+            choice: RefCell::new(None),
+            choice_epoch: Cell::new(0),
+            appearance,
             folders_visible: Cell::new(false),
             renaming_folder: Cell::new(false),
             review_visible: Cell::new(false),
@@ -534,6 +581,15 @@ impl LinkShelf {
             120,
         )?;
         add_flexible(&header, &header_layout, View::from(&heading));
+        // Put the optional trigger before Folders/Close, not before Open in
+        // the ordinary forward traversal from the URL field.
+        let choose = control(&driver, appearance, Action::ChooseLink, CHOOSE_LINK, "List", 46)?;
+        let name = CefString::from("Choose link");
+        choose.set_accessible_name(Some(&name));
+        choose.set_tooltip_text(Some(&name));
+        choose.set_visible(0);
+        choose.set_enabled(0);
+        header.add_child_view(Some(&mut View::from(&choose)));
         let mode = control(
             &driver,
             appearance,
@@ -699,6 +755,18 @@ impl LinkShelf {
         }
         panel.add_child_view(Some(&mut View::from(&review_actions)));
         review_actions.set_visible(0);
+
+        let choices = panel_create(None)?;
+        choices.set_id(CHOICE_PANEL);
+        choices.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            between_child_spacing: 2,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        appearance.apply_tab_strip(&choices);
+        choices.set_visible(0);
+        panel.add_child_view(Some(&mut View::from(&choices)));
         panel.set_visible(0);
 
         Some(Self { panel, driver })
@@ -729,6 +797,10 @@ impl LinkShelf {
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // The shell passes restore_focus=true for its Escape accelerator;
         // programmatic dismissals must still hide and discard in one call.
+        if restore_focus && self.is_open() && self.driver.choice.borrow().is_some() {
+            finish_choice(window, &self.driver);
+            return true;
+        }
         if restore_focus && self.driver.renaming_folder.get() && self.is_open() {
             finish_rename(window, &self.driver, Status::Ready);
             return true;
@@ -795,6 +867,17 @@ fn visible_panel(window: &Window) -> Option<View> {
         .filter(|panel| panel.is_visible() != 0)
 }
 
+fn clear_choice(window: &Window, driver: &Driver) {
+    let retired = driver.choice.borrow_mut().take();
+    if retired.is_none() {
+        return;
+    }
+    if let Some(panel) = choice_panel(window) {
+        panel.set_visible(0);
+        panel.remove_all_child_views();
+    }
+}
+
 fn clear_review(window: &Window, driver: &Driver) {
     driver
         .review_epoch
@@ -820,6 +903,7 @@ fn clear_review(window: &Window, driver: &Driver) {
 
 fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     window.remove_accelerator(CLOSE_SHELF);
+    clear_choice(window, driver);
     clear_review(window, driver);
     let Some(panel) = visible_panel(window) else {
         return false;
@@ -844,13 +928,17 @@ fn set_enabled(window: &Window, id: i32, enabled: bool) {
 }
 
 fn render(window: &Window, driver: &Driver) {
+    if driver.choice.borrow().is_some() {
+        render_choice(window);
+        return;
+    }
     if driver.review_visible.get() {
         render_review(window, driver);
         return;
     }
     set_visible(window, STATUS, true);
     let folders = driver.folders_visible.get();
-    let (label, status, previous, next, can_act, folder_name, in_folder) = {
+    let (label, status, previous, next, can_act, can_choose, folder_name, in_folder) = {
         let links = driver.links.borrow();
         let scoped = links.scoped();
         let current = scoped.get(links.selected);
@@ -871,6 +959,7 @@ fn render(window: &Window, driver: &Driver) {
             current.is_some() && links.selected > 0,
             current.is_some() && links.selected + 1 < scoped.len(),
             current.is_some(),
+            scoped.len() >= 2,
             links.folder.clone(),
             links.parent.is_some(),
         )
@@ -884,6 +973,8 @@ fn render(window: &Window, driver: &Driver) {
     };
     set_label(window, HEADING, heading);
     set_label(window, MODE, if folders { "Links" } else { "Folders" });
+    set_visible(window, CHOOSE_LINK, !folders && can_choose);
+    set_enabled(window, CHOOSE_LINK, !folders && can_choose);
     for id in [LINK_FORM, LINK_LIST, LINK_ACTIONS] {
         set_visible(window, id, !folders);
     }
@@ -927,6 +1018,130 @@ fn render(window: &Window, driver: &Driver) {
         if let Some(control) = button(window, id) {
             control.set_enabled(i32::from(enabled));
         }
+    }
+}
+
+fn choice_panel(window: &Window) -> Option<Panel> {
+    window.view_for_id(CHOICE_PANEL)?.as_panel()
+}
+
+fn render_choice(window: &Window) {
+    set_label(window, HEADING, "Choose link");
+    set_label(window, MODE, "Back");
+    for id in [CHOOSE_LINK, LINK_FORM, STATUS, LINK_LIST, LINK_ACTIONS] {
+        set_visible(window, id, false);
+    }
+    set_visible(window, CHOICE_PANEL, true);
+}
+
+fn start_choice(window: &Window, driver: &Rc<Driver>) {
+    if window.is_closed() != 0
+        || window.is_active() == 0
+        || visible_panel(window).is_none()
+        || driver.folders_visible.get()
+        || driver.renaming_folder.get()
+        || driver.review_visible.get()
+        || driver.review_busy.get()
+        || driver.choice.borrow().is_some()
+    {
+        return;
+    }
+    let (Some(panel), Some(epoch)) = (
+        choice_panel(window),
+        driver.choice_epoch.get().checked_add(1),
+    ) else {
+        return;
+    };
+    let (parent, selected, rows) = {
+        let links = driver.links.borrow();
+        let scoped = links.scoped();
+        if !(2..=CHOICE_ROWS.len()).contains(&scoped.len()) || links.selected >= scoped.len() {
+            return;
+        }
+        let rows = scoped
+            .into_iter()
+            .enumerate()
+            .map(|(i, record)| (record.id, choice_caption(i + 1, &record.address)))
+            .collect::<Vec<_>>();
+        (links.parent, links.selected, rows)
+    };
+    let scope = Scope::new(&driver.window_key, parent);
+    let mut controls = Vec::with_capacity(rows.len());
+    for (index, ((id, caption), view_id)) in rows.iter().zip(CHOICE_ROWS).enumerate() {
+        let target = ChoiceTarget {
+            scope: scope.clone(),
+            epoch,
+            id: *id,
+        };
+        let mut delegate = ChoiceRow::new(Rc::clone(driver), target, view_id);
+        let Some(control) = label_button_create(
+            Some(&mut delegate),
+            Some(&CefString::from(caption.as_str())),
+        ) else {
+            return;
+        };
+        control.set_id(view_id);
+        control.set_focusable(1);
+        control.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        let accessible = format!("Select link {caption}");
+        control.set_accessible_name(Some(&CefString::from(accessible.as_str())));
+        driver.appearance.apply_tab(&control, index == selected);
+        controls.push(control);
+    }
+    driver.choice_epoch.set(epoch);
+    let _ = driver.choice.replace(Some(ChoiceView {
+        scope,
+        epoch,
+        order: rows.into_iter().map(|(id, _)| id).collect(),
+    }));
+    let still_current = || {
+        driver
+            .choice
+            .borrow()
+            .as_ref()
+            .is_some_and(|choice| choice.epoch == epoch)
+    };
+    for control in &controls {
+        panel.add_child_view(Some(&mut View::from(control)));
+        if !still_current() {
+            // Destruction/close callbacks can retire the view while children
+            // attach. Never reveal the incomplete retired chooser.
+            if panel.is_valid() != 0 {
+                panel.remove_all_child_views();
+            }
+            return;
+        }
+    }
+    render_choice(window);
+    window.layout();
+    if still_current() && controls[selected].is_drawn() != 0 {
+        controls[selected].request_focus();
+    }
+}
+
+fn finish_choice(window: &Window, driver: &Driver) {
+    clear_choice(window, driver);
+    if visible_panel(window).is_none() {
+        return;
+    }
+    render(window, driver);
+    window.layout();
+    // Selection and Escape both return to the trigger, never directly to
+    // Open. A held/repeated Enter cannot fall through to navigation.
+    focus_button(window, CHOOSE_LINK);
+}
+
+fn choose_row(window: &Window, driver: &Driver, hit: &ChoiceTarget) {
+    let resolved = {
+        let choice = driver.choice.borrow();
+        let links = driver.links.borrow();
+        choice
+            .as_ref()
+            .and_then(|choice| choice.resolve(&driver.window_key, &links, hit))
+    };
+    if let Some(index) = resolved {
+        driver.links.borrow_mut().selected = index;
+        finish_choice(window, driver);
     }
 }
 
@@ -1188,6 +1403,12 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
     if driver.review_busy.get() {
         return;
     }
+    if driver.choice.borrow().is_some() {
+        if matches!(action, Action::ToggleFolders) {
+            finish_choice(window, driver);
+        }
+        return;
+    }
     if driver.review_visible.get() {
         match action {
             Action::ToggleFolders => finish_review(window, driver, Status::Ready),
@@ -1338,7 +1559,8 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         | Action::ReviewRoots
         | Action::BulkPrevious
         | Action::BulkNext
-        | Action::BulkSave => return,
+        | Action::BulkSave
+        | Action::ChooseLink => return,
     }
     render(window, driver);
     let pager_ids = match action {
@@ -1363,6 +1585,8 @@ fn is_registered_scoped_action(window: &Window, button: &Button, action: Action)
         Action::BulkPrevious => BULK_PREVIOUS,
         Action::BulkNext => BULK_NEXT,
         Action::BulkSave => BULK_SAVE,
+        Action::ChooseLink => CHOOSE_LINK,
+        Action::ToggleFolders => MODE,
         _ => return true,
     };
     button.id() == id
@@ -1415,7 +1639,52 @@ wrap_button_delegate! {
                 && let Some(window) = button.window()
                 && is_registered_scoped_action(&window, button, self.action)
             {
-                dispatch(&window, &self.driver, self.action);
+                if matches!(self.action, Action::ChooseLink) {
+                    start_choice(&window, &self.driver);
+                } else {
+                    dispatch(&window, &self.driver, self.action);
+                }
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct ChoiceRow {
+        driver: Rc<Driver>,
+        target: ChoiceTarget,
+        view_id: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 128, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some(button) = button else { return };
+            if button.is_valid() == 0 || button.is_enabled() == 0 || button.is_drawn() == 0 {
+                return;
+            }
+            let Some(window) = button.window() else { return };
+            let (Some(panel), Some(mut actual_parent), Some(registered)) = (
+                choice_panel(&window),
+                button.parent_view(),
+                window.view_for_id(self.view_id),
+            ) else { return };
+            if window.is_closed() == 0
+                && window.is_active() != 0
+                && visible_panel(&window).is_some()
+                && panel.is_drawn() != 0
+                && panel.is_same(Some(&mut actual_parent)) != 0
+                && registered.is_same(Some(&mut View::from(&*button))) != 0
+            {
+                choose_row(&window, &self.driver, &self.target);
             }
         }
     }
@@ -1435,7 +1704,8 @@ wrap_textfield_delegate! {
 
     impl TextfieldDelegate {
         fn on_after_user_action(&self, input: Option<&mut Textfield>) {
-            if self.driver.review_visible.get()
+            if self.driver.choice.borrow().is_some()
+                || self.driver.review_visible.get()
                 || self.driver.review_busy.get()
                 || self.driver.folders_visible.get() != self.for_folder
             {
@@ -1464,6 +1734,53 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chooser_accepts_only_exact_id_scope_and_generation_without_leaking_query() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.add("https://x.test/unfiled"), Status::Added);
+        assert_eq!(links.create_folder("Plan"), Status::FolderCreated);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.add("https://x.test/a?private=1#secret"), Status::Added);
+        assert_eq!(links.add("https://x.test/b"), Status::Added);
+        assert_eq!(links.add("https://x.test/a?private=2"), Status::Added);
+        let ids = links.scoped().iter().map(|row| row.id).collect::<Vec<_>>();
+        let scope = Scope::new(&owner, links.parent);
+        let active = ChoiceView {
+            scope: scope.clone(),
+            epoch: 7,
+            order: ids.clone(),
+        };
+        let chosen = ChoiceTarget {
+            scope,
+            epoch: 7,
+            id: ids[0],
+        };
+        let label = choice_caption(1, &links.scoped()[0].address);
+        assert_eq!(label, "1. https://x.test/a");
+        assert_eq!(choice_caption(3, &links.scoped()[2].address), "3. https://x.test/a");
+        assert_eq!(active.resolve(&owner, &links, &chosen), Some(0));
+        assert_eq!(active.resolve(&other, &links, &chosen), None);
+        assert_eq!(
+            active.resolve(
+                &owner,
+                &links,
+                &ChoiceTarget {
+                    epoch: 6,
+                    ..chosen.clone()
+                }
+            ),
+            None
+        );
+        assert_eq!(links.selected, 2, "review alone cannot select");
+        assert!(links.choose_scope(false));
+        assert_eq!(active.resolve(&owner, &links, &chosen), None);
+        assert!(links.choose_scope(true));
+        links.remove();
+        assert_eq!(active.resolve(&owner, &links, &chosen), None);
+    }
 
     #[test]
     fn adds_only_full_web_addresses_and_removes_only_the_selected_entry() {
