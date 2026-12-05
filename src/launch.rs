@@ -1,8 +1,11 @@
 use std::{error::Error, ffi::OsStr, fmt, sync::OnceLock};
 
-use url::Url;
+use url::{Host, Url};
 
 const START_OPTION: &str = "--start-url";
+const HOME_OPTION: &str = "--home-url";
+const HOME_OPTION_PREFIX: &str = "--home-url=";
+const MAX_HOME_ADDRESS_BYTES: usize = 8 * 1024;
 
 const START_PREFIX: &str = "data:text/html;charset=utf-8,";
 const WELCOME_HTML: &str = r#"<!doctype html>
@@ -175,7 +178,159 @@ where
     Ok(requested.unwrap_or_else(|| start_page().to_owned()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HomeConfigError {
+    MissingAddress,
+    DuplicateAddress,
+    InvalidAddress,
+}
+
+impl fmt::Display for HomeConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::MissingAddress => "Use --home-url=https://example.test.",
+            Self::DuplicateAddress => "Give only one --home-url.",
+            Self::InvalidAddress => {
+                "Home requires a full HTTP or HTTPS address without credentials."
+            }
+        })
+    }
+}
+
+impl Error for HomeConfigError {}
+
+/// Parse only the exact home option, with no default, I/O or navigation.
+/// It never interprets initial-page arguments as a Home destination.
+pub fn configured_home<I, A>(args: I) -> Result<Option<Url>, HomeConfigError>
+where
+    I: IntoIterator<Item = A>,
+    A: AsRef<OsStr>,
+{
+    let mut requested = None;
+    for arg in args {
+        let arg = arg.as_ref();
+        if arg == OsStr::new(HOME_OPTION) {
+            return Err(HomeConfigError::MissingAddress);
+        }
+        // Recognize the ASCII prefix even if the value is not a UTF-8 string.
+        let bytes = arg.as_encoded_bytes();
+        if !bytes.starts_with(HOME_OPTION_PREFIX.as_bytes()) {
+            continue;
+        }
+        if requested.is_some() {
+            return Err(HomeConfigError::DuplicateAddress);
+        }
+        if bytes.len() > HOME_OPTION_PREFIX.len() + MAX_HOME_ADDRESS_BYTES {
+            return Err(HomeConfigError::InvalidAddress);
+        }
+        let raw = arg
+            .to_str()
+            .and_then(|arg| arg.strip_prefix(HOME_OPTION_PREFIX))
+            .ok_or(HomeConfigError::InvalidAddress)?;
+        requested = Some(home_web_url(raw).ok_or(HomeConfigError::InvalidAddress)?);
+    }
+    Ok(requested)
+}
+
+fn home_web_url(raw: &str) -> Option<Url> {
+    // A deliberately narrow first policy: plain ASCII; encode any path/query
+    // Unicode explicitly. Do not normalize a lookalike authority into a host.
+    if raw.len() > MAX_HOME_ADDRESS_BYTES
+        || raw.contains('\\')
+        || !raw.bytes().all(|byte| byte.is_ascii_graphic())
+        || !valid_home_escapes(raw.as_bytes())
+    {
+        return None;
+    }
+    let (_, after_scheme) = raw.split_once("://")?;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
+    let raw_host = home_authority_host(authority)?;
+    let url = web_url(raw).ok()?;
+    let unambiguous_host = match url.host()? {
+        Host::Domain(host) => {
+            host.len() <= 253
+                && raw_host.eq_ignore_ascii_case(host)
+                && host.split('.').all(|label| {
+                    !label.starts_with("xn--")
+                        && label.len() <= 63
+                        && label
+                            .as_bytes()
+                            .first()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && label
+                            .as_bytes()
+                            .last()
+                            .is_some_and(u8::is_ascii_alphanumeric)
+                        && label
+                            .bytes()
+                            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                })
+        }
+        Host::Ipv4(host) => raw_host.parse::<std::net::Ipv4Addr>().ok() == Some(host),
+        Host::Ipv6(host) => {
+            raw_host
+                .strip_prefix('[')
+                .and_then(|host| host.strip_suffix(']'))
+                .and_then(|host| host.parse::<std::net::Ipv6Addr>().ok())
+                == Some(host)
+        }
+    };
+    (unambiguous_host && url.as_str().len() <= MAX_HOME_ADDRESS_BYTES).then_some(url)
+}
+
+fn home_authority_host(authority: &str) -> Option<&str> {
+    // Reject any userinfo (even empty), escapes in the host and URL parser
+    // fix-up such as a missing host after an extra slash.
+    if authority.is_empty() || authority.contains(['@', '%']) {
+        return None;
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let end = authority.find(']')? + 1;
+        let (host, rest) = authority.split_at(end);
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(rest.strip_prefix(':')?)
+        };
+        (host, port)
+    } else if let Some((host, port)) = authority.split_once(':') {
+        (host, Some(port))
+    } else {
+        (authority, None)
+    };
+    if let Some(port) = port {
+        let value = port.parse::<u16>().ok()?;
+        if value == 0 || value.to_string() != port {
+            return None;
+        }
+    }
+    (!host.is_empty()).then_some(host)
+}
+
+fn valid_home_escapes(raw: &[u8]) -> bool {
+    let mut bytes = raw.iter().copied();
+    while let Some(byte) = bytes.next() {
+        if byte == b'%' {
+            let Some(hi) = bytes.next().and_then(|byte| char::from(byte).to_digit(16)) else {
+                return false;
+            };
+            let Some(lo) = bytes.next().and_then(|byte| char::from(byte).to_digit(16)) else {
+                return false;
+            };
+            let byte = (hi << 4) | lo;
+            if byte < 0x20 || byte == 0x7f {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn web_address(raw: &str) -> Result<String, LaunchError> {
+    web_url(raw).map(|url| url.to_string())
+}
+
+fn web_url(raw: &str) -> Result<Url, LaunchError> {
     if raw.is_empty()
         || raw.trim() != raw
         || raw.chars().any(char::is_control)
@@ -191,7 +346,7 @@ fn web_address(raw: &str) -> Result<String, LaunchError> {
     {
         return Err(LaunchError::InvalidAddress);
     }
-    Ok(url.to_string())
+    Ok(url)
 }
 
 #[cfg(test)]
