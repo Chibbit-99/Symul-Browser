@@ -81,7 +81,9 @@ fn run() -> Result<(), String> {
 
     let input = BundleInput::new(doc_url, html, &resources);
     let bundle = build_bundle(&input).map_err(|e| e.to_string())?;
-    let written = bundle.write_to_dir(&initial_dir).map_err(|e| e.to_string())?;
+    let written = bundle
+        .write_to_dir(&initial_dir)
+        .map_err(|e| e.to_string())?;
 
     if bundle.write_to_dir(&initial_dir).is_ok() {
         return Err(String::from("expected overwrite attempt to fail"));
@@ -89,7 +91,9 @@ fn run() -> Result<(), String> {
 
     fs::rename(&written.bundle_dir, &moved_dir).map_err(|e| e.to_string())?;
     if written.bundle_dir.exists() {
-        return Err(String::from("original bundle directory still exists after move"));
+        return Err(String::from(
+            "original bundle directory still exists after move",
+        ));
     }
     Ok(())
 }

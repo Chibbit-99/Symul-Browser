@@ -41,20 +41,8 @@ jobs:
       - name: Test the standalone offline bundle crate offline
         run: |
           manifest=crates/symul-offline-bundle/Cargo.toml
-          fmt_out="$(cargo +stable fmt --manifest-path "$manifest" -- --check 2>&1)" || {
-            esc="${fmt_out//%/%25}"; esc="${esc//$'\n'/%0A}"; esc="${esc//$'\r'/%0D}"
-            printf '::error title=bundle-fmt::%s\n' "$esc"
-          }
-          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
-          clippy_out="$(cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings 2>&1)" || {
-            esc="${clippy_out//%/%25}"; esc="${esc//$'\n'/%0A}"; esc="${esc//$'\r'/%0D}"
-            printf '::error title=bundle-clippy::%s\n' "$esc"
-          }
-          test_out="$(cargo +stable test --offline --locked --manifest-path "$manifest" 2>&1)" || {
-            esc="${test_out//%/%25}"; esc="${esc//$'\n'/%0A}"; esc="${esc//$'\r'/%0D}"
-            printf '::error title=bundle-test::%s\n' "$esc"
-          }
           cargo +stable fmt --manifest-path "$manifest" -- --check
+          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
           cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
           cargo +stable test --offline --locked --manifest-path "$manifest"
           cargo +stable build --offline --locked --manifest-path "$manifest" --example stage_moved_bundle

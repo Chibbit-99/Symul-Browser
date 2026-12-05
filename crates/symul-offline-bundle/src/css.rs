@@ -157,8 +157,7 @@ fn parse_url_function(input: &str, start: usize) -> Option<(String, usize)> {
     let mut decoded = String::new();
     while pos < input.len() {
         if input[pos..].starts_with("/*") {
-            pos = skip_comment(input, pos);
-            break;
+            return None;
         }
         let ch = input[pos..].chars().next()?;
         if ch == ')' {

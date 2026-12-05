@@ -344,7 +344,11 @@ fn active_scripts_handlers_frames_and_obfuscated_urls_are_stripped() {
     assert!(!bundle.html.contains("action="));
     assert!(!bundle.html.contains("ping="));
     assert!(bundle.html.contains("<meta charset=\"utf-8\">"));
-    assert!(bundle.html.contains("<title>1 < 2 &amp; safe <script>not-a-tag</script></title>"));
+    assert!(
+        bundle
+            .html
+            .contains("<title>1 < 2 &amp; safe <script>not-a-tag</script></title>")
+    );
     assert!(bundle.html.contains("id=\"js1\">JS1</a>"));
     assert!(bundle.html.contains("id=\"js2\">JS2</a>"));
     assert!(bundle.html.contains("id=\"js3\">JS3</a>"));
@@ -421,5 +425,8 @@ fn limits_and_url_policy_reject_invalid_inputs() {
         ..BundleLimits::default()
     };
     let limit_err = build_bundle(&small_limits).unwrap_err();
-    assert!(matches!(limit_err, BundleError::LimitExceeded("HTML byte size")));
+    assert!(matches!(
+        limit_err,
+        BundleError::LimitExceeded("HTML byte size")
+    ));
 }

@@ -52,10 +52,9 @@ fn parse_authority(scheme: &str, raw: &str) -> Option<String> {
         let after = &rest[close + 1..];
         if after.is_empty() {
             (ipv6, None)
-        } else if let Some(port_str) = after.strip_prefix(':') {
-            (ipv6, Some(port_str))
         } else {
-            return None;
+            let port_str = after.strip_prefix(':')?;
+            (ipv6, Some(port_str))
         }
     } else if let Some((host, port_str)) = raw.rsplit_once(':') {
         (host, Some(port_str))
@@ -101,51 +100,30 @@ fn parse_authority(scheme: &str, raw: &str) -> Option<String> {
 }
 
 pub(crate) fn remove_dot_segments(path: &str) -> String {
-    let mut input = path;
+    let stripped = path.strip_prefix('/').unwrap_or(path);
+    if stripped.is_empty() {
+        return String::from("/");
+    }
     let mut segments: Vec<&str> = Vec::new();
     let mut trailing_slash = false;
+    let parts: Vec<&str> = stripped.split('/').collect();
+    let last_idx = parts.len() - 1;
 
-    while !input.is_empty() {
-        if let Some(rest) = input.strip_prefix("../") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("./") {
-            input = rest;
-        } else if let Some(rest) = input.strip_prefix("/./") {
-            input = rest;
-            if input.is_empty() {
+    for (idx, &part) in parts.iter().enumerate() {
+        match part {
+            "." => {
+                trailing_slash = idx == last_idx;
+            }
+            ".." => {
+                segments.pop();
+                trailing_slash = idx == last_idx;
+            }
+            "" if idx == last_idx => {
                 trailing_slash = true;
             }
-        } else if input == "/." {
-            trailing_slash = true;
-            break;
-        } else if let Some(rest) = input.strip_prefix("/../") {
-            segments.pop();
-            input = rest;
-            if input.is_empty() {
-                trailing_slash = true;
-            }
-        } else if input == "/.." {
-            segments.pop();
-            trailing_slash = true;
-            break;
-        } else if input == "." || input == ".." {
-            break;
-        } else {
-            let trimmed = input.strip_prefix('/').unwrap_or(input);
-            match trimmed.find('/') {
-                Some(idx) => {
-                    segments.push(&trimmed[..idx]);
-                    input = &trimmed[idx..];
-                }
-                None => {
-                    if trimmed.is_empty() {
-                        trailing_slash = true;
-                    } else {
-                        segments.push(trimmed);
-                        trailing_slash = false;
-                    }
-                    break;
-                }
+            segment => {
+                segments.push(segment);
+                trailing_slash = false;
             }
         }
     }

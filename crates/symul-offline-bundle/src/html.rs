@@ -155,8 +155,8 @@ fn skip_html_comment(input: &str, start: usize) -> usize {
 
 fn skip_cdata_or_declaration(input: &str, start: usize) -> usize {
     let rest = &input[start..];
-    if rest.starts_with("<![CDATA[") {
-        return match rest[9..].find("]]>") {
+    if let Some(after_cdata) = rest.strip_prefix("<![CDATA[") {
+        return match after_cdata.find("]]>") {
             Some(rel) => start + 9 + rel + 3,
             None => input.len(),
         };
@@ -632,7 +632,10 @@ fn is_stripped_link_attr(lower: &str) -> bool {
 }
 
 fn is_smil_tag(lower: &str) -> bool {
-    matches!(lower, "set" | "animate" | "animatetransform" | "animatemotion")
+    matches!(
+        lower,
+        "set" | "animate" | "animatetransform" | "animatemotion"
+    )
 }
 
 fn emit_link_tag(
