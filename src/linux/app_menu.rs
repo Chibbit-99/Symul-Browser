@@ -1,10 +1,13 @@
 //! Native browser actions scoped to the current trusted host window.
 
-use std::rc::Weak;
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
 use cef::*;
 
-use super::{appearance::ChromeAppearance, tabs::Tabs};
+use super::{appearance::ChromeAppearance, tab_audio, tabs::Tabs};
 
 mod about;
 use about::AboutDisclosure;
@@ -22,6 +25,8 @@ const TAB_BAR_APPEARANCE_ID: i32 = 149;
 const CLOSE_TAB_ID: i32 = 150;
 const NEW_WINDOW_ID: i32 = 154;
 const HISTORY_ID: i32 = 829;
+const PAGE_AUDIO_ID: i32 = 885;
+const PAGE_AUDIO_WIDTH: i32 = 64;
 const APPEARANCE_WIDTH: i32 = 124;
 const HISTORY_WIDTH: i32 = 75;
 const CLOSE_TAB_WIDTH: i32 = 72;
@@ -53,6 +58,9 @@ pub(super) struct AppMenu {
     close_tab: LabelButton,
     new_window: LabelButton,
     about: AboutDisclosure,
+    page_audio: LabelButton,
+    audio_target: Rc<Cell<Option<PageAudioTarget>>>,
+    tabs: Weak<Tabs>,
     appearance: ChromeAppearance,
 }
 
@@ -188,6 +196,15 @@ impl AppMenu {
         new_window.set_enabled(0);
         window_row.add_child_view(Some(&mut View::from(&new_window)));
         let about = AboutDisclosure::build(&window_row)?;
+        let audio_target = Rc::new(Cell::new(None));
+        let mut audio_delegate = PageAudioButton::new(tabs.clone(), Rc::clone(&audio_target));
+        let page_audio =
+            label_button_create(Some(&mut audio_delegate), Some(&CefString::from("Mute")))?;
+        page_audio.set_id(PAGE_AUDIO_ID);
+        page_audio.set_focusable(1);
+        show_page_audio(&page_audio, None);
+        // Preserve the first two controls. 112 + 112 + 64 + 12 + 16 = 316px.
+        window_row.add_child_view(Some(&mut View::from(&page_audio)));
         // Keep the established action rows next to the web-page edge.
         panel.add_child_view(Some(&mut View::from(&window_row)));
         panel.add_child_view(Some(&mut View::from(&action_row)));
@@ -204,6 +221,9 @@ impl AppMenu {
             close_tab,
             new_window,
             about,
+            page_audio,
+            audio_target,
+            tabs,
             appearance,
         })
     }
@@ -246,6 +266,13 @@ impl AppMenu {
         self.new_window
             .set_tooltip_text(Some(&CefString::from(hint)));
         self.about.reset();
+        let target = self
+            .tabs
+            .upgrade()
+            .and_then(|tabs| page_audio_source(&tabs, window))
+            .map(|(_, target)| target);
+        self.audio_target.set(target);
+        show_page_audio(&self.page_audio, target);
         self.panel.set_visible(1);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
@@ -257,6 +284,7 @@ impl AppMenu {
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // Also revoke any stale registration when the panel is already hidden.
         window.remove_accelerator(CLOSE_MENU);
+        self.audio_target.set(None);
         if !self.is_open() {
             return false;
         }
@@ -283,7 +311,103 @@ impl AppMenu {
         self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
         self.appearance.apply_tab(&self.new_window, false);
+        self.appearance.apply_tab(&self.page_audio, false);
         self.about.paint(self.appearance);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PageAudioTarget {
+    browser_id: i32,
+    muted: bool,
+}
+
+fn page_audio_labels(muted: Option<bool>) -> (&'static str, &'static str) {
+    match muted {
+        Some(true) => ("Unmute", "Unmute this page"),
+        Some(false) => ("Mute", "Mute this page"),
+        None => ("Mute", "Page sound control unavailable"),
+    }
+}
+
+fn show_page_audio(button: &LabelButton, target: Option<PageAudioTarget>) {
+    let (text, label) = page_audio_labels(target.map(|target| target.muted));
+    let label = CefString::from(label);
+    button.set_text(Some(&CefString::from(text)));
+    button.set_accessible_name(Some(&label));
+    button.set_tooltip_text(Some(&label));
+    button.set_enabled(i32::from(target.is_some()));
+}
+
+fn page_audio_source(tabs: &Tabs, window: &Window) -> Option<(Browser, PageAudioTarget)> {
+    let browser = tabs.owned_page_audio_browser(window)?;
+    let target = PageAudioTarget {
+        browser_id: browser.identifier(),
+        muted: tab_audio::read(&browser)?,
+    };
+    Some((browser, target))
+}
+
+wrap_button_delegate! {
+    struct PageAudioButton {
+        tabs: Weak<Tabs>,
+        target: Rc<Cell<Option<PageAudioTarget>>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size {
+                width: PAGE_AUDIO_WIDTH,
+                height: BUTTON_HEIGHT,
+            }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let (Some(tabs), Some(button), Some(shown)) =
+                (self.tabs.upgrade(), button, self.target.get())
+            else {
+                return;
+            };
+            if button.is_valid() == 0 || button.is_enabled() == 0 || button.is_drawn() == 0 {
+                return;
+            }
+            let Some(window) = button.window() else { return };
+            if !window
+                    .view_for_id(PANEL_ID)
+                    .is_some_and(|panel| panel.is_drawn() != 0)
+                || !window
+                    .view_for_id(PAGE_AUDIO_ID)
+                    .is_some_and(|expected| expected.is_same(Some(&mut View::from(&*button))) != 0)
+            {
+                return;
+            }
+            let (Some((browser, current)), Some(label)) =
+                (page_audio_source(&tabs, &window), button.as_label_button())
+            else {
+                return;
+            };
+            // A previously painted action cannot affect a different tab or
+            // act in reverse if the underlying engine flag already changed.
+            if current != shown {
+                return;
+            }
+            let Some(muted) = tab_audio::toggle(&browser) else { return };
+            let next = PageAudioTarget { muted, ..current };
+            if self.target.get() != Some(shown)
+                || label.is_drawn() == 0
+                || !page_audio_source(&tabs, &window).is_some_and(|(_, target)| target == next)
+            {
+                return;
+            }
+            self.target.set(Some(next));
+            show_page_audio(&label, Some(next));
+            tabs.refresh_tab_audio(&window);
+        }
     }
 }
 
@@ -351,5 +475,20 @@ wrap_button_delegate! {
                 tabs.open_history_from_button(&window, button);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod page_audio_tests {
+    use super::page_audio_labels;
+
+    #[test]
+    fn labels_expose_the_current_page_action_without_claiming_device_audio() {
+        assert_eq!(page_audio_labels(Some(false)), ("Mute", "Mute this page"));
+        assert_eq!(page_audio_labels(Some(true)), ("Unmute", "Unmute this page"));
+        assert_eq!(
+            page_audio_labels(None),
+            ("Mute", "Page sound control unavailable")
+        );
     }
 }
