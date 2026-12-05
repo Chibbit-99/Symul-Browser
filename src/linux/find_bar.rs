@@ -19,6 +19,9 @@ const PREVIOUS_ID: i32 = 135;
 const CLOSE_ID: i32 = 136;
 const PANEL_ID: i32 = 137;
 pub(super) const OPEN_FIND_CASE: i32 = 138;
+const CASE_BUTTON_ID: i32 = 139;
+const CASE_WIDTH: i32 = 144;
+const CASE_HEIGHT: i32 = 24;
 const MAX_QUERY_CHARS: usize = 256;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -29,6 +32,20 @@ pub(super) enum Mode {
 }
 
 impl Mode {
+    fn toggled(self) -> Self {
+        match self {
+            Self::IgnoreCase => Self::MatchCase,
+            Self::MatchCase => Self::IgnoreCase,
+        }
+    }
+
+    fn option_labels(self) -> (&'static str, &'static str) {
+        match self {
+            Self::IgnoreCase => ("Match case: Off", "Match case is off. Enable match case."),
+            Self::MatchCase => ("Match case: On", "Match case is on. Disable match case."),
+        }
+    }
+
     fn field_name(self) -> &'static str {
         match self {
             Self::IgnoreCase => "Find on this page",
@@ -163,6 +180,16 @@ impl FindState {
         }
         let track = self.correlation.entry(browser).or_default();
         Ok(Some(Self::start(session, track, true, false)))
+    }
+
+    fn toggle_mode(&mut self, browser: i32) -> Result<(Mode, Option<Command>), ()> {
+        let session = self
+            .session
+            .as_ref()
+            .filter(|s| s.browser == browser)
+            .ok_or(())?;
+        let mode = session.mode.toggled();
+        Ok((mode, self.open(browser, mode)?))
     }
 
     fn abandon(session: &mut Session, track: &mut Correlation) {
@@ -300,7 +327,37 @@ impl FindBar {
         let panel = panel_create(None)?;
         panel.set_id(PANEL_ID);
         panel.set_visible(0);
-        let row = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+
+        // The option consumes height only while Find is visible. Retain the
+        // exact original search/count/arrows/close row and its full width.
+        let options = panel_create(None)?;
+        options.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            inside_border_insets: Insets {
+                left: 8,
+                right: 8,
+                ..Insets::default()
+            },
+            ..BoxLayoutSettings::default()
+        }))?;
+        let mut case_delegate = FindCaseButton::new(Rc::downgrade(&state));
+        let case_button = label_button_create(
+            Some(&mut case_delegate),
+            Some(&CefString::from(Mode::IgnoreCase.option_labels().0)),
+        )?;
+        case_button.set_id(CASE_BUTTON_ID);
+        case_button.set_focusable(1);
+        show_case_option(&case_button, None);
+        options.add_child_view(Some(&mut View::from(&case_button)));
+        panel.add_child_view(Some(&mut View::from(&options)));
+
+        let search_row = panel_create(None)?;
+        let row = search_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: 6,
             inside_border_insets: Insets {
@@ -318,7 +375,7 @@ impl FindBar {
         input.set_id(FIELD_ID);
         set_field_mode(&input, Mode::IgnoreCase);
         let mut view = View::from(&input);
-        panel.add_child_view(Some(&mut view));
+        search_row.add_child_view(Some(&mut view));
         row.set_flex_for_view(Some(&mut view), 1);
 
         let mut status_delegate = FindStatus::new();
@@ -326,7 +383,7 @@ impl FindBar {
         status.set_id(STATUS_ID);
         status.set_focusable(0);
         status.set_enabled(0);
-        panel.add_child_view(Some(&mut View::from(&status)));
+        search_row.add_child_view(Some(&mut View::from(&status)));
         for (id, caption, name) in [
             (PREVIOUS_ID, "↑", "Previous match"),
             (NEXT_ID, "↓", "Next match"),
@@ -337,8 +394,9 @@ impl FindBar {
             button.set_id(id);
             button.set_accessible_name(Some(&CefString::from(name)));
             button.set_enabled(i32::from(id == CLOSE_ID));
-            panel.add_child_view(Some(&mut View::from(&button)));
+            search_row.add_child_view(Some(&mut View::from(&button)));
         }
+        panel.add_child_view(Some(&mut View::from(&search_row)));
         Some(Self { panel, state })
     }
 
@@ -434,15 +492,27 @@ fn set_field_mode(field: &Textfield, mode: Mode) {
     field.set_placeholder_text(Some(&name));
 }
 
+fn show_case_option(button: &LabelButton, mode: Option<Mode>) {
+    let (caption, name) = mode.unwrap_or_default().option_labels();
+    if CefString::from(&button.text()).to_string() != caption {
+        button.set_text(Some(&CefString::from(caption)));
+    }
+    let name = CefString::from(name);
+    button.set_accessible_name(Some(&name));
+    button.set_tooltip_text(Some(&name));
+    button.set_enabled(i32::from(mode.is_some()));
+}
+
 fn sync_controls(window: &Window, state: &RefCell<FindState>) {
-    let ((label, accessible), step) = {
+    let ((label, accessible), step, mode) = {
         let state = state.borrow();
         state.session.as_ref().map_or_else(
-            || (Badge::Blank.captions(Mode::IgnoreCase), false),
+            || (Badge::Blank.captions(Mode::IgnoreCase), false, None),
             |session| {
                 (
                     session.badge.captions(session.mode),
                     session.badge.can_step(),
+                    Some(session.mode),
                 )
             },
         )
@@ -458,6 +528,13 @@ fn sync_controls(window: &Window, state: &RefCell<FindState>) {
         let accessible = CefString::from(accessible.as_str());
         status.set_accessible_name(Some(&accessible));
         status.set_tooltip_text(Some(&accessible));
+    }
+    if let Some(option) = window
+        .view_for_id(CASE_BUTTON_ID)
+        .and_then(|view| view.as_button())
+        .and_then(|button| button.as_label_button())
+    {
+        show_case_option(&option, mode);
     }
     for id in [PREVIOUS_ID, NEXT_ID] {
         if let Some(button) = window.view_for_id(id) {
@@ -577,6 +654,72 @@ wrap_textfield_delegate! {
                 }
                 _ => 0,
             }
+        }
+    }
+}
+
+fn case_owner(window: &Window, button: &Button) -> Option<Browser> {
+    if window.is_valid() == 0 || window.is_closed() != 0 || window.is_active() == 0 {
+        return None;
+    }
+    let panel = window.view_for_id(PANEL_ID)?;
+    let mut option_row_parent = button.parent_view()?.parent_view()?;
+    if panel.is_drawn() == 0
+        || panel.is_same(Some(&mut option_row_parent)) == 0
+        || window
+            .view_for_id(CASE_BUTTON_ID)?
+            .is_same(Some(&mut View::from(button)))
+            == 0
+    {
+        return None;
+    }
+    let (view, mut browser) = active(window)?;
+    if view.is_valid() == 0
+        || view.is_attached() == 0
+        || view.is_drawn() == 0
+        || browser.is_valid() == 0
+        || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut View::from(&view)))
+            == 0
+    {
+        return None;
+    }
+    let owner = view.window()?;
+    (owner.is_same(Some(&mut View::from(window))) != 0).then_some(browser)
+}
+
+wrap_button_delegate! {
+    struct FindCaseButton {
+        state: Weak<RefCell<FindState>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size {
+                width: CASE_WIDTH,
+                height: CASE_HEIGHT,
+            }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let (Some(state), Some(button)) = (self.state.upgrade(), button) else { return };
+            if button.is_valid() == 0 || button.is_enabled() == 0 || button.is_drawn() == 0 {
+                return;
+            }
+            let Some(window) = button.window() else { return };
+            let (Some(browser), Some(field)) = (case_owner(&window, button), input(&window))
+            else { return };
+            let Ok((mode, command)) = state.borrow_mut().toggle_mode(browser.identifier())
+            else { return };
+            set_field_mode(&field, mode);
+            sync_controls(&window, &state);
+            // Return to the existing input without replacing its text or selection.
+            field.request_focus();
+            dispatch(&browser, command);
         }
     }
 }
@@ -809,6 +952,38 @@ mod tests {
             badge(&state).captions(Mode::IgnoreCase),
             (String::new(), String::new())
         );
+    }
+
+    #[test]
+    fn visible_case_changes_only_the_open_owner_and_preserves_the_query() {
+        let mut state = FindState::default();
+        assert_eq!(state.toggle_mode(7), Err(()));
+        assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
+        let _ = state.edit(7, "amber".into());
+        let _ = state.result(7, 1, 3, 1, true);
+        assert_eq!(state.toggle_mode(8), Err(()));
+        assert_eq!(
+            state.toggle_mode(7),
+            Ok((
+                Mode::MatchCase,
+                Some(Command::Find {
+                    text: "amber".into(),
+                    mode: Mode::MatchCase,
+                    forward: true,
+                    next: false,
+                })
+            ))
+        );
+        assert_eq!(
+            Mode::MatchCase.option_labels(),
+            ("Match case: On", "Match case is on. Disable match case.")
+        );
+        assert_eq!(
+            Mode::IgnoreCase.option_labels(),
+            ("Match case: Off", "Match case is off. Enable match case.")
+        );
+        assert_eq!(state.close(), Some(7));
+        assert_eq!(state.toggle_mode(7), Err(()));
     }
 
     #[test]
