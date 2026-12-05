@@ -1,0 +1,39 @@
+name: Distribution staging checks
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/*package-*-preview.py'
+      - 'docs/*-distribution.md'
+      - '.github/workflows/distribution-staging.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/*package-*-preview.py'
+      - 'docs/*-distribution.md'
+      - '.github/workflows/distribution-staging.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  staging:
+    name: Synthetic staging (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-22.04
+            platform: linux
+          - runner: windows-2022
+            platform: windows
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate staging against inert inputs
+        run: python -I scripts/test-package-${{ matrix.platform }}-preview.py -v
