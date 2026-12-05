@@ -18,11 +18,12 @@ preview="$src/run-linux-preview.sh"
 wm_helper="$src/linux-offline-x11-ready.py"
 witness="$src/linux-beforeunload-witness.py"
 observe="$src/linux-beforeunload-atspi-observe.py"
+arm_paint="$src/linux-beforeunload-atspi-arm-paint.py"
 for tool in timeout xdotool openbox gdbus readelf ldd; do
   command -v "$tool" >/dev/null || refuse 'DIAGNOSTIC_DEPENDENCY_UNAVAILABLE'
 done
 [[ -x /usr/bin/python3 && -x "$preview" && -r "$wm_helper" &&
-  -r "$witness" && -r "$observe" ]] || refuse 'DIAGNOSTIC_HELPER_UNAVAILABLE'
+  -r "$witness" && -r "$observe" && -r "$arm_paint" ]] || refuse 'DIAGNOSTIC_HELPER_UNAVAILABLE'
 env -u LD_LIBRARY_PATH -u LD_PRELOAD "$preview" --check "$product" "$runtime" >/dev/null ||
   refuse 'PINNED_RUNTIME_NOT_VERIFIED'
 
@@ -124,11 +125,18 @@ directory = Path(sys.argv[1])
 page = b"""
 <!doctype html><meta charset=utf-8><title>AX Beforeunload Ready</title>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E">
+<style>
+  html {background:#f9fbfd;color:#222;}
+  #arm {appearance:none;position:fixed;left:min(16vw,72px);top:96px;
+        width:min(68vw,280px);height:48px;border:0;border-radius:0;
+        background:#c3317e;color:white;font:20px sans-serif;}
+</style>
 <h1>Disposable beforeunload accessibility witness</h1>
+<button id="arm" type="button">Arm test</button>
 <script>
-addEventListener("keydown", event => {
-  if (!event.isTrusted || event.key !== "j" || event.ctrlKey
-      || event.altKey || event.metaKey || event.shiftKey
+const arm = document.getElementById("arm");
+arm.addEventListener("click", event => {
+  if (event.currentTarget !== arm || !event.isTrusted
       || navigator.userActivation?.hasBeenActive !== true
       || document.title !== "AX Beforeunload Ready") return;
   addEventListener("beforeunload", attempt => {
@@ -201,8 +209,26 @@ armed() {
 # after the exact modal exists below. Never force or repair keyboard focus.
 wait_until 20 find_original && wait_until 8 owns_foreground && one_get ||
   refuse 'OWNED_FOREGROUND_ARTICLE_NOT_READY'
-xdo key --clearmodifiers j && wait_until 8 armed ||
-  refuse 'TRUSTED_PAGE_ARM_NOT_RECEIVED'
+measure_arm() {
+  local result
+  result="$(timeout -k 1s 6s /usr/bin/python3 -B "$arm_paint" "$original" "$browser_pid" \
+    2>"$scratch/arm-paint.log")" || return 1
+  [[ "$result" =~ ^[0-9]{1,4}([[:space:]][0-9]{1,4}){5}$ ]] || return 1
+  arm_measurement="$result"
+}
+wait_until 8 measure_arm || refuse 'OWNED_SYNTHETIC_ARM_NOT_PAINTED'
+arm_initial="$arm_measurement"
+read -r arm_x arm_y _ _ _ _ <<< "$arm_initial"
+owns_foreground && one_get && xdo mousemove --window "$original" "$arm_x" "$arm_y" ||
+  refuse 'OWNED_SYNTHETIC_ARM_POINTER_UNAVAILABLE'
+measure_arm && [[ "$arm_measurement" == "$arm_initial" ]] && owns_foreground && one_get ||
+  refuse 'OWNED_SYNTHETIC_ARM_PAINT_CHANGED'
+timeout -k 1s 3s /usr/bin/python3 -B "$witness" --verify-pointer "$original" "$arm_x" "$arm_y" ||
+  refuse 'OWNED_SYNTHETIC_ARM_POINTER_MISROUTED'
+# The only click in this diagnostic is the measured fixture-page arm. There
+# is no native dialog yet and no path to send either of its button actions.
+xdo click 1 && wait_until 8 armed || refuse 'TRUSTED_PAGE_ARM_NOT_RECEIVED'
+printf '%s\n' 'BEFOREUNLOAD_AX_SETUP trusted_painted_page_arm=yes'
 before="$(timeout -k 1s 5s /usr/bin/python3 -B "$witness" \
   --before-close "$original" "$browser_pid" 'Symul | Beforeunload Trusted Arm')" ||
   refuse 'PRE_CLOSE_OWNERSHIP_UNVERIFIED'
