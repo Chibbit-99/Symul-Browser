@@ -1,0 +1,319 @@
+#!/usr/bin/env bash
+# Physical New tab picker action, ordinary product in private Xvfb.
+set -euo pipefail
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ $# == 2 && "$1" == /* && -x "$1" && "$2" == /*/libcef.so && -f "$2" ]] ||
+  fail 'Pass the ordinary Symul executable and pinned libcef.so.'
+[[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n ${XAUTHORITY:-} && "$UID" != 0 ]] ||
+  fail 'Use an authenticated private Xvfb display as a non-root user.'
+for tool in python3 xdotool timeout openbox; do command -v "$tool" >/dev/null; done
+dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-picker-new.XXXXXX")
+export TMPDIR="$scratch"
+browser='' server='' wm=''
+cleanup() {
+  local status=$? pid
+  trap - EXIT
+  for pid in "$browser" "$server" "$wm"; do
+    [[ -n "$pid" ]] || continue
+    if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
+    for _ in {1..25}; do
+      if ! jobs -pr | grep -Fxq -- "$pid"; then break; fi
+      sleep 0.1
+    done
+    if jobs -pr | grep -Fxq -- "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  if (( status )); then
+    printf 'Picker New tab fixture failed: %s\n' "$phase" >&2
+    for log in requests browser.log wm.log wm-check.log; do
+      [[ ! -f "$scratch/$log" ]] || tail -n 30 "$scratch/$log" >&2
+    done
+  fi
+  rm -rf -- "$scratch"
+  exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+phase='isolated openbox/startup'
+wait_for() {
+  local end=$((SECONDS + $1)); shift
+  while (( SECONDS < end )); do
+    if "$@"; then return 0; fi
+    sleep 0.15
+  done
+  return 1
+}
+xdo() { timeout -k 1s 3s xdotool "$@"; }
+env -u LD_PRELOAD -u LD_LIBRARY_PATH timeout -k 3s 300s python3 \
+  "$dir/linux-offline-x11-ready.py" start "$scratch/wm" "$(type -P openbox)" >"$scratch/wm.log" 2>&1 &
+wm=$!
+owns_wm() {
+  local pid
+  [[ -s "$scratch/wm" ]] && kill -0 "$wm" 2>/dev/null || return 1
+  pid=$(cat -- "$scratch/wm") || return 1
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  env -u LD_PRELOAD -u LD_LIBRARY_PATH timeout -k 1s 2s python3 \
+    "$dir/linux-offline-x11-ready.py" verify "$pid" >"$scratch/wm-check.log" 2>&1
+}
+wait_for 25 owns_wm
+: >"$scratch/requests"
+python3 -u - "$scratch" <<'SERVER' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import sys
+
+scratch = Path(sys.argv[1])
+pages = {
+    "/before": ("before", "Prior Page Ready"),
+    "/original": ("original", "Original Ready"),
+    "/second": ("second", "Second Window Ready"),
+    "/keyboard": ("keyboard", "Keyboard Tab Ready"),
+    "/pointer": ("pointer", "Pointer Tab Ready"),
+    "/full": ("full", "Sixth Tab Ready"),
+}
+
+class Page(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        page = pages.get(self.path)
+        with (scratch / "requests").open("a", encoding="ascii") as record:
+            print(page[0] if page else "unexpected", file=record)
+        if not page:
+            self.send_error(404)
+            return
+        document = '''<!doctype html><meta charset=utf-8><title>TITLE_TOKEN</title>
+<link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
+<style>html{background:#1d7358;color:white}</style>
+<label>Synthetic draft <input id="draft"></label>
+<script>
+const field = document.getElementById("draft");
+field.addEventListener("input", () => {
+  if (field.value === "keep the original") document.title = "Original Draft Ready";
+});
+let checked = 0;
+addEventListener("keydown", event => {
+  if (!event.isTrusted || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  if (event.target !== field && event.key === "j") {
+    event.preventDefault();
+    field.focus();
+  }
+  if (event.target !== field && event.key === "k" && field.value === "keep the original") {
+    document.title = "Original Draft Retained " + ++checked;
+  }
+});
+</script>'''.replace("TITLE_TOKEN", page[1]).encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(document)))
+        self.end_headers()
+        self.wfile.write(document)
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Page) as server:
+    (scratch / "port").write_text(str(server.server_port), encoding="ascii")
+    server.serve_forever()
+SERVER
+server=$!
+wait_for 8 test -s "$scratch/port"
+port=$(cat -- "$scratch/port")
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 ))
+origin="http://127.0.0.1:$port"
+env -u LD_PRELOAD -u LD_LIBRARY_PATH SYMUL_CHROME_THEME=light \
+  "$dir/run-linux-preview.sh" "$1" "$(dirname -- "$2")" "--start-url=$origin/before" \
+  >"$scratch/browser.log" 2>&1 &
+browser=$!
+
+owned() { [[ $(xdo getwindowpid "$1" 2>/dev/null) == "$browser" ]]; }
+find_title() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" 2>/dev/null || true)
+  [[ ${#hits[@]} == 1 && ${hits[0]} =~ ^[1-9][0-9]*$ ]] && owned "${hits[0]}" || return 1
+  found_window=${hits[0]}
+}
+has_title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
+at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus) == "$1" ]]; }
+foreground() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
+key() { at "$1" && xdo key --clearmodifiers "$2"; }
+point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1" && xdo click 1; }
+page_key() { foreground "$1" && point "$1" 150 470 && key "$1" "$2"; }
+go() {
+  foreground "$1" && key "$1" ctrl+l && key "$1" ctrl+a &&
+    xdo type --clearmodifiers "$origin/$2" && key "$1" Return
+}
+request_order() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
+probe() {
+  owned "$1" || return 1
+  timeout -k 1s 3s python3 - "$1" <<'PROBE'
+import ctypes as ct
+import sys
+
+xid, wide = int(sys.argv[1]), 320
+x = ct.CDLL("libX11.so.6")
+ptr, wid, num, unsigned = ct.c_void_p, ct.c_ulong, ct.c_int, ct.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ct.c_char_p], ptr
+x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [ptr], num
+x.XGetGeometry.argtypes = [
+    ptr, wid, ct.POINTER(wid), ct.POINTER(num), ct.POINTER(num),
+    ct.POINTER(unsigned), ct.POINTER(unsigned), ct.POINTER(unsigned), ct.POINTER(unsigned),
+]
+x.XGetGeometry.restype = num
+x.XGetImage.argtypes = [ptr, wid, num, num, unsigned, unsigned, wid, num]
+x.XGetImage.restype = ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, num, num], wid
+x.XDestroyImage.argtypes, x.XDestroyImage.restype = [ptr], num
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit(1)
+
+def pixels(left, top, width, height):
+    image = x.XGetImage(display, xid, left, top, width, height, wid(-1), 2)
+    if not image:
+        raise SystemExit(1)
+    try:
+        return [[x.XGetPixel(image, col, row) & 0xffffff for col in range(width)]
+                for row in range(height)]
+    finally:
+        x.XDestroyImage(image)
+
+def flat_green(rectangle):
+    return all(pixel == 0x1d7358 for row in rectangle for pixel in row)
+
+try:
+    root, left, top = wid(), num(), num()
+    width, height, border, depth = unsigned(), unsigned(), unsigned(), unsigned()
+    geom = [root, left, top, width, height, border, depth]
+    if (not x.XGetGeometry(display, xid, *(ct.byref(item) for item in geom))
+            or width.value != wide
+            or not 500 <= height.value <= 800 or depth.value != 24):
+        raise SystemExit(1)
+    edges = []
+    for xoff in (4, wide - 12):
+        stripe = pixels(xoff, 0, 8, 420)
+        edge = next((y for y in range(42, 406) if flat_green(stripe[y:y+10])), None)
+        if edge is None or not flat_green(pixels(xoff, height.value - 12, 8, 8)):
+            raise SystemExit(1)
+        edges.append(edge)
+    if edges[0] != edges[1]:
+        raise SystemExit(1)
+    edge = edges[0]
+    print(edge)
+finally:
+    x.XCloseDisplay(display)
+PROBE
+}
+
+closed_paint() { closed=$(probe "$a" 2>/dev/null); }
+restored_paint() { [[ $(probe "$a" 2>/dev/null) == "$closed" ]]; }
+opened_paint() {
+  opened=$(probe "$a" 2>/dev/null) && (( opened - closed >= 60 && opened - closed <= 235 ))
+}
+normal_menu() {
+  menu_top=$(probe "$a" 2>/dev/null) && (( menu_top - closed >= 98 && menu_top - closed <= 106 ))
+}
+start_picker() {
+  foreground "$a" && xdo windowsize "$a" 320 620 && wait_for 8 closed_paint &&
+    key "$a" ctrl+shift+a && wait_for 8 opened_paint
+}
+existing_tabs() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul( \| .*)?$' 2>/dev/null || true)
+  [[ ${#hits[@]} == 2 && "$a" != "$b" ]] &&
+    printf '%s\n' "${hits[@]}" | grep -Fxq -- "$a" &&
+    printf '%s\n' "${hits[@]}" | grep -Fxq -- "$b"
+}
+recent_shorter() {
+  recent=$(probe "$a" 2>/dev/null) && (( opened - recent >= 85 && recent > closed ))
+}
+stable_recent() { [[ $(probe "$a" 2>/dev/null) == "$recent" ]]; }
+window_gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
+browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
+
+wait_for 25 find_title 'Prior Page Ready'
+a=$found_window
+go "$a" original && wait_for 12 has_title "$a" 'Original Ready'
+
+phase='seed a second exact ordinary window and an original-page input'
+xdo windowsize "$a" 320 620 && wait_for 8 closed_paint
+key "$a" alt+f && wait_for 8 normal_menu && point "$a" 64 "$((menu_top - 84))"
+wait_for 12 find_title Start
+b=$found_window
+[[ "$a" != "$b" ]]
+go "$b" second && wait_for 12 has_title "$b" 'Second Window Ready'
+page_key "$a" j && at "$a" && xdo type --clearmodifiers 'keep the original'
+wait_for 12 has_title "$a" 'Original Draft Ready'
+existing_tabs
+baseline=$'before\noriginal\nsecond'
+request_order "$baseline"
+
+phase='320px keyboard new tab inside the live picker'
+start_picker
+key "$a" Tab && key "$a" Return
+wait_for 12 has_title "$a" Start
+existing_tabs && has_title "$b" 'Second Window Ready' && request_order "$baseline"
+go "$a" keyboard && wait_for 12 has_title "$a" 'Keyboard Tab Ready'
+page_key "$a" ctrl+3
+has_title "$a" 'Keyboard Tab Ready'
+page_key "$a" ctrl+1
+wait_for 8 has_title "$a" 'Original Draft Ready'
+page_key "$a" k
+wait_for 8 has_title "$a" 'Original Draft Retained 1'
+baseline+=$'\nkeyboard'
+
+phase='320px pointer new tab inside the live picker, then Escape rejects stale coordinates'
+start_picker
+# 320px client, 8px trailing inset, 120px mode + 6px gap, 44px +.
+point "$a" 164 "$((closed + 21))"
+wait_for 12 has_title "$a" Start
+existing_tabs && has_title "$b" 'Second Window Ready' && request_order "$baseline"
+go "$a" pointer && wait_for 12 has_title "$a" 'Pointer Tab Ready'
+page_key "$a" ctrl+4
+has_title "$a" 'Pointer Tab Ready'
+start_picker
+key "$a" Escape && wait_for 10 restored_paint
+point "$a" 164 "$((closed + 21))"
+page_key "$a" ctrl+4
+has_title "$a" 'Pointer Tab Ready'
+baseline+=$'\npointer'
+request_order "$baseline"
+
+phase='six-tab cap disables the new control; Recently closed has no New tab action'
+for _ in 4 5 6; do
+  foreground "$a" && key "$a" ctrl+t
+  wait_for 8 has_title "$a" Start
+done
+go "$a" full && wait_for 12 has_title "$a" 'Sixth Tab Ready'
+page_key "$a" ctrl+3 && wait_for 8 has_title "$a" 'Pointer Tab Ready'
+page_key "$a" ctrl+6 && wait_for 8 has_title "$a" 'Sixth Tab Ready'
+baseline+=$'\nfull'
+start_picker
+point "$a" 164 "$((closed + 21))"
+wait_for 8 opened_paint
+has_title "$a" 'Sixth Tab Ready'
+key "$a" Escape && wait_for 8 restored_paint
+start_picker
+key "$a" Tab && key "$a" Return
+wait_for 10 recent_shorter
+point "$a" 164 "$((closed + 21))"
+wait_for 8 stable_recent
+has_title "$a" 'Sixth Tab Ready' && has_title "$b" 'Second Window Ready'
+key "$a" Escape && wait_for 8 restored_paint
+existing_tabs && request_order "$baseline"
+
+phase='original page draft and existing Back history survived'
+page_key "$a" ctrl+1 && wait_for 12 has_title "$a" 'Original Draft Retained 1'
+page_key "$a" k && wait_for 12 has_title "$a" 'Original Draft Retained 2'
+request_order "$baseline"
+page_key "$a" alt+Left && wait_for 12 has_title "$a" 'Prior Page Ready'
+has_title "$b" 'Second Window Ready'
+
+phase='normal close of each existing owned window'
+foreground "$b" && key "$b" alt+F4 && wait_for 12 window_gone "$b"
+has_title "$a" 'Prior Page Ready'
+foreground "$a" && key "$a" alt+F4 && wait_for 12 browser_gone
+wait "$browser"
+browser=''
+echo 'Live picker New tab: narrow keyboard and pointer, offline Start, six-tab cap, no recent/stale command, original draft and history, untouched other window.'
