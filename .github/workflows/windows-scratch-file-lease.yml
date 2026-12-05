@@ -1,0 +1,27 @@
+name: Windows inert scratch file lease
+
+# PR-only evidence. Does not use or stage CEF or product binaries.
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-scratch-file-lease.yml'
+      - 'diagnostics/windows/windows-scratch-file-lease.ps1'
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    runs-on: windows-2025
+    timeout-minutes: 4
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /diagnostics/windows/windows-scratch-file-lease.ps1
+      - name: Observe an ordinary same-content replacement in disposable NTFS text files
+        shell: pwsh
+        run: |
+          & ./diagnostics/windows/windows-scratch-file-lease.ps1
