@@ -76,6 +76,12 @@ if __name__ == "__main__":
         raise SystemExit("native Session Links OCR witness did not run") from None
     line = re.sub(r"\b127 *0 *0 *1\b", "127001", line)
     phrase = sys.argv[4]
+    fixture_address = re.fullmatch(r"http localhost ([0-9]{1,5})", phrase)
+    if sys.argv[3] == "3" and fixture_address:
+        # This row is paired with exact loopback GET assertions. Permit the
+        # observed double-l OCR artifact only at the same synthetic port.
+        port = fixture_address[1]
+        line = re.sub(rf"\bhttp locallhost {port}\b", phrase, line)
     if phrase == "foldered links":
         # The pinned Xvfb font sometimes makes the first o look like an a.
         line = re.sub(r"\bfaldered links\b", phrase, line)

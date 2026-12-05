@@ -1,15 +1,33 @@
 #!/usr/bin/env bash
 # Disposable CEF test executable only; never a real profile or remote URL.
 set -euo pipefail
-[[ $# -ge 2 && $# -le 3 && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
+usage() {
+  printf '%s\n' "$1" 'Usage: xvfb-run -a bash scripts/linux-offline-save-fixture.sh TEST_BIN /absolute/libcef.so [SYMUL_BIN]' >&2
+  exit 2
+}
+[[ $# -ge 2 && $# -le 3 ]] || usage 'Expected a fixture binary and the locked CEF runtime.'
+[[ -f "$1" && -x "$1" && "$2" == /*/libcef.so && -f "$2" ]] ||
+  usage 'The fixture binary must be executable and libcef.so must be an absolute existing path.'
+[[ "${DISPLAY:-}" =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n "${XAUTHORITY:-}" ]] ||
+  usage 'An authenticated, private local Xvfb from xvfb-run is required.'
+symul_bin=''
+if (( $# == 3 )); then
+  [[ -f "$3" && -x "$3" ]] || usage 'The supplied Symul product binary is not executable.'
+  symul_bin="$(realpath -- "$3")"
+fi
+test_bin="$(realpath -- "$1")"
+cef_lib="$2"
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$repo_root"
-
-test_bin="$1"
-cef_lib="$2"
-symul_bin="${3:-$repo_root/target/debug/symul}"
-runtime="$(dirname "$cef_lib")"
+symul_bin="${symul_bin:-$repo_root/target/debug/symul}"
+runtime="$(dirname -- "$cef_lib")"
+wm_helper="$repo_root/scripts/linux-offline-x11-ready.py"
+[[ -r "$wm_helper" ]] || usage 'The fixture X11 readiness helper is missing.'
+for tool in python3 xdotool timeout openbox; do
+  command -v "$tool" >/dev/null || usage "Missing fixture dependency: $tool."
+done
+openbox_bin="$(type -P openbox)"
 export SYMUL_CEF_RESOURCES="$runtime"
 export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
@@ -37,13 +55,14 @@ scratch="$(mktemp -d)"
 browser_pid=''
 http_pid=''
 wm_pid=''
+wm_owner_pid=''
 
 cleanup() {
   local result=$?
   trap - EXIT
   for pid in "$browser_pid" "$http_pid" "$wm_pid"; do
     if [[ -n "$pid" ]]; then
-      kill "$pid" 2>/dev/null || true
+      if jobs -p | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
       wait "$pid" 2>/dev/null || true
     fi
   done
@@ -52,7 +71,8 @@ cleanup() {
       "$scratch/direct-control.log" \
       "$scratch/http-reopen.log" \
       "$scratch/http-server.log" \
-      "$scratch/window-manager.log"
+      "$scratch/window-manager.log" \
+      "$scratch/window-manager-verify.log"
     do
       if [[ -f "$log_file" ]]; then
         echo "--- $(basename "$log_file") ---" >&2
@@ -64,6 +84,41 @@ cleanup() {
   exit "$result"
 }
 trap cleanup EXIT
+
+verify_window_manager() {
+  [[ "$wm_owner_pid" =~ ^[1-9][0-9]{0,9}$ ]] && kill -0 "$wm_pid" 2>/dev/null || return 1
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout 2 \
+    python3 "$wm_helper" verify "$wm_owner_pid" >"$scratch/window-manager-verify.log" 2>&1 || return 1
+  kill -0 "$wm_pid" 2>/dev/null
+}
+
+start_window_manager() {
+  local ready="$scratch/window-manager.ready" deadline=$((SECONDS + 27))
+  # GNU timeout owns this supervisor process group, including its own
+  # Openbox child. TERM from cleanup is forwarded, with a bounded kill
+  # grace even if a dead X socket left libX11 stuck during setup.
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD timeout --kill-after=3 600 \
+    python3 "$wm_helper" start "$ready" "$openbox_bin" >"$scratch/window-manager.log" 2>&1 &
+  wm_pid=$!
+  while (( SECONDS < deadline )); do
+    if [[ -s "$ready" ]]; then
+      wm_owner_pid="$(cat -- "$ready")"
+      if verify_window_manager; then
+        echo 'Private Xvfb has the exact owned Openbox EWMH activation manager.'
+        return 0
+      fi
+    fi
+    if ! kill -0 "$wm_pid" 2>/dev/null; then
+      echo 'The private Xvfb/Openbox supervisor exited before EWMH readiness.' >&2
+      return 1
+    fi
+    sleep 0.15
+  done
+  echo 'Timed out waiting for the private Xvfb and the owned Openbox EWMH manager.' >&2
+  return 1
+}
+
+start_window_manager
 
 echo "=== Step 0: Symul product boundary checks ==="
 : >"$scratch/boundaries.log"
@@ -80,9 +135,6 @@ if [[ -x "$symul_bin" ]]; then
   echo "BOUNDARY product_cli_file_url rc=$cli_rc message=$(printf '%s' "$cli_out" | tr '\n' ' ')" | tee -a "$scratch/boundaries.log"
 fi
 echo "BOUNDARY complete_page_save status=unimplemented note=\"Symul implements portable filename suggestion only (symul_content_primitives::html_export_leaf); no complete-HTML save writer or Save command exists.\"" | tee -a "$scratch/boundaries.log"
-
-openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
-wm_pid=$!
 
 find_symul_window() {
   local pid="$1"
@@ -180,6 +232,7 @@ close_and_verify() {
 
 echo "=== Step 1: Direct local-file control (fresh disposable profile, no HTTP server) ==="
 mkdir -p "$scratch/tmp-direct"
+verify_window_manager || { echo 'Lost owned Openbox before the direct control.' >&2; exit 1; }
 env \
   TMPDIR="$scratch/tmp-direct" \
   SYMUL_TEST_OFFLINE_SAVE_MODE="direct-control" \
@@ -237,6 +290,7 @@ PY
 echo "HTTP_SERVER started bind=127.0.0.1:$port directory=$http_dir"
 
 mkdir -p "$scratch/tmp-reopen"
+verify_window_manager || { echo 'Lost owned Openbox before the HTTP reopen fixture.' >&2; exit 1; }
 env \
   TMPDIR="$scratch/tmp-reopen" \
   SYMUL_TEST_OFFLINE_SAVE_MODE="http-and-reopen" \
