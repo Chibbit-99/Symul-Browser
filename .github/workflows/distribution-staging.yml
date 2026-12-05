@@ -8,6 +8,7 @@ on:
       - 'scripts/*verify-linux-preview.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   push:
@@ -17,6 +18,7 @@ on:
       - 'scripts/*verify-linux-preview.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   workflow_dispatch:
@@ -52,3 +54,6 @@ jobs:
       - name: Check inert deb control and data ownership
         if: matrix.platform == 'linux'
         run: python -I scripts/test-linux-synthetic-deb.py -v
+      - name: Verify inert inventory role and notice examples
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
