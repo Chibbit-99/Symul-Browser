@@ -6,6 +6,8 @@ on:
     paths:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
+      - 'scripts/verify-linux-cef-notices.py'
+      - 'scripts/test-verify-linux-cef-notices.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
@@ -16,6 +18,8 @@ on:
     paths:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
+      - 'scripts/verify-linux-cef-notices.py'
+      - 'scripts/test-verify-linux-cef-notices.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
@@ -57,3 +61,6 @@ jobs:
       - name: Verify inert inventory role and notice examples
         if: matrix.platform == 'linux'
         run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
+      - name: Check offline CEF notice envelope with synthetic inputs
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-verify-linux-cef-notices.py -v
