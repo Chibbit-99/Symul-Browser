@@ -44,7 +44,8 @@ impl ProcessLifetime {
         let receipt = self.state.borrow_mut().take_shutdown();
         if let Some(receipt) = receipt {
             if receipt == Shutdown::StartupFailed && self.pending_error.get().is_none() {
-                self.pending_error.set(Some("The first window did not become ready"));
+                self.pending_error
+                    .set(Some("The first window did not become ready"));
             }
             self.finished.set(true);
             quit_message_loop();
@@ -84,10 +85,17 @@ impl WindowOwner {
     }
 
     pub(super) fn create_aborted(&self) {
-        if !self.process.state.borrow_mut().window_create_aborted(self.id) {
+        if !self
+            .process
+            .state
+            .borrow_mut()
+            .window_create_aborted(self.id)
+        {
             inconsistent("native window creation failed after registering a window");
         }
-        self.process.pending_error.set(Some("Could not create the main window"));
+        self.process
+            .pending_error
+            .set(Some("Could not create the main window"));
         self.process.maybe_quit();
     }
 
@@ -96,7 +104,12 @@ impl WindowOwner {
     }
 
     pub(super) fn install_failed(&self, message: &'static str) {
-        if !self.process.state.borrow_mut().window_install_failed(self.id) {
+        if !self
+            .process
+            .state
+            .borrow_mut()
+            .window_install_failed(self.id)
+        {
             inconsistent("could not record native window installation failure");
         }
         self.process.pending_error.set(Some(message));
@@ -137,7 +150,11 @@ impl WindowOwner {
 
     pub(super) fn abort_browser(&self, ticket: BrowserTicket) {
         if !ticket.belongs_to(self.id)
-            || !self.process.state.borrow_mut().browser_create_aborted(ticket)
+            || !self
+                .process
+                .state
+                .borrow_mut()
+                .browser_create_aborted(ticket)
         {
             inconsistent("could not cancel an uncreated browser reservation");
         }
@@ -150,7 +167,10 @@ impl WindowOwner {
         }
         let (known, closed) = {
             let mut state = self.process.state.borrow_mut();
-            (state.retains_browser(ticket), state.browser_closed(ticket, id))
+            (
+                state.retains_browser(ticket),
+                state.browser_closed(ticket, id),
+            )
         };
         if known && !closed {
             inconsistent("native browser close contradicted its bound identity");
