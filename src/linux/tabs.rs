@@ -195,7 +195,11 @@ impl Tabs {
             },
             move |window| capture.upgrade()?.capture_session_site(window),
             window_key,
-            move |window| capture_bulk.upgrade()?.bulk_session_candidates(window, &bulk_key),
+            move |window| {
+                capture_bulk
+                    .upgrade()?
+                    .bulk_session_candidates(window, &bulk_key)
+            },
             move |_| {
                 if let Some(menu) = restore.upgrade().and_then(|tabs| tabs.menu()) {
                     menu.focus_trigger();
@@ -1250,17 +1254,17 @@ impl Tabs {
             if browser.is_valid() == 0
                 || browser_id <= 0
                 || !seen.insert(browser_id)
-                || browser_view_get_for_browser(Some(&mut browser))?
-                    .is_same(Some(&mut native_view))
+                || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut native_view))
                     == 0
             {
                 return None;
             }
             if !closing.contains_key(&id)
-                && let Some(candidate) = entry.site_receipt.with_bulk_address(
-                    &browser,
-                    |revision, address| Candidate::new(key, id, browser_id, revision, address),
-                )
+                && let Some(candidate) = entry
+                    .site_receipt
+                    .with_bulk_address(&browser, |revision, address| {
+                        Candidate::new(key, id, browser_id, revision, address)
+                    })
             {
                 candidates.push(candidate);
             }

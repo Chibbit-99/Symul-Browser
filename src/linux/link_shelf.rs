@@ -202,14 +202,16 @@ impl SessionLinks {
         }
         // Everything is already validated. No callbacks or per-link partial
         // success path during the append, and existing records never move.
-        self.records.extend((self.next_order + 1..=last).zip(roots).map(
-            |(order, address)| LinkRecord {
-                id: BookmarkId(u64::from(order)),
-                order,
-                parent,
-                address,
-            },
-        ));
+        self.records.extend(
+            (self.next_order + 1..=last)
+                .zip(roots)
+                .map(|(order, address)| LinkRecord {
+                    id: BookmarkId(u64::from(order)),
+                    order,
+                    parent,
+                    address,
+                }),
+        );
         self.next_order = last;
         self.selected = self.scoped().len().saturating_sub(1);
         Status::BulkSaved
@@ -623,7 +625,10 @@ impl LinkShelf {
         panel.add_child_view(Some(&mut View::from(&scope)));
         scope.set_visible(0);
 
-        for id in [BULK_DESTINATION, BULK_PROGRESS].into_iter().chain(BULK_LINES) {
+        for id in [BULK_DESTINATION, BULK_PROGRESS]
+            .into_iter()
+            .chain(BULK_LINES)
+        {
             let label = control(&driver, appearance, Action::Display, id, "", 180)?;
             if id == BULK_DESTINATION || BULK_LINES.contains(&id) {
                 label.set_font_list(Some(&CefString::from("monospace, 14px")));
@@ -743,7 +748,10 @@ fn clear_review(window: &Window, driver: &Driver) {
     if !was_visible {
         return;
     }
-    for id in [BULK_DESTINATION, BULK_PROGRESS].into_iter().chain(BULK_LINES) {
+    for id in [BULK_DESTINATION, BULK_PROGRESS]
+        .into_iter()
+        .chain(BULK_LINES)
+    {
         set_label(window, id, "");
         set_visible(window, id, false);
     }
@@ -859,12 +867,18 @@ fn focus_button(window: &Window, id: i32) {
 fn render_review(window: &Window, driver: &Driver) {
     let (progress, lines, previous, next, save, count) = {
         let borrowed = driver.review.borrow();
-        let Some(state) = borrowed.as_ref() else { return };
+        let Some(state) = borrowed.as_ref() else {
+            return;
+        };
         let Some((root, part, parts, exact)) = state.current() else {
             return;
         };
         let count = state.review.roots().len();
-        let progress = format!("Root {} of {count} · Part {} of {parts}", root + 1, part + 1);
+        let progress = format!(
+            "Root {} of {count} · Part {} of {parts}",
+            root + 1,
+            part + 1
+        );
         let lines: [String; BULK_LINES.len()] = std::array::from_fn(|line| {
             let start = line * ROOT_LINE_BYTES;
             exact
