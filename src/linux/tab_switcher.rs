@@ -156,10 +156,8 @@ impl Picker {
         header_layout.set_flex_for_view(Some(&mut recent_status_view), 1);
 
         let mut new_tab_delegate = PickerNewTabButton::new(tabs.clone());
-        let new_tab = label_button_create(
-            Some(&mut new_tab_delegate),
-            Some(&CefString::from("+")),
-        )?;
+        let new_tab =
+            label_button_create(Some(&mut new_tab_delegate), Some(&CefString::from("+")))?;
         new_tab.set_accessible_name(Some(&CefString::from("New tab")));
         new_tab.set_focusable(1);
         new_tab.set_enabled(0);
@@ -283,7 +281,8 @@ impl Picker {
         self.recent_status.set_visible(i32::from(is_recent));
         let show_new_tab = normal_picker && view.expanded && !is_recent;
         self.new_tab.set_visible(i32::from(show_new_tab));
-        self.new_tab.set_enabled(i32::from(show_new_tab && can_open_tab));
+        self.new_tab
+            .set_enabled(i32::from(show_new_tab && can_open_tab));
         let hint = if can_open_tab {
             "New tab"
         } else {
