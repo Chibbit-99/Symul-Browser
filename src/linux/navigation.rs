@@ -30,6 +30,7 @@ const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const KEY_ONE: i32 = 0x31;
 const KEY_SIX: i32 = 0x36;
+const KEY_D: i32 = 68;
 const KEY_L: i32 = 76;
 const KEY_R: i32 = 82;
 const KEY_F5: i32 = 116;
@@ -180,6 +181,59 @@ pub(super) fn focus_address(window: &Window) -> bool {
         return false;
     };
     field.request_focus();
+    field.select_all(0);
+    true
+}
+
+// The page-only Alt+D path must not reuse the global Ctrl+L handler:
+// that handler closes native overlays and can run outside a focused page.
+fn focus_address_from_page(
+    tabs: &Tabs,
+    id: TabId,
+    window: &Window,
+    browser: &Browser,
+    active: &Browser,
+) -> bool {
+    let Some((owner, browser_id)) = tabs.normal_window_source() else {
+        return false;
+    };
+    let mut current_window = View::from(window);
+    let mut current_browser = active.clone();
+    if browser_id != browser.identifier()
+        || owner.is_same(Some(&mut current_window)) == 0
+        || browser.is_same(Some(&mut current_browser)) == 0
+        || !tabs.is_active(id)
+    {
+        return false;
+    }
+    let Some(page) = window
+        .view_for_id(ACTIVE_VIEW_ID)
+        .and_then(|view| view.as_browser_view())
+    else {
+        return false;
+    };
+    if page.is_drawn() == 0 || page.has_focus() == 0 {
+        return false;
+    }
+    let Some(field) = address_field(window) else {
+        return false;
+    };
+    if field.is_valid() == 0
+        || field.is_attached() == 0
+        || field.is_drawn() == 0
+        || field.is_enabled() == 0
+        || field.is_focusable() == 0
+        || field.has_focus() != 0
+        || !field
+            .window()
+            .is_some_and(|field_owner| field_owner.is_same(Some(&mut current_window)) != 0)
+    {
+        return false;
+    }
+    field.request_focus();
+    if window.is_active() == 0 || field.is_valid() == 0 || field.has_focus() == 0 {
+        return false;
+    }
     field.select_all(0);
     true
 }
@@ -462,6 +516,7 @@ fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
 #[derive(Debug, Eq, PartialEq)]
 enum Shortcut {
     Run(PageNavigation),
+    FocusAddress,
     Reload,
     ToggleAudio,
     MoveTab(TabMove),
@@ -491,14 +546,15 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         return None;
     }
 
-    let ordinary_key =
-        event.is_system_key == 0 && event.modifiers & EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0 == 0;
+    let not_keypad = event.modifiers & EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0 == 0;
+    let ordinary_key = event.is_system_key == 0 && not_keypad;
     // Chromium uses Windows-equivalent key codes on Linux. A matching Alt
     // chord can legitimately be classified as a system key.
     let action = match (event.modifiers & KEYBOARD_MODIFIERS, event.windows_key_code) {
         (ALT, 37) => Shortcut::Run(PageNavigation::Back),
         (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
+        (ALT, KEY_D) if event.is_system_key != 0 && not_keypad => Shortcut::FocusAddress,
         (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
@@ -558,6 +614,12 @@ wrap_input_handler! {
                 }
                 Shortcut::Run(navigation) => {
                     navigation.run(&active);
+                }
+                Shortcut::FocusAddress => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    if !focus_address_from_page(&tabs, self.id, &window, browser, &active) {
+                        return 0;
+                    }
                 }
                 Shortcut::Reload => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
@@ -885,6 +947,40 @@ mod tests {
         event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
         for other in [KeyEventType::KEYDOWN, KeyEventType::CHAR] {
             event.type_ = other;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn alt_d_matches_only_a_non_editing_page_system_press() {
+        let alt = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
+        let mut event = shortcut_event(KEY_D);
+        event.modifiers = alt;
+        event.is_system_key = 1;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::FocusAddress));
+        assert_eq!(page_shortcut(&event, true), None);
+        for wrong in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+        ] {
+            event.modifiers = alt | wrong.0;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = alt | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+        event.modifiers = alt;
+        event.is_system_key = 0;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.is_system_key = 1;
+        for event_type in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = event_type;
             assert_eq!(page_shortcut(&event, false), None);
         }
     }
