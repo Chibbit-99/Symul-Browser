@@ -3,6 +3,7 @@
 //! Local tab state and chrome presentation for Symul. No renderer or I/O.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::num::NonZeroU64;
 
 pub mod address_completion;
 pub mod address_suggestions;
@@ -29,11 +30,16 @@ pub struct Tab {
     id: TabId,
     title: String,
     site_host: Option<String>,
+    pinned: bool,
 }
 
 impl Tab {
     pub fn id(&self) -> TabId {
         self.id
+    }
+
+    pub fn is_pinned(&self) -> bool {
+        self.pinned
     }
 
     pub fn title(&self) -> &str {
@@ -87,12 +93,20 @@ pub struct ChromeView<'a> {
     pub prioritize_switcher: bool,
 }
 
+/// A pin proposal made only for the active tab of an exact caller-owned window.
+#[derive(Debug)]
+pub struct ActivePinPlan {
+    tab: TabId,
+    inner: tab_pins::PinPlan,
+}
+
 /// A single window's tabs, in strip order.
 #[derive(Debug, Default)]
 pub struct Chrome {
     tabs: Vec<Tab>,
     active: Option<TabId>,
     last_issued: u64,
+    strip_revision: u64,
     switcher: Option<Switcher>,
     focus: Option<FocusRequest>,
 }
@@ -106,16 +120,21 @@ impl Chrome {
             id,
             title: title.trim().to_owned(),
             site_host: None,
+            pinned: false,
         });
         self.active = Some(id);
         self.switcher = None;
         self.request_address_focus();
+        self.advance_strip_revision();
         Some(id)
     }
 
     pub fn activate_tab(&mut self, id: TabId) -> bool {
         if !self.tabs.iter().any(|tab| tab.id == id) {
             return false;
+        }
+        if self.active != Some(id) {
+            self.advance_strip_revision();
         }
         self.active = Some(id);
         self.switcher = None;
@@ -134,7 +153,20 @@ impl Chrome {
                 .checked_add(1)
                 .filter(|index| *index < self.tabs.len())?,
         };
-        Some((current, destination))
+        self.permits_tab_reorder(active, destination)
+            .then_some((current, destination))
+    }
+
+    /// Test a single-tab move by its final logical index, not a visible chip
+    /// position or drag insertion boundary. The pinned prefix cannot be crossed.
+    /// This does not authorize a native gesture or perform the move.
+    pub fn permits_tab_reorder(&self, id: TabId, destination: usize) -> bool {
+        let Some(tab) = self.tabs.iter().find(|tab| tab.id == id) else {
+            return false;
+        };
+        self.tabs
+            .get(destination)
+            .is_some_and(|target| tab.id != target.id && tab.pinned == target.pinned)
     }
 
     /// Swap only the model order. Keep the active identity, pending focus,
@@ -144,7 +176,86 @@ impl Chrome {
             return false;
         };
         self.tabs.swap(current, destination);
+        self.advance_strip_revision();
         true
+    }
+
+    /// Prepare a pin transition without changing activation, focus, or order.
+    /// The caller supplies a stable non-reused token for this exact window.
+    pub fn plan_active_pin(
+        &self,
+        owner: NonZeroU64,
+        pinned: bool,
+    ) -> Result<Option<ActivePinPlan>, tab_pins::PinError> {
+        let tab = self.active.ok_or(tab_pins::PinError::MissingTab)?;
+        if self.tabs.len() > tab_pins::MAX_PIN_STRIP {
+            return Err(tab_pins::PinError::TooManyTabs);
+        }
+        let scope = self
+            .pin_scope(owner)
+            .ok_or(tab_pins::PinError::StaleScope)?;
+        let intent = tab_pins::PinIntent { scope, tab, pinned };
+        tab_pins::plan_pin(scope, &self.pin_order(), intent)
+            .map(|plan| plan.map(|inner| ActivePinPlan { tab, inner }))
+    }
+
+    /// Preview the exact whole-strip result while owner, revision and input
+    /// still match. A native caller can preflight its existing chip views first.
+    pub fn planned_active_pin_order<'a>(
+        &self,
+        owner: NonZeroU64,
+        plan: &'a ActivePinPlan,
+    ) -> Option<&'a [tab_pins::PinTab]> {
+        if self.active != Some(plan.tab) || self.tabs.len() > tab_pins::MAX_PIN_STRIP {
+            return None;
+        }
+        let scope = self.pin_scope(owner)?;
+        plan.inner.order_if_current(scope, &self.pin_order())
+    }
+
+    /// Apply the checked move to the live Tab object, without copying its
+    /// title/host or changing selection, visibility policy or focus intent.
+    pub fn commit_active_pin(&mut self, owner: NonZeroU64, plan: &ActivePinPlan) -> bool {
+        let Some(after) = self.planned_active_pin_order(owner, plan) else {
+            return false;
+        };
+        let Some(from) = self.tabs.iter().position(|tab| tab.id == plan.tab) else {
+            return false;
+        };
+        let Some(to) = after.iter().position(|tab| tab.id == plan.tab) else {
+            return false;
+        };
+        let mut tab = self.tabs.remove(from);
+        tab.pinned = after[to].pinned;
+        self.tabs.insert(to, tab);
+        self.advance_strip_revision();
+        true
+    }
+
+    fn pin_scope(&self, owner: NonZeroU64) -> Option<tab_pins::PinScope> {
+        // Saturation invalidates pending plans and retires pin proposals;
+        // ordinary tab operations can still continue without revision reuse.
+        if self.strip_revision == u64::MAX {
+            return None;
+        }
+        Some(tab_pins::PinScope {
+            owner,
+            revision: NonZeroU64::new(self.strip_revision)?,
+        })
+    }
+
+    fn pin_order(&self) -> Vec<tab_pins::PinTab> {
+        self.tabs
+            .iter()
+            .map(|tab| tab_pins::PinTab {
+                id: tab.id,
+                pinned: tab.pinned,
+            })
+            .collect()
+    }
+
+    fn advance_strip_revision(&mut self) {
+        self.strip_revision = self.strip_revision.saturating_add(1);
     }
 
     pub fn set_title(&mut self, id: TabId, title: &str) -> bool {
@@ -177,6 +288,7 @@ impl Chrome {
             return false;
         };
         self.tabs.remove(index);
+        self.advance_strip_revision();
         if self.active == Some(id) {
             self.active = self
                 .tabs
