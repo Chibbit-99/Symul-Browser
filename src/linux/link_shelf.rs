@@ -12,6 +12,8 @@ use url::{Position, Url};
 
 use super::appearance::ChromeAppearance;
 
+#[cfg(test)]
+mod bulk_review;
 mod eligible_site;
 
 pub(super) const CLOSE_SHELF: i32 = 152;
