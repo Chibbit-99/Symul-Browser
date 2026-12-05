@@ -50,17 +50,23 @@ models and their current tests are listed in the [verification matrix](migration
 ## Reader acceptance
 
 The old draft PR #36, head `58489818540b8cffa6eea407c23526ef0854ee30`, recorded
-a passing old Ubuntu run `47288521055`. Only the behaviors (reopen, restart,
-reset and private isolation) inform [Symul's Reader acceptance specification](reader-acceptance.md).
+a passing old Ubuntu desktop run `47288521055`, job `144890978204`, which tested
+the synthetic merge `30047442d2ccdb11b6532bae5180ab9af73f4e21`. The separate old
+standard and non-desktop workflows passed for the same PR head in runs
+`47288521174` and `47288521026`. Only the behaviors (reopen, restart, reset and private
+isolation) inform [Symul's Reader acceptance specification](reader-acceptance.md).
 The old test source and its pass status were not carried over.
 
 ## Offline save
 
-Old draft PR #26 at `6ee8f6303c260da4bff18bf05cf75030bfeb0c77` had a native
-run `47283852037`, job `144875651314`: 20 of 22 scenarios passed. Computed
-style after complete HTML save and a notification-settings detachment path
-did not pass. [Symul #78](https://github.com/Chibbit-99/Symul-Browser/pull/78)
-verified an independent local stylesheet control, not a complete-page writer.
+The recorded old draft PR #26 head was `6ee8f6303c260da4bff18bf05cf75030bfeb0c77`.
+The earlier native run `47283852037`, job `144875651314`, used PR source head
+`d4a618c1106aa97cef342aaa2a63a66d5b2c0ba6` and tested synthetic merge
+`f8276dbdc0acaace0f1f480a25bca692dd950ad5`: 20 of 22 exercised scenarios passed.
+The offline reopen never reached the expected document, so the saved stylesheet
+was not verified. The notification-settings detachment scenario also failed.
+[Symul #78](https://github.com/Chibbit-99/Symul-Browser/pull/78) verified an
+independent local stylesheet control, not a complete-page writer.
 
 ## Multi-window testing
 
@@ -80,6 +86,32 @@ No old scratch scripts or workflows were imported.
   changes. The [local intake notes](arena-intake.md) separate what Symul shipped
   from inline-completion and assistant work that remains distinct.
 - Old draft PR #28 at `cdb44593a2840fc2993e87647e05b51490636311` included
-  source checks for layout, bookmarks, and image rules. These do not validate
-  an image-rule implementation in Symul. For the current baseline, see
-  [the image-rule gap](image-rule-test-gap.md).
+  source checks for layout, bookmarks, and image rules. The old Ubuntu desktop
+  workflow passed in run `47282338472`, job `144870700488`; the old Windows
+  non-desktop tests passed in run `47282338511`, job `144870700019`. Both tested
+  synthetic merge `f34ad9e317d27c190ebb5b7a5f2ca17f21cb5742`. These do not
+  validate an image-rule implementation in Symul. For the current baseline,
+  see [the image-rule gap](image-rule-test-gap.md).
+
+## Preservation limits
+
+This record is not a backup. Identifiers and summaries do not retain the pointed-to
+Git objects, unmerged changes, PR discussions or CI logs. Symul's own build and
+verification do not need the old fork. If historical re-auditing or any unfinished
+handoff still matters, retain the relevant authorized material privately before
+deleting the fork. This record does not establish transfer or distribution rights.
+
+## Other open legacy drafts
+
+- Draft #35 at `a66e2bcd02940e3269596e7efac0a60e1e9561c6` was the old Web Search
+  assistant bridge. Old Ubuntu run `47282729716` passed the browser smoke, but did not
+  exercise native assistant dispatch. Native dispatch and actual browser action were
+  still pending; the work is not an implementation in Symul.
+- Draft #24 at `4bd02d441d0facd49ff562d71518dfcd92c2c79a` was earlier reporting
+  and parity-tracker work. No native or transferable reporting claim is recorded here.
+- Draft #6 at `eb4cbdae7b1d25aba79aea59cc1c42d9ef1a59ef` was a sidebar-click
+  diagnostic. Its raw traces are not a build input, and no fix or completion is claimed.
+
+These IDs preserve what was left open, not the raw PRs, their comments or the run logs.
+Any separately retained material should be limited to authorized work and should not be
+published as part of Symul's source or releases.
