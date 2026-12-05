@@ -1773,7 +1773,7 @@ folder_click 208 17
 folder_text 0 'session folders'
 folder_text 3 'no session folder'
 xdotool type --clearmodifiers 'Field notes'
-folder_click 266 45
+folder_click 266 73
 folder_text 2 'folder field notes'
 folder_click 208 17
 folder_text 0 'session links'
