@@ -6,6 +6,9 @@ use cef::*;
 
 use super::{appearance::ChromeAppearance, tabs::Tabs};
 
+mod about;
+use about::AboutDisclosure;
+
 pub(super) const OPEN_MENU: i32 = 141;
 pub(super) const CLOSE_MENU: i32 = 142;
 pub(super) const MENU_WIDTH: i32 = 70;
@@ -49,6 +52,7 @@ pub(super) struct AppMenu {
     history: LabelButton,
     close_tab: LabelButton,
     new_window: LabelButton,
+    about: AboutDisclosure,
     appearance: ChromeAppearance,
 }
 
@@ -163,6 +167,7 @@ impl AppMenu {
         let window_row = panel_create(None)?;
         window_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
+            between_child_spacing: 6,
             inside_border_insets: Insets {
                 top: 3,
                 left: 8,
@@ -182,10 +187,12 @@ impl AppMenu {
         )?;
         new_window.set_enabled(0);
         window_row.add_child_view(Some(&mut View::from(&new_window)));
+        let about = AboutDisclosure::build(&window_row)?;
         // Keep the established action rows next to the web-page edge.
         panel.add_child_view(Some(&mut View::from(&window_row)));
         panel.add_child_view(Some(&mut View::from(&action_row)));
         panel.add_child_view(Some(&mut View::from(&appearance_row)));
+        about.attach_details(&panel);
         panel.set_visible(0);
         Some(Self {
             trigger,
@@ -196,6 +203,7 @@ impl AppMenu {
             history,
             close_tab,
             new_window,
+            about,
             appearance,
         })
     }
@@ -237,6 +245,7 @@ impl AppMenu {
         };
         self.new_window
             .set_tooltip_text(Some(&CefString::from(hint)));
+        self.about.reset();
         self.panel.set_visible(1);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
@@ -252,6 +261,7 @@ impl AppMenu {
             return false;
         }
         self.panel.set_visible(0);
+        self.about.reset();
         self.paint();
         window.layout();
         if restore_focus {
@@ -273,6 +283,7 @@ impl AppMenu {
         self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
         self.appearance.apply_tab(&self.new_window, false);
+        self.about.paint(self.appearance);
     }
 }
 
