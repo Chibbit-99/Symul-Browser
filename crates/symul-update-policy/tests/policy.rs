@@ -476,3 +476,98 @@ fn concurrent_winner_cannot_be_overwritten_and_must_be_reloaded() {
     assert_eq!(left.checkpoint(), None);
     assert_eq!(store.0.get(), right.checkpoint());
 }
+
+#[test]
+fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
+    use std::{cell::Cell, rc::Rc};
+
+    // Deliberately outlives each Policy, but is not a real disk store.
+    #[derive(Clone, Default)]
+    struct SharedCheckpoint(Rc<Cell<Option<Checkpoint>>>);
+    impl CheckpointStore for SharedCheckpoint {
+        fn compare_and_store(
+            &mut self,
+            expected: Option<Checkpoint>,
+            next: Checkpoint,
+        ) -> Result<(), CheckpointWriteError> {
+            if self.0.get() != expected {
+                return Err(CheckpointWriteError::Conflict);
+            }
+            self.0.set(Some(next));
+            Ok(())
+        }
+    }
+
+    let app_1_0 = Version(1, 0, 0);
+    let app_1_1 = Version(1, 1, 0);
+    let ten = manifest(10, app_1_1);
+    let older = manifest(9, app_1_1);
+    let mut expired = manifest(11, app_1_1);
+    put_word(&mut expired, 34, NOW + 1);
+    let mut fresh = manifest(12, app_1_1);
+    put_word(&mut fresh, 26, NOW + 2);
+    put_word(&mut fresh, 34, EXPIRES + 2);
+    let current = manifest(13, app_1_1);
+    let downgrade = manifest(14, Version(1, 0, 1));
+    let store = SharedCheckpoint::default();
+    let reopen = |installed| {
+        Policy::new(
+            TARGET,
+            installed,
+            store.0.get(),
+            FixtureOnly(vec![ten, older, expired, fresh, current, downgrade]),
+            store.clone(),
+        )
+        .unwrap()
+    };
+
+    let mut first = reopen(app_1_0);
+    let offer = available(first.evaluate(&ten, SIGNATURE, NOW));
+    assert_eq!(offer.version(), app_1_1);
+    let accepted = store.0.get().unwrap();
+    assert_eq!((accepted.sequence, accepted.version), (10, app_1_1));
+    drop(first);
+
+    let mut restarted = reopen(app_1_0);
+    assert_eq!(
+        restarted.match_artifact_measurement(&offer, ARTIFACT, NOW),
+        Err(Reject::StaleOffer)
+    );
+    assert_eq!(restarted.evaluate(&ten, SIGNATURE, NOW), Err(Reject::Replay));
+    assert_eq!(
+        restarted.evaluate(&older, SIGNATURE, NOW),
+        Err(Reject::SequenceRollback)
+    );
+    assert_eq!(
+        restarted.evaluate(&expired, SIGNATURE, NOW + 1),
+        Err(Reject::Expired)
+    );
+    assert_eq!(store.0.get(), Some(accepted));
+    let retry = available(restarted.evaluate(&fresh, SIGNATURE, NOW + 2));
+    assert_eq!(retry.version(), app_1_1);
+    assert_eq!(retry.expires_at(), EXPIRES + 2);
+    assert_eq!(store.0.get().unwrap().sequence, 12);
+    drop(restarted);
+
+    // Simulate the observed installed version only; nothing is installed here.
+    let mut upgraded = reopen(app_1_1);
+    assert_eq!(
+        upgraded.evaluate(&current, SIGNATURE, NOW + 3),
+        Ok(Decision::NoUpdate)
+    );
+    let high_water = store.0.get().unwrap();
+    assert_eq!((high_water.sequence, high_water.version), (13, app_1_1));
+    drop(upgraded);
+
+    let mut rolled_back_app = reopen(app_1_0);
+    assert_eq!(rolled_back_app.checkpoint(), Some(high_water));
+    assert_eq!(
+        rolled_back_app.evaluate(&current, SIGNATURE, NOW + 4),
+        Err(Reject::Replay)
+    );
+    assert_eq!(
+        rolled_back_app.evaluate(&downgrade, SIGNATURE, NOW + 4),
+        Err(Reject::VersionRollback)
+    );
+    assert_eq!(store.0.get(), Some(high_water));
+}
