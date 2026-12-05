@@ -1,0 +1,308 @@
+#!/usr/bin/env bash
+# Find case control on a real ordinary Symul window; no renderer or profile hooks.
+set -euo pipefail
+fail() { printf 'Find case control fixture (%s): %s\n' "$phase" "$*" >&2; exit 1; }
+phase='startup'
+[[ $# == 2 && "$1" == /* && -x "$1" && "$2" == /*/libcef.so && -r "$2" ]] ||
+  fail 'Pass the ordinary Symul executable and pinned libcef.so.'
+[[ "$UID" != 0 && ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n ${XAUTHORITY:-} ]] ||
+  fail 'Use a private authenticated Xvfb as a non-root user.'
+for tool in python3 xdotool openbox timeout tesseract; do command -v "$tool" >/dev/null; done
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-case-control.XXXXXX")
+export TMPDIR="$scratch"
+wm='' server='' browser=''
+cleanup() {
+  local rc=$? pid
+  trap - EXIT
+  if (( rc )); then
+    printf 'Find case control fixture failed: %s\n' "$phase" >&2
+    for log in metric.log label.log requests browser.log wm.log; do
+      [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
+    done
+  fi
+  for pid in "$browser" "$server" "$wm"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null || true
+    for _ in {1..20}; do
+      if ! jobs -pr | grep -Fxq -- "$pid"; then break; fi
+      sleep 0.1
+    done
+    if jobs -pr | grep -Fxq -- "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$scratch"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+wait_for() {
+  local end=$((SECONDS + $1)); shift
+  while (( SECONDS < end )); do
+    if "$@"; then return 0; fi
+    sleep 0.15
+  done
+  return 1
+}
+xdo() { timeout -k 1s 3s xdotool "$@"; }
+env -u LD_PRELOAD -u LD_LIBRARY_PATH timeout -k 3s 240s python3 \
+  "$here/linux-offline-x11-ready.py" start "$scratch/wm" "$(type -P openbox)" >"$scratch/wm.log" 2>&1 &
+wm=$!
+owns_wm() {
+  local pid
+  [[ -s "$scratch/wm" ]] && kill -0 "$wm" 2>/dev/null || return 1
+  pid=$(cat -- "$scratch/wm") || return 1
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  timeout -k 1s 2s python3 "$here/linux-offline-x11-ready.py" verify "$pid" >/dev/null 2>&1
+}
+wait_for 25 owns_wm || fail 'Missing the owned window manager.'
+: >"$scratch/requests"
+python3 -u - "$scratch" <<'SERVER' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+import sys
+
+root = Path(sys.argv[1])
+pages = {"/a": "Case Fixture A", "/b": "Case Fixture B", "/c": "Case Window C"}
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        route = self.path if self.path in pages else "unexpected"
+        with (root / "requests").open("a", encoding="ascii") as f:
+            print(route, file=f)
+        if route == "unexpected":
+            self.send_error(404)
+            return
+        document = """<!doctype html><meta charset=utf-8><title>FIXTURE_TITLE</title>
+<link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22/%3E">
+<style>html{background:#17ac79}body{margin:0;color:#101010;font:32px/56px sans-serif}
+p{height:56px;margin:0;padding-left:24px}label{position:absolute;top:290px;left:40px;right:40px;
+overflow:hidden;font:14px sans-serif}input{max-width:100%;box-sizing:border-box}</style>
+<p>amber</p><p>AMBER</p><p>amber</p><p>cobalt</p>
+<label>Disposable draft <input></label>
+<script>
+if (location.pathname === "/a") {
+  const input = document.querySelector("input");
+  input.addEventListener("input", e => {
+    if (e.isTrusted && input.value === "case draft") document.title = "Case Fixture A draft ready";
+  });
+  addEventListener("keydown", e => {
+    if (!e.isTrusted || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey || e.target === input) return;
+    if (e.key === "j") {
+      e.preventDefault();
+      input.focus();
+      if (document.activeElement === input) document.title = "Case Fixture A draft focused";
+    }
+    if (e.key === "k" && input.value === "case draft") document.title = "Case Fixture A draft kept";
+  });
+}
+</script>""".replace("FIXTURE_TITLE", pages[route]).encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(document)))
+        self.end_headers()
+        self.wfile.write(document)
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    (root / "port").write_text(str(server.server_port), encoding="ascii")
+    server.serve_forever()
+SERVER
+server=$!
+wait_for 8 test -s "$scratch/port"
+port=$(cat -- "$scratch/port")
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || fail 'Invalid loopback port.'
+origin="http://127.0.0.1:$port"
+env -u LD_PRELOAD -u LD_LIBRARY_PATH SYMUL_CHROME_THEME=light \
+  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" "--start-url=$origin/a" \
+  >"$scratch/browser.log" 2>&1 &
+browser=$!
+
+owned() { [[ $(xdo getwindowpid "$1" 2>/dev/null) == "$browser" ]]; }
+at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus) == "$1" ]]; }
+front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
+key() { at "$1" && xdo key --clearmodifiers "$2"; }
+point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1" && xdo click 1; }
+page_key() { front "$1" && point "$1" 150 510 && key "$1" "$2"; }
+title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
+find_title() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" 2>/dev/null || true)
+  [[ ${#hits[@]} == 1 && ${hits[0]} =~ ^[1-9][0-9]*$ ]] && owned "${hits[0]}" || return 1
+  found=${hits[0]}
+}
+go() {
+  front "$1" && key "$1" ctrl+l && key "$1" ctrl+a &&
+    xdo type --clearmodifiers "$origin/$2" && key "$1" Return
+}
+requests_are() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
+width_ok() {
+  local geometry
+  geometry=$(xdo getwindowgeometry --shell "$1") || return 1
+  grep -Fxq "WIDTH=$2" <<<"$geometry" && grep -Fxq 'HEIGHT=620' <<<"$geometry"
+}
+resize() { front "$1" && xdo windowsize "$1" "$2" 620 && wait_for 8 width_ok "$1" "$2"; }
+metrics() {
+  local sample
+  at "$1" && sample=$(python3 "$here/linux-chrome-colors.py" "$1" find-case-metrics \
+    2>"$scratch/metric.log") || return 1
+  [[ "$sample" =~ ^[0-9]+\ [0-9]+\ [a-f0-9]+$ ]] || return 1
+  read -r edge mask status <<<"$sample"
+}
+closed() { metrics "$1" && [[ "$mask" == 0 ]] && (( edge <= 115 )); }
+mask_at() {
+  metrics "$1" && [[ "$mask" == "$2" ]] && (( edge == open_edge ))
+}
+fresh_mask() {
+  local previous=''
+  for _ in {1..35}; do
+    if mask_at "$1" "$2"; then
+      if [[ "$status" == "$previous" ]]; then return 0; fi
+      previous=$status
+    else
+      previous=''
+    fi
+    sleep 0.18
+  done
+  return 1
+}
+menu_ready() { metrics "$1" && [[ "$mask" == 0 ]] && (( edge == base + 102 )); }
+painted_case() {
+  at "$1" || return 1
+  timeout -k 1s 4s python3 - "$1" "$base" "$2" <<'PROBE'
+import ctypes as c
+import re
+import subprocess
+import sys
+
+xid, base, want = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+left, top, width, height, zoom = 8, base, 144, 24, 4
+x = c.CDLL("libX11.so.6")
+ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+x.XCloseDisplay.argtypes = [ptr]
+x.XGetImage.argtypes = [ptr, wid, ii, ii, uu, uu, wid, ii]
+x.XGetImage.restype = ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
+x.XDestroyImage.argtypes = [ptr]
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("no private X display")
+result = x.XGetImage(display, xid, left, top, width, height, wid(-1), 2)
+if not result:
+    raise SystemExit("no case option image from owned client")
+try:
+    pixels = bytearray()
+    for v in range(height):
+        row = [x.XGetPixel(result, u, v) for u in range(width)]
+        scan = bytes(value for p in row for value in (((p >> 16)&255, (p >> 8)&255, p&255) * zoom))
+        pixels.extend(scan * zoom)
+finally:
+    x.XDestroyImage(result)
+    x.XCloseDisplay(display)
+ppm = f"P6\n{width*zoom} {height*zoom}\n255\n".encode("ascii") + pixels
+out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
+                     input=ppm, capture_output=True, timeout=2, check=True)
+words = [f for line in out.stdout.decode().splitlines()
+         if len(f := line.split("\t")) == 12 and f[0] == "5"]
+caption = re.sub(r"[^a-z]", "", "".join(f[11] for f in words).casefold())
+if caption != "matchcase"+want:
+    raise SystemExit(f"expected visible Match case {want}, got OCR {caption[:32]!r}")
+boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
+if not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom for u,v,w,h in boxes):
+    raise SystemExit("case label not completely inside its measured row")
+l, t = min(x[0] for x in boxes), min(x[1] for x in boxes)
+r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
+print(left + (l+r)//(2*zoom), top + (t+b)//(2*zoom))
+PROBE
+}
+case_label() {
+  local sample
+  sample=$(painted_case "$1" "$2" 2>"$scratch/label.log") || return 1
+  [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r case_x case_y <<<"$sample"
+}
+opened() { metrics "$1" && [[ "$mask" == 0 ]] && (( edge >= base + 43 && edge <= base + 70 )); }
+open_find() {
+  front "$1" && wait_for 8 closed "$1" || return 1
+  base=$edge
+  key "$1" ctrl+f && wait_for 8 opened "$1" && wait_for 8 case_label "$1" off || return 1
+  open_edge=$edge
+}
+reverted() { metrics "$1" && [[ "$mask" == 0 && "$edge" == "$base" ]]; }
+gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
+browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
+
+wait_for 25 find_title 'Case Fixture A' || fail 'Missing the original owned document.'
+first=$found
+phase='seed two tabs and a second ordinary window'
+resize "$first" 320 && wait_for 8 closed "$first" || fail 'The original narrow page did not paint.'
+base=$edge
+key "$first" alt+f && wait_for 8 menu_ready "$first" && point "$first" 64 "$((base + 18))" &&
+  wait_for 10 find_title Start || fail 'The exact native New window control did not open.'
+other=$found
+[[ "$first" != "$other" ]] || fail 'Missing independent owner.'
+go "$other" c && wait_for 8 title "$other" 'Case Window C' ||
+  fail 'The second owner did not navigate.'
+page_key "$first" ctrl+t && wait_for 8 title "$first" Start &&
+  go "$first" b && wait_for 8 title "$first" 'Case Fixture B' ||
+  fail 'Could not open the second live tab.'
+page_key "$first" ctrl+1 && wait_for 8 title "$first" 'Case Fixture A' ||
+  fail 'Could not return to the original tab.'
+page_key "$first" j && wait_for 8 title "$first" 'Case Fixture A draft focused' &&
+  at "$first" && xdo type --clearmodifiers 'case draft' &&
+  wait_for 8 title "$first" 'Case Fixture A draft ready' ||
+  fail 'The original physical input was not witnessed.'
+baseline=$'/a\n/c\n/b'
+requests_are "$baseline" || fail 'Unexpected seed requests.'
+
+for width in 320 900; do
+  phase="physical click and keyboard case inverse at ${width}px"
+  resize "$first" "$width" && open_find "$first" || fail 'Missing exact open Find case control.'
+  at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 7 ||
+    fail 'Case-insensitive search did not paint exactly three matching rows.'
+  point "$first" "$case_x" "$case_y" && fresh_mask "$first" 2 &&
+    wait_for 8 case_label "$first" on ||
+    fail 'The physical case click did not retain the query and paint only the uppercase row.'
+  opened_x=$case_x opened_y=$case_y
+  key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 7 &&
+    wait_for 8 case_label "$first" off ||
+    fail 'Keyboard could not activate the same focusable case control.'
+  key "$first" Escape && wait_for 8 reverted "$first" ||
+    fail 'Escape did not clear the real highlights and close both Find rows.'
+  point "$first" "$opened_x" "$opened_y" && wait_for 8 reverted "$first" ||
+    fail 'Stale case coordinates affected the closed view.'
+  requests_are "$baseline" || fail 'The case action caused an HTTP document request.'
+done
+
+phase='hidden tab-handoff target and independent window'
+open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
+  fresh_mask "$first" 7 && point "$first" "$case_x" "$case_y" &&
+  fresh_mask "$first" 2 && wait_for 8 case_label "$first" on ||
+  fail 'Could not arm the original case session for the handoff.'
+old_x=$case_x old_y=$case_y
+page_key "$first" ctrl+2 && wait_for 8 title "$first" 'Case Fixture B' &&
+  wait_for 8 reverted "$first" && point "$first" "$old_x" "$old_y" &&
+  wait_for 8 reverted "$first" || fail 'Old case controls acted in the second tab.'
+open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
+  fresh_mask "$first" 7 && key "$first" Escape && wait_for 8 reverted "$first" ||
+  fail 'The second tab inherited the original case mode or query.'
+resize "$other" 320 && open_find "$other" && at "$other" && xdo type --clearmodifiers AMBER &&
+  fresh_mask "$other" 7 && key "$other" Escape && wait_for 8 reverted "$other" ||
+  fail 'The second window inherited the original case mode or query.'
+page_key "$first" ctrl+1 && wait_for 8 title "$first" 'Case Fixture A draft ready' &&
+  page_key "$first" k && wait_for 8 title "$first" 'Case Fixture A draft kept' &&
+  requests_are "$baseline" || fail 'The original in-document draft or exact requests changed.'
+
+phase='ordinary owned window close'
+front "$other" && key "$other" alt+F4 && wait_for 12 gone "$other" ||
+  fail 'Could not normally close the second owner.'
+front "$first" && key "$first" alt+F4 && wait_for 12 browser_gone ||
+  fail 'Could not normally close the last owner.'
+wait "$browser"
+browser=''
+echo 'Find Match case control: 320px/900px physical pointer and keyboard, exact three/one highlight rows, no reload, preserved draft and isolated tab/window.'
