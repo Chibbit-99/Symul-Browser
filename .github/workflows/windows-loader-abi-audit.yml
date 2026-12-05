@@ -153,6 +153,7 @@ jobs:
           Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll') -ErrorAction Stop
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
           $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          "SYMUL_ABI_MSVC_BIN=$(Split-Path -Parent $cl.Source)" >> $env:GITHUB_ENV
           $out = Join-Path $env:RUNNER_TEMP 'swabi'
           if (Test-Path -LiteralPath $out) { throw 'ABI output path must be new.' }
           New-Item -ItemType Directory -Path $out | Out-Null
@@ -189,3 +190,125 @@ jobs:
           Get-FileHash -LiteralPath $dll -Algorithm SHA256
           python probe-source/scripts/windows-delay-link-probe.py check pe-audit/scripts/windows-pe-import-audit.py $dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Attribute the CRT directive without loading the linked DLL
+        run: |
+          # This attribution pass is independent of the successful inert PE check.
+          $dir = Join-Path $env:RUNNER_TEMP 'swabi'
+          $contract = Join-Path $dir 'contract.obj'
+          $map = Join-Path $dir 'link.map'
+          $toolDir = $env:SYMUL_ABI_MSVC_BIN
+          if (-not $toolDir -or -not $env:CARGO_TARGET_DIR -or -not $env:TARGET) {
+            throw 'The exact prior ABI job output or MSVC tool directory is missing.'
+          }
+          $lib = Join-Path $toolDir 'lib.exe'
+          $dump = Join-Path $toolDir 'dumpbin.exe'
+          foreach ($tool in @($lib, $dump)) {
+            if (-not (Test-Path -LiteralPath $tool -PathType Leaf)) {
+              throw 'Exact selected x64 MSVC tools are unavailable; no tool fallback.'
+            }
+          }
+
+          function Require-BoundedFile([string]$Path, [long]$Limit) {
+            $info = Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+            if ($info.PSIsContainer -or ($info.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+                $info.Length -le 0 -or $info.Length -gt $Limit) {
+              throw "Not a bounded regular output of the current link: $Path"
+            }
+          }
+
+          Require-BoundedFile $map (32MB)
+          Require-BoundedFile $contract (64MB)
+          $lines = @(Get-Content -LiteralPath $map)
+          $loaderMember = 'cef_scoped_library_loader_win.cc.obj'
+          $certificateMember = 'cef_certificate_util_win.cc.obj'
+
+          function Require-MapArchive([string]$Symbol, [string]$Member) {
+            # Exact function row, not $unwind$ records or an arbitrary object match.
+            $name = [regex]::Escape($Symbol)
+            $leaf = [regex]::Escape($Member)
+            $pattern = '^\s*[0-9A-Fa-f]+:[0-9A-Fa-f]+\s+' + $name +
+              '\S+\s+[0-9A-Fa-f]+\s+f\s+(?<archive>libcef_dll_sys-[0-9a-f]{16}):' + $leaf + '\s*$'
+            $hits = @($lines | Select-String -CaseSensitive -Pattern $pattern)
+            if ($hits.Count -ne 1) {
+              throw "The exact retained official object was not identified for $Symbol."
+            }
+            Write-Host "Verified map origin: $($hits[0].Line.Trim())"
+            return $hits[0].Matches[0].Groups['archive'].Value
+          }
+
+          $archives = @(
+            (Require-MapArchive '?LoadInMainAssert@CefScopedLibraryLoader@@' $loaderMember)
+            (Require-MapArchive '?LoadInSubProcessAssert@CefScopedLibraryLoader@@' $loaderMember)
+            (Require-MapArchive '?GetClientThumbprints@cef_certificate_util@@' $certificateMember)
+          ) | Select-Object -Unique
+          if (@($archives).Count -ne 1) {
+            throw 'Official loader and certificate symbols did not resolve to the same exact emitted archive.'
+          }
+          $stem = @($archives)[0]
+          $hash = $stem.Substring('libcef_dll_sys-'.Length)
+          # Cargo's exact link input layout, as emitted by the pinned Rust toolchain.
+          # A similarly named SDK .lib or a cached archive is not actual link evidence.
+          $archive = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/build/cef-dll-sys/$hash/out/$stem.rlib"
+          Require-BoundedFile $archive (512MB)
+          Get-FileHash -LiteralPath $archive -Algorithm SHA256
+
+          foreach ($anchor in @('symul_cef_contract_anchor_main', 'symul_cef_contract_anchor_child')) {
+            $name = [regex]::Escape($anchor)
+            $pattern = '^\s*[0-9A-Fa-f]+:[0-9A-Fa-f]+\s+' + $name +
+              '\s+[0-9A-Fa-f]+\s+(?:[fl]\s+)*contract[.]obj\s*$'
+            if (@($lines | Select-String -CaseSensitive -Pattern $pattern).Count -ne 1) {
+              throw "The exact linked contract object was not proved for $anchor."
+            }
+          }
+
+          $members = @(& $lib /NOLOGO /LIST $archive)
+          if ($LASTEXITCODE -ne 0 -or $members.Count -gt 12000) {
+            throw 'The exact linked CEF archive could not be safely listed; no archive fallback.'
+          }
+          $scratch = Join-Path $dir 'crt-audit'
+          if (Test-Path -LiteralPath $scratch) { throw 'CRT audit scratch already exists.' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $objects = @(@{ path = $contract; name = 'contract.obj'; official = $false })
+          foreach ($leaf in @($loaderMember, $certificateMember)) {
+            $entries = @($members | ForEach-Object { $_.Trim() } | Where-Object {
+              ($_ -split '[\\/]')[-1] -ceq $leaf
+            })
+            if ($entries.Count -ne 1 -or $entries[0] -cnotmatch '^[A-Za-z0-9_:/\\.+-]{1,512}$') {
+              throw "No unique safe member in the exact emitted archive: $leaf"
+            }
+            $member = $entries[0]
+            $file = Join-Path $scratch $leaf
+            & $lib /NOLOGO $archive "/EXTRACT:$member" "/OUT:$file"
+            if ($LASTEXITCODE -ne 0) { throw "Exact archive extraction failed: $leaf" }
+            Require-BoundedFile $file (64MB)
+            $objects += @{ path = $file; name = $leaf; official = $true }
+          }
+
+          $officialLibcmt = @()
+          foreach ($object in $objects) {
+            $headers = @(& $dump /NOLOGO /HEADERS $object.path)
+            if ($LASTEXITCODE -ne 0 -or -not ($headers -match '8664 machine \(x64\)') -or
+                -not ($headers -match 'File Type:\s*COFF OBJECT')) {
+              throw "The exact object was not confirmed as x64 COFF: $($object.name)"
+            }
+            $directives = @(& $dump /NOLOGO /DIRECTIVES $object.path)
+            if ($LASTEXITCODE -ne 0 -or $directives.Count -gt 8192 -or
+                -not ($directives -match 'File Type:\s*COFF OBJECT')) {
+              throw "Could not inspect directives for the exact object: $($object.name)"
+            }
+            Write-Host "Exact object: $($object.name)"
+            Get-FileHash -LiteralPath $object.path -Algorithm SHA256
+            $crt = @($directives | Where-Object { $_ -match '/DEFAULTLIB:|/FAILIFMISMATCH:.*RuntimeLibrary' })
+            if (-not $crt) { Write-Host 'No DEFAULTLIB/RuntimeLibrary directive found in this object.' }
+            $crt | ForEach-Object { Write-Host $_.Trim() }
+            if ($object.official -and ($directives -match '(?:^|\s)/DEFAULTLIB:"?LIBCMT(?:[.]LIB)?"?(?:\s|$)')) {
+              $officialLibcmt += $object.name
+            }
+          }
+
+          if (-not $officialLibcmt) {
+            throw 'Inspected official objects did not prove a direct LIBCMT directive; attribution remains unresolved.'
+          }
+          Write-Host "Direct LIBCMT attributed to retained official member(s): $($officialLibcmt -join ', ')"
+          Write-Host 'Object provenance only: no CRT compatibility, DLL load, signer, launch, or sandbox claim.'
