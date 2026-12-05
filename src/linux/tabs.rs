@@ -1005,6 +1005,32 @@ impl Tabs {
         }
     }
 
+    pub(super) fn new_tab_from_live_picker(self: &Rc<Self>, window: &Window, button: &Button) {
+        if !self.can_open_tab()
+            || !self
+                .normal_window_request_source(window)
+                .is_some_and(|(owner, _)| owner.is_normal() && owner.owns(window))
+            || self
+                .tab_closes
+                .try_borrow()
+                .map_or(true, |closes| !closes.is_empty())
+        {
+            return;
+        }
+        let live = self
+            .model
+            .try_borrow()
+            .is_ok_and(|model| model.switcher_view().is_some());
+        let picker = self
+            .picker
+            .try_borrow()
+            .ok()
+            .and_then(|picker| picker.clone());
+        if live && picker.is_some_and(|picker| picker.owns_live_new_tab(window, button)) {
+            self.on_accelerator(window, NEW_TAB);
+        }
+    }
+
     pub(super) fn toggle_recent_picker(&self, window: &Window) {
         if self.destroyed.get() || self.model.borrow().switcher_view().is_none() {
             return;
@@ -1076,11 +1102,16 @@ impl Tabs {
                 .as_ref()
                 .and_then(super::tab_audio::read);
             let projection = tab_switcher::project(&self.model.borrow(), sound_muted);
+            let normal_picker = self
+                .window_owner
+                .get()
+                .is_some_and(|owner| owner.is_normal() && owner.owns(window));
             picker.render(
                 window,
                 &projection,
                 self.appearance.get(),
                 self.can_open_tab(),
+                normal_picker,
             );
         }
     }
