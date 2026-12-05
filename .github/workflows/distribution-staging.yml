@@ -7,6 +7,7 @@ on:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
       - 'scripts/*check-linux-installed-layout.py'
+      - 'scripts/test-linux-synthetic-deb.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   push:
@@ -15,6 +16,7 @@ on:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
       - 'scripts/*check-linux-installed-layout.py'
+      - 'scripts/test-linux-synthetic-deb.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   workflow_dispatch:
@@ -47,3 +49,6 @@ jobs:
       - name: Validate the proposed Linux install layout with inert files
         if: matrix.platform == 'linux'
         run: python -I scripts/test-check-linux-installed-layout.py -v
+      - name: Check inert deb control and data ownership
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-linux-synthetic-deb.py -v
