@@ -387,12 +387,12 @@ mod tests {
                 let browser_1 = install(&mut registry, first, 1);
                 let second = registry.reserve_secondary(first).unwrap();
                 let browser_2 = install(&mut registry, second, 2);
-                let ((closed, browser, native), (survivor, other, other_native)) =
-                    if primary_first {
-                        ((first, browser_1, 1), (second, browser_2, 2))
-                    } else {
-                        ((second, browser_2, 2), (first, browser_1, 1))
-                    };
+                let ((closed, browser, native), (survivor, other, other_native)) = if primary_first
+                {
+                    ((first, browser_1, 1), (second, browser_2, 2))
+                } else {
+                    ((second, browser_2, 2), (first, browser_1, 1))
+                };
                 if window_first {
                     assert!(registry.window_destroyed(closed));
                     assert!(registry.retains_window(closed));
