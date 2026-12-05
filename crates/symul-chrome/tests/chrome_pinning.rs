@@ -155,7 +155,11 @@ fn aliased_tab_ids_and_active_aba_cannot_commit_a_proposal() {
     assert_eq!(second.open_tab("A"), Some(a));
     assert_eq!(second.open_tab("B"), Some(b));
     let plan = first.plan_active_pin(OWNER, true).unwrap().unwrap();
-    assert!(second.planned_active_pin_order(other_owner, &plan).is_none());
+    assert!(
+        second
+            .planned_active_pin_order(other_owner, &plan)
+            .is_none()
+    );
     assert!(!second.commit_active_pin(other_owner, &plan));
     assert_eq!(order(&second), [(a, false), (b, false)]);
 
