@@ -1918,16 +1918,28 @@ mod tests {
         assert!(pending.offer(7));
         assert!(!pending.offer(7), "same generation must not schedule twice");
         assert!(!pending.offer(8), "first pending offer wins");
-        assert!(!pending.consume(8), "different generation cannot consume it");
+        assert!(
+            !pending.consume(8),
+            "different generation cannot consume it"
+        );
         assert!(pending.consume(7), "only the first ticket may commit");
         assert!(!pending.consume(7), "replayed ticket is already consumed");
 
         assert!(pending.offer(8));
         pending.cancel();
         assert!(pending.offer(9));
-        assert!(!pending.consume(8), "cancelled task cannot consume newer offer");
-        assert!(pending.consume(9), "a rejected post clears only its own ticket");
-        assert!(pending.offer(9), "failed queue does not wedge a live chooser");
+        assert!(
+            !pending.consume(8),
+            "cancelled task cannot consume newer offer"
+        );
+        assert!(
+            pending.consume(9),
+            "a rejected post clears only its own ticket"
+        );
+        assert!(
+            pending.offer(9),
+            "failed queue does not wedge a live chooser"
+        );
     }
 
     #[test]
