@@ -16,6 +16,8 @@ window=''
 diag_phase='startup'
 diag_previous=''
 diag_last=''
+diag_snapshot=''
+diag_owner_mode=''
 diag_original_active=0
 diag_other_active=0
 diag_owned=0
@@ -30,6 +32,8 @@ cleanup() {
     printf 'Beforeunload failed phase=%s original=%s last=%s previous=%s sameSamples=%s otherSamples=%s ownerPass=%s ocrFail=%s ocrPass=%s\n' \
       "$diag_phase" "$window" "${diag_last:-none}" "${diag_previous:-none}" \
       "$diag_original_active" "$diag_other_active" "$diag_owned" "$diag_ocr_failed" "$diag_ocr_passed" >&2
+    printf 'Beforeunload pre-request client snapshot=%s last owner mode=%s\n' \
+      "${diag_snapshot:-none}" "${diag_owner_mode:-none}" >&2
     timeout 12 python3 "$witness" --diagnose "$window" "$browser_pid" "${diag_last:-0}" >&2 || true
   fi
   for pid in "$browser_pid" "$fixture_pid" "$wm_pid"; do
@@ -39,7 +43,7 @@ cleanup() {
     fi
   done
   if (( result != 0 )); then
-    for log in browser fixture modal window-manager; do
+    for log in browser fixture owner modal window-manager; do
       [[ ! -f "$scratch/$log.log" ]] || tail -n 30 "$scratch/$log.log" >&2
     done
   fi
@@ -174,18 +178,28 @@ physical_page_click() {
   xdotool mousemove --window "$window" "$((width / 2))" "$y" click 1
 }
 
-native_dialog_owner() {
-  local dialog="$1" hint
-  [[ "$dialog" =~ ^[0-9]{1,10}$ && "$dialog" != "$window" ]] || return 1
-  [[ "$(xdotool getwindowpid "$dialog" 2>/dev/null)" == "$browser_pid" ]] || return 1
-  [[ "$(xdotool getwindowname "$dialog" 2>/dev/null)" == 'Leave site?' ]] || return 1
-  hint="$(xprop -id "$dialog" WM_TRANSIENT_FOR 2>/dev/null)" || return 1
-  [[ "$hint" =~ 0x([a-fA-F0-9]{1,8})$ ]] || return 1
-  (( 16#${BASH_REMATCH[1]} == window ))
+snapshot_and_request_close() {
+  local expected="$1"
+  diag_snapshot=''
+  diag_owner_mode=''
+  close_snapshot="$(python3 "$witness" --before-close "$window" "$browser_pid" \
+    "Symul | $expected" 2>"$scratch/owner.log")" || return 1
+  [[ "$close_snapshot" =~ ^[0-9,]+$ ]] || return 1
+  diag_snapshot="$close_snapshot"
+  same_window || return 1
+  [[ "$(xdotool getactivewindow)" == "$window" ]] || return 1
+  exact_get || return 1
+  xdotool key --clearmodifiers alt+F4
+}
+
+native_dialog_ownership() {
+  local dialog="$1" expected="$2"
+  python3 "$witness" --own-modal "$window" "$browser_pid" "Symul | $expected" \
+    "$close_snapshot" "$dialog" 2>"$scratch/owner.log"
 }
 
 wait_and_click_dialog() {
-  local desired="$1" previous="$2" active='' point mx my
+  local desired="$1" previous="$2" expected="$3" active='' mode point mx my
   diag_phase="waiting-$desired"
   diag_previous="$previous"
   diag_last=''
@@ -208,20 +222,26 @@ wait_and_click_dialog() {
         diag_other_active=$((diag_other_active + 1))
       fi
     fi
-    if [[ -n "$active" && "$active" != "$previous" ]] && native_dialog_owner "$active"; then
+    if [[ -n "$active" && "$active" != "$window" && "$active" != "$previous" ]] &&
+      mode="$(native_dialog_ownership "$active" "$expected")"
+    then
+      [[ "$mode" == wm-transient || "$mode" == isolated-causal-no-transient ]] || return 1
+      diag_owner_mode="$mode"
       diag_owned=$((diag_owned + 1))
       if point="$(python3 "$witness" "$active" "$desired" 2>"$scratch/modal.log")"; then
         diag_ocr_passed=$((diag_ocr_passed + 1))
         read -r mx my <<< "$point"
         [[ "$mx" =~ ^[0-9]{1,4}$ && "$my" =~ ^[0-9]{1,4}$ ]] || return 1
         same_window || return 1
-        native_dialog_owner "$active" || return 1
-        [[ "$(xdotool getactivewindow)" == "$active" ]] || return 1
-        # Global XTEST click at the painted label of the verified transient.
+        [[ "$(native_dialog_ownership "$active" "$expected")" == "$mode" ]] || return 1
+        # Global XTEST click at the painted label. Check the full isolated
+        # client world again after moving the pointer, never just focus.
         xdotool mousemove --window "$active" "$mx" "$my"
-        [[ "$(xdotool getactivewindow)" == "$active" ]] || return 1
+        [[ "$(native_dialog_ownership "$active" "$expected")" == "$mode" ]] || return 1
+        exact_get || return 1
         xdotool click 1
         clicked_dialog="$active"
+        printf 'Default beforeunload %s click used verified %s ownership.\n' "$desired" "$mode"
         return 0
       fi
       diag_ocr_failed=$((diag_ocr_failed + 1))
@@ -237,11 +257,10 @@ diag_phase='arm'
 physical_page_click "$((height / 3))"
 wait_page_title 'Beforeunload Trusted Arm'
 exact_get
-same_window
-[[ "$(xdotool getactivewindow)" == "$window" ]]
-xdotool key --clearmodifiers alt+F4
+diag_phase='close-request-cancel'
+snapshot_and_request_close 'Beforeunload Trusted Arm'
 clicked_dialog=''
-wait_and_click_dialog cancel ''
+wait_and_click_dialog cancel '' 'Beforeunload Trusted Arm'
 cancel_dialog="$clicked_dialog"
 diag_phase='after-cancel-click'
 # The modal must be gone and the same owned document must then handle a
@@ -260,10 +279,9 @@ timeout 5 xdotool windowactivate --sync "$window"
 physical_page_click "$((height * 3 / 4))"
 wait_page_title 'Beforeunload Survived One Attempt'
 exact_get
-same_window
-[[ "$(xdotool getactivewindow)" == "$window" ]]
-xdotool key --clearmodifiers alt+F4
-wait_and_click_dialog leave "$cancel_dialog"
+diag_phase='close-request-leave'
+snapshot_and_request_close 'Beforeunload Survived One Attempt'
+wait_and_click_dialog leave "$cancel_dialog" 'Beforeunload Survived One Attempt'
 diag_phase='after-leave-click'
 
 for _ in {1..96}; do

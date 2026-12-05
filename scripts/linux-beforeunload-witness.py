@@ -394,7 +394,127 @@ def diagnose(original, browser_pid, last):
             print(f"diag pixels xid={xid} unavailable={type(error).__name__}", flush=True)
 
 
+# This ownership fallback is valid only for the isolated one-document
+# smoke world. It is not a general-purpose way to recognize a modal.
+ARMED_TITLES = {
+    "Symul | Beforeunload Trusted Arm",
+    "Symul | Beforeunload Survived One Attempt",
+}
+
+
+def exact_client_ids():
+    raw = command("xprop", "-root", "_NET_CLIENT_LIST").strip()
+    pattern = r"_NET_CLIENT_LIST\(WINDOW\):\s*window id #\s*"
+    if not re.fullmatch(pattern + r"0x[0-9a-fA-F]{1,8}(?:,\s*0x[0-9a-fA-F]{1,8})*", raw):
+        raise ValueError("the complete X11 client list could not be read")
+    ids = xids_in(raw)
+    if not 1 <= len(ids) <= 16 or 0 in ids or len(set(ids)) != len(ids):
+        raise ValueError("the complete X11 client list is ambiguous")
+    return set(ids)
+
+
+def exact_active():
+    live = command("xdotool", "getactivewindow").strip()
+    if not re.fullmatch(r"[1-9][0-9]{0,9}", live) or int(live) > 0xffffffff:
+        raise ValueError("no exact foreground XID")
+    return int(live)
+
+
+def client_owner_and_visibility(xid):
+    props = command("xprop", "-id", str(xid), "_NET_WM_PID")
+    owner = extract_properties(props).get("_NET_WM_PID")
+    geometry = command("xwininfo", "-id", str(xid))
+    states = re.findall(
+        r"^\s*Map State:\s*(IsViewable|IsUnViewable|IsUnmapped)\s*$",
+        geometry, re.MULTILINE,
+    )
+    if not isinstance(owner, int) or owner <= 0 or len(states) != 1:
+        raise ValueError("an X11 client has indeterminate ownership or visibility")
+    return owner, states[0] == "IsViewable"
+
+
+def ownership_snapshot(original, browser_pid, document_title, dialog=None, prior=None):
+    if original <= 0 or browser_pid <= 0 or document_title not in ARMED_TITLES:
+        raise ValueError("invalid controlled ownership fixture")
+    if original > 0xffffffff or (dialog is not None and not 0 < dialog <= 0xffffffff):
+        raise ValueError("invalid fixture XID")
+    expected_active = original if dialog is None else dialog
+    if exact_active() != expected_active:
+        raise ValueError("the intended X11 client is not active")
+    all_clients = exact_client_ids()
+    wanted = {original}
+    if dialog is not None:
+        if dialog == original or prior is None or original not in prior or dialog in prior:
+            raise ValueError("the dialog is not a fresh separate client")
+        if all_clients != prior | {dialog}:
+            raise ValueError("another client appeared or disappeared during beforeunload")
+        wanted.add(dialog)
+
+    records = {xid: client_owner_and_visibility(xid) for xid in all_clients}
+    visible = {xid for xid, (_, shown) in records.items() if shown}
+    owned = {xid for xid, (pid, _) in records.items() if pid == browser_pid}
+    if visible != wanted or owned != wanted:
+        raise ValueError("the isolated X11 client world did not match")
+    if command("xdotool", "getwindowname", str(original)).rstrip("\n") != document_title:
+        raise ValueError("the exact armed main document is no longer present")
+
+    mode = None
+    if dialog is not None:
+        if command("xdotool", "getwindowname", str(dialog)).rstrip("\n") != "Leave site?":
+            raise ValueError("not the exact default beforeunload dialog title")
+        hint = command("xprop", "-id", str(dialog), "WM_TRANSIENT_FOR").strip()
+        match = re.fullmatch(
+            r"WM_TRANSIENT_FOR\(WINDOW\):\s*window id #\s*(0x[0-9a-fA-F]{1,8})", hint,
+        )
+        if match and int(match[1], 16) == original:
+            mode = "wm-transient"
+        elif re.fullmatch(r"WM_TRANSIENT_FOR:\s*not found\.", hint):
+            mode = "isolated-causal-no-transient"
+        else:
+            raise ValueError("a foreign or unrecognized native transient property")
+
+    # Re-read the complete client list and active client after the title,
+    # owner and transient queries, never substitute an earlier UI sample.
+    if all_clients != exact_client_ids() or exact_active() != expected_active:
+        raise ValueError("the X11 client world changed during ownership verification")
+    return all_clients, mode
+
+
+def ownership_cli(arguments):
+    before = len(arguments) == 4 and arguments[0] == "--before-close"
+    modal = len(arguments) == 6 and arguments[0] == "--own-modal"
+    if not before and not modal:
+        raise SystemExit("invalid isolated ownership arguments")
+    if not os.environ.get("DISPLAY") or not all(
+        re.fullmatch(r"[1-9][0-9]{0,9}", value) for value in arguments[1:3]
+    ):
+        raise SystemExit("isolated ownership needs a private Xvfb and numeric fixture identities")
+    original, browser_pid = map(int, arguments[1:3])
+    try:
+        if before:
+            clients, _ = ownership_snapshot(original, browser_pid, arguments[3])
+            print(",".join(str(xid) for xid in sorted(clients)))
+        else:
+            raw_prior, raw_dialog = arguments[4:6]
+            if not re.fullmatch(r"[1-9][0-9]{0,9}(?:,[1-9][0-9]{0,9}){0,15}", raw_prior):
+                raise ValueError("invalid pre-close client snapshot")
+            if not re.fullmatch(r"[1-9][0-9]{0,9}", raw_dialog):
+                raise ValueError("invalid candidate dialog identity")
+            listed = list(map(int, raw_prior.split(",")))
+            if len(listed) != len(set(listed)) or max(listed) > 0xffffffff:
+                raise ValueError("ambiguous pre-close client snapshot")
+            _, mode = ownership_snapshot(
+                original, browser_pid, arguments[3], int(raw_dialog), set(listed)
+            )
+            print(mode)
+    except ValueError as error:
+        raise SystemExit(f"Beforeunload ownership not verified: {error}") from None
+
+
 def main():
+    if len(sys.argv) >= 2 and sys.argv[1] in ("--before-close", "--own-modal"):
+        ownership_cli(sys.argv[1:])
+        return
     if len(sys.argv) == 5 and sys.argv[1] == "--diagnose":
         if not os.environ.get("DISPLAY") or not all(
             re.fullmatch(r"[0-9]{1,10}", value) for value in sys.argv[2:]
