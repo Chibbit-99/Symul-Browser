@@ -19,6 +19,7 @@ const KEY_ESCAPE: i32 = 27;
 const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
+const NEW_TAB_WIDTH: i32 = 44;
 
 pub(super) struct Projection {
     caption: String,
@@ -83,6 +84,7 @@ pub(super) struct Picker {
     header: Panel,
     search: Textfield,
     recent_status: LabelButton,
+    new_tab: LabelButton,
     mode: LabelButton,
     // A visible row never changes URLs as new closes arrive. Tabs rechecks
     // snapshot identities against the live bounded stack before opening.
@@ -153,6 +155,15 @@ impl Picker {
         header.add_child_view(Some(&mut recent_status_view));
         header_layout.set_flex_for_view(Some(&mut recent_status_view), 1);
 
+        let mut new_tab_delegate = PickerNewTabButton::new(tabs.clone());
+        let new_tab =
+            label_button_create(Some(&mut new_tab_delegate), Some(&CefString::from("+")))?;
+        new_tab.set_accessible_name(Some(&CefString::from("New tab")));
+        new_tab.set_focusable(1);
+        new_tab.set_enabled(0);
+        new_tab.set_visible(0);
+        header.add_child_view(Some(&mut View::from(&new_tab)));
+
         let mut mode_delegate = PickerModeButton::new(tabs.clone());
         let mode = label_button_create(
             Some(&mut mode_delegate),
@@ -188,6 +199,7 @@ impl Picker {
             header,
             search,
             recent_status,
+            new_tab,
             mode,
             recent: Rc::new(RefCell::new(None)),
             empty,
@@ -214,6 +226,25 @@ impl Picker {
         let _ = self.recent.replace(entries);
     }
 
+    pub(super) fn owns_live_new_tab(&self, window: &Window, button: &Button) -> bool {
+        if self.recent_mode()
+            || self.panel.is_drawn() == 0
+            || self.new_tab.is_drawn() == 0
+            || self.new_tab.is_enabled() == 0
+        {
+            return false;
+        }
+        let Some(owner) = self.panel.window() else {
+            return false;
+        };
+        let Some(mut parent) = button.parent_view() else {
+            return false;
+        };
+        owner.is_same(Some(&mut View::from(window))) != 0
+            && self.header.is_same(Some(&mut parent)) != 0
+            && self.new_tab.is_same(Some(&mut View::from(button))) != 0
+    }
+
     pub(super) fn focus_mode(&self) {
         self.mode.request_focus();
     }
@@ -232,6 +263,7 @@ impl Picker {
         view: &Projection,
         appearance: ChromeAppearance,
         can_open_tab: bool,
+        normal_picker: bool,
     ) {
         if !view.expanded {
             let _ = self.recent.borrow_mut().take();
@@ -247,6 +279,17 @@ impl Picker {
 
         self.search.set_visible(i32::from(!is_recent));
         self.recent_status.set_visible(i32::from(is_recent));
+        let show_new_tab = normal_picker && view.expanded && !is_recent;
+        self.new_tab.set_visible(i32::from(show_new_tab));
+        self.new_tab
+            .set_enabled(i32::from(show_new_tab && can_open_tab));
+        let hint = if can_open_tab {
+            "New tab"
+        } else {
+            "Tab limit reached"
+        };
+        self.new_tab.set_tooltip_text(Some(&CefString::from(hint)));
+        appearance.apply_tab(&self.new_tab, false);
         let (mode_text, mode_name) = if is_recent {
             ("Open tabs", "Return to open tabs")
         } else {
@@ -358,6 +401,29 @@ impl ResultControl {
         self.button.set_text(Some(&CefString::from("")));
         self.button.set_accessible_name(Some(&CefString::from("")));
         self.button.set_visible(0);
+    }
+}
+
+wrap_button_delegate! {
+    struct PickerNewTabButton {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: NEW_TAB_WIDTH, height: 34 }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button) else { return };
+            if currently_on(ThreadId::UI) == 0 || button.is_valid() == 0 {
+                return;
+            }
+            let Some(window) = button.window() else { return };
+            tabs.new_tab_from_live_picker(&window, button);
+        }
     }
 }
 

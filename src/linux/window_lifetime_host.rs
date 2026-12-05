@@ -125,6 +125,12 @@ enum OwnerKind {
     FixtureSecondary,
 }
 
+impl OwnerKind {
+    const fn is_normal(self) -> bool {
+        matches!(self, Self::Primary | Self::Secondary)
+    }
+}
+
 /// The native window delegate and Tabs share this owner, but it retains neither
 /// of them nor any native Window/Browser handles.
 pub(super) struct WindowOwner {
@@ -138,6 +144,10 @@ pub(super) struct WindowOwner {
 }
 
 impl WindowOwner {
+    pub(super) fn is_normal(&self) -> bool {
+        self.kind.is_normal()
+    }
+
     pub(super) fn pin_fresh_tabs(self: &Rc<Self>) -> Rc<Tabs> {
         let tabs = Rc::new(Tabs::default());
         tabs.bind_window_owner(Rc::clone(self));
@@ -392,4 +402,16 @@ wrap_task! {
 pub(super) fn inconsistent(message: &str) -> ! {
     eprintln!("Symul native lifetime invariant: {message}");
     std::process::abort()
+}
+
+#[cfg(test)]
+mod owner_kind_tests {
+    use super::OwnerKind;
+
+    #[test]
+    fn only_the_two_ordinary_owner_kinds_enable_browser_controls() {
+        assert!(OwnerKind::Primary.is_normal());
+        assert!(OwnerKind::Secondary.is_normal());
+        assert!(!OwnerKind::FixtureSecondary.is_normal());
+    }
 }

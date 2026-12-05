@@ -396,7 +396,7 @@ finally:
 PY
 }
 wait_recent_paint() {
-  local mode="$1" last="not painted" height ink stable=0
+  local mode="$1" checkpoint="${2:-$1}" last="not painted" height ink stable=0
   for _ in {1..40}; do
     if last="$(recent_paint 2>"$scratch/recent-paint.log")"; then
       read -r height ink <<< "$last"
@@ -414,7 +414,8 @@ wait_recent_paint() {
     fi
     sleep 0.15
   done
-  printf 'Recent fixture did not paint %s: edge/glyph pixels=%s\n' "$mode" "$last" >&2
+  printf 'Recent fixture did not paint %s (%s): edge/glyph pixels=%s; client title=%s\n' \
+    "$mode" "$checkpoint" "$last" "$(xdotool getwindowname "$window" 2>/dev/null || true)" >&2
   cat "$scratch/recent-paint.log" >&2
   return 1
 }
@@ -764,12 +765,14 @@ capped_recent_exact="$(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.lo
 menu_baseline
 xdotool key --clearmodifiers ctrl+shift+a
 wait_recent_paint full-live
+# At cap the disabled New tab is skipped, so one Tab reaches Recently closed.
 xdotool key --clearmodifiers --delay 100 Tab space
-wait_recent_paint two-recent
+wait_recent_paint two-recent 'enter at tab limit'
+wait_title 'Symul Extra Tab 5'
 # The first visible recent row is Extra 6. At cap its native button is
 # disabled: clicking it cannot close the panel or navigate any fixture.
 xdotool mousemove --window "$window" 150 "$((menu_origin + 54))" click 1
-wait_recent_paint two-recent
+wait_recent_paint two-recent 'click disabled row at tab limit'
 wait_title 'Symul Extra Tab 5'
 [[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$capped_recent_total" ]]
 xdotool key --clearmodifiers Escape
@@ -784,8 +787,10 @@ wait_title 'Symul Extra Tab 5'
 # Offline Start is not captured. Reopen the retained first recent entry
 # using the picker itself, not the newest-only keyboard shortcut.
 menu_baseline
-xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab space
-wait_recent_paint two-recent
+# With one free slot, the extra Tab traverses the enabled New tab control.
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab Tab space
+wait_recent_paint two-recent 'enter with one free slot'
+wait_title 'Symul Extra Tab 5'
 xdotool key --clearmodifiers --delay 100 Tab space
 wait_title 'Symul Extra Tab 6'
 (( $(grep -cF '"GET /symul-extra-6 HTTP/' "$scratch/fixture.log") == capped_recent_exact + 1 ))
@@ -999,14 +1004,14 @@ recent_four_before="$(grep -cF '"GET /symul-extra-4 HTTP/' "$scratch/fixture.log
 recent_three_before="$(grep -cF '"GET /symul-extra-3 HTTP/' "$scratch/fixture.log")"
 recent_noop_hits="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 menu_baseline
-xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab space
+xdotool key --clearmodifiers --delay 100 ctrl+shift+a Tab Tab space
 # Neither opening Recent nor Escape is a navigation.
 xdotool key --clearmodifiers Escape
 wait_menu menu-hidden
 wait_title 'Symul Extra Tab 2'
 [[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$recent_noop_hits" ]]
-# Escape restored the summary. Space opens ordinary live search again.
-xdotool key --clearmodifiers --delay 100 space Tab space
+# Escape restored the summary. Space opens live search, then Tab walks past New tab.
+xdotool key --clearmodifiers --delay 100 space Tab Tab space
 # Focus remains on the mode control; Tab twice chooses the older Extra 4.
 xdotool key --clearmodifiers --delay 100 Tab Tab space
 wait_title 'Symul Extra Tab 4'
@@ -1077,8 +1082,9 @@ wait_compact_test_width 320
 menu_baseline
 xdotool key --clearmodifiers ctrl+shift+a
 wait_recent_paint fresh-live
-xdotool key --clearmodifiers --delay 100 Tab space
-wait_recent_paint empty-recent
+xdotool key --clearmodifiers --delay 100 Tab Tab space
+wait_recent_paint empty-recent 'enter with one live tab'
+wait_title 'Local Fixture Ready'
 xdotool key --clearmodifiers Escape
 wait_menu menu-hidden
 wait_title 'Local Fixture Ready'
