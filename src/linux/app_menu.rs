@@ -485,7 +485,10 @@ mod page_audio_tests {
     #[test]
     fn labels_expose_the_current_page_action_without_claiming_device_audio() {
         assert_eq!(page_audio_labels(Some(false)), ("Mute", "Mute this page"));
-        assert_eq!(page_audio_labels(Some(true)), ("Unmute", "Unmute this page"));
+        assert_eq!(
+            page_audio_labels(Some(true)),
+            ("Unmute", "Unmute this page")
+        );
         assert_eq!(
             page_audio_labels(None),
             ("Mute", "Page sound control unavailable")
