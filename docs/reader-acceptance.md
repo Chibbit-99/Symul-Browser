@@ -4,7 +4,7 @@
 appearance controls, no rendered Reader surface, no profile-scoped persistence of Reader
 preferences, and no private window. The four scenarios below are the acceptance contract
 for when those exist. They adapt the behavioral checkpoints of the old repository's draft
-[PR #36](https://github.com/Chibbit-99/scBrowser-in-rust/pull/36) to Symul's architecture
+[PR #36](legacy-evidence.md#reader-acceptance) to Symul's architecture
 and test conventions; that PR's test implementation is behavioral reference only. Until
 adapted tests pass against Symul's native Reader, this document is a specification and the
 checks in `tests/reader_acceptance.rs` stay `#[ignore]`d with reasons. No portable model
