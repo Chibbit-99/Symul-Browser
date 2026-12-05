@@ -574,3 +574,68 @@ fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
     );
     assert_eq!(store.0.get(), Some(high_water));
 }
+
+#[test]
+fn same_bytes_and_release_metadata_do_not_make_offers_interchangeable_across_targets() {
+    let primary_manifest = manifest(10, LATER);
+    let scopes = [
+        (
+            Target {
+                channel: Channel::Preview,
+                ..TARGET
+            },
+            10,
+        ),
+        (
+            Target {
+                artifact: ArtifactKind::AppImage,
+                ..TARGET
+            },
+            11,
+        ),
+    ];
+
+    for (secondary_target, target_offset) in scopes {
+        // Change only the signed channel or artifact-kind marker. Both records describe
+        // the same version, sequence, validity interval, length and digest.
+        let mut secondary_manifest = primary_manifest;
+        secondary_manifest[target_offset] = 2;
+        let mut primary = policy(&[primary_manifest]);
+        let mut secondary = Policy::new(
+            secondary_target,
+            INSTALLED,
+            None,
+            FixtureOnly(vec![secondary_manifest]),
+            FixtureStore::default(),
+        )
+        .unwrap();
+        let primary_offer = available(primary.evaluate(&primary_manifest, SIGNATURE, NOW));
+        let secondary_offer = available(secondary.evaluate(&secondary_manifest, SIGNATURE, NOW));
+        let primary_checkpoint = primary.checkpoint().unwrap();
+        let secondary_checkpoint = secondary.checkpoint().unwrap();
+        assert_eq!(primary_checkpoint.target, TARGET);
+        assert_eq!(secondary_checkpoint.target, secondary_target);
+        assert_eq!(primary_checkpoint.sequence, secondary_checkpoint.sequence);
+        assert_eq!(primary_offer.version(), secondary_offer.version());
+        assert_eq!(primary_offer.expires_at(), secondary_offer.expires_at());
+
+        assert_eq!(
+            primary.match_artifact_measurement(&secondary_offer, ARTIFACT, NOW),
+            Err(Reject::StaleOffer)
+        );
+        assert_eq!(
+            secondary.match_artifact_measurement(&primary_offer, ARTIFACT, NOW),
+            Err(Reject::StaleOffer)
+        );
+        assert_eq!(
+            primary.match_artifact_measurement(&primary_offer, ARTIFACT, NOW),
+            Ok(())
+        );
+        assert_eq!(
+            secondary.match_artifact_measurement(&secondary_offer, ARTIFACT, NOW),
+            Ok(())
+        );
+        assert_eq!(primary.checkpoint(), Some(primary_checkpoint));
+        assert_eq!(secondary.checkpoint(), Some(secondary_checkpoint));
+    }
+}
