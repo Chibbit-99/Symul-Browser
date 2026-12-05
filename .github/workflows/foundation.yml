@@ -53,7 +53,7 @@ jobs:
       - name: Install the isolated Linux test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool xvfb
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
       - name: Build the native executable
         run: cargo +stable build --locked --bin symul --features desktop
       - name: Validate lint
