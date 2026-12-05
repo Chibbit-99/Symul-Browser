@@ -38,6 +38,14 @@ jobs:
           cargo +stable generate-lockfile --offline --manifest-path "$manifest"
           cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
           cargo +stable test --offline --locked --manifest-path "$manifest"
+      - name: Test the standalone offline bundle crate offline
+        run: |
+          manifest=crates/symul-offline-bundle/Cargo.toml
+          cargo +stable fmt --manifest-path "$manifest" -- --check
+          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
+          cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo +stable test --offline --locked --manifest-path "$manifest"
+          cargo +stable build --offline --locked --manifest-path "$manifest" --example stage_moved_bundle
       - name: Check cross-origin fixture server
         run: python3 -m unittest discover -s tests -p test_image_rule_fixture.py -v
       - name: Check preview launcher validation on synthetic files
@@ -71,6 +79,7 @@ jobs:
           grep -q 'linux::find_bar::tests::' <<< "$listed"
           env LD_PRELOAD="${libraries[0]}" "$native_test"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-suggestion-dismissal.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-image-rule-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
           history_json="$(cargo +stable test --locked --features desktop --test linux-history-fixture --no-run --message-format=json)"
           history_test="$(printf '%s\n' "$history_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-history-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
@@ -79,6 +88,7 @@ jobs:
           split_test="$(printf '%s\n' "$split_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-split-geometry-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           normal_tree="$(cargo +stable tree --locked --edges normal)"
           if grep -Fq 'symul-layout' <<< "$normal_tree"; then exit 1; fi
+          if grep -Fq 'symul-offline-bundle' <<< "$normal_tree"; then exit 1; fi
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}" pointer
           offline_json="$(cargo +stable test --locked --features desktop --test linux-offline-save-fixture --no-run --message-format=json)"
@@ -87,3 +97,6 @@ jobs:
           private_json="$(cargo +stable test --locked --features desktop --test linux-private-context-fixture --no-run --message-format=json)"
           private_test="$(printf '%s\n' "$private_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-private-context-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-private-context-fixture.sh "$private_test" "${libraries[0]}"
+          lifetime_json="$(cargo +stable test --locked --features desktop --test linux-window-lifetime-fixture --no-run --message-format=json)"
+          lifetime_test="$(printf '%s\n' "$lifetime_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-lifetime-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-window-lifetime-fixture.sh "$lifetime_test" "${libraries[0]}"
