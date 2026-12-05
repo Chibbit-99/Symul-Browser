@@ -86,8 +86,8 @@ fn available(result: Result<Decision, Reject>) -> Offer {
 #[test]
 fn denied_by_default_and_mutated_bytes_cannot_advance_state() {
     let original = manifest(10, LATER);
-    let mut unconfigured = Policy::new(TARGET, INSTALLED, None, (), FixtureStore::default())
-        .unwrap();
+    let mut unconfigured =
+        Policy::new(TARGET, INSTALLED, None, (), FixtureStore::default()).unwrap();
     assert_eq!(
         unconfigured.evaluate(&original, SIGNATURE, NOW),
         Err(Reject::Unauthenticated)
@@ -118,8 +118,14 @@ fn parser_and_signature_bounds_are_checked_before_the_boundary() {
             panic!("oversized or missing input crossed the boundary");
         }
     }
-    let mut policy = Policy::new(TARGET, INSTALLED, None, PanicIfUsed, FixtureStore::default())
-        .unwrap();
+    let mut policy = Policy::new(
+        TARGET,
+        INSTALLED,
+        None,
+        PanicIfUsed,
+        FixtureStore::default(),
+    )
+    .unwrap();
     let m = manifest(10, LATER);
     let mut appended = m.to_vec();
     appended.push(0);
@@ -392,7 +398,10 @@ fn failed_or_uncertain_storage_never_exposes_a_new_decision() {
 
     let first = manifest(10, LATER);
     let second = manifest(11, FUTURE_VERSION);
-    for error in [CheckpointWriteError::Conflict, CheckpointWriteError::Unavailable] {
+    for error in [
+        CheckpointWriteError::Conflict,
+        CheckpointWriteError::Unavailable,
+    ] {
         let mut p = Policy::new(
             TARGET,
             INSTALLED,
