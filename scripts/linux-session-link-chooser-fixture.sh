@@ -155,6 +155,7 @@ choose_edge() { edge "$1" "$(($2 + 34 + 28 * $3))"; }
 ocr() {
   at "$1" || return 1
   timeout -k 1s 4s python3 - "$@" 2>"$scratch/ocr.log" <<'OCR'
+from collections import Counter
 import ctypes as c
 import hashlib
 import re
@@ -189,6 +190,31 @@ finally:
     x.XDestroyImage(img)
     x.XCloseDisplay(d)
 wanted, mode = sys.argv[5:]
+def heading_shape(pixels, width, height, zoom):
+    # Disabled heading ink keeps its shape when the flexible header shifts
+    # sideways. Compare the same complete native raster, not OCR spelling.
+    rows = [[tuple(pixels[i:i+3]) for x in range(width)
+             for i in (3 * zoom * (y * width * zoom + x),)]
+            for y in range(height)]
+    palette = Counter(color for row in rows for color in row)
+    background, _ = palette.most_common(1)[0]
+    ink = {(x, y) for y, row in enumerate(rows) for x, color in enumerate(row)
+           if max(abs(a-b) for a,b in zip(color, background)) >= 36}
+    if not ink:
+        raise SystemExit("native heading ink missing")
+    left, right = min(x for x, _ in ink), max(x for x, _ in ink)
+    top, bottom = min(y for _, y in ink), max(y for _, y in ink)
+    w, h = right-left+1, bottom-top+1
+    if not (left >= 2 and top >= 1 and right <= width-3 and bottom <= height-2
+            and 38 <= w <= 103 and 7 <= h <= 19):
+        raise SystemExit(f"heading paint is incomplete or outside its clip ({w}x{h})")
+    shape = bytes((x, y) in ink for y in range(top, bottom+1) for x in range(left, right+1))
+    return f"{w}:{h}:{hashlib.sha256(shape).hexdigest()}"
+
+
+if mode == "heading":
+    print(heading_shape(pixels, width, height, zoom))
+    raise SystemExit(0)
 if mode == "paint":
     colors = {bytes(pixels[i:i+3]) for i in range(0, len(pixels), 3)}
     if len(colors) < 3:
@@ -205,8 +231,6 @@ if mode == "route":
     # OCR can split the two strokes of the small 'tt' in http. Accept
     # only that substitution, not any extra suffix after the exact path.
     caption = re.sub(r"^([1-6])h(?:it|ti)p", r"\1http", caption)
-if wanted == "folderedlinks" and caption == "foalderedlinks":
-    caption = wanted  # One raster OCR variant of the full, unclipped heading.
 if mode not in ("all", "route") or caption != wanted:
     raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}")
 boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
@@ -229,6 +253,26 @@ chooser() {
   wait_for 8 trigger "$1" "$2" && point "$1" "$found_x" "$found_y" &&
     wait_for 8 choose_edge "$1" "$2" "$3" &&
     wait_for 8 seen "$1" 8 "$(($2 + 6))" 180 chooselink all
+}
+heading_paint() { ocr "$1" 8 "$(($2 + 6))" "$3" '' heading; }
+stable_heading() {
+  local shape
+  shape=$(heading_paint "$1" "$2" "$3") || return 1
+  [[ "$shape" =~ ^[0-9]+:[0-9]+:[a-f0-9]{64}$ && "$shape" != "$4" ]] || return 1
+  [[ "$shape" == "$previous_heading" ]] || { previous_heading=$shape; return 1; }
+  current_heading=$shape
+}
+read_heading() {
+  local previous_heading=''
+  wait_for 8 stable_heading "$1" "$2" "$3" "$4"
+}
+same_heading() {
+  local actual
+  actual=$(heading_paint "$1" "$2" "$3") || return 1
+  if [[ "$actual" != "$4" ]]; then
+    printf 'Heading glyph shape differs: expected %s, actual %s\n' "$4" "$actual"       >"$scratch/ocr.log"
+    return 1
+  fi
 }
 selection_paint() { ocr "$1" 65 "$(($2 + 90))" 190 '' paint; }
 stable_selection() {
@@ -264,18 +308,24 @@ go "$other" second && wait_for 8 title "$other" 'Choice Second' ||
   fail 'Missing the independent source.'
 baseline=$'/source\n/second'
 phase='seed one Unfiled link and three same-folder links'
-front "$first" && wait_for 8 edge "$first" "$base" && links "$first" "$base" ||
-  fail 'Session Links did not open at the established narrow height.'
+front "$first" && wait_for 8 edge "$first" "$base" && links "$first" "$base" &&
+  read_heading "$first" "$base" 155 '' ||
+  fail 'Session Links did not open at the established narrow height with a complete heading.'
+unfiled_heading=$current_heading
 add "$first" "$base" "$root/u?mark=unfiled" &&
   slot "$first" 208 "$base" 0 && wait_for 8 edge "$first" "$((base + 146))" &&
   fill "$first" 'Field notes' && slot "$first" 266 "$base" 2 &&
   wait_for 8 edge "$first" "$((base + 118))" && slot "$first" 138 "$base" 3 &&
-  wait_for 8 edge "$first" "$((base + 146))" || fail 'Could not create and enter the one folder.'
+  wait_for 8 edge "$first" "$((base + 146))" &&
+  wait_for 8 seen "$first" 65 "$((base + 90))" 190 nosessionlinks all &&
+  read_heading "$first" "$base" 155 "$unfiled_heading" ||
+  fail 'Could not prove the empty folder and its distinct complete native heading.'
+folder_heading=$current_heading
 add "$first" "$base" "$root/a?mark=first#section" &&
   add "$first" "$base" "$root/b?mark=mid" &&
   add "$first" "$base" "$root/c?mark=last" &&
   read_selection "$first" "$base" '' &&
-  wait_for 8 seen "$first" 8 "$((base + 6))" 105 folderedlinks all &&
+  wait_for 8 same_heading "$first" "$base" 105 "$folder_heading" &&
   requests_are "$baseline" ||
   fail 'The narrow folder heading or three in-folder records did not paint without a fetch.'
 third_paint=$current_paint
