@@ -51,7 +51,10 @@ fn pinning_appends_to_existing_prefix_and_leaves_selection_and_focus_alone() {
         tab(c, false),
         tab(d, false),
     ];
-    assert_eq!(plan.order_if_current(scope, &before), Some(after.as_slice()));
+    assert_eq!(
+        plan.order_if_current(scope, &before),
+        Some(after.as_slice())
+    );
     assert_eq!(chrome.view(1600).active, original_active);
     assert_eq!(chrome.take_focus_request(), expected_focus);
 }
@@ -77,7 +80,10 @@ fn unpinning_inserts_after_remaining_pinned_tabs_without_reordering_others() {
         tab(d, false),
         tab(e, false),
     ];
-    assert_eq!(plan.order_if_current(scope, &before), Some(after.as_slice()));
+    assert_eq!(
+        plan.order_if_current(scope, &before),
+        Some(after.as_slice())
+    );
 }
 
 #[test]
@@ -89,11 +95,17 @@ fn first_pin_and_last_unpin_can_change_state_without_moving_the_tab() {
     let pin = plan_pin(scope, &unpinned, intent(scope, a, true))
         .unwrap()
         .unwrap();
-    assert_eq!(pin.order_if_current(scope, &unpinned), Some(pinned.as_slice()));
+    assert_eq!(
+        pin.order_if_current(scope, &unpinned),
+        Some(pinned.as_slice())
+    );
     let unpin = plan_pin(scope, &pinned, intent(scope, a, false))
         .unwrap()
         .unwrap();
-    assert_eq!(unpin.order_if_current(scope, &pinned), Some(unpinned.as_slice()));
+    assert_eq!(
+        unpin.order_if_current(scope, &pinned),
+        Some(unpinned.as_slice())
+    );
 }
 
 #[test]
