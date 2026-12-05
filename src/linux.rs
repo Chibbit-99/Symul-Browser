@@ -1,7 +1,6 @@
 //! Linux CEF host for the first Symul desktop milestone.
 
 use std::{
-    cell::Cell,
     env, io,
     path::{Path, PathBuf},
     ptr,
@@ -40,14 +39,17 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
-#[cfg(test)]
 mod window_lifetime;
+#[cfg(test)]
+pub(super) mod window_lifetime_fixture;
+mod window_lifetime_host;
 
 use tabs::Tabs;
+use window_lifetime::BrowserTicket;
+use window_lifetime_host::{ProcessLifetime, WindowOwner, inconsistent};
 
 const APP_NAME: &str = "Symul";
 const FIRST_TAB_ERROR: &str = "Could not prepare the first tab";
-type StartupError = Rc<Cell<Option<&'static str>>>;
 
 pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
@@ -64,7 +66,9 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination = if let Some(initial) = offline_save_fixture::prepare_primary()? {
+    let destination = if let Some(initial) = window_lifetime_fixture::prepare_primary()? {
+        initial
+    } else if let Some(initial) = offline_save_fixture::prepare_primary()? {
         initial
     } else if history_fixture::prepare_primary()? || split_geometry_fixture::prepare_primary()? {
         launch::destination([] as [&str; 0])?
@@ -83,8 +87,8 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         locales_dir_path: cef_path(&runtime.join("locales"))?,
         ..Settings::default()
     };
-    let startup_error = StartupError::default();
-    let mut app = SymulApp::new(destination, Rc::clone(&startup_error), Rc::default());
+    let lifetime = Rc::new(ProcessLifetime::default());
+    let mut app = SymulApp::new(destination, Rc::clone(&lifetime), Rc::default());
     if initialize(
         Some(main_args),
         Some(&settings),
@@ -95,12 +99,15 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         return Err(io::Error::other("Could not initialize CEF with the sandbox enabled").into());
     }
 
-    if startup_error.get().is_none() {
+    if !lifetime.finished() {
         run_message_loop();
+    }
+    if !lifetime.finished() {
+        inconsistent("the CEF loop stopped before the application drained");
     }
     shutdown();
     drop(app);
-    if let Some(error) = startup_error.get() {
+    if let Some(error) = lifetime.error() {
         return Err(io::Error::other(error).into());
     }
     Ok(0)
@@ -143,15 +150,10 @@ fn resource_directory() -> io::Result<PathBuf> {
         })
 }
 
-fn report_startup_error(slot: &StartupError, message: &'static str) {
-    slot.set(Some(message));
-    quit_message_loop();
-}
-
 wrap_app! {
     struct SymulApp {
         destination: String,
-        startup_error: StartupError,
+        lifetime: Rc<ProcessLifetime>,
         tabs: Rc<Tabs>,
     }
 
@@ -159,7 +161,7 @@ wrap_app! {
         fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
             Some(FirstWindow::new(
                 self.destination.clone(),
-                Rc::clone(&self.startup_error),
+                Rc::clone(&self.lifetime),
                 Rc::clone(&self.tabs),
             ))
         }
@@ -179,19 +181,28 @@ wrap_app! {
 wrap_browser_process_handler! {
     struct FirstWindow {
         destination: String,
-        startup_error: StartupError,
+        lifetime: Rc<ProcessLifetime>,
         tabs: Rc<Tabs>,
     }
 
     impl BrowserProcessHandler {
         fn on_context_initialized(&self) {
+            let owner = self.lifetime.primary();
+            self.tabs.bind_window_owner(Rc::clone(&owner));
+            #[cfg(test)]
+            window_lifetime_fixture::register_primary(owner.fixture_id());
             let mut window_delegate = HostWindow::new(
                 self.destination.clone(),
-                Rc::clone(&self.startup_error),
+                Rc::clone(&owner),
                 Rc::clone(&self.tabs),
             );
-            if window_create_top_level(Some(&mut window_delegate)).is_none() {
-                report_startup_error(&self.startup_error, "Could not create the main window");
+            let window = window_create_top_level(Some(&mut window_delegate));
+            if window.is_none() {
+                owner.create_aborted();
+            }
+            #[cfg(test)]
+            if let Some(window) = window.as_ref() {
+                window_lifetime_fixture::start_secondary(&owner, window);
             }
         }
     }
@@ -232,7 +243,7 @@ wrap_browser_view_delegate! {
 wrap_window_delegate! {
     struct HostWindow {
         destination: String,
-        startup_error: StartupError,
+        owner: Rc<WindowOwner>,
         tabs: Rc<Tabs>,
     }
 
@@ -253,7 +264,10 @@ wrap_window_delegate! {
         }
 
         fn on_window_created(&self, window: Option<&mut Window>) {
-            let Some(window) = window else { return };
+            let Some(window) = window else {
+                inconsistent("native window creation omitted its window");
+            };
+            self.owner.created(window);
             let installed = self.tabs.install(window, &self.destination);
             #[cfg(test)]
             let installed = installed.filter(|_| {
@@ -261,15 +275,12 @@ wrap_window_delegate! {
                     && offline_save_fixture::attach(window, &self.tabs)
                     && split_geometry_fixture::attach(window, &self.tabs)
             });
-            if installed.is_none() {
-                // OnWindowCreated may still be on the native creation stack.
-                // Tear down the window normally on the UI loop before shutdown.
-                let mut cleanup = CloseFailedFirstWindow::new(
-                    window.clone(),
-                    Rc::clone(&self.startup_error),
-                );
+            if installed.is_none() || !self.owner.installed() {
+                self.owner.install_failed(FIRST_TAB_ERROR);
+                // Do not close the native window on the creation stack.
+                let mut cleanup = CloseFailedFirstWindow::new(window.clone());
                 if post_task(ThreadId::UI, Some(&mut cleanup)) == 0 {
-                    report_startup_error(&self.startup_error, FIRST_TAB_ERROR);
+                    inconsistent("could not schedule normal close after installation failure");
                 }
                 return;
             }
@@ -335,16 +346,23 @@ wrap_window_delegate! {
             }
         }
 
-        fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+        fn on_window_destroyed(&self, window: Option<&mut Window>) {
+            let Some(window) = window else {
+                inconsistent("native window destruction omitted its window");
+            };
+            if !self.owner.begin_destroy(window) {
+                return;
+            }
             #[cfg(test)]
             {
                 history_fixture::note_window_destroyed();
                 offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();
             }
-            if self.tabs.window_destroyed() {
-                quit_message_loop();
-            }
+            self.tabs.window_destroyed();
+            // Tab cleanup can synchronously emit OnBeforeClose. Those callbacks
+            // must finish before the final window receipt can cause shutdown.
+            self.owner.finish_destroy();
         }
     }
 }
@@ -352,12 +370,10 @@ wrap_window_delegate! {
 wrap_task! {
     struct CloseFailedFirstWindow {
         window: Window,
-        startup_error: StartupError,
     }
 
     impl Task {
         fn execute(&self) {
-            self.startup_error.set(Some(FIRST_TAB_ERROR));
             self.window.close();
         }
     }
@@ -367,11 +383,12 @@ wrap_client! {
     struct PageClient {
         tabs: Weak<Tabs>,
         id: TabId,
+        ticket: Option<BrowserTicket>,
     }
 
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
-            Some(MainViewLifetime::new(self.tabs.clone(), self.id))
+            Some(MainViewLifetime::new(self.tabs.clone(), self.id, self.ticket))
         }
 
         fn input_handler(&self) -> Option<InputHandler> {
@@ -493,6 +510,7 @@ wrap_life_span_handler! {
     struct MainViewLifetime {
         tabs: Weak<Tabs>,
         id: TabId,
+        ticket: Option<BrowserTicket>,
     }
 
     impl LifeSpanHandler {
@@ -515,9 +533,11 @@ wrap_life_span_handler! {
             1
         }
 
-        fn on_after_created(&self, _browser: Option<&mut Browser>) {
+        fn on_after_created(&self, browser: Option<&mut Browser>) {
             if let Some(tabs) = self.tabs.upgrade() {
-                tabs.browser_created(self.id);
+                tabs.browser_created(self.id, self.ticket, browser.as_deref());
+            } else if self.ticket.is_some() {
+                inconsistent("a reserved browser lost its tab owner during creation");
             }
         }
 
@@ -531,13 +551,24 @@ wrap_life_span_handler! {
         }
 
         fn on_before_close(&self, browser: Option<&mut Browser>) {
-            if let Some(tabs) = self.tabs.upgrade() {
-                let identifier = browser.as_ref().map(|browser| browser.identifier());
-                let window = navigation::window_for_browser(browser);
-                if tabs.browser_closed(self.id, identifier, window.as_ref()) {
-                    quit_message_loop();
+            let Some(tabs) = self.tabs.upgrade() else {
+                if self.ticket.is_some() {
+                    inconsistent("a reserved browser lost its tab owner during close");
+                }
+                return;
+            };
+            let identifier = browser.as_ref().map(|browser| browser.identifier());
+            if let Some(ticket) = self.ticket {
+                if !identifier.is_some_and(|identifier| identifier > 0) {
+                    inconsistent("native browser close omitted its registered identity");
+                }
+                if !tabs.acknowledge_browser_close(ticket, identifier) {
+                    return;
                 }
             }
+            let window = navigation::window_for_browser(browser);
+            tabs.browser_closed(self.id, identifier, window.as_ref());
+            tabs.browser_close_cleanup_complete();
         }
     }
 }

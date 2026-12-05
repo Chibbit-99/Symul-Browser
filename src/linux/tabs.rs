@@ -1,7 +1,7 @@
 //! Live Linux tab views driven by the renderer-independent Chrome model.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::{Cell, OnceCell, RefCell},
     collections::{HashMap, HashSet},
     rc::{Rc, Weak},
 };
@@ -32,6 +32,8 @@ use super::{
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
     tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
+    window_lifetime::BrowserTicket,
+    window_lifetime_host::{self, WindowOwner},
 };
 
 const MAX_TABS: usize = 6;
@@ -139,6 +141,7 @@ struct LiveView {
 
 #[derive(Default)]
 pub(super) struct Tabs {
+    window_owner: OnceCell<Rc<WindowOwner>>,
     appearance: Cell<ChromeAppearance>,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
@@ -161,6 +164,12 @@ pub(super) struct Tabs {
 }
 
 impl Tabs {
+    pub(super) fn bind_window_owner(&self, owner: Rc<WindowOwner>) {
+        if self.window_owner.set(owner).is_err() {
+            window_lifetime_host::inconsistent("a tab owner was bound twice");
+        }
+    }
+
     pub(super) fn install(self: &Rc<Self>, window: &Window, initial_address: &str) -> Option<()> {
         let navigation = navigation::toolbar(window, Rc::downgrade(self))?;
         let suggestions = SuggestionList::build(Rc::downgrade(self))?;
@@ -606,13 +615,26 @@ impl Tabs {
         let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
         let deck = window.view_for_id(CONTENT_DECK)?.as_panel()?;
         let deck_layout = content_deck::layout(&deck)?;
+        let owner = self.window_owner.get();
+        if owner.is_none() && !cfg!(test) {
+            return None;
+        }
         let id = self.model.borrow_mut().open_tab("")?;
+        let ticket = if let Some(owner) = owner {
+            let Some(ticket) = owner.reserve_browser(window) else {
+                self.model.borrow_mut().close_tab(id);
+                return None;
+            };
+            Some(ticket)
+        } else {
+            None
+        };
         let mut button_delegate = TabButton::new(Rc::downgrade(self), id);
         let button = label_button_create(
             Some(&mut button_delegate),
             Some(&CefString::from("Untitled tab")),
         );
-        let mut client = PageClient::new(Rc::downgrade(self), id);
+        let mut client = PageClient::new(Rc::downgrade(self), id, ticket);
         let mut view_delegate = PageViewStyle::new();
         let view = button.as_ref().and_then(|_| {
             browser_view_create(
@@ -625,6 +647,11 @@ impl Tabs {
             )
         });
         let (Some(button), Some(view)) = (button, view) else {
+            // The BrowserView factory only prepares a view; no native browser
+            // can be created before a successful attach.
+            if let (Some(owner), Some(ticket)) = (owner, ticket) {
+                owner.abort_browser(ticket);
+            }
             self.model.borrow_mut().close_tab(id);
             return None;
         };
@@ -638,6 +665,36 @@ impl Tabs {
         });
         strip.add_child_view(Some(&mut View::from(&button)));
         content_deck::mount(&deck, &deck_layout, &view);
+        if let (Some(owner), Some(ticket)) = (owner, ticket) {
+            // The pinned Alloy Views adapter creates and sends OnAfterCreated
+            // in the attach stack, not a later create task.
+            if let Some(browser) = view.browser() {
+                if browser.is_valid() == 0 || !owner.has_browser(ticket, browser.identifier()) {
+                    window_lifetime_host::inconsistent("attached browser has no creation receipt");
+                }
+            } else {
+                let removed = {
+                    let mut views = self.views.borrow_mut();
+                    views
+                        .iter()
+                        .position(|entry| entry.id == id)
+                        .map(|index| views.remove(index))
+                };
+                if let Some(mut parent) = view.parent_view()
+                    && deck.is_same(Some(&mut parent)) != 0
+                {
+                    deck.remove_child_view(Some(&mut View::from(&view)));
+                }
+                strip.remove_child_view(Some(&mut View::from(&button)));
+                drop(removed);
+                if view.parent_view().is_some() || view.browser().is_some() {
+                    window_lifetime_host::inconsistent("uncreated browser view did not detach");
+                }
+                owner.abort_browser(ticket);
+                self.model.borrow_mut().close_tab(id);
+                return None;
+            }
+        }
         self.present(window, true);
         Some(())
     }
@@ -1436,8 +1493,44 @@ impl Tabs {
         }
     }
 
-    pub(super) fn browser_created(&self, id: TabId) {
+    pub(super) fn browser_created(
+        &self,
+        id: TabId,
+        ticket: Option<BrowserTicket>,
+        browser: Option<&Browser>,
+    ) {
+        if let Some(ticket) = ticket {
+            let Some(owner) = self.window_owner.get() else {
+                window_lifetime_host::inconsistent("browser creation lost its window owner");
+            };
+            let Some(browser) = browser.filter(|browser| browser.is_valid() != 0) else {
+                window_lifetime_host::inconsistent("browser creation omitted a valid browser");
+            };
+            let native_id = browser.identifier();
+            if owner.has_browser(ticket, native_id) {
+                return;
+            }
+            if !owner.confirm_browser(ticket, native_id) {
+                window_lifetime_host::inconsistent("browser creation contradicted its reservation");
+            }
+        }
         self.browsers.borrow_mut().insert(id);
+    }
+
+    pub(super) fn acknowledge_browser_close(
+        &self,
+        ticket: BrowserTicket,
+        browser_id: Option<i32>,
+    ) -> bool {
+        self.window_owner.get().is_some_and(|owner| {
+            browser_id.is_some_and(|browser_id| owner.close_browser(ticket, browser_id))
+        })
+    }
+
+    pub(super) fn browser_close_cleanup_complete(&self) {
+        if let Some(owner) = self.window_owner.get() {
+            owner.browser_close_cleanup_complete();
+        }
     }
 
     pub(super) fn browser_closed(
