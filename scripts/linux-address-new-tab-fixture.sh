@@ -13,7 +13,7 @@ deck_helper="$script_dir/linux-deck-paint.py"
 preview="$script_dir/run-linux-preview.sh"
 [[ -r "$wm_helper" && -r "$deck_helper" && -x "$preview" ]] ||
   fail 'The product fixture needs the existing private Xvfb, paint, and preview helpers.'
-for tool in python3 xdotool timeout openbox xev stdbuf; do
+for tool in python3 xdotool timeout openbox; do
   command -v "$tool" >/dev/null || fail "Missing fixture dependency: $tool."
 done
 openbox_bin=$(type -P openbox)
@@ -51,6 +51,12 @@ cleanup() {
   stop_child "$wm_pid"
   if (( status != 0 )); then
     printf 'Address new-tab fixture stopped: stage=%s\n' "$phase" >&2
+    if [[ -r "$scratch/keys.log" ]]; then
+      grep -E '^(XI2_READY|XI2_CALIBRATED|XI2_SHIFTED_RETURN|XI2_ALT_RETURN_REPEAT)$' "$scratch/keys.log" >&2 || true
+    fi
+    if [[ -r "$scratch/keys.err" ]]; then
+      grep -E '^(DISPLAY_OPEN_FAILED|XI_EXTENSION_UNAVAILABLE|XI2_UNAVAILABLE|XI2_SELECTION_FAILED|XI2_FOCUS_CHANGED|FIXTURE_KEYMAP_UNAVAILABLE|XI2_COOKIE_UNAVAILABLE|XI2_UNEXPECTED_TARGET)$' "$scratch/keys.err" >&2 || true
+    fi
     [[ ! -r "$scratch/requests" ]] || cat "$scratch/requests" >&2
   fi
   rm -rf -- "$scratch"
@@ -252,29 +258,146 @@ typed_address "http://synthetic:fixture@127.0.0.1:$port/rejected" &&
   fail 'Credential-bearing address changed the original or fetched a document.'
 typed_address "http://127.0.0.1:$port/rejected" && assert_original ||
   fail 'Preparing a real repeat witness touched navigation.'
-# Observe only synthetic physical key events from the exact owned keyboard
-# focus XID. xev is a separate read-only X client on this private Xvfb.
+# Select delivered XI2 key presses on the exact fixture focus XID, not raw
+# keys on the root. Chromium uses XI2; a second core xev client need not see
+# those keys. The observer neither grabs nor sends input and reports only
+# the three synthetic milestones, never keycodes or editor contents.
 focus_xid="$(xdo getwindowfocus -f)"
-[[ "$focus_xid" == "$window" ]] || fail 'Cannot observe exact keyboard focus for the repeat check.'
-stdbuf -oL xev -id "$focus_xid" -event keyboard >"$scratch/keys.log" 2>&1 &
+[[ "$focus_xid" == "$window" && "$(xdo getactivewindow)" == "$window" ]] ||
+  fail 'Cannot observe exact keyboard focus for the repeat check.'
+timeout -k 1s 32s python3 -u - "$focus_xid" >"$scratch/keys.log" 2>"$scratch/keys.err" <<'PY' &
+import ctypes as c
+import sys
+
+# Xlib.h XGenericEventCookie and XInput2.h XIDeviceEvent, through mods.
+i, u, ul, p = c.c_int, c.c_uint, c.c_ulong, c.c_void_p
+head = [("type", i), ("serial", ul), ("send_event", i), ("display", p),
+        ("extension", i), ("evtype", i)]
+
+
+class Cookie(c.Structure):
+    _fields_ = head + [("cookie", u), ("data", p)]
+
+
+class Event(c.Union):
+    _fields_ = [("cookie", Cookie), ("padding", c.c_long * 24)]
+
+
+class Mask(c.Structure):
+    _fields_ = [("deviceid", i), ("mask_len", i), ("mask", p)]
+
+
+class Buttons(c.Structure):
+    _fields_ = [("mask_len", i), ("mask", p)]
+
+
+class Valuators(c.Structure):
+    _fields_ = [("mask_len", i), ("mask", p), ("values", p)]
+
+
+class DeviceEvent(c.Structure):
+    _fields_ = head + [
+        ("time", ul), ("deviceid", i), ("sourceid", i), ("detail", i),
+        ("root", ul), ("event", ul), ("child", ul), ("root_x", c.c_double),
+        ("root_y", c.c_double), ("event_x", c.c_double), ("event_y", c.c_double),
+        ("flags", i), ("buttons", Buttons), ("valuators", Valuators),
+        ("mods", i * 4),
+    ]
+
+
+def bind(lib, name, result, *args):
+    fn = getattr(lib, name)
+    fn.restype, fn.argtypes = result, args
+    return fn
+
+
+def require(ok, message):
+    if not ok:
+        raise SystemExit(message)
+
+
+x = c.CDLL("libX11.so.6")
+xi = c.CDLL("libXi.so.6")
+display = bind(x, "XOpenDisplay", p, c.c_char_p)(None)
+require(display, "DISPLAY_OPEN_FAILED")
+op, first_event, first_error = i(), i(), i()
+pi = c.POINTER(i)
+query = bind(x, "XQueryExtension", i, p, c.c_char_p, pi, pi, pi)
+require(query(display, b"XInputExtension", c.byref(op), c.byref(first_event),
+              c.byref(first_error)), "XI_EXTENSION_UNAVAILABLE")
+major, minor = i(2), i(0)
+version = bind(xi, "XIQueryVersion", i, p, pi, pi)
+require(version(display, c.byref(major), c.byref(minor)) == 0 and major.value >= 2,
+        "XI2_UNAVAILABLE")
+
+window = int(sys.argv[1])
+get_focus = bind(x, "XGetInputFocus", i, p, c.POINTER(ul), pi)
+
+
+def focused():
+    current, revert = ul(), i()
+    return get_focus(display, c.byref(current), c.byref(revert)) and current.value == window
+
+
+# XIAllMasterDevices: watch just the master event once (not slave duplicates).
+key_press = 2  # XI_KeyPress
+key_repeat = 1 << 16  # XIKeyRepeat
+generic_event = 35  # GenericEvent
+bits = c.c_ubyte(1 << key_press)
+choice = Mask(1, 1, c.addressof(bits))
+select = bind(xi, "XISelectEvents", i, p, ul, c.POINTER(Mask), i)
+require(focused() and select(display, window, c.byref(choice), 1) == 0,
+        "XI2_SELECTION_FAILED")
+bind(x, "XSync", i, p, i)(display, 0)
+require(focused(), "XI2_FOCUS_CHANGED")
+to_keycode = bind(x, "XKeysymToKeycode", c.c_ubyte, p, ul)
+shift = to_keycode(display, 0xFFE1)  # XK_Shift_L
+enter = to_keycode(display, 0xFF0D)  # XK_Return
+require(shift and enter and shift != enter, "FIXTURE_KEYMAP_UNAVAILABLE")
+next_event = bind(x, "XNextEvent", i, p, c.POINTER(Event))
+read_cookie = bind(x, "XGetEventData", i, p, c.POINTER(Cookie))
+free_cookie = bind(x, "XFreeEventData", None, p, c.POINTER(Cookie))
+event = Event()
+print("XI2_READY")
+calibrated = shifted = False
+repeats = 0
+source = None
+while repeats < 2:
+    next_event(display, c.byref(event))
+    cookie = event.cookie
+    if (cookie.type != generic_event or cookie.extension != op.value or
+            cookie.evtype != key_press or cookie.send_event):
+        continue
+    require(read_cookie(display, c.byref(cookie)) and cookie.data, "XI2_COOKIE_UNAVAILABLE")
+    try:
+        key = c.cast(cookie.data, c.POINTER(DeviceEvent)).contents
+        require(key.event == window and focused(), "XI2_UNEXPECTED_TARGET")
+        repeated = bool(key.flags & key_repeat)
+        effective = key.mods[3]
+        if not calibrated and key.detail == shift and not repeated and effective == 0:
+            calibrated = True
+            print("XI2_CALIBRATED")
+        elif calibrated and key.detail == enter:
+            if not shifted and not repeated and effective == 0x9:
+                shifted = True
+                source = (key.deviceid, key.sourceid)
+                print("XI2_SHIFTED_RETURN")
+            elif shifted and repeated and effective == 0x8 and source == (key.deviceid, key.sourceid):
+                repeats += 1
+                print("XI2_ALT_RETURN_REPEAT")
+    finally:
+        free_cookie(display, c.byref(cookie))
+PY
 key_probe_pid=$!
-observer_ready() { grep -Eq 'keysym 0xffe1, Shift_L' "$scratch/keys.log"; }
-# Calibrate the isolated read-only event subscription with only a modifier
-# that cannot submit an address. There is no Return key press during setup.
-for _ in {1..3}; do
-  xdo key Shift_L || fail 'The repeat observation modifier could not be sent.'
-  if wait_until 2 observer_ready; then break; fi
-done
-observer_ready && assert_original || fail 'Owned X11 keyboard observation is not ready.'
-key_count() {
-  awk -v mods="$1" '
-    /^KeyPress event,/ { press=1; next }
-    /^KeyRelease event,/ { press=0; next }
-    press && $1 == "state" && $2 == mods "," && $0 ~ /keysym 0xff0d, Return/ { n++; press=0 }
-    END { print n+0 }' "$scratch/keys.log"
-}
-shifted_seen() { [[ "$(key_count 0x9)" -ge 1 ]]; }
-alt_repeated() { [[ "$(key_count 0x8)" -ge 2 ]]; }
+xi_ready() { grep -Fxq XI2_READY "$scratch/keys.log"; }
+wait_until 5 xi_ready || fail 'Owned XI2 key selection failed on the exact fixture XID.'
+# A modifier alone cannot submit an address, and must actually be delivered
+# to the same observed window before attempting the held Return.
+observer_ready() { grep -Fxq XI2_CALIBRATED "$scratch/keys.log"; }
+xdo key Shift_L && wait_until 5 observer_ready && assert_original ||
+  fail 'The exact focused XID did not deliver the XI2 calibration key.'
+shifted_seen() { grep -Fxq XI2_SHIFTED_RETURN "$scratch/keys.log"; }
+alt_repeated() { [[ "$(grep -Fxc XI2_ALT_RETURN_REPEAT "$scratch/keys.log" || true)" == 2 ]]; }
 held=1
 xdo keydown Alt_L keydown Shift_L keydown Return &&
   wait_until 8 shifted_seen && assert_original ||
@@ -285,7 +408,7 @@ xdo keyup Shift_L && wait_until 8 alt_repeated && assert_original ||
   fail 'Genuine held-key repeats were unavailable or changed the original document.'
 xdo keyup Return keyup Alt_L || fail 'Could not release the fixture-only held keys.'
 held=0
-stop_child "$key_probe_pid"
+wait "$key_probe_pid" || fail 'The owned XI2 observer ended without the exact repeat receipt.'
 key_probe_pid=''
 
 phase='exact new tab and unchanged original history/document'
