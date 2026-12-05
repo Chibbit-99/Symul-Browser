@@ -1,9 +1,13 @@
 //! An in-window shelf of addresses the user explicitly added for this session.
 //! The native host, not the shelf, may open a selected address in a new tab.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    rc::Rc,
+};
 
 use cef::*;
+use symul_library_model::bookmark_tree::{BookmarkId, BookmarkTree, Entry, EntryId, FolderId};
 use url::{Position, Url};
 
 use super::appearance::ChromeAppearance;
@@ -20,6 +24,20 @@ const NEXT: i32 = 185;
 const OPEN: i32 = 186;
 const REMOVE: i32 = 187;
 const ADD_SITE: i32 = 188;
+const MODE: i32 = 189;
+const FOLDER_INPUT: i32 = 190;
+const CREATE_FOLDER: i32 = 191;
+const USE_FOLDER: i32 = 192;
+const UNFILED: i32 = 193;
+const FOLDER_LABEL: i32 = 194;
+const LINK_FORM: i32 = 195;
+const LINK_LIST: i32 = 196;
+const LINK_ACTIONS: i32 = 197;
+const FOLDER_FORM: i32 = 198;
+const FOLDER_SCOPE: i32 = 199;
+const HEADING: i32 = 200;
+const FOLDER_NAME_BYTES: usize = 20;
+const SESSION_FOLDER: FolderId = FolderId(1);
 const ROW_HEIGHT: i32 = 26;
 const LIMIT: usize = 6;
 const URL_BYTES: usize = eligible_site::MAX_URL_BYTES;
@@ -31,6 +49,10 @@ enum Status {
     Ready,
     Added,
     AlreadyAdded,
+    OtherFolder,
+    FolderCreated,
+    InvalidFolder,
+    FolderExists,
     Invalid,
     TooLong,
     AtCapacity,
@@ -45,6 +67,10 @@ impl Status {
             Self::Ready => "Cleared when this window closes",
             Self::Added => "Link added",
             Self::AlreadyAdded => "Link already added",
+            Self::OtherFolder => "Link already in another folder",
+            Self::FolderCreated => "Folder created",
+            Self::InvalidFolder => "Use 1–20 plain characters",
+            Self::FolderExists => "One session folder already exists",
             Self::Invalid => "Enter a full HTTP or HTTPS URL",
             Self::TooLong => "That address is too long",
             Self::AtCapacity => "Six links max. Remove one first.",
@@ -55,9 +81,19 @@ impl Status {
     }
 }
 
+struct LinkRecord {
+    id: BookmarkId,
+    order: u32,
+    parent: Option<FolderId>,
+    address: Url,
+}
+
 #[derive(Default)]
 struct SessionLinks {
-    records: Vec<Url>,
+    records: Vec<LinkRecord>,
+    folder: Option<String>,
+    parent: Option<FolderId>,
+    next_order: u32,
     selected: usize,
     status: Status,
 }
@@ -77,41 +113,136 @@ impl SessionLinks {
     fn add_checked(&mut self, checked: Result<Url, Status>) -> Status {
         self.status = match checked {
             Err(status) => status,
-            Ok(address) => {
-                if let Some(existing) = self.records.iter().position(|url| *url == address) {
-                    self.selected = existing;
-                    Status::AlreadyAdded
-                } else if self.records.len() >= LIMIT {
-                    Status::AtCapacity
-                } else {
-                    self.records.push(address);
-                    self.selected = self.records.len() - 1;
-                    Status::Added
-                }
-            }
+            Ok(address) => self.insert(address),
         };
         self.status
     }
 
+    fn insert(&mut self, address: Url) -> Status {
+        if let Some(existing) = self.records.iter().find(|record| record.address == address) {
+            if existing.parent != self.parent {
+                return Status::OtherFolder;
+            }
+            let selected = self
+                .scoped()
+                .iter()
+                .position(|record| record.id == existing.id);
+            if let Some(index) = selected {
+                self.selected = index;
+            }
+            return Status::AlreadyAdded;
+        }
+        if self.records.len() >= LIMIT {
+            return Status::AtCapacity;
+        }
+        // Root folder has reserved position zero. A separate unique order
+        // for each insertion also makes it impossible to reuse an old link ID.
+        let Some(order) = self.next_order.checked_add(1) else {
+            return Status::AtCapacity;
+        };
+        self.next_order = order;
+        self.records.push(LinkRecord {
+            id: BookmarkId(u64::from(order)),
+            order,
+            parent: self.parent,
+            address,
+        });
+        self.selected = self.scoped().len().saturating_sub(1);
+        Status::Added
+    }
+
+    fn create_folder(&mut self, raw: &str) -> Status {
+        self.status = if self.folder.is_some() {
+            Status::FolderExists
+        } else if let Some(name) = checked_folder_name(raw) {
+            self.folder = Some(name.to_owned());
+            Status::FolderCreated
+        } else {
+            Status::InvalidFolder
+        };
+        self.status
+    }
+
+    fn choose_scope(&mut self, folder: bool) -> bool {
+        if folder && self.folder.is_none() {
+            return false;
+        }
+        self.parent = folder.then_some(SESSION_FOLDER);
+        self.selected = 0;
+        self.status = Status::Ready;
+        true
+    }
+
+    fn scoped(&self) -> Vec<&LinkRecord> {
+        let mut entries: Vec<_> = self
+            .records
+            .iter()
+            .map(|record| Entry {
+                id: EntryId::Bookmark(record.id),
+                parent: record.parent,
+                order: record.order,
+            })
+            .collect();
+        if self.folder.is_some() {
+            entries.push(Entry {
+                id: EntryId::Folder(SESSION_FOLDER),
+                parent: None,
+                order: 0,
+            });
+        }
+        let Ok(tree) = BookmarkTree::project(&entries) else {
+            return Vec::new();
+        };
+        let Some(children) = tree.children(self.parent) else {
+            return Vec::new();
+        };
+        children
+            .filter_map(|row| match row.id {
+                EntryId::Bookmark(id) => self.records.iter().find(|record| record.id == id),
+                EntryId::Folder(_) => None,
+            })
+            .collect()
+    }
+
     fn current(&self) -> Option<&Url> {
-        self.records.get(self.selected)
+        self.scoped()
+            .get(self.selected)
+            .map(|record| &record.address)
     }
 
     fn step(&mut self, forward: bool) {
         if forward {
-            self.selected = (self.selected + 1).min(self.records.len().saturating_sub(1));
+            self.selected = (self.selected + 1).min(self.scoped().len().saturating_sub(1));
         } else {
             self.selected = self.selected.saturating_sub(1);
         }
     }
 
     fn remove(&mut self) {
-        if self.current().is_some() {
-            self.records.remove(self.selected);
-            self.selected = self.selected.min(self.records.len().saturating_sub(1));
+        let id = self.scoped().get(self.selected).map(|record| record.id);
+        if let Some(id) = id
+            && let Some(index) = self.records.iter().position(|record| record.id == id)
+        {
+            self.records.remove(index);
+            self.selected = self.selected.min(self.scoped().len().saturating_sub(1));
             self.status = Status::Removed;
         }
     }
+}
+
+fn checked_folder_name(raw: &str) -> Option<&str> {
+    // Plain ASCII with a byte cap; no pasted paths, controls, bidi marks,
+    // or confusable spelling of the reserved Unfiled scope.
+    if raw.len() > FOLDER_NAME_BYTES
+        || !raw
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let name = raw.trim_matches(' ');
+    (name.bytes().any(|byte| byte.is_ascii_alphanumeric()) && !name.eq_ignore_ascii_case("Unfiled"))
+        .then_some(name)
 }
 
 fn checked_url(raw: &str) -> Result<Url, Status> {
@@ -156,6 +287,7 @@ type RestoreFocus = dyn Fn(&Window);
 
 struct Driver {
     links: RefCell<SessionLinks>,
+    folders_visible: Cell<bool>,
     open_link: Box<OpenLink>,
     capture_site: Box<CaptureSite>,
     restore_menu_focus: Box<RestoreFocus>,
@@ -165,6 +297,10 @@ struct Driver {
 enum Action {
     Add,
     AddSite,
+    ToggleFolders,
+    CreateFolder,
+    UseFolder,
+    Unfiled,
     Previous,
     Next,
     Open,
@@ -191,6 +327,7 @@ impl LinkShelf {
     ) -> Option<Self> {
         let driver = Rc::new(Driver {
             links: RefCell::new(SessionLinks::default()),
+            folders_visible: Cell::new(false),
             open_link: Box::new(open_link),
             capture_site: Box::new(capture_site),
             restore_menu_focus: Box::new(restore_menu_focus),
@@ -215,17 +352,27 @@ impl LinkShelf {
             &driver,
             appearance,
             Action::Display,
-            0,
+            HEADING,
             "Session links",
             120,
         )?;
         add_flexible(&header, &header_layout, View::from(&heading));
+        let mode = control(
+            &driver,
+            appearance,
+            Action::ToggleFolders,
+            MODE,
+            "Folders",
+            72,
+        )?;
+        header.add_child_view(Some(&mut View::from(&mode)));
         let close = control(&driver, appearance, Action::Close, 0, "Close", 62)?;
         header.add_child_view(Some(&mut View::from(&close)));
         panel.add_child_view(Some(&mut View::from(&header)));
 
         let (form, form_layout) = row()?;
-        let mut editor = LinkEditor::new(Rc::clone(&driver));
+        form.set_id(LINK_FORM);
+        let mut editor = LinkEditor::new(Rc::clone(&driver), false);
         let input = textfield_create(Some(&mut editor))?;
         input.set_id(INPUT);
         input.set_accessible_name(Some(&CefString::from("Session link URL")));
@@ -239,6 +386,7 @@ impl LinkShelf {
         panel.add_child_view(Some(&mut View::from(&status)));
 
         let (list, list_layout) = row()?;
+        list.set_id(LINK_LIST);
         let previous = control(&driver, appearance, Action::Previous, PREVIOUS, "Prev", 50)?;
         previous.set_accessible_name(Some(&CefString::from("Previous session link")));
         let entry = control(&driver, appearance, Action::Display, ENTRY, "", 128)?;
@@ -250,6 +398,7 @@ impl LinkShelf {
         panel.add_child_view(Some(&mut View::from(&list)));
 
         let (actions, _) = row()?;
+        actions.set_id(LINK_ACTIONS);
         let open = control(
             &driver,
             appearance,
@@ -275,6 +424,46 @@ impl LinkShelf {
         actions.add_child_view(Some(&mut View::from(&remove)));
         actions.add_child_view(Some(&mut View::from(&add_site)));
         panel.add_child_view(Some(&mut View::from(&actions)));
+
+        let (folder_form, folder_layout) = row()?;
+        folder_form.set_id(FOLDER_FORM);
+        let mut folder_editor = LinkEditor::new(Rc::clone(&driver), true);
+        let folder_input = textfield_create(Some(&mut folder_editor))?;
+        folder_input.set_id(FOLDER_INPUT);
+        folder_input.set_accessible_name(Some(&CefString::from("Session folder name")));
+        folder_input.set_placeholder_text(Some(&CefString::from("Folder name")));
+        add_flexible(&folder_form, &folder_layout, View::from(&folder_input));
+        let create = control(
+            &driver,
+            appearance,
+            Action::CreateFolder,
+            CREATE_FOLDER,
+            "New folder",
+            96,
+        )?;
+        folder_form.add_child_view(Some(&mut View::from(&create)));
+        panel.add_child_view(Some(&mut View::from(&folder_form)));
+        folder_form.set_visible(0);
+
+        let folder_label = control(&driver, appearance, Action::Display, FOLDER_LABEL, "", 180)?;
+        panel.add_child_view(Some(&mut View::from(&folder_label)));
+        folder_label.set_visible(0);
+
+        let (scope, _) = row()?;
+        scope.set_id(FOLDER_SCOPE);
+        let unfiled = control(&driver, appearance, Action::Unfiled, UNFILED, "Unfiled", 80)?;
+        let use_folder = control(
+            &driver,
+            appearance,
+            Action::UseFolder,
+            USE_FOLDER,
+            "Use folder",
+            96,
+        )?;
+        scope.add_child_view(Some(&mut View::from(&unfiled)));
+        scope.add_child_view(Some(&mut View::from(&use_folder)));
+        panel.add_child_view(Some(&mut View::from(&scope)));
+        scope.set_visible(0);
         panel.set_visible(0);
 
         Some(Self { panel, driver })
@@ -324,7 +513,27 @@ fn add_flexible(panel: &Panel, layout: &BoxLayout, mut view: View) {
 }
 
 fn field(window: &Window) -> Option<Textfield> {
-    window.view_for_id(INPUT)?.as_textfield()
+    input_for(window, INPUT)
+}
+
+fn input_for(window: &Window, id: i32) -> Option<Textfield> {
+    window.view_for_id(id)?.as_textfield()
+}
+
+fn clear_editor(window: &Window, id: i32) {
+    if let Some(input) = input_for(window, id) {
+        input.set_text(Some(&CefString::from("")));
+        input.clear_edit_history();
+    }
+}
+
+fn set_visible(window: &Window, id: i32, visible: bool) {
+    let visible = i32::from(visible);
+    if let Some(view) = window.view_for_id(id)
+        && view.is_visible() != visible
+    {
+        view.set_visible(visible);
+    }
 }
 
 fn button(window: &Window, id: i32) -> Option<LabelButton> {
@@ -350,9 +559,10 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     let Some(panel) = visible_panel(window) else {
         return false;
     };
-    if let Some(input) = field(window) {
-        input.set_text(Some(&CefString::from("")));
-    }
+    clear_editor(window, INPUT);
+    clear_editor(window, FOLDER_INPUT);
+    driver.folders_visible.set(false);
+    set_label(window, FOLDER_LABEL, "");
     panel.set_visible(0);
     window.layout();
     if restore_focus {
@@ -362,17 +572,19 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
 }
 
 fn render(window: &Window, driver: &Driver) {
-    let (label, status, previous, next, can_act) = {
+    let folders = driver.folders_visible.get();
+    let (label, status, previous, next, can_act, folder_name, in_folder) = {
         let links = driver.links.borrow();
-        let current = links.current();
+        let scoped = links.scoped();
+        let current = scoped.get(links.selected);
         let label = current.map_or_else(
             || "No session links".to_owned(),
-            |address| {
+            |record| {
                 format!(
                     "{}/{}  {}",
                     links.selected + 1,
-                    links.records.len(),
-                    display_address(address)
+                    scoped.len(),
+                    display_address(&record.address)
                 )
             },
         );
@@ -380,10 +592,37 @@ fn render(window: &Window, driver: &Driver) {
             label,
             links.status,
             current.is_some() && links.selected > 0,
-            current.is_some() && links.selected + 1 < links.records.len(),
+            current.is_some() && links.selected + 1 < scoped.len(),
             current.is_some(),
+            links.folder.clone(),
+            links.parent.is_some(),
         )
     };
+    let heading = if folders {
+        "Session folders"
+    } else if in_folder {
+        "Foldered links"
+    } else {
+        "Session links"
+    };
+    set_label(window, HEADING, heading);
+    set_label(window, MODE, if folders { "Links" } else { "Folders" });
+    for id in [LINK_FORM, LINK_LIST, LINK_ACTIONS] {
+        set_visible(window, id, !folders);
+    }
+    for id in [FOLDER_LABEL, FOLDER_SCOPE] {
+        set_visible(window, id, folders);
+    }
+    set_visible(window, FOLDER_FORM, folders && folder_name.is_none());
+    let folder_label = if folders {
+        folder_name.as_ref().map_or_else(
+            || "No session folder".to_owned(),
+            |name| format!("Folder: {name}"),
+        )
+    } else {
+        String::new()
+    };
+    set_label(window, FOLDER_LABEL, &folder_label);
     set_label(window, ENTRY, &label);
     set_label(window, STATUS, status.label());
     for (id, enabled) in [
@@ -391,6 +630,7 @@ fn render(window: &Window, driver: &Driver) {
         (NEXT, next),
         (OPEN, can_act),
         (REMOVE, can_act),
+        (USE_FOLDER, folder_name.is_some()),
     ] {
         if let Some(control) = button(window, id) {
             control.set_enabled(i32::from(enabled));
@@ -398,22 +638,82 @@ fn render(window: &Window, driver: &Driver) {
     }
 }
 
+fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
+    clear_editor(window, INPUT);
+    clear_editor(window, FOLDER_INPUT);
+    driver.folders_visible.set(folders);
+    render(window, driver);
+    window.layout();
+    if folders && driver.links.borrow().folder.is_some() {
+        if let Some(use_folder) = button(window, USE_FOLDER) {
+            use_folder.request_focus();
+        }
+    } else if let Some(input) = input_for(window, if folders { FOLDER_INPUT } else { INPUT }) {
+        input.request_focus();
+    }
+}
+
 fn dispatch(window: &Window, driver: &Driver, action: Action) {
     if visible_panel(window).is_none() {
         return;
     }
+    let folders = driver.folders_visible.get();
     match action {
+        Action::ToggleFolders => {
+            driver.links.borrow_mut().status = Status::Ready;
+            switch_mode(window, driver, !folders);
+            return;
+        }
+        Action::CreateFolder if folders => {
+            let Some(input) = input_for(window, FOLDER_INPUT) else {
+                return;
+            };
+            let text = CefString::from(&input.text()).to_string();
+            let status = driver.links.borrow_mut().create_folder(&text);
+            if status == Status::FolderCreated {
+                clear_editor(window, FOLDER_INPUT);
+                render(window, driver);
+                window.layout();
+                // Creation is not selection; focus the mode switch, not Use.
+                if let Some(mode) = button(window, MODE) {
+                    mode.request_focus();
+                }
+                return;
+            }
+        }
+        Action::UseFolder | Action::Unfiled if folders => {
+            let chosen = driver
+                .links
+                .borrow_mut()
+                .choose_scope(matches!(action, Action::UseFolder));
+            if chosen {
+                switch_mode(window, driver, false);
+            }
+            return;
+        }
+        Action::Close => {
+            hide(window, driver, true);
+            return;
+        }
+        _ if folders => return,
         Action::Add => {
             let Some(input) = field(window) else { return };
             let text = CefString::from(&input.text()).to_string();
             let status = driver.links.borrow_mut().add(&text);
             if matches!(status, Status::Added | Status::AlreadyAdded) {
-                input.set_text(Some(&CefString::from("")));
+                clear_editor(window, INPUT);
             }
         }
         Action::AddSite => {
             // Resolve once at the gesture, never while painting or from the text field.
+            let parent = driver.links.borrow().parent;
             let current = (driver.capture_site)(window);
+            if visible_panel(window).is_none()
+                || driver.folders_visible.get()
+                || driver.links.borrow().parent != parent
+            {
+                return;
+            }
             driver.links.borrow_mut().add_site(current.as_deref());
         }
         Action::Previous | Action::Next => {
@@ -445,11 +745,7 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
                 input.request_focus();
             }
         }
-        Action::Close => {
-            hide(window, driver, true);
-            return;
-        }
-        Action::Display => return,
+        Action::Display | Action::CreateFolder | Action::UseFolder | Action::Unfiled => return,
     }
     render(window, driver);
     let pager_ids = match action {
@@ -515,6 +811,7 @@ wrap_button_delegate! {
 wrap_textfield_delegate! {
     struct LinkEditor {
         driver: Rc<Driver>,
+        for_folder: bool,
     }
 
     impl ViewDelegate {
@@ -525,14 +822,23 @@ wrap_textfield_delegate! {
 
     impl TextfieldDelegate {
         fn on_after_user_action(&self, input: Option<&mut Textfield>) {
+            if self.driver.folders_visible.get() != self.for_folder {
+                return;
+            }
+            let limit = if self.for_folder { FOLDER_NAME_BYTES } else { URL_BYTES };
             if let Some(input) = input
                 && let Some(window) = input.window()
                 && visible_panel(&window).is_some()
-                && CefString::from(&input.text()).to_string().len() > URL_BYTES
+                && CefString::from(&input.text()).to_string().len() > limit
             {
-                // Never truncate to a different, possibly valid destination.
+                // Never truncate to a different, possibly valid destination/name.
                 input.set_text(Some(&CefString::from("")));
-                self.driver.links.borrow_mut().status = Status::TooLong;
+                input.clear_edit_history();
+                self.driver.links.borrow_mut().status = if self.for_folder {
+                    Status::InvalidFolder
+                } else {
+                    Status::TooLong
+                };
                 render(&window, &self.driver);
             }
         }
@@ -639,5 +945,80 @@ mod tests {
         let long = checked_url("https://example.test/a/a/a/a/a/a/a/a/a/a").unwrap();
         assert!(display_address(&long).ends_with('…'));
         assert!(display_address(&long).chars().count() <= DISPLAY_CHARS + 1);
+    }
+
+    #[test]
+    fn makes_one_named_folder_without_changing_scope() {
+        let mut shelf = SessionLinks::default();
+        assert!(!shelf.choose_scope(true));
+        for raw in [
+            "",
+            " ",
+            "_",
+            "unFILED",
+            "A/B",
+            "A\\B",
+            "A\nB",
+            "隠",
+            "aaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert_eq!(shelf.create_folder(raw), Status::InvalidFolder);
+            assert!(shelf.folder.is_none());
+        }
+        assert_eq!(shelf.add("https://example.test/manual"), Status::Added);
+        assert_eq!(
+            shelf.create_folder("  Field notes  "),
+            Status::FolderCreated
+        );
+        assert_eq!(shelf.folder.as_deref(), Some("Field notes"));
+        assert_eq!(shelf.parent, None);
+        assert_eq!(shelf.create_folder("Other"), Status::FolderExists);
+        assert!(shelf.choose_scope(true));
+        assert!(shelf.current().is_none());
+        assert!(shelf.choose_scope(false));
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            "https://example.test/manual"
+        );
+        let fresh = SessionLinks::default();
+        assert!(fresh.folder.is_none() && fresh.current().is_none());
+    }
+
+    #[test]
+    fn adds_and_removes_in_scope_with_global_capacity_and_exact_duplicate_policy() {
+        let mut shelf = SessionLinks::default();
+        assert_eq!(shelf.add("https://example.test/manual"), Status::Added);
+        assert_eq!(shelf.create_folder("Field notes"), Status::FolderCreated);
+        assert!(shelf.choose_scope(true));
+        assert_eq!(shelf.add_site(None), Status::SiteUnavailable);
+        assert_eq!(
+            shelf.add("HTTPS://Example.test:443/manual"),
+            Status::OtherFolder
+        );
+        assert!(shelf.current().is_none());
+        assert_eq!(shelf.add_site(Some("https://example.test/")), Status::Added);
+        assert_eq!(
+            shelf.add_site(Some("https://example.test/")),
+            Status::AlreadyAdded
+        );
+        for i in 2..LIMIT {
+            assert_eq!(shelf.add(&format!("https://a.test/{i}")), Status::Added);
+        }
+        assert!(shelf.choose_scope(false));
+        assert_eq!(shelf.add("https://other.test/"), Status::AtCapacity);
+        assert_eq!(
+            shelf.add_site(Some("https://example.test/")),
+            Status::OtherFolder
+        );
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            "https://example.test/manual"
+        );
+        shelf.remove();
+        assert!(shelf.current().is_none());
+        assert_eq!(shelf.add("https://other.test/"), Status::Added);
+        assert!(shelf.choose_scope(true));
+        assert_eq!(shelf.current().unwrap().as_str(), "https://example.test/");
+        assert_eq!(shelf.records.len(), LIMIT);
     }
 }
