@@ -40,3 +40,10 @@ path = "src/linux_offline_save_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-private-context-fixture"
+path = "src/linux_private_context_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
