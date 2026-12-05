@@ -175,7 +175,7 @@ jobs:
           foreach ($method in @('LoadInMainAssert', 'LoadInSubProcessAssert')) {
             $methodPattern = [regex]::Escape($method) + '@CefScopedLibraryLoader'
             $resolved = $linkMap | Select-String -Pattern $methodPattern |
-              Where-Object { $_.Line -match 'cef_scoped_library_loader_win[.]obj|libcef_dll_wrapper' }
+              Where-Object { $_.Line -match 'cef_scoped_library_loader_win(?:[.]cc)?[.]obj|libcef_dll_wrapper' }
             if (-not $resolved) { throw "The official wrapper origin was not proved in the map: $method" }
             $resolved | ForEach-Object { Write-Host $_.Line.Trim() }
           }
