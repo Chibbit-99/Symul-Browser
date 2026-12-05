@@ -1,6 +1,9 @@
 //! Native controls for the visible Symul browser tab.
 
-use std::rc::Weak;
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
 
 use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
@@ -80,7 +83,7 @@ impl Density {
 
 pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
-    let mut address_delegate = AddressEditor::new(tabs.clone());
+    let mut address_delegate = AddressEditor::new(tabs.clone(), Cell::new(false));
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -246,6 +249,66 @@ fn suggestion_key(event: &KeyEvent) -> Option<SuggestionKey> {
         KEY_ESCAPE => Some(SuggestionKey::Escape),
         _ => None,
     }
+}
+
+// The pinned Views Textfield converts a native physical non-character
+// KeyPressed to RAWKEYDOWN, carries Alt as a system key, and preserves repeat.
+// Reserve the whole Alt+Return family so rejected variants cannot fall through
+// to the ordinary Enter behavior and navigate the source document.
+fn address_new_tab_key(event: &KeyEvent) -> Option<bool> {
+    const ALT: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
+    const ALT_GR: u32 = EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+    const BINDING_FLAGS: u32 = ALT
+        | ALT_GR
+        | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0
+        | EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0;
+    if event.windows_key_code != KEY_ENTER || event.modifiers & (ALT | ALT_GR) == 0 {
+        return None;
+    }
+    Some(
+        event.type_ == KeyEventType::RAWKEYDOWN
+            && event.is_system_key != 0
+            && event.modifiers & BINDING_FLAGS == ALT,
+    )
+}
+
+fn open_typed_address_in_new_tab(tabs: &Rc<Tabs>, window: &Window, field: &Textfield) {
+    if field.is_valid() == 0 || field.is_attached() == 0 || field.is_drawn() == 0 || field.has_focus() == 0
+    {
+        return;
+    }
+    let Some((owner_window, owner_browser)) = tabs.normal_window_source() else {
+        return;
+    };
+    let mut owner = View::from(&owner_window);
+    let mut exact_field = View::from(field);
+    if window.is_same(Some(&mut owner)) == 0
+        || !window
+            .view_for_id(ADDRESS)
+            .is_some_and(|view| view.is_same(Some(&mut exact_field)) != 0)
+    {
+        return;
+    }
+    let Some(browser) = content_view(window).and_then(|view| view.browser()) else {
+        return;
+    };
+    if browser.identifier() != owner_browser {
+        return;
+    }
+    let draft = field_text(field);
+    let Some(target) = input_destination(&draft) else {
+        return;
+    };
+    if displayed_address(&browser) == target.as_str() {
+        return;
+    }
+    // Same exact owned-window tab factory as the native link action. It
+    // reserves before attaching CEF and refuses the cap. Never load a frame
+    // or fall back to navigating the source on rejection.
+    tabs.open_link_menu_target(window, target.as_str());
 }
 
 fn content_view(window: &Window) -> Option<BrowserView> {
@@ -607,10 +670,12 @@ wrap_button_delegate! {
 wrap_textfield_delegate! {
     struct AddressEditor {
         tabs: Weak<Tabs>,
+        draft_edited: Cell<bool>,
     }
 
     impl ViewDelegate {
         fn on_focus(&self, view: Option<&mut View>) {
+            self.draft_edited.set(false);
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
             if let Some(tabs) = self.tabs.upgrade() {
@@ -619,6 +684,7 @@ wrap_textfield_delegate! {
         }
 
         fn on_blur(&self, view: Option<&mut View>) {
+            self.draft_edited.set(false);
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
             if let Some(browser) = content_view(&window).and_then(|view| view.browser()) {
@@ -638,9 +704,17 @@ wrap_textfield_delegate! {
                 return;
             }
             let Some(window) = field.window() else { return };
+            let text = field_text(field);
+            if !self.draft_edited.get() {
+                self.draft_edited.set(
+                    content_view(&window)
+                        .and_then(|view| view.browser())
+                        .is_some_and(|browser| displayed_address(&browser) != text),
+                );
+            }
             if let Some(tabs) = self.tabs.upgrade() {
                 // Only read the raw text; matching never touches the network.
-                tabs.address_edited(&window, &field_text(field));
+                tabs.address_edited(&window, &text);
             }
         }
 
@@ -652,6 +726,12 @@ wrap_textfield_delegate! {
             let Some(window) = field.window() else { return 0 };
             #[cfg(test)]
             super::window_fullscreen_fixture::address_key(&window, field, event);
+            if let Some(eligible) = address_new_tab_key(event) {
+                if eligible && self.draft_edited.get() && let Some(tabs) = self.tabs.upgrade() {
+                    open_typed_address_in_new_tab(&tabs, &window, field);
+                }
+                return 1;
+            }
             // A visible suggestion list claims plain arrows, Enter on a
             // highlighted row, and the first Escape before the usual paths.
             if field.has_focus() != 0
@@ -690,6 +770,40 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn address_alt_enter_never_falls_through_for_rejected_variants() {
+        let alt = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
+        let mut event = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            windows_key_code: KEY_ENTER,
+            is_system_key: 1,
+            modifiers: alt,
+            ..KeyEvent::default()
+        };
+        assert_eq!(address_new_tab_key(&event), Some(true));
+        for blocked in [
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_IS_REPEAT.0,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0,
+        ] {
+            event.modifiers = alt | blocked;
+            assert_eq!(address_new_tab_key(&event), Some(false));
+        }
+        event.modifiers = EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+        assert_eq!(address_new_tab_key(&event), Some(false));
+        event.modifiers = alt;
+        event.type_ = KeyEventType::KEYDOWN;
+        assert_eq!(address_new_tab_key(&event), Some(false));
+        event.type_ = KeyEventType::RAWKEYDOWN;
+        event.is_system_key = 0;
+        assert_eq!(address_new_tab_key(&event), Some(false));
+        event.modifiers = 0;
+        assert_eq!(address_new_tab_key(&event), None);
+    }
 
     fn shortcut_event(key: i32) -> KeyboardInputEvent {
         KeyboardInputEvent {
