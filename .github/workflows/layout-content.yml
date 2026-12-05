@@ -6,12 +6,14 @@ on:
     paths:
       - 'crates/symul-layout/**'
       - 'crates/symul-content-primitives/**'
+      - 'crates/symul-offline-bundle/**'
       - '.github/workflows/layout-content.yml'
   push:
     branches: [main]
     paths:
       - 'crates/symul-layout/**'
       - 'crates/symul-content-primitives/**'
+      - 'crates/symul-offline-bundle/**'
       - '.github/workflows/layout-content.yml'
 
 permissions:
@@ -23,7 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-22.04, windows-latest]
-        crate: [symul-layout, symul-content-primitives]
+        crate: [symul-layout, symul-content-primitives, symul-offline-bundle]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 10
     defaults:
