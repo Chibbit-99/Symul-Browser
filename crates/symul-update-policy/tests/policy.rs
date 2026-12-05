@@ -262,6 +262,7 @@ fn checkpoint_must_be_valid_and_for_the_same_exact_target() {
         target: TARGET,
         sequence: 7,
         version: LATER,
+        artifact: ARTIFACT,
         checked_at: NOW,
     };
     for bad in [
@@ -271,6 +272,27 @@ fn checkpoint_must_be_valid_and_for_the_same_exact_target() {
         },
         Checkpoint {
             checked_at: 0,
+            ..valid
+        },
+        Checkpoint {
+            artifact: ArtifactMeasurement {
+                bytes: 0,
+                ..ARTIFACT
+            },
+            ..valid
+        },
+        Checkpoint {
+            artifact: ArtifactMeasurement {
+                bytes: MAX_ARTIFACT_BYTES + 1,
+                ..ARTIFACT
+            },
+            ..valid
+        },
+        Checkpoint {
+            artifact: ArtifactMeasurement {
+                sha256: [0; 32],
+                ..ARTIFACT
+            },
             ..valid
         },
         Checkpoint {
@@ -638,4 +660,140 @@ fn same_bytes_and_release_metadata_do_not_make_offers_interchangeable_across_tar
         assert_eq!(primary.checkpoint(), Some(primary_checkpoint));
         assert_eq!(secondary.checkpoint(), Some(secondary_checkpoint));
     }
+}
+
+#[test]
+fn a_same_version_refresh_cannot_rebind_artifact_identity_even_after_restart() {
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Clone, Default)]
+    struct RecordingStore(Rc<Cell<(Option<Checkpoint>, usize)>>);
+    impl CheckpointStore for RecordingStore {
+        fn compare_and_store(
+            &mut self,
+            expected: Option<Checkpoint>,
+            next: Checkpoint,
+        ) -> Result<(), CheckpointWriteError> {
+            let (prior, calls) = self.0.get();
+            self.0.set((prior, calls + 1));
+            if prior != expected {
+                return Err(CheckpointWriteError::Conflict);
+            }
+            self.0.set((Some(next), calls + 1));
+            Ok(())
+        }
+    }
+
+    let initial = manifest(10, LATER);
+    let mut digest_changed = manifest(11, LATER);
+    digest_changed[50] ^= 1;
+    let mut size_changed = manifest(12, LATER);
+    put_word(&mut size_changed, 42, ARTIFACT.bytes + 1);
+    let mut refreshed = manifest(13, LATER);
+    put_word(&mut refreshed, 26, NOW + 5);
+    put_word(&mut refreshed, 34, EXPIRES + 5);
+    let replacement = ArtifactMeasurement {
+        bytes: ARTIFACT.bytes + 2,
+        sha256: [0x6b; 32],
+    };
+    let mut newer = manifest(14, FUTURE_VERSION);
+    put_word(&mut newer, 42, replacement.bytes);
+    newer[50..].copy_from_slice(&replacement.sha256);
+    let older_app = manifest(15, LATER);
+    let store = RecordingStore::default();
+    let reopen = || {
+        Policy::new(
+            TARGET,
+            INSTALLED,
+            store.0.get().0,
+            FixtureOnly(vec![
+                initial,
+                digest_changed,
+                size_changed,
+                refreshed,
+                newer,
+                older_app,
+            ]),
+            store.clone(),
+        )
+        .unwrap()
+    };
+
+    let mut first = reopen();
+    let original_offer = available(first.evaluate(&initial, SIGNATURE, NOW));
+    let initial_checkpoint = first.checkpoint().unwrap();
+    assert_eq!(initial_checkpoint.artifact, ARTIFACT);
+    assert_eq!(store.0.get(), (Some(initial_checkpoint), 1));
+    for (changed, now) in [(digest_changed, NOW + 1), (size_changed, NOW + 2)] {
+        assert_eq!(
+            first.evaluate(&changed, SIGNATURE, now),
+            Err(Reject::ArtifactIdentityConflict)
+        );
+        assert_eq!(first.checkpoint(), Some(initial_checkpoint));
+        assert_eq!(store.0.get(), (Some(initial_checkpoint), 1));
+    }
+    assert_eq!(
+        first.match_artifact_measurement(&original_offer, ARTIFACT, NOW + 2),
+        Ok(())
+    );
+    assert_eq!(
+        first.evaluate(&initial, SIGNATURE, NOW + 1),
+        Err(Reject::ClockRollback)
+    );
+    assert_eq!(store.0.get(), (Some(initial_checkpoint), 1));
+    drop(first);
+
+    let mut restarted = reopen();
+    assert_eq!(
+        restarted.match_artifact_measurement(&original_offer, ARTIFACT, NOW + 3),
+        Err(Reject::StaleOffer)
+    );
+    for (changed, now) in [(digest_changed, NOW + 3), (size_changed, NOW + 4)] {
+        assert_eq!(
+            restarted.evaluate(&changed, SIGNATURE, now),
+            Err(Reject::ArtifactIdentityConflict)
+        );
+        assert_eq!(restarted.checkpoint(), Some(initial_checkpoint));
+        assert_eq!(store.0.get(), (Some(initial_checkpoint), 1));
+    }
+    let retry = available(restarted.evaluate(&refreshed, SIGNATURE, NOW + 5));
+    let refresh_checkpoint = restarted.checkpoint().unwrap();
+    assert_eq!(retry.version(), LATER);
+    assert_eq!(retry.expires_at(), EXPIRES + 5);
+    assert_eq!(refresh_checkpoint.sequence, 13);
+    assert_eq!(refresh_checkpoint.artifact, ARTIFACT);
+    assert_eq!(store.0.get(), (Some(refresh_checkpoint), 2));
+    assert_eq!(
+        restarted.match_artifact_measurement(&retry, ARTIFACT, NOW + 5),
+        Ok(())
+    );
+    drop(restarted);
+
+    let mut next = reopen();
+    let accepted_newer = available(next.evaluate(&newer, SIGNATURE, NOW + 6));
+    let new_checkpoint = next.checkpoint().unwrap();
+    assert_eq!(accepted_newer.version(), FUTURE_VERSION);
+    assert_eq!(new_checkpoint.artifact, replacement);
+    assert_eq!(store.0.get(), (Some(new_checkpoint), 3));
+    assert_eq!(
+        next.match_artifact_measurement(&accepted_newer, ARTIFACT, NOW + 6),
+        Err(Reject::ArtifactMismatch)
+    );
+    assert_eq!(
+        next.match_artifact_measurement(&accepted_newer, replacement, NOW + 6),
+        Ok(())
+    );
+    drop(next);
+
+    let mut final_session = reopen();
+    assert_eq!(
+        final_session.evaluate(&older_app, SIGNATURE, NOW + 7),
+        Err(Reject::VersionRollback)
+    );
+    assert_eq!(
+        final_session.evaluate(&newer, SIGNATURE, NOW + 7),
+        Err(Reject::Replay)
+    );
+    assert_eq!(final_session.checkpoint(), Some(new_checkpoint));
+    assert_eq!(store.0.get(), (Some(new_checkpoint), 3));
 }
