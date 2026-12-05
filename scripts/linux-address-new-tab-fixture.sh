@@ -52,7 +52,7 @@ cleanup() {
   if (( status != 0 )); then
     printf 'Address new-tab fixture stopped: stage=%s\n' "$phase" >&2
     if [[ -r "$scratch/keys.log" ]]; then
-      grep -E '^(XI2_READY|XI2_CALIBRATED|XI2_SHIFTED_RETURN|XI2_ALT_RETURN_REPEAT)$' "$scratch/keys.log" >&2 || true
+      grep -E '^(XI2_(READY|CALIBRATED|SHIFTED_RETURN|ALT_RETURN_REPEAT|RETURN_UNMARKED|REPEAT_SHIFTED|REPEAT_WRONG_MODS|REPEAT_MASTER_RESTAMP|REPEAT_OTHER_SOURCE|REPEAT_OTHER_DEVICE)|CORE_REPEAT:(ON|OFF|UNKNOWN):(ON|OFF|UNKNOWN))$' "$scratch/keys.log" >&2 || true
     fi
     if [[ -r "$scratch/keys.err" ]]; then
       grep -E '^(DISPLAY_OPEN_FAILED|XI_EXTENSION_UNAVAILABLE|XI2_UNAVAILABLE|XI2_SELECTION_FAILED|XI2_FOCUS_CHANGED|FIXTURE_KEYMAP_UNAVAILABLE|XI2_COOKIE_UNAVAILABLE|XI2_UNEXPECTED_TARGET)$' "$scratch/keys.err" >&2 || true
@@ -295,6 +295,13 @@ class Valuators(c.Structure):
     _fields_ = [("mask_len", i), ("mask", p), ("values", p)]
 
 
+class CoreKeyboardState(c.Structure):
+    # Xlib.h XKeyboardState (the vector is unsigned for a bitwise read).
+    _fields_ = [("key_click_percent", i), ("bell_percent", i),
+                ("bell_pitch", u), ("bell_duration", u), ("led_mask", ul),
+                ("global_auto_repeat", i), ("auto_repeats", c.c_ubyte * 32)]
+
+
 class DeviceEvent(c.Structure):
     _fields_ = head + [
         ("time", ul), ("deviceid", i), ("sourceid", i), ("detail", i),
@@ -354,6 +361,16 @@ to_keycode = bind(x, "XKeysymToKeycode", c.c_ubyte, p, ul)
 shift = to_keycode(display, 0xFFE1)  # XK_Shift_L
 enter = to_keycode(display, 0xFF0D)  # XK_Return
 require(shift and enter and shift != enter, "FIXTURE_KEYMAP_UNAVAILABLE")
+# This read-only core keyboard query diagnoses the global and Return bits.
+# They are not a receipt of the originating XTEST slave's timer or any event.
+controls = CoreKeyboardState()
+get_controls = bind(x, "XGetKeyboardControl", i, p, c.POINTER(CoreKeyboardState))
+if get_controls(display, c.byref(controls)):
+    global_mode = {0: "OFF", 1: "ON"}.get(controls.global_auto_repeat, "UNKNOWN")
+    return_mode = "ON" if controls.auto_repeats[enter // 8] & (1 << (enter % 8)) else "OFF"
+    print(f"CORE_REPEAT:{global_mode}:{return_mode}")
+else:
+    print("CORE_REPEAT:UNKNOWN:UNKNOWN")
 next_event = bind(x, "XNextEvent", i, p, c.POINTER(Event))
 read_cookie = bind(x, "XGetEventData", i, p, c.POINTER(Cookie))
 free_cookie = bind(x, "XFreeEventData", None, p, c.POINTER(Cookie))
@@ -362,6 +379,15 @@ print("XI2_READY")
 calibrated = shifted = False
 repeats = 0
 source = None
+reported = set()
+
+
+def report_once(marker):
+    if marker not in reported:
+        reported.add(marker)
+        print(marker)
+
+
 while repeats < 2:
     next_event(display, c.byref(event))
     cookie = event.cookie
@@ -382,9 +408,26 @@ while repeats < 2:
                 shifted = True
                 source = (key.deviceid, key.sourceid)
                 print("XI2_SHIFTED_RETURN")
-            elif shifted and repeated and effective == 0x8 and source == (key.deviceid, key.sourceid):
-                repeats += 1
-                print("XI2_ALT_RETURN_REPEAT")
+            elif shifted:
+                if not repeated:
+                    report_once("XI2_RETURN_UNMARKED")
+                else:
+                    if effective == 0x9:
+                        report_once("XI2_REPEAT_SHIFTED")
+                    elif effective != 0x8:
+                        report_once("XI2_REPEAT_WRONG_MODS")
+                    if key.deviceid != source[0]:
+                        report_once("XI2_REPEAT_OTHER_DEVICE")
+                    elif key.sourceid != source[1]:
+                        if key.sourceid == key.deviceid:
+                            report_once("XI2_REPEAT_MASTER_RESTAMP")
+                        else:
+                            report_once("XI2_REPEAT_OTHER_SOURCE")
+                    # Keep the exact acceptance threshold unchanged: only a
+                    # server-marked alt-only repeat of the original source.
+                    if effective == 0x8 and source == (key.deviceid, key.sourceid):
+                        repeats += 1
+                        print("XI2_ALT_RETURN_REPEAT")
     finally:
         free_cookie(display, c.byref(cookie))
 PY
