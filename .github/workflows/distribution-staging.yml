@@ -6,6 +6,7 @@ on:
     paths:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
+      - 'scripts/*check-linux-installed-layout.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   push:
@@ -13,6 +14,7 @@ on:
     paths:
       - 'scripts/*package-*-preview.py'
       - 'scripts/*verify-linux-preview.py'
+      - 'scripts/*check-linux-installed-layout.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   workflow_dispatch:
@@ -42,3 +44,6 @@ jobs:
       - name: Verify extracted Linux layout with inert inputs
         if: matrix.platform == 'linux'
         run: python -I scripts/test-verify-linux-preview.py -v
+      - name: Validate the proposed Linux install layout with inert files
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-check-linux-installed-layout.py -v
