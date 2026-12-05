@@ -459,10 +459,16 @@ fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
     true
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ReloadMode {
+    Normal,
+    WithoutCache,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 enum Shortcut {
     Run(PageNavigation),
-    Reload,
+    Reload(ReloadMode),
     ToggleAudio,
     MoveTab(TabMove),
     SelectTab(usize),
@@ -479,7 +485,8 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
 
     const ALT: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
     const CTRL: u32 = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
-    const CTRL_SHIFT: u32 = CTRL | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const SHIFT: u32 = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const CTRL_SHIFT: u32 = CTRL | SHIFT;
     const KEYBOARD_MODIFIERS: u32 = ALT
         | CTRL_SHIFT
         | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
@@ -499,7 +506,8 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 37) => Shortcut::Run(PageNavigation::Back),
         (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
-        (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
+        (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload(ReloadMode::Normal),
+        (SHIFT, KEY_F5) if ordinary_key => Shortcut::Reload(ReloadMode::WithoutCache),
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         (CTRL, key @ KEY_ONE..=KEY_SIX) => {
@@ -559,7 +567,7 @@ wrap_input_handler! {
                 Shortcut::Run(navigation) => {
                     navigation.run(&active);
                 }
-                Shortcut::Reload => {
+                Shortcut::Reload(mode) => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
                     let Some((actual, owner_browser)) = tabs.normal_window_source() else {
                         return 0;
@@ -573,10 +581,14 @@ wrap_input_handler! {
                     {
                         return 0;
                     }
-                    // This gesture is only Reload, never Stop or a typed load.
-                    // CEF owns the regular reload and any repost confirmation.
+                    // Reload never doubles as Stop or a typed load. Both CEF
+                    // reload modes own any repost decision; neither clears
+                    // the context's cache or changes its settings.
                     if active.is_loading() == 0 && active.has_document() != 0 {
-                        active.reload();
+                        match mode {
+                            ReloadMode::Normal => active.reload(),
+                            ReloadMode::WithoutCache => active.reload_ignore_cache(),
+                        }
                     }
                 }
                 Shortcut::ToggleAudio => {
@@ -890,20 +902,24 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_reload_keys_require_exact_non_editing_initial_presses() {
+    fn reload_keys_require_exact_non_editing_initial_presses() {
         let control = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        let shift = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
         let wrong_modifiers = [
             EventFlags::CEF_EVENTFLAG_ALT_DOWN,
             EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
             EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
-            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
             EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
         ];
 
-        for (key, mods) in [(KEY_R, control), (KEY_F5, 0)] {
+        for (key, mods, mode) in [
+            (KEY_R, control, ReloadMode::Normal),
+            (KEY_F5, 0, ReloadMode::Normal),
+            (KEY_F5, shift, ReloadMode::WithoutCache),
+        ] {
             let mut event = shortcut_event(key);
             event.modifiers = mods;
-            assert_eq!(page_shortcut(&event, false), Some(Shortcut::Reload));
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::Reload(mode)));
             assert_eq!(page_shortcut(&event, true), None);
             for extra in wrong_modifiers {
                 event.modifiers = mods | extra.0;
@@ -927,11 +943,15 @@ mod tests {
             }
         }
         let mut event = shortcut_event(KEY_R);
-        event.modifiers = 0;
-        assert_eq!(page_shortcut(&event, false), None);
+        for mods in [0, shift, shift | control] {
+            event.modifiers = mods;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
         let mut event = shortcut_event(KEY_F5);
-        event.modifiers = control;
-        assert_eq!(page_shortcut(&event, false), None);
+        for mods in [control, shift | control] {
+            event.modifiers = mods;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
     }
 
     #[test]
