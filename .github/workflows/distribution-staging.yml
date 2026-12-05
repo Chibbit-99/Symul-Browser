@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - 'scripts/*package-*-preview.py'
+      - 'scripts/*verify-linux-preview.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   push:
     branches: [main]
     paths:
       - 'scripts/*package-*-preview.py'
+      - 'scripts/*verify-linux-preview.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   workflow_dispatch:
@@ -37,3 +39,6 @@ jobs:
           persist-credentials: false
       - name: Validate staging against inert inputs
         run: python -I scripts/test-package-${{ matrix.platform }}-preview.py -v
+      - name: Verify extracted Linux layout with inert inputs
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-verify-linux-preview.py -v
