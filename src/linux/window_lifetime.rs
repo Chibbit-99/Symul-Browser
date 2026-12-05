@@ -14,10 +14,22 @@ const MAX_BROWSERS_PER_WINDOW: usize = 6;
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub(crate) struct WindowId(NonZeroU64);
 
+impl WindowId {
+    pub(crate) fn native_view_id(self) -> Option<i32> {
+        i32::try_from(self.0.get()).ok()
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct BrowserTicket {
     owner: WindowId,
     serial: NonZeroU64,
+}
+
+impl BrowserTicket {
+    pub(crate) fn belongs_to(self, owner: WindowId) -> bool {
+        self.owner == owner
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -86,6 +98,7 @@ impl WindowLifetime {
 
     /// Reserve a secondary slot only for an existing installed source owner.
     /// Which owner initiated the action is a native caller proof, not a fallback.
+    #[cfg(test)]
     pub(crate) fn reserve_secondary(&mut self, source: WindowId) -> Option<WindowId> {
         if self.startup != Startup::Ready || !self.is_usable(source) {
             return None;
@@ -217,6 +230,22 @@ impl WindowLifetime {
         *phase = BrowserPhase::Bound(native_id);
         self.note_ready(ticket.owner);
         true
+    }
+
+    pub(crate) fn retains_browser(&self, ticket: BrowserTicket) -> bool {
+        self.windows
+            .get(&ticket.owner)
+            .is_some_and(|window| window.browsers.contains_key(&ticket.serial))
+    }
+
+    pub(crate) fn browser_is_bound(&self, ticket: BrowserTicket, native_id: i32) -> bool {
+        let Some(native_id) = positive_id(native_id) else {
+            return false;
+        };
+        self.windows
+            .get(&ticket.owner)
+            .and_then(|window| window.browsers.get(&ticket.serial))
+            == Some(&BrowserPhase::Bound(native_id))
     }
 
     /// Only the creator can acknowledge that an exact pending browser will
@@ -507,7 +536,16 @@ mod tests {
         assert!(!registry.browser_closed(second_browser, 1));
         assert!(!registry.browser_create_aborted(second_browser));
         assert!(registry.window_installed(second));
+        assert!(second_browser.belongs_to(second));
+        assert!(!second_browser.belongs_to(first));
+        assert_ne!(first.native_view_id(), second.native_view_id());
+        assert!(registry.retains_browser(second_browser));
+        assert!(!registry.retains_browser(forged));
+        assert!(registry.browser_is_bound(second_browser, 2));
+        assert!(!registry.browser_is_bound(second_browser, 1));
+        assert!(!registry.browser_is_bound(forged, 2));
         assert!(registry.browser_closed(first_browser, 1));
+        assert!(!registry.browser_is_bound(first_browser, 1));
         assert!(!registry.browser_closed(first_browser, 1));
         assert!(!registry.browser_created(first_browser, 1));
         assert!(registry.window_destroyed(first));
