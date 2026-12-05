@@ -180,11 +180,7 @@ impl AddressSuggestions {
 
 /// Case-insensitive literal terms; every term must occur in the title or the
 /// address. The active tab and address-less placeholders never match.
-fn matching_rows(
-    raw: &str,
-    active: Option<TabId>,
-    tabs: &[OpenTab<'_>],
-) -> Vec<OpenTabSuggestion> {
+fn matching_rows(raw: &str, active: Option<TabId>, tabs: &[OpenTab<'_>]) -> Vec<OpenTabSuggestion> {
     if raw.len() > MAX_QUERY_BYTES {
         return Vec::new();
     }

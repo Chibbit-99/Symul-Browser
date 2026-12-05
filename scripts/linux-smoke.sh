@@ -407,7 +407,10 @@ wait_recent_paint() {
         empty-recent) (( height >= 33 && height <= 55 )) && stable=$((stable + 1)) || stable=0 ;;
         *) return 1 ;;
       esac
-      (( stable >= 2 )) && return 0
+      if (( stable >= 2 )); then
+        printf 'omni paint %s: %s\n' "$mode" "$last"
+        return 0
+      fi
     else
       stable=0
     fi
@@ -2075,12 +2078,14 @@ try:
     if not image:
         raise SystemExit("could not read the owned Symul window")
     try:
-        lines = []
+        lines, dominant = [], []
         for row in range(BAND):
             pixels = [x.XGetPixel(image, column, row) & 0xFFFFFF for column in range(0, span, 2)]
             white = sum(pixel == WHITE for pixel in pixels) / len(pixels)
             selected = sum(pixel == SELECTED for pixel in pixels) / len(pixels)
             lines.append("W" if white >= 0.55 else "S" if selected >= 0.55 else "-")
+            common = max(set(pixels), key=pixels.count)
+            dominant.append(f"{common:06x}@{100 * pixels.count(common) // len(pixels)}")
     finally:
         x.XDestroyImage(image)
 finally:
@@ -2099,6 +2104,15 @@ block = lines[start:start + length]
 highlighted = block.count("S")
 first = next((offset for offset, kind in enumerate(block) if kind == "S"), None)
 summary = f"top={TOP + start} rows={length} highlighted={highlighted} first={first}"
+runs, previous, count = [], None, 0
+for color in dominant + [None]:
+    if color == previous:
+        count += 1
+        continue
+    if previous is not None:
+        runs.append(f"{count}x{previous}")
+    previous, count = color, 1
+summary += " map=" + ",".join(runs[:24])
 if mode == "hidden":
     ok = length <= 12 and lines.count("S") <= 2
 else:
@@ -2119,7 +2133,10 @@ wait_omni_paint() {
   for _ in {1..40}; do
     if last="$(omni_paint "$mode" 2>&1)"; then
       stable=$((stable + 1))
-      (( stable >= 2 )) && return 0
+      if (( stable >= 2 )); then
+        printf 'omni paint %s: %s\n' "$mode" "$last"
+        return 0
+      fi
     else
       stable=0
     fi
