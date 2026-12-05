@@ -104,13 +104,18 @@ deleting the fork. This record does not establish transfer or distribution right
 ## Other open legacy drafts
 
 - Draft #35 at `a66e2bcd02940e3269596e7efac0a60e1e9561c6` was the old Web Search
-  assistant bridge. Old Ubuntu run `47282729716` passed the browser smoke, but did not
-  exercise native assistant dispatch. Native dispatch and actual browser action were
-  still pending; the work is not an implementation in Symul.
+  assistant bridge. Run `47282733360`, job `144872010807`, passed typed action,
+  cancellation, stale-event and loopback tests. Ubuntu run `47282729716`, job
+  `144871997200`, passed browser smoke at the same head without exercising native
+  assistant dispatch. This is not an implementation in Symul.
 - Draft #24 at `4bd02d441d0facd49ff562d71518dfcd92c2c79a` was earlier reporting
-  and parity-tracker work. No native or transferable reporting claim is recorded here.
+  and parity-tracker work. Ubuntu run `47245224680`, job `144746688751`, passed nine
+  reporter tests and a native crash/clean-shutdown smoke against tested merge
+  `bb4fd1c37af6a5f2361365bd2b51a75f9ed76618`. This is not reporting parity in Symul.
 - Draft #6 at `eb4cbdae7b1d25aba79aea59cc1c42d9ef1a59ef` was a sidebar-click
-  diagnostic. Its raw traces are not a build input, and no fix or completion is claimed.
+  diagnostic. Run `47085943180`, job `144181886606`, observed two rail toggles and
+  then failed on site appearance against tested merge
+  `2e70e96b7917dab840dc25084ef635a7dcc52f6a`. No fix was demonstrated.
 
 These IDs preserve what was left open, not the raw PRs, their comments or the run logs.
 Any separately retained material should be limited to authorized work and should not be
