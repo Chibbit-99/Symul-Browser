@@ -125,7 +125,10 @@ fn automatic_tone_reacts_to_window_contrast_without_mutating_saved_choice() {
         (PageColor::LowLight, ResolvedPageColor::LowLight),
         (PageColor::WarmPaper, ResolvedPageColor::WarmPaper),
     ] {
-        let settings = ReaderPreferences { page_color, ..CHOSEN };
+        let settings = ReaderPreferences {
+            page_color,
+            ..CHOSEN
+        };
         assert_eq!(settings.resolved_page_color(light), expected);
         assert_eq!(settings.resolved_page_color(dark), expected);
         assert_eq!(settings.page_color, page_color);
