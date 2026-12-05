@@ -1719,6 +1719,111 @@ timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated Session Links exact site-root fixture'
 echo 'Native Add site at 320px made no request; only explicit Open loaded the exact eligible site root in another tab.'
 
+# A fresh native session organizer at real compact width. All text and
+# requests here belong solely to the owned loopback test profile.
+folder_launch() {
+  env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" >>"$scratch/browser.log" 2>&1 &
+  browser_pid=$!
+  window=''
+  for _ in {1..100}; do
+    window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Start$' 2>/dev/null | head -n 1 || true)"
+    [[ -n "$window" ]] && break
+    sleep 0.25
+  done
+  [[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+  timeout 5 xdotool windowactivate --sync "$window"
+  xdotool windowsize "$window" 320 590
+  wait_compact_test_width 320
+}
+folder_open_shelf() {
+  menu_baseline
+  xdotool key --clearmodifiers alt+f
+  wait_menu menu-light
+  xdotool key --clearmodifiers --delay 120 Tab Tab Tab space
+}
+folder_text() {
+  local row="$1" expected="$2"
+  for _ in {1..24}; do
+    if python3 "$(dirname "$0")/linux-session-links-text.py" "$window" "$menu_origin" "$row" "$expected" 2>"$scratch/folder-text.log"; then
+      return 0
+    fi
+    sleep 0.12
+  done
+  cat "$scratch/folder-text.log" >&2
+  return 1
+}
+folder_click() {
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool mousemove --window "$window" "$1" "$((menu_origin + $2))" click 1
+}
+folder_unfiled_hits() {
+  awk '/"GET \/symul-folder-unfiled HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"
+}
+folder_before="$(root_hits)"
+folder_launch "$1" "$2"
+host_navigate "http://127.0.0.1:$port/"
+wait_title 'Session Site Root Ready'
+[[ "$(root_hits)" == "$((folder_before + 1))" && "$(folder_unfiled_hits)" == 0 ]]
+folder_open_shelf
+folder_text 3 'no session links'
+xdotool type --clearmodifiers "http://localhost:$port/symul-folder-unfiled"
+folder_click 280 45
+folder_text 3 '1 1 http localhost'
+folder_click 208 17
+folder_text 0 'session folders'
+folder_text 3 'no session folder'
+xdotool type --clearmodifiers 'Field notes'
+folder_click 266 45
+folder_text 2 'folder field notes'
+folder_click 208 17
+folder_text 0 'session links'
+folder_text 3 '1 1 http localhost'
+folder_click 208 17
+folder_text 2 'folder field notes'
+folder_click 140 101
+folder_text 0 'foldered links'
+folder_text 3 'no session links'
+folder_click 279 129
+folder_text 3 '1 1 http 127 0 0 1'
+[[ "$(root_hits)" == "$((folder_before + 1))" && "$(folder_unfiled_hits)" == 0 ]]
+folder_click 100 45
+xdotool type --clearmodifiers "http://localhost:$port/symul-folder-unfiled"
+folder_click 280 45
+folder_text 2 'link already in another folder'
+folder_text 3 '1 1 http 127 0 0 1'
+[[ "$(root_hits)" == "$((folder_before + 1))" && "$(folder_unfiled_hits)" == 0 ]]
+folder_click 80 129
+for _ in {1..40}; do
+  [[ "$(root_hits)" == "$((folder_before + 2))" ]] && break
+  sleep 0.15
+done
+[[ "$(root_hits)" == "$((folder_before + 2))" && "$(folder_unfiled_hits)" == 0 ]]
+wait_title 'Session Site Root Ready'
+wait_menu menu-hidden
+folder_open_shelf
+folder_text 0 'foldered links'
+folder_click 208 17
+folder_text 2 'folder field notes'
+folder_click 48 101
+folder_text 0 'session links'
+folder_text 3 '1 1 http localhost'
+xdotool key --clearmodifiers Escape
+wait_menu menu-hidden
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated Session Links folder fixture'
+
+folder_launch "$1" "$2"
+host_navigate "http://127.0.0.1:$port/symul-smoke"
+wait_title 'Local Fixture Ready'
+folder_open_shelf
+folder_text 3 'no session links'
+folder_click 208 17
+folder_text 3 'no session folder'
+[[ "$(root_hits)" == "$((folder_before + 2))" && "$(folder_unfiled_hits)" == 0 ]]
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'fresh window after Session Links folder fixture'
+echo 'Native 320px Session Links folders verified explicit selection, duplicate isolation, explicit Open, and a clean fresh window.'
+
 # Verify that one already-mounted browser fills the entire managed deck while
 # the native window and existing controls change size.
 env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-content-deck-one" >>"$scratch/browser.log" 2>&1 &
