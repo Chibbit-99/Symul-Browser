@@ -152,6 +152,13 @@ likely a dedicated `harness = false` CEF fixture plus a `scripts/linux-reader-fi
 driver with observable waits, following the existing fixture pattern — remove the
 `#[ignore]`, and only then record evidence.
 
+A test-only prototype (`tests/reader_prototype.rs`) already renders an already-supplied
+synthetic article under the four preferences — a pure function over Dot's
+`symul-content-primitives` model that exposes both the declared choice and the resolved
+appearance. It is inert: no browser wiring, no extraction from live pages, no profile
+persistence, no private-session use — and it satisfies none of the scenarios above, so it
+is not evidence for any of them.
+
 ## Evidence and non-requirements
 
 - Acceptance requires all four scenarios passing against **Symul's native Reader**, with
