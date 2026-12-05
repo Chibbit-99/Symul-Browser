@@ -54,7 +54,10 @@ fn rejects_missing_duplicate_and_redacts_error_values() {
         Err(HomeConfigError::InvalidAddress)
     );
     assert_eq!(
-        configured_home(["--home-url=https://one.test/", "--home-url=https://two.test/"]),
+        configured_home([
+            "--home-url=https://one.test/",
+            "--home-url=https://two.test/"
+        ]),
         Err(HomeConfigError::DuplicateAddress)
     );
     let error = configured_home(["--home-url=https://login:secret@example.test/"]).unwrap_err();
@@ -139,7 +142,9 @@ fn invalid_os_text_is_rejected_for_the_recognized_option_only() {
     use std::os::unix::ffi::OsStringExt;
 
     assert_eq!(
-        configured_home([OsString::from_vec(b"--home-url=https://example.test/\xff".to_vec())]),
+        configured_home([OsString::from_vec(
+            b"--home-url=https://example.test/\xff".to_vec()
+        )]),
         Err(HomeConfigError::InvalidAddress)
     );
     assert_eq!(
