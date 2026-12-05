@@ -129,6 +129,9 @@ port="$(cat "$scratch/port")"
 [[ "$port" =~ ^[0-9]{1,5}$ ]] && (( port > 0 && port <= 65535 ))
 
 wm_verified
+# Create the private log before the background child opens its redirects.
+# The first receipt poll must not race a file that does not yet exist.
+: > "$scratch/browser.log"
 env -u LD_LIBRARY_PATH -u LD_PRELOAD SYMUL_CEF_RESOURCES="$runtime" \
   SYMUL_TEST_FULLSCREEN_PORT="$port" SYMUL_TEST_FULLSCREEN_DIR="$scratch" \
   LD_PRELOAD="$2" "$1" >"$scratch/browser.log" 2>&1 &
