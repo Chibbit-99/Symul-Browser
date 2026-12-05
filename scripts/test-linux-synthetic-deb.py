@@ -3,6 +3,7 @@
 
 This deliberately builds only a fake package with no runtime or valid
 executables. It does not install, extract, execute or upload the package.
+Pass --version-only [-v] to compare fixed Debian versions without building a package.
 Run on Debian/Ubuntu as an ordinary user, not root, using system dpkg-deb
 (with --root-owner-group, --fsys-tarfile and --ctrl-tarfile).
 """
@@ -10,6 +11,7 @@ Run on Debian/Ubuntu as an ordinary user, not root, using system dpkg-deb
 from io import BytesIO
 import os
 from pathlib import Path
+import re
 import stat
 import subprocess
 import sys
@@ -49,6 +51,73 @@ def no_privileges():
         observed = dict(tuple(line.split(":", 1)) for line in status if ":" in line)
     if any(int(observed[key].strip(), 16) for key in ("CapInh", "CapPrm", "CapEff", "CapAmb")):
         raise RuntimeError("Refusing to claim ordinary-user proof with process capabilities.")
+
+
+# Test-only mapping from fixed, canonical release receipt labels, not filenames.
+DPKG = "/usr/bin/dpkg"
+DECIMAL = r"(0|[1-9][0-9]*)"
+RELEASE_LABEL = re.compile(
+    rf"{DECIMAL}\.{DECIMAL}\.{DECIMAL}(?:-preview\.([1-9][0-9]*))?", re.ASCII
+)
+
+
+def synthetic_debian_version(label):
+    match = RELEASE_LABEL.fullmatch(label) if 5 <= len(label) <= 40 else None
+    if match is None:
+        raise ValueError("Expected a canonical release label.")
+    major, minor, patch, preview = match.groups()
+    if (any(int(part) > 0xFFFF for part in (major, minor, patch))
+            or (preview is not None and int(preview) > 0xFFFFFFFF)):
+        raise ValueError("Release component exceeds its canonical width.")
+    prerelease = f"~preview.{preview}" if preview is not None else ""
+    return f"{major}.{minor}.{patch}{prerelease}-1"
+
+
+class DpkgVersionTest(unittest.TestCase):
+    def check_dpkg(self, *args, status=0):
+        # Only comparison/validation of fixed strings, never dpkg package actions.
+        result = subprocess.run([DPKG, *args], cwd="/", env={"LC_ALL": "C"},
+                                capture_output=True, check=False, timeout=12)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (status, b"", b""), args)
+
+    def test_release_previews_use_numeric_order_and_sort_below_stable(self):
+        expected = (
+            ("0.1.0", "0.1.0-1"),
+            ("0.1.1-preview.1", "0.1.1~preview.1-1"),
+            ("0.1.1-preview.2", "0.1.1~preview.2-1"),
+            ("0.1.1-preview.10", "0.1.1~preview.10-1"),
+            ("0.1.1", "0.1.1-1"),
+            ("65535.65535.65535-preview.4294967295", "65535.65535.65535~preview.4294967295-1"),
+        )
+        versions = []
+        for label, version in expected:
+            with self.subTest(label=label):
+                observed = synthetic_debian_version(label)
+                self.assertEqual(observed, version)
+                self.check_dpkg("--validate-version", observed)
+                self.check_dpkg("--compare-versions", observed, "eq", version)
+                versions.append(observed)
+        for older, newer in zip(versions, versions[1:]):
+            with self.subTest(older=older, newer=newer):
+                self.check_dpkg("--compare-versions", older, "lt", newer)
+                self.check_dpkg("--compare-versions", newer, "lt", older, status=1)
+
+    def test_raw_filename_label_would_invert_the_stable_preview_relation(self):
+        # The release label used in a filename is not a Debian Version.
+        self.check_dpkg("--compare-versions", "0.1.1-preview.1", "gt", "0.1.1")
+        self.check_dpkg("--compare-versions", "0.1.1-preview.1", "lt", "0.1.1", status=1)
+
+    def test_noncanonical_or_overflowing_release_labels_are_rejected(self):
+        for label in ("", "v0.1.1", "00.1.1", "0.01.1", "0.1.01",
+                      "0.1.1-preview.0", "0.1.1-preview.01", "0.1.1-preview",
+                      "0.1.1-rc.1", "0.1.1+build", "０.1.1", "0.1.1\n",
+                      "symul-0.1.1-preview.1-linux-amd64.deb",
+                      "65536.0.0", "0.65536.0", "0.0.65536",
+                      "0.1.1-preview.4294967296", "9" * 41 + ".1.1"):
+            with self.subTest(label=label):
+                with self.assertRaises(ValueError):
+                    synthetic_debian_version(label)
 
 
 def directories(members):
@@ -178,4 +247,10 @@ if __name__ == "__main__":
         no_privileges()
     except (KeyError, OSError, ValueError, RuntimeError) as error:
         sys.exit(str(error))
-    unittest.main()
+    if len(sys.argv) > 1 and sys.argv[1] == "--version-only":
+        options = sys.argv[2:]
+        if options not in ([], ["-v"], ["--verbose"]):
+            sys.exit("Usage: test-linux-synthetic-deb.py --version-only [-v]")
+        unittest.main(argv=[sys.argv[0], *options, "DpkgVersionTest"])
+    else:
+        unittest.main()
