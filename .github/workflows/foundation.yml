@@ -71,6 +71,7 @@ jobs:
           grep -q 'linux::find_bar::tests::' <<< "$listed"
           env LD_PRELOAD="${libraries[0]}" "$native_test"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-suggestion-dismissal.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-image-rule-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
           history_json="$(cargo +stable test --locked --features desktop --test linux-history-fixture --no-run --message-format=json)"
           history_test="$(printf '%s\n' "$history_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-history-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
