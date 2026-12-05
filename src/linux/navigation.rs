@@ -8,7 +8,7 @@ use symul::launch;
 use symul_chrome::{TabId, TabMove};
 use url::Url;
 
-use super::{tab_audio, tabs::Tabs};
+use super::{address_suggestions::Key as SuggestionKey, tab_audio, tabs::Tabs};
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
 const ADDRESS: i32 = 102;
@@ -22,6 +22,8 @@ const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
+const KEY_UP: i32 = 38;
+const KEY_DOWN: i32 = 40;
 const KEY_ONE: i32 = 0x31;
 const KEY_SIX: i32 = 0x36;
 const KEY_L: i32 = 76;
@@ -75,9 +77,9 @@ impl Density {
     }
 }
 
-pub(super) fn toolbar(window: &Window) -> Option<Panel> {
+pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
-    let mut address_delegate = AddressEditor::new();
+    let mut address_delegate = AddressEditor::new(tabs);
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -217,6 +219,32 @@ pub(super) fn window_for_browser(browser: Option<&mut Browser>) -> Option<Window
 
 fn address_field(window: &Window) -> Option<Textfield> {
     window.view_for_id(ADDRESS)?.as_textfield()
+}
+
+/// The address field's current text, typed or displayed.
+pub(super) fn address_text(window: &Window) -> Option<String> {
+    address_field(window).map(|field| field_text(&field))
+}
+
+fn field_text(field: &Textfield) -> String {
+    CefString::from(&field.text()).to_string()
+}
+
+/// Plain arrow keys step through visible suggestions; modified arrows keep
+/// their ordinary text-editing meaning.
+fn suggestion_key(event: &KeyEvent) -> Option<SuggestionKey> {
+    const MODIFIERS: u32 = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+    match event.windows_key_code {
+        KEY_DOWN if event.modifiers & MODIFIERS == 0 => Some(SuggestionKey::Down),
+        KEY_UP if event.modifiers & MODIFIERS == 0 => Some(SuggestionKey::Up),
+        KEY_ENTER => Some(SuggestionKey::Enter),
+        KEY_ESCAPE => Some(SuggestionKey::Escape),
+        _ => None,
+    }
 }
 
 fn content_view(window: &Window) -> Option<BrowserView> {
@@ -473,11 +501,17 @@ fn set_address(field: &Textfield, url: &str) {
 }
 
 fn sync_address(field: &Textfield, browser: &Browser) {
+    set_address(field, &displayed_address(browser));
+}
+
+/// The main frame's current address as the address field would display it.
+/// Blank, Start and unsupported pages have none.
+pub(super) fn displayed_address(browser: &Browser) -> String {
     let address = browser
         .main_frame()
         .map(|frame| CefString::from(&frame.url()).to_string())
         .unwrap_or_default();
-    set_address(field, &visible_address(&address));
+    visible_address(&address)
 }
 
 fn supported_url(text: &str) -> Option<Url> {
@@ -551,24 +585,60 @@ wrap_button_delegate! {
 }
 
 wrap_textfield_delegate! {
-    struct AddressEditor {}
+    struct AddressEditor {
+        tabs: Weak<Tabs>,
+    }
 
     impl ViewDelegate {
+        fn on_focus(&self, view: Option<&mut View>) {
+            let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
+            let Some(window) = field.window() else { return };
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.address_focused(&window, &field_text(&field));
+            }
+        }
+
         fn on_blur(&self, view: Option<&mut View>) {
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
-            let Some(browser) = content_view(&window).and_then(|view| view.browser()) else { return };
-            sync_address(&field, &browser);
+            if let Some(browser) = content_view(&window).and_then(|view| view.browser()) {
+                sync_address(&field, &browser);
+            }
+            // Focus moved to another control: hide the in-window suggestions.
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.address_blurred(&window, &field_text(&field));
+            }
         }
     }
 
     impl TextfieldDelegate {
+        fn on_after_user_action(&self, textfield: Option<&mut Textfield>) {
+            let Some(field) = textfield else { return };
+            if field.has_focus() == 0 {
+                return;
+            }
+            let Some(window) = field.window() else { return };
+            if let Some(tabs) = self.tabs.upgrade() {
+                // Only read the raw text; matching never touches the network.
+                tabs.address_edited(&window, &field_text(field));
+            }
+        }
+
         fn on_key_event(&self, textfield: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
             let (Some(field), Some(event)) = (textfield, event) else { return 0 };
             if !matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN) {
                 return 0;
             }
             let Some(window) = field.window() else { return 0 };
+            // A visible suggestion list claims plain arrows, Enter on a
+            // highlighted row, and the first Escape before the usual paths.
+            if field.has_focus() != 0
+                && let Some(key) = suggestion_key(event)
+                && let Some(tabs) = self.tabs.upgrade()
+                && tabs.address_key(&window, key)
+            {
+                return 1;
+            }
             let Some(webview) = content_view(&window) else { return 0 };
             let Some(browser) = webview.browser() else { return 0 };
             match event.windows_key_code {

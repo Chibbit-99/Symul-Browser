@@ -12,6 +12,7 @@ use cef::*;
 use symul::launch;
 use symul_chrome::TabId;
 
+mod address_suggestions;
 mod app_menu;
 mod appearance;
 mod blocked_attachment;

@@ -173,6 +173,21 @@ class Fixture(BaseHTTPRequestHandler):
                 b'setTimeout(()=>{location.hash="same-document";document.title="History Current Changed"},9000);};'
                 b'</script>'
             ),
+            "/symul-omni-alpha": (
+                b"<!doctype html><title>Omni Alpha Ready</title><style>html{background:#17ac79}</style>"
+            ),
+            "/symul-omni-bravo": (
+                b"<!doctype html><title>Omni Bravo Ready</title><style>html{background:#17ac79}</style>"
+                b"<script>addEventListener('keydown', e => {"
+                b"if (e.isTrusted && e.key === 'j') document.title = 'Omni Bravo Reverted';"
+                b"});</script>"
+            ),
+            "/symul-omni-charlie": (
+                b"<!doctype html><title>Omni Charlie Ready</title><style>html{background:#17ac79}</style>"
+            ),
+            "/symul-omni-": (
+                b"<!doctype html><title>Omni Raw Submitted</title><style>html{background:#17ac79}</style>"
+            ),
             "/symul-content-deck-one": (
                 b"<!doctype html><title>Content Deck One</title><style>html{background:#1d7358}</style>"
             ),
@@ -1982,3 +1997,229 @@ product_history_counts 5
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated read-only product tab history'
 echo 'Product History verified painted ordering, filter counts, no raw query or current result, focus reset, fresh-tab emptiness, and no navigation.'
+
+# Local open-tab address suggestions. Typing, highlighting and dismissal stay
+# in the window and fetch nothing; only explicit Enter or a click switches.
+env SYMUL_CHROME_THEME=light LD_PRELOAD="$2" "$1" "--start-url=http://127.0.0.1:$port/symul-omni-alpha" \
+  >>"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+window=''
+for _ in {1..100}; do
+  window="$(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Omni Alpha Ready$' 2>/dev/null | head -n 1 || true)"
+  [[ -n "$window" ]] && break
+  sleep 0.25
+done
+[[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
+timeout 5 xdotool windowactivate --sync "$window"
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-omni-bravo"
+wait_title 'Omni Bravo Ready'
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+host_navigate "http://127.0.0.1:$port/symul-omni-charlie"
+wait_title 'Omni Charlie Ready'
+# A fourth tab stays on the address-less Start page; it is never suggested.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+xdotool key --clearmodifiers ctrl+shift+Tab
+wait_title 'Omni Charlie Ready'
+# Keep the pointer over the page so no row is hovered while sampling paint.
+xdotool mousemove --window "$window" 500 560
+omni_requests() { grep -cF 'GET /symul-omni-' "$scratch/fixture.log" || true; }
+expect_omni_requests() {
+  local count
+  count="$(omni_requests)"
+  [[ "$count" == "$1" ]] || {
+    printf 'Address suggestions changed fixture requests: expected %s, saw %s.\n' "$1" "$count" >&2
+    exit 1
+  }
+}
+still_title() {
+  local title
+  title="$(xdotool getwindowname "$window")"
+  [[ "$title" == "Symul | $1" ]] || {
+    printf 'Address suggestions changed the active tab: expected %s, saw %s.\n' "$1" "$title" >&2
+    exit 1
+  }
+}
+# Sample the owned Xvfb window just below the 46 px toolbar. A row spans the
+# full width; the tab strip's selected chip is too narrow to look like one.
+omni_paint() {
+  python3 - "$window" "$(width_now)" "$1" <<'PY'
+import ctypes
+import os
+import sys
+
+window, width, mode = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
+if not os.environ.get("DISPLAY") or not 600 <= width <= 1100:
+    raise SystemExit("suggestion probe needs a wide Xvfb window")
+
+x = ctypes.CDLL("libX11.so.6")
+pointer, xid, integer, unsigned = ctypes.c_void_p, ctypes.c_ulong, ctypes.c_int, ctypes.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ctypes.c_char_p], pointer
+x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [pointer], integer
+x.XGetImage.argtypes = [pointer, xid, integer, integer, unsigned, unsigned, xid, integer]
+x.XGetImage.restype = pointer
+x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], xid
+x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("could not open the dedicated display")
+
+TOP, BAND, LEFT = 40, 200, 12
+WHITE, SELECTED = 0xFFFFFF, 0xE7DEF4
+try:
+    span = width - 2 * LEFT
+    image = x.XGetImage(display, window, LEFT, TOP, span, BAND, xid(-1), 2)
+    if not image:
+        raise SystemExit("could not read the owned Symul window")
+    try:
+        lines = []
+        for row in range(BAND):
+            pixels = [x.XGetPixel(image, column, row) & 0xFFFFFF for column in range(0, span, 2)]
+            white = sum(pixel == WHITE for pixel in pixels) / len(pixels)
+            selected = sum(pixel == SELECTED for pixel in pixels) / len(pixels)
+            lines.append("W" if white >= 0.55 else "S" if selected >= 0.55 else "-")
+    finally:
+        x.XDestroyImage(image)
+finally:
+    x.XCloseDisplay(display)
+
+# The list is the longest unbroken run of full-width row lines.
+start, length, run = 0, 0, 0
+for index, kind in enumerate(lines + ["-"]):
+    if kind != "-":
+        run += 1
+        continue
+    if run > length:
+        start, length = index - run, run
+    run = 0
+block = lines[start:start + length]
+highlighted = block.count("S")
+first = next((offset for offset, kind in enumerate(block) if kind == "S"), None)
+summary = f"top={TOP + start} rows={length} highlighted={highlighted} first={first}"
+if mode == "hidden":
+    ok = length <= 12 and lines.count("S") <= 2
+else:
+    count, selection = mode.split(":")
+    count = int(count)
+    ok = 30 * count - 4 <= length <= 30 * count + 8
+    if selection == "none":
+        ok = ok and lines.count("S") <= 2
+    else:
+        expected = 2 + 30 * int(selection)
+        ok = ok and 22 <= highlighted <= 30 and first is not None and abs(first - expected) <= 4
+print(summary)
+raise SystemExit(0 if ok else 1)
+PY
+}
+wait_omni_paint() {
+  local mode="$1" last='not painted' stable=0
+  for _ in {1..40}; do
+    if last="$(omni_paint "$mode" 2>&1)"; then
+      stable=$((stable + 1))
+      (( stable >= 2 )) && return 0
+    else
+      stable=0
+    fi
+    sleep 0.15
+  done
+  printf 'Address suggestions did not paint %s: %s\n' "$mode" "$last" >&2
+  return 1
+}
+wait_omni_paint hidden
+expect_omni_requests 3
+
+# Typing shows only the other matching tab; arrows highlight without a switch.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers 'OMNI BRAVO'
+wait_omni_paint 1:none
+xdotool key --clearmodifiers Down
+wait_omni_paint 1:0
+xdotool key --clearmodifiers Down
+wait_omni_paint 1:none
+xdotool key --clearmodifiers Up
+wait_omni_paint 1:0
+sleep 0.5
+still_title 'Omni Charlie Ready'
+expect_omni_requests 3
+xdotool key --clearmodifiers Return
+wait_title 'Omni Bravo Ready'
+wait_omni_paint hidden
+expect_omni_requests 3
+echo 'Address suggestions highlighted an open tab without switching, then Enter switched to it.'
+
+# The first Escape hides the list and keeps focus plus the typed query.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers 'omni'
+wait_omni_paint 2:none
+xdotool key --clearmodifiers Down Down
+wait_omni_paint 2:1
+xdotool key --clearmodifiers Escape
+wait_omni_paint hidden
+still_title 'Omni Bravo Ready'
+xdotool type --clearmodifiers ' alpha'
+wait_omni_paint 1:none
+# With the list hidden, Escape reverts the field and returns focus to the page.
+xdotool key --clearmodifiers Escape
+wait_omni_paint hidden
+xdotool key --clearmodifiers Escape
+still_title 'Omni Bravo Ready'
+xdotool key --clearmodifiers j
+wait_title 'Omni Bravo Reverted'
+expect_omni_requests 3
+echo 'Escape hid the suggestions first, kept the typed query, then reverted to the page.'
+
+# Enter with no highlighted row submits the typed address, never row zero.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-omni-"
+wait_omni_paint 2:none
+xdotool key --clearmodifiers Down Up
+wait_omni_paint 2:none
+xdotool key --clearmodifiers Return
+wait_title 'Omni Raw Submitted'
+wait_omni_paint hidden
+[[ "$(grep -cF '"GET /symul-omni- HTTP/' "$scratch/fixture.log")" == 1 ]]
+expect_omni_requests 4
+echo 'Enter without a highlight followed the normal address submit path.'
+
+# A resized window reflows the list; a pointer click on a row switches tabs.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers 'charlie'
+wait_omni_paint 1:none
+xdotool windowsize "$window" 700 590
+for _ in {1..40}; do
+  [[ "$(width_now)" == 700 ]] && break
+  sleep 0.15
+done
+[[ "$(width_now)" == 700 ]]
+wait_omni_paint 1:none
+still_title 'Omni Raw Submitted'
+xdotool mousemove --window "$window" 300 62 click 1
+wait_title 'Omni Charlie Ready'
+xdotool mousemove --window "$window" 400 560
+wait_omni_paint hidden
+expect_omni_requests 4
+echo 'A pointer click on a suggestion switched to that open tab without a fetch.'
+
+# Start placeholders never match, and a tab switch dismisses a visible list.
+xdotool key --clearmodifiers ctrl+l
+xdotool type --clearmodifiers 'start'
+wait_omni_paint hidden
+xdotool key --clearmodifiers Down Return
+sleep 0.5
+still_title 'Omni Charlie Ready'
+xdotool key --clearmodifiers ctrl+a
+xdotool type --clearmodifiers 'omni'
+wait_omni_paint 2:none
+xdotool key --clearmodifiers ctrl+Tab
+wait_title 'Symul | Start'
+wait_omni_paint hidden
+expect_omni_requests 4
+for path in alpha bravo charlie; do
+  [[ "$(grep -cF "\"GET /symul-omni-$path HTTP/" "$scratch/fixture.log")" == 1 ]]
+done
+timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+wait_browser_exit 'isolated local open-tab address suggestions'
+echo 'Address suggestions matched only other open tabs and never navigated on preview.'

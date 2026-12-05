@@ -5,6 +5,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub mod address_completion;
+pub mod address_suggestions;
 pub mod appearance;
 
 pub const PRODUCT_NAME: &str = "Symul";
