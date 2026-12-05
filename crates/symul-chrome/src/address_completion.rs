@@ -11,7 +11,10 @@ pub struct Selection {
 
 impl Selection {
     pub const fn caret(at: usize) -> Self {
-        Self { anchor: at, focus: at }
+        Self {
+            anchor: at,
+            focus: at,
+        }
     }
 
     const fn is_caret_at(self, at: usize) -> bool {
@@ -69,8 +72,13 @@ pub fn propose_inline_suffix<'a>(
         || !displayable(edit.after)
         || !displayable(local_label)
         || edit.after.trim() != edit.after
-        || !edit.previous_selection.is_caret_at(edit.before.encode_utf16().count())
-        || !edit.after.strip_prefix(edit.before).is_some_and(|inserted| !inserted.is_empty())
+        || !edit
+            .previous_selection
+            .is_caret_at(edit.before.encode_utf16().count())
+        || !edit
+            .after
+            .strip_prefix(edit.before)
+            .is_some_and(|inserted| !inserted.is_empty())
     {
         return None;
     }
@@ -78,7 +86,9 @@ pub fn propose_inline_suffix<'a>(
     if !edit.selection.is_caret_at(start) {
         return None;
     }
-    let suffix = local_label.strip_prefix(edit.after).filter(|s| !s.is_empty())?;
+    let suffix = local_label
+        .strip_prefix(edit.after)
+        .filter(|s| !s.is_empty())?;
     Some(InlineSuffix {
         suffix,
         select: Selection {
