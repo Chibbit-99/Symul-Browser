@@ -59,8 +59,32 @@ PY
 
 "$helper" --check "$fixture/symul" "$runtime" --start-url=https://example.test/ |
   grep -F 'Preflight passed; nothing was launched.'
+"$helper" --check "$fixture/symul" "$runtime" --home-url=https://home.test/ |
+  grep -F 'Preflight passed; nothing was launched.'
+"$helper" --check "$fixture/symul" "$runtime" \
+  --home-url=http://127.0.0.1:32100/home --start-url=https://example.test/ |
+  grep -F 'Preflight passed; nothing was launched.'
 expect_failure 'explicit absolute paths' "$helper" --check ./symul "$runtime"
 expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" --no-sandbox
+expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \
+  --home-url=https://home.test/ --home-url=https://other.test/
+expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \
+  --start-url=https://example.test/ --start-url=https://other.test/
+expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \
+  --home-url=file:///tmp/example
+expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \
+  --home-url
+expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \
+  --home-url=https://home.test/ --start-url=https://example.test/ --no-sandbox
+if denial="$("$helper" --check "$fixture/symul" "$runtime" \
+  --home-url=file:///private-synthetic-argv-marker 2>&1)"; then
+  echo 'Expected invalid Home argv to be refused.' >&2
+  exit 1
+fi
+if [[ "$denial" == *private-synthetic-argv-marker* ]]; then
+  echo 'The preview helper echoed rejected Home argv.' >&2
+  exit 1
+fi
 expect_failure 'Unset LD_LIBRARY_PATH' env LD_LIBRARY_PATH="$fixture/empty-loader" \
   "$helper" --check "$fixture/symul" "$runtime"
 expect_failure 'Unset CHROME_DEVEL_SANDBOX' env CHROME_DEVEL_SANDBOX="$fixture/no-sandbox" \

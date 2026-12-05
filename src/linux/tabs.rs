@@ -562,6 +562,14 @@ impl Tabs {
         self.on_accelerator(window, command);
     }
 
+    pub(super) fn owned_home_destination(&self, window: &Window, browser: i32) -> Option<&str> {
+        let (owner, current) = self.normal_window_request_source(window)?;
+        if current != browser {
+            return None;
+        }
+        owner.home_for(window)
+    }
+
     fn normal_window_request_source(&self, supplied: &Window) -> Option<(&Rc<WindowOwner>, i32)> {
         let owner = self.window_owner.get()?;
         let (actual, id) = self.normal_window_source()?;

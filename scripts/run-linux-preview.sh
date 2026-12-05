@@ -3,7 +3,7 @@
 set -euo pipefail
 
 usage() {
-  printf '%s\n' 'Usage: run-linux-preview.sh [--check] /absolute/path/to/symul /absolute/path/to/cef-runtime [--start-url=HTTP(S)_URL]'
+  printf '%s\n' 'Usage: run-linux-preview.sh [--check] /absolute/path/to/symul /absolute/path/to/cef-runtime [--start-url=HTTP(S)_URL] [--home-url=HTTP(S)_URL]'
 }
 
 if [[ ${1-} == --help && $# == 1 ]]; then
@@ -112,15 +112,25 @@ def validate_archive(runtime):
         reject("Use the runtime directory from this Symul checkout's pinned CEF build.")
 
 
+def check_browser_args(args):
+    error = "Expected two absolute paths and at most one --start-url and one --home-url with http(s):// addresses."
+    if not 2 <= len(args) <= 4:
+        reject(error)
+    seen = set()
+    for option in args[2:]:
+        flag, separator, value = option.partition("=")
+        if (not separator or flag not in {"--start-url", "--home-url"} or flag in seen
+                or not value.startswith(("http://", "https://"))):
+            reject(error)
+        seen.add(flag)
+
+
 def main():
     args = sys.argv[1:]
     check_only = bool(args and args[0] == "--check")
     if check_only:
         args = args[1:]
-    if len(args) not in (2, 3) or (
-        len(args) == 3 and not args[2].startswith(("--start-url=http://", "--start-url=https://"))
-    ):
-        reject("Expected two absolute paths and at most one --start-url=http(s)://... argument.")
+    check_browser_args(args)
     if (
         os.geteuid() != UID
         or UID == 0

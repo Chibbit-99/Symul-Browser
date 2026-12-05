@@ -7,6 +7,7 @@ use std::{
 };
 
 use cef::*;
+use url::Url;
 
 use super::{
     HostWindow, Tabs,
@@ -20,15 +21,17 @@ pub(super) struct ProcessLifetime {
     // The run loop owns this registry. Each Tabs strongly owns its WindowOwner
     // and hence the ProcessLifetime; keep only a weak link in the other direction.
     owned: Weak<OwnedWindows>,
+    pending_primary_home: Cell<Option<Url>>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
 }
 
 impl ProcessLifetime {
-    pub(super) fn new(owned: &Rc<OwnedWindows>) -> Self {
+    pub(super) fn new(owned: &Rc<OwnedWindows>, primary_home: Option<Url>) -> Self {
         Self {
             state: RefCell::default(),
             owned: Rc::downgrade(owned),
+            pending_primary_home: Cell::new(primary_home),
             pending_error: Cell::default(),
             finished: Cell::default(),
         }
@@ -80,6 +83,11 @@ impl ProcessLifetime {
             id,
             marker,
             kind,
+            home_override: if kind == OwnerKind::Primary {
+                self.pending_primary_home.take()
+            } else {
+                None
+            },
             destroying: Cell::new(false),
             queued_open: Cell::new(false),
         })
@@ -124,6 +132,7 @@ pub(super) struct WindowOwner {
     id: WindowId,
     marker: i32,
     kind: OwnerKind,
+    home_override: Option<Url>,
     destroying: Cell<bool>,
     queued_open: Cell<bool>,
 }
@@ -151,6 +160,19 @@ impl WindowOwner {
         // while the app registry or lifetime reducer is mutably borrowed.
         let tabs = self.process.owned().borrow_mut().remove(&self.id);
         drop(tabs);
+    }
+
+    pub(super) fn home_for(&self, window: &Window) -> Option<&str> {
+        if !self.owns(window) || self.destroying.get() || window.is_closed() != 0 {
+            return None;
+        }
+        if self.kind == OwnerKind::Primary
+            && let Some(address) = &self.home_override
+        {
+            return Some(address.as_str());
+        }
+        // Secondary and fixture owners never inherit the primary override.
+        Some(symul::launch::start_page())
     }
 
     pub(super) fn can_request_normal_window(&self, window: &Window, browser_id: i32) -> bool {

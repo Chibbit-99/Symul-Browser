@@ -4,6 +4,7 @@ use std::rc::Weak;
 
 use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
+#[cfg(test)]
 use symul::launch;
 use symul_chrome::{TabId, TabMove};
 use url::Url;
@@ -79,7 +80,7 @@ impl Density {
 
 pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
-    let mut address_delegate = AddressEditor::new(tabs);
+    let mut address_delegate = AddressEditor::new(tabs.clone());
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -104,7 +105,7 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
         (RELOAD, LoadAction::Reload.label()),
         (HOME, "Home"),
     ] {
-        let mut delegate = NavigationButton::new();
+        let mut delegate = NavigationButton::new(tabs.clone());
         let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
         button.set_id(id);
         set_button_name(&button, title);
@@ -365,19 +366,29 @@ impl PageNavigation {
         match self {
             Self::Back if browser.can_go_back() != 0 => browser.go_back(),
             Self::Forward if browser.can_go_forward() != 0 => browser.go_forward(),
-            Self::Home => {
-                let Some(frame) = browser.main_frame() else {
-                    return false;
-                };
-                let current = CefString::from(&frame.url()).to_string();
-                if let Some(destination) = launch::home_destination(Some(&current)) {
-                    frame.load_url(Some(&CefString::from(destination)));
-                }
-            }
             _ => return false,
         }
         true
     }
+}
+
+/// Home is an immediate gesture in the current owned browser, not a launch
+/// target. Don't keep a native borrow or queue a load after the owner check.
+fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
+    let Some(tabs) = tabs.upgrade() else {
+        return false;
+    };
+    let Some(frame) = browser.main_frame().filter(|frame| frame.is_valid() != 0) else {
+        return false;
+    };
+    let current = CefString::from(&frame.url()).to_string();
+    let Some(destination) = tabs.owned_home_destination(window, browser.identifier()) else {
+        return false;
+    };
+    if current != destination {
+        frame.load_url(Some(&CefString::from(destination)));
+    }
+    true
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -470,6 +481,9 @@ wrap_input_handler! {
                 return 0;
             };
             match shortcut {
+                Shortcut::Run(PageNavigation::Home) => {
+                    run_home(&self.tabs, &window, &active);
+                }
                 Shortcut::Run(navigation) => {
                     navigation.run(&active);
                 }
@@ -553,7 +567,9 @@ fn input_destination(input: &str) -> Option<Url> {
 }
 
 wrap_button_delegate! {
-    struct NavigationButton {}
+    struct NavigationButton {
+        tabs: Weak<Tabs>,
+    }
 
     impl ViewDelegate {
         fn preferred_size(&self, view: Option<&mut View>) -> Size {
@@ -577,7 +593,7 @@ wrap_button_delegate! {
                 BACK => PageNavigation::Back.run(&browser),
                 FORWARD => PageNavigation::Forward.run(&browser),
                 RELOAD => press_load_button(button, &browser, Density::for_window(&window)),
-                HOME => PageNavigation::Home.run(&browser),
+                HOME => run_home(&self.tabs, &window, &browser),
                 _ => false,
             };
             if !handled {

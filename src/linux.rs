@@ -81,6 +81,12 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     } else {
         launch::destination(env::args_os().skip(1))?
     };
+    // Only the ordinary browser process consumes this one-launch option.
+    // A Home target is never passed to the initial destination or CEF setup.
+    #[cfg(not(test))]
+    let primary_home = launch::configured_home(env::args_os().skip(1))?;
+    #[cfg(test)]
+    let primary_home = None;
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -94,7 +100,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         ..Settings::default()
     };
     let owners = Rc::new(OwnedWindows::default());
-    let lifetime = Rc::new(ProcessLifetime::new(&owners));
+    let lifetime = Rc::new(ProcessLifetime::new(&owners, primary_home));
     let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
     if initialize(
         Some(main_args),
