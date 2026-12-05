@@ -38,14 +38,16 @@ OPTIONAL = {"cef/libminigbm.so"}
 ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 # Exact native harness source for the other helpers: 6f9bf01644e7c69aebf6e64cd3c9a5170eb85948.
 # Launcher exception: reviewed closed-allowlist Git blob 49da31a73852d8998ee8156f6fdf08e0d114f39a.
+# Stock smoke exception: reviewed picker traversal Git blob 1b9d06f308534f7d5fc71a31404a13cb86962abe.
 # After a harness change, review the whole dependency set at the new source
 # commit, recompute these hashes from that checkout, and rerun structural and
 # native target checks. Do not learn or accept hashes from a candidate archive.
 HARNESS_SHA256 = {
-    "linux-smoke.sh": "e289f43602fcfa8b9ccc56f42f7c6ba99a4a116bda9410b155b4eed4ca01c1e9",
+    "linux-smoke.sh": "1cbd01fbbe811ae915f2a1bf05f30a8207f4d8897554d1df1f9adf30092b49b7",
     "run-linux-preview.sh": "d163955074b028f7edb11bd31204b7fbd64bfe533fd4932ea0300e1597034c09",
     "linux-chrome-colors.py": "0bb1926b651684094264d462778b1c5749c1db0d75817de5982c299226fe13cf",
-    "linux-session-links-text.py": "e2a31e79ac385820c9d1572d5248fbed9e7511dd5caf84f3f424421f6df6d36b",
+    # Exact synthetic Session Links caption crop, reviewed Git blob 6ba3aa64c2a7247e44cf4043016eee52f07c0a28.
+    "linux-session-links-text.py": "dbff68ed00176dbb270c8862a8b51a51358b5a17577e7cb0cd91e7f762998364",
     "linux-session-bulk-smoke.sh": "b07a72c3d3e8d4991834c3fb955a243898c2565e47f87c405df73f352f7c596e",
     "linux-deck-paint.py": "a5316e10d0d5c6f35d18e6c9352a1c0e77be3779f6650afd3e9740de8d0455dd",
     "linux-history-text.py": "45e92351a018ee26ce4faca47bfc2c63b7b863bb1dd8604a0c9aa0c367607227",

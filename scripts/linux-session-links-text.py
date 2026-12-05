@@ -20,7 +20,7 @@ ocr = importlib.util.module_from_spec(module_spec)
 module_spec.loader.exec_module(ocr)
 
 
-def read_line(xid, origin, slot, *, entry_only=False):
+def read_line(xid, origin, slot, *, entry_only=False, folder_caption_only=False):
     x11 = ct.CDLL("libX11.so.6")
     ptr, window = ct.c_void_p, ct.c_ulong
     x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [ct.c_char_p], ptr
@@ -49,15 +49,25 @@ def read_line(xid, origin, slot, *, entry_only=False):
         y = origin + 6 + 28 * slot
         if not 40 <= y <= 430:
             raise SystemExit("Session Links fixture row is out of bounds")
-        image = x11.XGetImage(display, xid, 8, y, 304, 22, window(-1), 2)
+        # The caption and Rename button are independent native children:
+        # 304 px inside the panel, minus the rightmost 82 px control and 6 px gap.
+        row_width = 216 if folder_caption_only else 304
+        image = x11.XGetImage(display, xid, 8, y, row_width, 22, window(-1), 2)
         if not image:
             raise SystemExit("cannot read Session Links fixture pixels")
         try:
-            pixels = [[x11.XGetPixel(image, col, row) for col in range(304)] for row in range(22)]
+            pixels = [
+                [x11.XGetPixel(image, col, row) for col in range(row_width)]
+                for row in range(22)
+            ]
         finally:
             x11.XDestroyImage(image)
     finally:
         x11.XCloseDisplay(display)
+    if folder_caption_only:
+        # The existing rasterizer expects a 304 px canvas. Reconstruct only
+        # the background to the right; no pixels from the neighbor are read.
+        pixels = [row + [row[-1]] * (304 - row_width) for row in pixels]
     if entry_only:
         # The middle label is separated from Prev/Next by 50px controls and
         # 6px gaps. Mask the neighbors before recognizing the exact count.
@@ -70,12 +80,19 @@ if __name__ == "__main__":
         raise SystemExit("usage: linux-session-links-text.py XID ORIGIN SLOT PHRASE")
     if not 0 <= int(sys.argv[3]) <= 6 or not re.fullmatch(r"[a-z0-9 ]{1,56}", sys.argv[4]):
         raise SystemExit("invalid synthetic row selection")
+    phrase = sys.argv[4]
+    folder_caption_only = sys.argv[3] == "2" and phrase.startswith("folder ")
     try:
-        line = read_line(*(int(s) for s in sys.argv[1:4]))
+        line = read_line(
+            *(int(s) for s in sys.argv[1:4]), folder_caption_only=folder_caption_only
+        )
     except (OSError, subprocess.SubprocessError, UnicodeError):
         raise SystemExit("native Session Links OCR witness did not run") from None
     line = re.sub(r"\b127 *0 *0 *1\b", "127001", line)
-    phrase = sys.argv[4]
+    if folder_caption_only:
+        if line != phrase:
+            raise SystemExit(f"Expected exact synthetic folder caption {phrase!r}, saw {line!r}")
+        raise SystemExit(0)
     fixture_address = re.fullmatch(r"http localhost ([0-9]{1,5})", phrase)
     if sys.argv[3] == "3" and fixture_address:
         # This row is paired with exact loopback GET assertions. Permit the
