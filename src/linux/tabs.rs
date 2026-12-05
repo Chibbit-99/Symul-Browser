@@ -1000,6 +1000,38 @@ impl Tabs {
     }
 
     #[cfg(test)]
+    pub(super) fn split_fixture_project_pointer_owner(
+        &self,
+        window: &Window,
+        from: TabId,
+        to: TabId,
+    ) -> bool {
+        let Some(members) = self.split_fixture_members(window) else {
+            return false;
+        };
+        let [(left, first), (right, second)] = members.members;
+        if members.active != from
+            || left != from
+            || right != to
+            || first.id() != navigation::ACTIVE_VIEW_ID
+            || second.id() != 0
+        {
+            return false;
+        }
+        {
+            let mut model = self.model.borrow_mut();
+            if !model.activate_tab(to) || model.take_focus_request() != Some(FocusRequest::Page(to)) {
+                return false;
+            }
+        }
+        first.set_id(0);
+        second.set_id(navigation::ACTIVE_VIEW_ID);
+        self.update_labels(window);
+        navigation::synchronize(window);
+        true
+    }
+
+    #[cfg(test)]
     pub(super) fn split_fixture_members(
         &self,
         window: &Window,

@@ -67,7 +67,13 @@ for _ in {1..80}; do
 done
 port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
-env SYMUL_TEST_SPLIT_LOOPBACK_PORT="$port" LD_PRELOAD="$2" "$1" >"$scratch/browser.log" 2>&1 &
+mode_env=()
+case "${3:-}" in
+  pointer) mode_env=(SYMUL_TEST_SPLIT_POINTER=1) ;;
+  "") ;;
+  *) exit 2 ;;
+esac
+env "${mode_env[@]}" SYMUL_TEST_SPLIT_LOOPBACK_PORT="$port" LD_PRELOAD="$2" "$1" >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..100}; do
@@ -146,8 +152,6 @@ apply_gate 488 240 240
 apply_gate 1000 496 496
 edge="$(python3 "$probe" "$window" edge)"
 [[ "$edge" =~ ^[0-9]+$ ]]
-# A new physical Apply begins the fixture-only stale/cancelled/rearm phase.
-xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
 wait_split_log() {
   for _ in {1..60}; do
     if grep -xFq -- "$1" "$scratch/browser.log"; then return 0; fi
@@ -157,10 +161,6 @@ wait_split_log() {
   printf 'Expected split phase was not reached: %s\n' "$1" >&2
   return 1
 }
-wait_split_log 'Split focus: cancelled barrier rejected without reveal.'
-wait_split_log 'Split focus: posted legacy focus verified before reveal.'
-python3 "$probe" "$window" 1000 496 496 >/dev/null
-edge="$(python3 "$probe" "$window" edge)"
 marker_probe="$(dirname "$0")/linux-split-focus-marker.py"
 wait_markers() {
   local phase="$1"
@@ -171,19 +171,50 @@ wait_markers() {
   cat "$scratch/focus-marker.log" >&2
   return 1
 }
-wait_markers initial
-xdotool mousemove --window "$window" 752 "$((edge + 130))" click 1
-wait_split_log 'Split focus: right native owner witnessed.'
-xdotool key --clearmodifiers k
-wait_split_log 'Split focus: nonowner native focus blocked.'
-wait_markers right
-xdotool mousemove --window "$window" 248 "$((edge + 130))" click 1
-wait_split_log 'Split focus: left native owner witnessed again.'
-xdotool key --clearmodifiers j
-wait_split_log 'Split focus: ordered native owner key path verified.'
-wait_markers both
+if [[ "${3:-}" == pointer ]]; then
+  wait_markers initial
+  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  wait_split_log 'Split pointer: unrelated native peer focus left the toolbar on the left.'
+  xdotool key --clearmodifiers ctrl+l
+  wait_split_log 'Split pointer: native chrome action fenced while peer focus was unrelated.'
+  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  wait_split_log 'Split pointer: left native owner restored for physical click.'
+  xdotool mousemove --window "$window" 752 "$((edge + 130))" mousedown 1
+  if ! wait_split_log 'Split pointer: down witnessed while toolbar still belongs to the left.'; then
+    xdotool mouseup 1
+    exit 1
+  fi
+  xdotool mouseup 1
+  wait_split_log 'Split pointer: matched release projected the right native toolbar.'
+  xdotool key --clearmodifiers ctrl+l
+  wait_split_log 'Split pointer: ordinary address action targeted the right owner.'
+  xdotool key --clearmodifiers Escape
+  wait_split_log 'Split pointer: native focus returned from address to right.'
+  xdotool key --clearmodifiers k
+  wait_split_log 'Split pointer: native key reached the confirmed right owner.'
+  wait_markers right
+  echo 'Dedicated Ubuntu CEF split pointer fixture verified one physical release, toolbar focus and the right-pane key.'
+else
+  # A new physical Apply begins the fixture-only stale/cancelled/rearm phase.
+  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  wait_split_log 'Split focus: cancelled barrier rejected without reveal.'
+  wait_split_log 'Split focus: posted legacy focus verified before reveal.'
+  python3 "$probe" "$window" 1000 496 496 >/dev/null
+  edge="$(python3 "$probe" "$window" edge)"
+  wait_markers initial
+  xdotool mousemove --window "$window" 752 "$((edge + 130))" click 1
+  wait_split_log 'Split focus: right native owner witnessed.'
+  xdotool key --clearmodifiers k
+  wait_split_log 'Split focus: nonowner native focus blocked.'
+  wait_markers right
+  xdotool mousemove --window "$window" 248 "$((edge + 130))" click 1
+  wait_split_log 'Split focus: left native owner witnessed again.'
+  xdotool key --clearmodifiers j
+  wait_split_log 'Split focus: ordered native owner key path verified.'
+  wait_markers both
+  echo 'Dedicated Ubuntu CEF split focus verified physical ownership, stale-barrier rejection and trusted keys in both test panes.'
+fi
 count_fixture_requests
-echo 'Dedicated Ubuntu CEF split focus verified physical ownership, stale-barrier rejection and trusted keys in both test panes.'
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then break; fi
