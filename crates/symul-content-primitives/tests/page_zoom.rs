@@ -1,6 +1,6 @@
 use std::num::NonZeroU64;
 
-use symul_content_primitives::page_zoom::{ZOOM_STEPS, TabZoom, ZoomCommand, ZoomError};
+use symul_content_primitives::page_zoom::{TabZoom, ZOOM_STEPS, ZoomCommand, ZoomError};
 
 fn id(raw: u64) -> NonZeroU64 {
     NonZeroU64::new(raw).unwrap()
