@@ -143,15 +143,18 @@ try:
         # Follow the synthetic fixture edge rather than a hardcoded menu Y.
         # Measure the painted native interior above the web-content boundary.
         column = width.value - 24
-        image = x.XGetImage(display, window, column, 0, 4, 190, id_type(-1), 2)
+        # The extra New window row can put the page edge near y188. Sample a
+        # bounded point below it and leave room to confirm 12 full page rows.
+        stripe_height = min(height.value, 240)
+        image = x.XGetImage(display, window, column, 0, 4, stripe_height, id_type(-1), 2)
         if not image:
             raise SystemExit("could not read the owned Menu fixture")
         try:
-            rows = [[x.XGetPixel(image, a, b) & 0xffffff for a in range(4)] for b in range(190)]
-            background = rows[177][0]
+            rows = [[x.XGetPixel(image, a, b) & 0xffffff for a in range(4)] for b in range(stripe_height)]
+            background = rows[stripe_height - 13][0]
             if background not in (0xffffff, FIND_GREEN):
                 raise SystemExit("synthetic Menu fixture has not painted")
-            viewport = next((b for b in range(44, 160)
+            viewport = next((b for b in range(44, stripe_height - 11)
                              if all(shade == background for row in rows[b:b+12] for shade in row)), None)
             if viewport is None:
                 raise SystemExit("synthetic Menu fixture boundary is not yet visible")
