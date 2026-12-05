@@ -276,7 +276,10 @@ fn address_new_tab_key(event: &KeyEvent) -> Option<bool> {
 }
 
 fn open_typed_address_in_new_tab(tabs: &Rc<Tabs>, window: &Window, field: &Textfield) {
-    if field.is_valid() == 0 || field.is_attached() == 0 || field.is_drawn() == 0 || field.has_focus() == 0
+    if field.is_valid() == 0
+        || field.is_attached() == 0
+        || field.is_drawn() == 0
+        || field.has_focus() == 0
     {
         return;
     }
