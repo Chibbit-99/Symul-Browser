@@ -11,8 +11,10 @@ promise and no production auto-update or automatic installation.
 
 - The caller configures one platform, architecture, channel and package kind from its trusted
   installed build, not from the remote payload. A scoped checkpoint contains the highest observed
-  sequence/version and most recent accepted check time. Fresh installs only may start with no
-  checkpoint. Treat corrupt, missing-after-initialization, or wrong-scope state as a failure.
+  sequence, the exact typed release version and its artifact binding, and the most recent
+  accepted check time. Fresh installs only may start with no checkpoint. Treat corrupted,
+  missing-after-initialization, or wrong-scope state as a failure. The installed version and any
+  checkpoint version must both explicitly identify the selected channel.
 - The caller also provides a trustworthy current time and a reviewed release-role authenticator.
   Authenticate the exact signed bytes with pre-established release trust, not keys, algorithms,
   or claimed fields selected by the untrusted manifest. A forged or disallowed envelope must
@@ -24,8 +26,9 @@ promise and no production auto-update or automatic installation.
   repeated/older sequences fail. A higher sequence cannot offer
   a version below the observed high-water mark. The installed version or older produces no notice
   but still records a valid high-water decision, so it cannot enable replay of earlier metadata.
-  A same-version metadata refresh can reoffer a version newer than the installed one. A bad
-  time sample or observed expiry clears a current offer on the artifact-comparison path.
+  A same-version refresh can reoffer a version newer than the installed one only when the
+  digest and length also match the stored artifact. A bad time sample or observed expiry clears
+  a current offer on the artifact-comparison path.
 - The store adapter must durably compare-and-store the complete scoped checkpoint before the
   policy returns either an offer or `NoUpdate`. A failed, conflicting, or ambiguous write never
   exposes the new decision; it revokes the old in-memory offer and requires the host to reload
@@ -44,30 +47,42 @@ promise and no production auto-update or automatic installation.
 **Restart before manual download:** A restarted session retains the scoped checkpoint but not its
 in-memory offer. Equal or lower metadata sequences cannot re-create the offer. If the app version
 remains eligible, the same version can be reoffered by freshly authenticated, unexpired metadata
-with a higher sequence. Installing or reverting the app must not erase the checkpoint or lower its
-recorded version. The integration test simulates multiple sessions with a shared in-memory
+with a higher sequence and the same artifact. Installing or reverting the app must not erase the
+checkpoint or lower its recorded version. The integration test simulates multiple sessions with a shared in-memory
 checkpoint fixture; it does not prove persistent storage, signatures, download, or rollback on an
 installed app.
 
-## Fixed synthetic payload format
+## Fixed synthetic payload formats
 
 All numbers are unsigned, big-endian; arrays are byte-exact. The detached signature is an opaque
 nonempty byte string no larger than 4,096 bytes, with its semantics defined by the authenticator.
 These codes describe a local policy target, **not** a claim that a build or installer exists.
+Only two exact header/length/channel combinations are recognized: the original 82-byte v1
+stable payload, and the 86-byte v2 preview payload. The authenticator receives every payload
+byte, including the ordinal on v2, before any field is decoded.
 
 | Byte range | Field |
 | --- | --- |
-| 0–7 | Format and application discriminator: ASCII `SYMUPD1` then NUL |
+| 0–7 | Format and application discriminator: ASCII `SYMUPD1` (stable) or `SYMUPD2` (preview), then NUL |
 | 8 | OS: 1 Linux, 2 Windows |
 | 9 | Architecture: 1 x86-64, 2 AArch64 |
-| 10 | Channel: 1 stable, 2 preview |
+| 10 | Exact matching channel: 1 stable for v1, 2 preview for v2 |
 | 11 | Package: 1 deb, 2 AppImage (Linux only); 3 exe (Windows only) |
-| 12–17 | Version: three ordered `u16` values; no prerelease suffixes |
+| 12–17 | Base version: three ordered `u16` values |
 | 18–25 | Nonzero monotonically increasing metadata sequence, `u64` |
 | 26–33 | Positive Unix issuance time in seconds, `u64` |
 | 34–41 | Exclusive Unix expiry in seconds, `u64`, up to seven days after issuance |
 | 42–49 | Exact byte count, `u64`, from 1 byte to 2 GiB |
 | 50–81 | SHA-256, 32 bytes, not all zero |
+| 82–85 | **v2 preview only:** nonzero `u32` ordinal; absent in v1 |
+
+The preview version orders the base tuple first, then the ordinal numerically: for the same
+base, `.1 < .2 < .10`. Sequence is independent of version or ordinal. Filling or removing bytes
+cannot convert the other format; old v1 inputs with a preview channel have no ordinal and are
+rejected, even with a valid authenticator. They cannot bootstrap a typed preview checkpoint.
+A stable record cannot satisfy a preview policy or vice versa. There is no implicit channel
+migration, filename parser, or default preview ordinal. The disconnected crate has never
+shipped a checkpoint codec or store, so this change adds no state-file migration.
 
 ## Gates before real delivery
 

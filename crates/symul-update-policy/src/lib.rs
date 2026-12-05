@@ -2,10 +2,15 @@
 
 //! Offline policy for an in-app **update available** notice. Never authorizes installation.
 
-const MAGIC: &[u8; 8] = b"SYMUPD1\0";
+use std::{cmp::Ordering, num::NonZeroU32};
 
-/// Exact byte count for the experimental signed payload.
+const STABLE_MAGIC: &[u8; 8] = b"SYMUPD1\0";
+const PREVIEW_MAGIC: &[u8; 8] = b"SYMUPD2\0";
+
+/// Exact byte count for the experimental stable v1 signed payload.
 pub const MANIFEST_BYTES: usize = 82;
+/// Exact byte count for the experimental preview v2 signed payload.
+pub const PREVIEW_MANIFEST_BYTES: usize = 86;
 /// Maximum detached signature envelope the trust adapter may receive.
 pub const MAX_SIGNATURE_BYTES: usize = 4_096;
 /// Maximum signed metadata lifetime in seconds; timestamps use Unix time.
@@ -15,6 +20,30 @@ pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Version(pub u16, pub u16, pub u16);
+
+/// Exact release version within a channel. Metadata sequence is independent.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseVersion {
+    Stable(Version),
+    Preview(Version, NonZeroU32),
+}
+
+impl ReleaseVersion {
+    fn channel(self) -> Channel {
+        match self {
+            Self::Stable(_) => Channel::Stable,
+            Self::Preview(..) => Channel::Preview,
+        }
+    }
+
+    fn compare_within_channel(self, other: Self) -> Option<Ordering> {
+        match (self, other) {
+            (Self::Stable(left), Self::Stable(right)) => Some(left.cmp(&right)),
+            (Self::Preview(lb, ln), Self::Preview(rb, rn)) => Some((lb, ln).cmp(&(rb, rn))),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Platform {
@@ -66,7 +95,7 @@ impl Target {
 pub struct Checkpoint {
     pub target: Target,
     pub sequence: u64,
-    pub version: Version,
+    pub version: ReleaseVersion,
     pub artifact: ArtifactMeasurement,
     pub checked_at: u64,
 }
@@ -74,6 +103,7 @@ pub struct Checkpoint {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reject {
     InvalidTarget,
+    InvalidInstalledVersion,
     InvalidCheckpoint,
     CheckpointWrite(CheckpointWriteError),
     ReloadRequired,
@@ -81,6 +111,7 @@ pub enum Reject {
     SignatureLength,
     Unauthenticated,
     Malformed,
+    UnsupportedVersionEncoding,
     TargetMismatch,
     UntrustedClock,
     ClockRollback,
@@ -144,7 +175,7 @@ impl ArtifactMeasurement {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Offer {
     target: Target,
-    version: Version,
+    version: ReleaseVersion,
     sequence: u64,
     expires_at: u64,
     checked_at: u64,
@@ -152,7 +183,7 @@ pub struct Offer {
 }
 
 impl Offer {
-    pub fn version(self) -> Version {
+    pub fn version(self) -> ReleaseVersion {
         self.version
     }
 
@@ -170,7 +201,7 @@ pub enum Decision {
 /// A single locally chosen target and its independent monotonic record.
 pub struct Policy<A, S> {
     target: Target,
-    installed: Version,
+    installed: ReleaseVersion,
     authenticator: A,
     store: S,
     checkpoint: Option<Checkpoint>,
@@ -181,10 +212,11 @@ pub struct Policy<A, S> {
 
 impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
     /// Supply only a trusted checkpoint; `None` is a deliberate first-run input, not a
-    /// recovery fallback for a missing/corrupt existing checkpoint.
+    /// recovery fallback for a missing/corrupt existing checkpoint. Both versions must be
+    /// explicitly typed for the selected target channel.
     pub fn new(
         target: Target,
-        installed: Version,
+        installed: ReleaseVersion,
         checkpoint: Option<Checkpoint>,
         authenticator: A,
         store: S,
@@ -192,8 +224,15 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
         if !target.coherent() {
             return Err(Reject::InvalidTarget);
         }
+        if installed.channel() != target.channel {
+            return Err(Reject::InvalidInstalledVersion);
+        }
         if checkpoint.is_some_and(|c| {
-            c.target != target || c.sequence == 0 || c.checked_at == 0 || !c.artifact.is_valid()
+            c.target != target
+                || c.version.channel() != target.channel
+                || c.sequence == 0
+                || c.checked_at == 0
+                || !c.artifact.is_valid()
         }) {
             return Err(Reject::InvalidCheckpoint);
         }
@@ -223,14 +262,16 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
         trusted_now: u64,
     ) -> Result<Decision, Reject> {
         self.observe_clock(trusted_now)?;
-        let exact: &[u8; MANIFEST_BYTES] = payload.try_into().map_err(|_| Reject::PayloadLength)?;
+        if !matches!(payload.len(), MANIFEST_BYTES | PREVIEW_MANIFEST_BYTES) {
+            return Err(Reject::PayloadLength);
+        }
         if signature.is_empty() || signature.len() > MAX_SIGNATURE_BYTES {
             return Err(Reject::SignatureLength);
         }
-        if !self.authenticator.authenticate(exact, signature) {
+        if !self.authenticator.authenticate(payload, signature) {
             return Err(Reject::Unauthenticated);
         }
-        let (issued_at, mut offer) = decode(exact)?;
+        let (issued_at, mut offer) = decode(payload)?;
         if offer.target != self.target {
             return Err(Reject::TargetMismatch);
         }
@@ -242,13 +283,22 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
             if offer.sequence == c.sequence {
                 return Err(Reject::Replay);
             }
-            if offer.version < c.version {
+            let order = offer
+                .version
+                .compare_within_channel(c.version)
+                .ok_or(Reject::InvalidCheckpoint)?;
+            if order.is_lt() {
                 return Err(Reject::VersionRollback);
             }
-            if offer.version == c.version && offer.artifact != c.artifact {
+            if order.is_eq() && offer.artifact != c.artifact {
                 return Err(Reject::ArtifactIdentityConflict);
             }
         }
+        let newer_than_installed = offer
+            .version
+            .compare_within_channel(self.installed)
+            .ok_or(Reject::InvalidInstalledVersion)?
+            .is_gt();
         offer.checked_at = trusted_now;
         let next = Checkpoint {
             target: self.target,
@@ -263,7 +313,7 @@ impl<A: ManifestAuthenticator, S: CheckpointStore> Policy<A, S> {
             return Err(Reject::CheckpointWrite(error));
         }
         self.checkpoint = Some(next);
-        if offer.version <= self.installed {
+        if !newer_than_installed {
             self.current = None;
             return Ok(Decision::NoUpdate);
         }
@@ -324,10 +374,13 @@ fn validate_times(issued_at: u64, expires_at: u64, now: u64) -> Result<(), Rejec
     Ok(())
 }
 
-fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
-    if &b[..8] != MAGIC {
-        return Err(Reject::Malformed);
-    }
+fn decode(b: &[u8]) -> Result<(u64, Offer), Reject> {
+    // No fields are inspected until the complete bounded payload has been authenticated.
+    let wire_channel = match (b.len(), b.get(..8)) {
+        (MANIFEST_BYTES, Some(header)) if header == STABLE_MAGIC => Channel::Stable,
+        (PREVIEW_MANIFEST_BYTES, Some(header)) if header == PREVIEW_MAGIC => Channel::Preview,
+        _ => return Err(Reject::Malformed),
+    };
     let platform = match b[8] {
         1 => Platform::Linux,
         2 => Platform::Windows,
@@ -343,6 +396,9 @@ fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
         2 => Channel::Preview,
         _ => return Err(Reject::Malformed),
     };
+    if channel != wire_channel {
+        return Err(Reject::UnsupportedVersionEncoding);
+    }
     let artifact = match b[11] {
         1 => ArtifactKind::Deb,
         2 => ArtifactKind::AppImage,
@@ -355,11 +411,19 @@ fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
         channel,
         artifact,
     };
-    let version = Version(
+    let base = Version(
         u16::from_be_bytes([b[12], b[13]]),
         u16::from_be_bytes([b[14], b[15]]),
         u16::from_be_bytes([b[16], b[17]]),
     );
+    let version = match channel {
+        Channel::Stable => ReleaseVersion::Stable(base),
+        Channel::Preview => {
+            let ordinal = NonZeroU32::new(u32::from_be_bytes([b[82], b[83], b[84], b[85]]))
+                .ok_or(Reject::Malformed)?;
+            ReleaseVersion::Preview(base, ordinal)
+        }
+    };
     let sequence = word(b, 18);
     if !target.coherent() || sequence == 0 {
         return Err(Reject::Malformed);
@@ -386,7 +450,7 @@ fn decode(b: &[u8; MANIFEST_BYTES]) -> Result<(u64, Offer), Reject> {
     ))
 }
 
-fn word(b: &[u8; MANIFEST_BYTES], start: usize) -> u64 {
+fn word(b: &[u8], start: usize) -> u64 {
     let mut bytes = [0; 8];
     bytes.copy_from_slice(&b[start..start + 8]);
     u64::from_be_bytes(bytes)
