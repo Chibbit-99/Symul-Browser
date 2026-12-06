@@ -760,7 +760,8 @@ impl Tabs {
         let Some((window, current)) = self.normal_window_source() else {
             return;
         };
-        if current == browser_id && self.page_window_close_source(&window, source.tab) == Some(source)
+        if current == browser_id
+            && self.page_window_close_source(&window, source.tab) == Some(source)
         {
             // Normal host close, including CEF's existing per-browser
             // beforeunload handling. No extra close call if the user vetoes it.
