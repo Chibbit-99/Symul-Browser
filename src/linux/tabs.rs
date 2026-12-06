@@ -1118,6 +1118,46 @@ impl Tabs {
         }
     }
 
+    pub(super) fn recent_menu_browser(&self, window: &Window) -> Option<i32> {
+        let (owner, browser_id) = self.normal_window_request_source(window)?;
+        if !owner.is_normal()
+            || !owner.owns(window)
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+            || self.model.try_borrow().ok()?.switcher_view().is_some()
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return None;
+        }
+        Some(browser_id)
+    }
+
+    pub(super) fn open_recent_from_menu(&self, window: &Window, button: &Button) {
+        let Some(menu) = self.menu() else { return };
+        let Some(browser_id) = menu.owned_recent_button(window, button) else {
+            return;
+        };
+        let Some(picker) = self.picker.borrow().clone() else {
+            return;
+        };
+        if self.recent_menu_browser(window) != Some(browser_id)
+            || !menu.close(window, false)
+            || self.recent_menu_browser(window) != Some(browser_id)
+        {
+            return;
+        }
+
+        // Prepare the existing picker before paint. Do not select or reopen
+        // any row, and do not briefly expose the live-tab query or its focus.
+        self.model.borrow_mut().open_switcher();
+        picker.reset_query();
+        picker.set_recent(Some(self.closed_pages.borrow().newest_first()));
+        let _ = self.model.borrow_mut().take_focus_request();
+        self.render_switcher(window);
+        picker.focus_mode();
+    }
+
     pub(super) fn toggle_recent_picker(&self, window: &Window) {
         if self.destroyed.get() || self.model.borrow().switcher_view().is_none() {
             return;
@@ -1939,6 +1979,7 @@ impl Tabs {
         if self.strip_width.get() != client_width(window) && window.view_for_id(TAB_STRIP).is_some()
         {
             if let Some(menu) = self.menu() {
+                menu.sync_recent(window);
                 menu.sync_tab_order(window);
             }
             self.update_labels(window);
