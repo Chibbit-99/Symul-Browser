@@ -115,6 +115,24 @@ from stripping or rewriting the pinned vendor library. Package ordinary
 modes, fixed root ownership, no set-id/capability files, no unreviewed
 maintainer scripts, no global loader entries, and no apt sources.
 
+Before installing or executing candidate code, inventory every actual shipped
+ELF, including the app, `libcef.so`, and any shipped helper binaries or shared
+objects. Bind the reviewed relative path and exact SHA-256 to the architecture
+and interpreter (`readelf -h` and `-l`), needed libraries and loader search
+entries (`readelf -d`), and version requirements grouped by needed library
+(`readelf --version-info`). Distinguish required versions from weak entries.
+Compare with the exact providers in each clean target; unknown or unsatisfied
+required versions stop promotion. Keep runtime-loaded dependencies and the
+ordinary-account sandboxed launch as separate acceptance checks.
+
+[The held Ubuntu 24.04 experiment](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47619127813/job/145985972470)
+reported `GLIBC_2.34` as the highest direct `libc.so.6` requirement of its
+debug Symul executable. [Ubuntu 22.04 ships glibc 2.35](https://packages.ubuntu.com/jammy/libc6),
+so that debug binary did not require a newer direct libc version than Jammy
+offers. The job subsequently aborted during CEF sandbox startup; it did not
+record version requirements for every shipped ELF. It is not a release-build,
+installer, or sandbox qualification.
+
 Before asking anyone to install, inspect the real candidate without
 execution on each target. Use a candidate built for that target when
 dependencies differ:
