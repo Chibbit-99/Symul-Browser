@@ -5,7 +5,9 @@
 //! not an address, and uses floating-point arithmetic with a fixed decimal
 //! display precision; it is not an exact-decimal accounting engine.
 
-const MAX_INPUT_BYTES: usize = 96;
+/// Maximum raw input size, including the leading equals sign.
+/// Native callers may use this to avoid copying overlong drafts.
+pub const MAX_INPUT_BYTES: usize = 96;
 const MAX_TOKENS: usize = 48;
 const MAX_DEPTH: usize = 8;
 const MAX_MAGNITUDE: f64 = 1_000_000_000_000.0;
@@ -105,7 +107,11 @@ impl Parser<'_> {
         while let Some(operator @ (b'+' | b'-')) = self.peek() {
             self.symbol()?;
             let rhs = self.term(depth)?;
-            let next = if operator == b'+' { value + rhs } else { value - rhs };
+            let next = if operator == b'+' {
+                value + rhs
+            } else {
+                value - rhs
+            };
             value = bounded(next)?;
         }
         Some(value)
@@ -119,7 +125,11 @@ impl Parser<'_> {
             if operator == b'/' && rhs == 0.0 {
                 return None;
             }
-            let next = if operator == b'*' { value * rhs } else { value / rhs };
+            let next = if operator == b'*' {
+                value * rhs
+            } else {
+                value / rhs
+            };
             value = bounded(next)?;
         }
         Some(value)
