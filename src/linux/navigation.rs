@@ -312,14 +312,17 @@ fn with_address_units<T>(field: &Textfield, read: impl FnOnce(&[u16]) -> T) -> T
             dtor: None,
         })
     });
-    read(borrowed.as_ref().and_then(CefString::as_slice).unwrap_or_default())
+    read(
+        borrowed
+            .as_ref()
+            .and_then(CefString::as_slice)
+            .unwrap_or_default(),
+    )
 }
 
 fn calculator_claims_units(units: &[u16]) -> bool {
     units.first().is_some_and(|&unit| {
-        u8::try_from(unit).is_ok_and(|byte| {
-            std::str::from_utf8(&[byte]).is_ok_and(claims_input)
-        })
+        u8::try_from(unit).is_ok_and(|byte| std::str::from_utf8(&[byte]).is_ok_and(claims_input))
     })
 }
 
@@ -1012,10 +1015,14 @@ mod tests {
     #[test]
     fn calculator_claims_literal_prefix_without_decoding_oversized_drafts() {
         for input in ["=", "=4+9", "=example.invalid", "=日"] {
-            assert!(calculator_claims_units(&input.encode_utf16().collect::<Vec<_>>()));
+            assert!(calculator_claims_units(
+                &input.encode_utf16().collect::<Vec<_>>()
+            ));
         }
         for input in ["", " =4+9", "＝4+9", "example.invalid"] {
-            assert!(!calculator_claims_units(&input.encode_utf16().collect::<Vec<_>>()));
+            assert!(!calculator_claims_units(
+                &input.encode_utf16().collect::<Vec<_>>()
+            ));
         }
         let mut large = vec![u16::from(b'=')];
         large.extend(std::iter::repeat_n(u16::from(b'1'), MAX_INPUT_BYTES));

@@ -139,8 +139,7 @@ impl SuggestionList {
             rows.push(button);
         }
         let mut delegate = CalculatorRow::new(appearance);
-        let calculator_row =
-            label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+        let calculator_row = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
         calculator_row.set_focusable(0);
         calculator_row.set_enabled(0);
         calculator_row.set_horizontal_alignment(HorizontalAlignment::LEFT);
