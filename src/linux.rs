@@ -15,6 +15,8 @@ mod address_suggestions;
 mod app_menu;
 mod appearance;
 mod blocked_attachment;
+mod bookmark_arguments;
+mod bookmark_startup;
 mod closed_pages;
 mod content_deck;
 mod find_bar;
@@ -57,11 +59,14 @@ const FIRST_TAB_ERROR: &str = "Could not prepare the first tab";
 
 pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
-    let arguments = args::Args::new();
-    let main_args = arguments.as_main_args();
+    let mut arguments = bookmark_arguments::LaunchArguments::split(env::args_os())?;
 
-    // CEF helper processes never parse Symul's options or create a window.
-    match execute_process(Some(main_args), None, ptr::null_mut()) {
+    // Strip private app data before either CEF call. Its other helper
+    // arguments remain unchanged; only the browser sentinel permits I/O.
+    match arguments.with_cef_argv(|argc, argv| {
+        let main_args = MainArgs { argc, argv };
+        execute_process(Some(&main_args), None, ptr::null_mut())
+    })? {
         code if code >= 0 => return Ok(code),
         -1 => {}
         _ => return Err(io::Error::other("CEF subprocess dispatch failed").into()),
@@ -87,6 +92,10 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let primary_home = launch::configured_home(env::args_os().skip(1))?;
     #[cfg(test)]
     let primary_home = None;
+    #[cfg(not(test))]
+    let primary_bookmarks = bookmark_startup::load_preview(arguments.take_bookmarks()?.as_deref());
+    #[cfg(test)]
+    let primary_bookmarks = None;
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -100,14 +109,21 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         ..Settings::default()
     };
     let owners = Rc::new(OwnedWindows::default());
-    let lifetime = Rc::new(ProcessLifetime::new(&owners, primary_home));
+    let lifetime = Rc::new(ProcessLifetime::new(
+        &owners,
+        primary_home,
+        primary_bookmarks,
+    ));
     let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
-    if initialize(
-        Some(main_args),
-        Some(&settings),
-        Some(&mut app),
-        ptr::null_mut(),
-    ) != 1
+    if arguments.with_cef_argv(|argc, argv| {
+        let main_args = MainArgs { argc, argv };
+        initialize(
+            Some(&main_args),
+            Some(&settings),
+            Some(&mut app),
+            ptr::null_mut(),
+        )
+    })? != 1
     {
         return Err(io::Error::other("Could not initialize CEF with the sandbox enabled").into());
     }
@@ -352,6 +368,9 @@ wrap_window_delegate! {
                 }
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
+                if let Some(window) = window.as_deref() {
+                    self.tabs.dismiss_bookmark_preview(window);
+                }
             }
         }
 
