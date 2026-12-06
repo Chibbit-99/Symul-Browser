@@ -293,8 +293,12 @@ for i, (rgb, phrase) in enumerate(zip(rows, expected, strict=True)):
     if i == len(rows)-1:
         # Status begins near x8; both fixed 54px pager controls follow x196.
         rgb = [row[:176] + [row[175]] * (len(row) - 176) for row in rgb]
-    if sample.optical_line(rgb, env) != phrase:
-        raise SystemExit(f"Owned History sites phase {phase}, slot {i+1} did not match.")
+    observed = sample.optical_line(rgb, env)
+    if observed != phrase:
+        raise SystemExit(
+            f"Owned History sites {phase}, edge {edge}, slot {i+1}: "
+            f"expected {phrase!r}, observed {observed[:100]!r}."
+        )
 print(edge)
 PY
 }
