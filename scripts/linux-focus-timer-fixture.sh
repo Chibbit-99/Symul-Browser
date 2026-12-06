@@ -196,18 +196,31 @@ version=${versions[0]}
 
 # Witness exact owned client geometry and page edges at all three widths.
 probe() {
+  local surface
   at "$1" || return 1
-  timeout -k 1s 6s python3 - "$@" "$version" 2>"$scratch/paint.log" <<'PROBE'
+  if [[ -n ${secondary:-} && "$1" == "$secondary" && "$1" != "$primary" ]]; then
+    title "$1" Start || return 1
+    surface=offline-start
+  elif [[ "$1" == "$primary" ]]; then
+    surface=solid-primary
+  else
+    return 1
+  fi
+  timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
 from collections import Counter
 import ctypes as c
 import re
 import subprocess
 import sys
 
-version = sys.argv.pop()
+surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
 if expected_width not in (320, 431, 432) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
+if surface not in ("solid-primary", "offline-start") or (
+    surface == "offline-start" and expected_width != 432
+):
+    raise SystemExit("invalid fixture surface and width")
 x = c.CDLL("libX11.so.6")
 ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -337,18 +350,42 @@ try:
         raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
     sample = pixels(4, 608, 8, 8)
     color = sample[0][0]
-    if color not in (0x1D7358, 0xF8F7FC, 0x1A1825):
-        raise SystemExit(f"unexpected synthetic viewport canvas {color:#x}")
-    edges = [start(pixels(pos, 0, 8, 260), color) for pos in (4, expected_width-12)]
+    if surface == "solid-primary":
+        allowed_colors = (0x1D7358,)
+        right = expected_width-12, 8
+        witness = ((4, 8), (expected_width//2-4, 8), right)
+    else:
+        allowed_colors = (0xF8F7FC, 0x1A1825)
+        # Unlike the flat HTTP fixture, the exact offline Start page is a
+        # scrollable CSS document (launch.rs). At 432px it has 5vw padding.
+        # Sample its near-right canvas margin at x=411..414 instead of
+        # x=420..427, where a traditional scrollbar can paint.
+        # Do not derive this secondary's geometry from the primary window.
+        right = expected_width-21, 4
+        witness = ((4, 8), right)
+    if color not in allowed_colors:
+        raise SystemExit(f"unexpected {surface} viewport canvas {color:#x}")
+    stripes = [pixels(left, 0, wide, 260) for left, wide in ((4, 8), right)]
+    edges = [start(stripe, color) for stripe in stripes]
     if edges[0] is None or edges[0] != edges[1]:
-        raise SystemExit(f"disagreeing solid fixture edges: {edges}")
+        row = edges[0] if edges[0] is not None else 86
+        outer = pixels(expected_width-12, row, 8, 10)
+        def colors(block):
+            counts = Counter(p for span in block for p in span).most_common(4)
+            return [(f"{p:06x}", n) for p, n in counts]
+        raise SystemExit(
+            f"disagreeing {surface} fixture edges: {edges}; width={expected_width}; "
+            f"canvas={color:06x} row={row} near-right={right}:"
+            f"{colors(stripes[1][row:row+10])}, outer-right={colors(outer)}"
+        )
     edge = edges[0]
-    for left in (4, expected_width//2-4, expected_width-12):
+    for left, wide in witness:
         for top in (edge+8, 608):
-            if left == expected_width//2-4 and color != 0x1D7358:
-                continue  # offline Start may paint its central document card here
-            if any(p != color for row in pixels(left, top, 8, 8) for p in row):
-                raise SystemExit("fixture paint did not reach the expected full viewport")
+            if any(p != color for row in pixels(left, top, wide, 8) for p in row):
+                raise SystemExit(
+                    f"{surface} paint did not reach the full measured viewport: "
+                    f"width={expected_width}, edge={edge}, crop={left},{top},{wide},8"
+                )
     if len(sys.argv) == 3:
         print(edge)
     else:
