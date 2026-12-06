@@ -316,7 +316,7 @@ wrap_window_delegate! {
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
             if let Some(window) = window {
                 #[cfg(test)]
-                split_pointer_fixture::invalidate_pending(window);
+                split_pointer_fixture::note_bounds_changed(window);
                 self.tabs.window_resized(window);
             }
         }
