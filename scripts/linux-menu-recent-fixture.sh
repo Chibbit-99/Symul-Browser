@@ -239,7 +239,10 @@ try:
                 left = expected_width-126
                 word_box(pixels(left, base+6, 116, 28), left, base+6, "opentabs")
             if mode != "recent-empty":
-                label = "activepage" if mode == "live" else "seedarchive"
+                # Live rows show page titles. Recent rows deliberately show
+                # host, port and path, not the document title "Seed Archive".
+                # This OCR normalization removes the numeric loopback host/port.
+                label = "activepage" if mode == "live" else "seed"
                 word_box(pixels(8, edge-36, expected_width-16, 29), 8, edge-36, label)
         else:
             raise SystemExit("invalid fixture mode")
