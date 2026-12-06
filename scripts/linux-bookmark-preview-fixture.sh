@@ -479,7 +479,30 @@ try:
             raise SystemExit(1)
         optical_line = runpy.run_path(helper)["optical_line"]
         env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+        row_codes = {
+            "new window": "stock",
+            "bookmark preview": "trigger",
+            "2 bookmarks 2 shown": "count",
+            "proof alpha": "alpha",
+            "proof beta": "beta",
+            "no bookmarks in preview": "empty",
+            "bookmark preview unavailable": "unavailable",
+        }
+        # Never expose arbitrary OCR output. Classify only a fixed small set
+        # of known synthetic phrases and optical spacing/truncation shapes.
+        synthetic_variants = {
+            "bookmarkpreview": "joined_trigger",
+            "book mark preview": "split_trigger",
+            "bookmark": "trigger_first_word",
+            "preview": "trigger_last_word",
+            "newwindow": "joined_stock",
+            "2 bookmarks": "count_prefix",
+            "2 shown": "count_suffix",
+            "bookmarks 2 shown": "count_missing_first_digit",
+        }
         for start, y, wide, high, expected in specs:
+            if expected not in row_codes:
+                raise SystemExit(1)
             start, y, wide, high = map(int, (start, y, wide, high))
             if not (8 <= start <= 20 and 16 <= high <= 30 and 96 <= wide <= 304
                     and 40 <= y <= 400 and y + high <= expected_edge):
@@ -488,7 +511,15 @@ try:
             # Mask siblings outside a verified control rectangle. Match the
             # helper's fixed OCR input width using only constant padding.
             rows = [row + [0xffffff] * (304 - wide) for row in image]
-            if optical_line(rows, env) != expected:
+            observed = optical_line(rows, env)
+            if observed != expected:
+                if observed in row_codes:
+                    classification = "other_" + row_codes[observed]
+                elif not observed:
+                    classification = "blank"
+                else:
+                    classification = synthetic_variants.get(observed, "unclassified")
+                print(f"{row_codes[expected]}:{classification}")
                 raise SystemExit(1)
     else:
         raise SystemExit(1)
@@ -538,22 +569,33 @@ settled_edge() {
 }
 
 require_lines() {
-  local edge="$1" turn consecutive=0 measured
-  shift
+  local stage="$1" edge="$2" turn consecutive=0 measured candidate detail='no_stable_ocr_class'
+  shift 2
+  case "$stage" in
+    stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable) ;;
+    *) fail 'Unexpected fixed optical evidence stage.' ;;
+  esac
   for turn in {1..12}; do
-    if owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )) &&
-      window_witness "$window" lines "$edge" "$@" &&
-      owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )); then
-      consecutive=$((consecutive + 1))
-      (( consecutive < 2 )) || return 0
-    else
-      consecutive=0
+    if owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )); then
+      if candidate="$(window_witness "$window" lines "$edge" "$@")"; then
+        if owned_active && measured="$(window_witness "$window" edge)" &&
+          (( measured == edge )); then
+          consecutive=$((consecutive + 1))
+          (( consecutive < 2 )) || return 0
+          sleep 0.12
+          continue
+        fi
+      elif owned_active && measured="$(window_witness "$window" edge)" &&
+        (( measured == edge )) &&
+        [[ $candidate =~ ^(stock|trigger|count|alpha|beta|empty|unavailable):(blank|unclassified|joined_trigger|split_trigger|trigger_first_word|trigger_last_word|joined_stock|count_prefix|count_suffix|count_missing_first_digit|other_(stock|trigger|count|alpha|beta|empty|unavailable))$ ]]; then
+        detail="$candidate"
+      fi
     fi
+    consecutive=0
     sleep 0.12
   done
-  fail 'Expected synthetic native labels did not settle in their measured rows.'
+  fail "Synthetic optical mismatch: $stage ($detail)."
 }
-
 wait_title() {
   local expected="$1" turn
   for turn in {1..50}; do
@@ -583,7 +625,7 @@ stock_menu() {
     stock_high=$stock_low
   fi
   stock="$(settled_edge "$stock_low" "$stock_high")" || fail 'Stock Menu did not match its witness.'
-  require_lines "$stock" 8 "$((closed + 5))" 112 26 'new window'
+  require_lines stock_initial "$stock" 8 "$((closed + 5))" 112 26 'new window'
   stock_delta=$((stock - closed))
   key_owned Escape
   settled_edge "$closed" "$closed" >/dev/null || fail 'Escape did not restore the closed viewport.'
@@ -591,7 +633,7 @@ stock_menu() {
   # focus restoration, not merely a change of panel visibility.
   key_owned space
   settled_edge "$stock" "$stock" >/dev/null || fail 'The restored Menu trigger did not reopen.'
-  require_lines "$stock" 8 "$((closed + 5))" 112 26 'new window'
+  require_lines stock_space "$stock" 8 "$((closed + 5))" 112 26 'new window'
 }
 
 opted_menu() {
@@ -605,7 +647,7 @@ opted_menu() {
 check_collapsed() {
   settled_edge "$collapsed" "$collapsed" >/dev/null ||
     fail 'The opted-in Menu did not show exactly one collapsed extra row.'
-  require_lines "$collapsed" \
+  require_lines collapsed "$collapsed" \
     8 "$((closed + 5))" 112 26 'new window' \
     8 "$((stock + 5))" 162 24 'bookmark preview'
 }
@@ -619,12 +661,12 @@ show_labels() {
       edge=$((collapsed + 3 * 21))
       settled_edge "$edge" "$edge" >/dev/null ||
         fail 'The expanded valid preview did not occupy exactly three native lines.'
-      require_lines "$edge" \
+      require_lines valid_rows "$edge" \
         8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
         8 "$((collapsed + 23))" 304 17 'proof alpha' \
         8 "$((collapsed + 44))" 304 17 'proof beta'
       click_owned 60 "$((collapsed + 31))"
-      require_lines "$edge" \
+      require_lines valid_rows_after_click "$edge" \
         8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
         8 "$((collapsed + 23))" 304 17 'proof alpha' \
         8 "$((collapsed + 44))" 304 17 'proof beta'
@@ -635,7 +677,7 @@ show_labels() {
         fail 'The empty or unavailable preview did not occupy exactly one native line.'
       local caption='bookmark preview unavailable'
       [[ $kind != absent ]] || caption='no bookmarks in preview'
-      require_lines "$edge" 8 "$((collapsed + 2))" 304 17 "$caption"
+      require_lines "$kind" "$edge" 8 "$((collapsed + 2))" 304 17 "$caption"
       ;;
     *) fail 'Unexpected fixed native evidence case.' ;;
   esac
