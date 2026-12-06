@@ -127,6 +127,25 @@ class VerifyArchiveTest(unittest.TestCase):
         self.verify(archive=self.fake, error="symbolic links")
 
 
+class CheckedOutHarnessTest(unittest.TestCase):
+    def test_reviewed_checkout_can_prepare_complete_harness_without_launching(self):
+        # These are checked-out sources, not scripts supplied by an archive.
+        with tempfile.TemporaryDirectory(prefix="symul-reviewed-harness-") as temp:
+            root = pathlib.Path(temp)
+            bundle = root / "bundle"
+            bundle.mkdir(mode=0o700)
+            launcher = bundle / verifier.ARCHIVED_LAUNCHER
+            launcher.write_bytes((SCRIPTS / launcher.name).read_bytes())
+            harness = verifier.prepare_trusted_harness(SCRIPTS, bundle, root)
+            self.assertIn(
+                b'source "$(dirname "$0")/linux-start-guide-fixture.sh"',
+                (harness / "linux-smoke.sh").read_bytes(),
+            )
+            helper = harness / "linux-start-guide-fixture.sh"
+            self.assertFalse(helper.is_symlink())
+            self.assertEqual(helper.read_bytes(), (SCRIPTS / helper.name).read_bytes())
+
+
 class HarnessIntegrityTest(unittest.TestCase):
     """Only validate the prelaunch check, never even mock a successful process."""
 

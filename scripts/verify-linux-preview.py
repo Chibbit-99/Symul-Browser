@@ -38,12 +38,13 @@ OPTIONAL = {"cef/libminigbm.so"}
 ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 # Exact native harness source for the other helpers: 6f9bf01644e7c69aebf6e64cd3c9a5170eb85948.
 # Launcher exception: reviewed closed-allowlist Git blob 49da31a73852d8998ee8156f6fdf08e0d114f39a.
-# Stock smoke exception: reviewed picker traversal Git blob 1b9d06f308534f7d5fc71a31404a13cb86962abe.
+# Stock smoke and its Start helper were reviewed together at source 5b29001f8616884de01fb04998da2411c3948456.
 # After a harness change, review the whole dependency set at the new source
 # commit, recompute these hashes from that checkout, and rerun structural and
 # native target checks. Do not learn or accept hashes from a candidate archive.
 HARNESS_SHA256 = {
-    "linux-smoke.sh": "1cbd01fbbe811ae915f2a1bf05f30a8207f4d8897554d1df1f9adf30092b49b7",
+    "linux-smoke.sh": "8bb8df7d221e427c1b41660fead8ff99babaf030900217c6f6707b78a16a606f",
+    "linux-start-guide-fixture.sh": "bb3a697b30609fdc282a5285b461d2ae38a16b9765186abe18f831ef6302a149",
     "run-linux-preview.sh": "d163955074b028f7edb11bd31204b7fbd64bfe533fd4932ea0300e1597034c09",
     "linux-chrome-colors.py": "0bb1926b651684094264d462778b1c5749c1db0d75817de5982c299226fe13cf",
     # Exact synthetic Session Links caption crop, reviewed Git blob 6ba3aa64c2a7247e44cf4043016eee52f07c0a28.
