@@ -62,8 +62,8 @@ fn client_width(window: &Window) -> u32 {
     .unwrap_or(0)
 }
 
-#[derive(Clone, Copy)]
-enum Cycle {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Cycle {
     Forward,
     Backward,
 }
@@ -72,12 +72,28 @@ enum Cycle {
 pub(super) enum TabSelection {
     Ordinal(usize),
     Last,
+    Relative(Cycle),
 }
 
-fn select_from_order(tabs: &[Tab], selection: TabSelection) -> Option<TabId> {
+fn select_from_order(
+    tabs: &[Tab],
+    source: Option<TabId>,
+    selection: TabSelection,
+) -> Option<TabId> {
     match selection {
         TabSelection::Ordinal(index) => tabs.get(index),
         TabSelection::Last => tabs.last(),
+        TabSelection::Relative(direction) => {
+            if tabs.len() < 2 {
+                return None;
+            }
+            let active = tabs.iter().position(|tab| Some(tab.id()) == source)?;
+            let offset = match direction {
+                Cycle::Forward => 1,
+                Cycle::Backward => tabs.len() - 1,
+            };
+            tabs.get((active + offset) % tabs.len())
+        }
     }
     .map(Tab::id)
 }
@@ -85,16 +101,11 @@ fn select_from_order(tabs: &[Tab], selection: TabSelection) -> Option<TabId> {
 fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
     // The full logical order is independent of the currently fitted chips.
     let strip = model.view(u32::MAX);
-    let tabs = strip.visible_tabs;
-    if tabs.len() < 2 {
-        return None;
-    }
-    let active = tabs.iter().position(|tab| Some(tab.id()) == strip.active)?;
-    let offset = match direction {
-        Cycle::Forward => 1,
-        Cycle::Backward => tabs.len() - 1,
-    };
-    Some(tabs[(active + offset) % tabs.len()].id())
+    select_from_order(
+        strip.visible_tabs,
+        strip.active,
+        TabSelection::Relative(direction),
+    )
 }
 fn chip_at(strip: &Panel, index: i32, chip: &mut View) -> bool {
     chip.parent_view()
@@ -888,7 +899,7 @@ impl Tabs {
             if strip.active != Some(source) || model.switcher_view().is_some() {
                 return;
             }
-            select_from_order(strip.visible_tabs, selection)
+            select_from_order(strip.visible_tabs, strip.active, selection)
         };
         let Some(target) = target.filter(|target| *target != source) else {
             return;
@@ -1919,6 +1930,7 @@ mod tests {
         let at = |model: &Chrome, index| {
             select_from_order(
                 model.view(u32::MAX).visible_tabs,
+                None,
                 TabSelection::Ordinal(index),
             )
         };
@@ -1939,7 +1951,7 @@ mod tests {
     fn last_tab_follows_order_without_fitted_chips_or_recency() {
         let mut model = Chrome::default();
         let last = |model: &Chrome| {
-            select_from_order(model.view(u32::MAX).visible_tabs, TabSelection::Last)
+            select_from_order(model.view(u32::MAX).visible_tabs, None, TabSelection::Last)
         };
         assert_eq!(last(&model), None);
         let a = model.open_tab("A").unwrap();
@@ -1953,6 +1965,32 @@ mod tests {
         assert_eq!(last(&model), Some(b));
         assert!(model.close_tab(b));
         assert_eq!(last(&model), Some(c));
+    }
+
+    #[test]
+    fn relative_selection_wraps_in_logical_order_without_fitted_chips() {
+        let mut model = Chrome::default();
+        assert_eq!(adjacent_tab(&model, Cycle::Forward), None);
+        let a = model.open_tab("A").unwrap();
+        assert_eq!(adjacent_tab(&model, Cycle::Backward), None);
+        let b = model.open_tab("B").unwrap();
+        let c = model.open_tab("C").unwrap();
+        assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
+        assert_eq!(adjacent_tab(&model, Cycle::Forward), Some(a));
+        assert_eq!(adjacent_tab(&model, Cycle::Backward), Some(b));
+        assert!(model.activate_tab(a));
+        assert_eq!(adjacent_tab(&model, Cycle::Forward), Some(b));
+        assert_eq!(adjacent_tab(&model, Cycle::Backward), Some(c));
+        assert!(model.close_tab(c));
+        let strip = model.view(u32::MAX);
+        assert_eq!(
+            select_from_order(
+                strip.visible_tabs,
+                Some(c),
+                TabSelection::Relative(Cycle::Forward),
+            ),
+            None
+        );
     }
 
     #[test]
