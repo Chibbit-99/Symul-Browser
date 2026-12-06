@@ -7,7 +7,7 @@ fail() { printf 'Page Ctrl+N (%s): %s\n' "$phase" "$*" >&2; exit 1; }
   fail 'Pass the ordinary Symul executable and pinned libcef.so.'
 [[ "$UID" != 0 && ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n ${XAUTHORITY:-} ]] ||
   fail 'Use private authenticated Xvfb as a non-root user.'
-for tool in python3 xdotool openbox timeout tesseract; do command -v "$tool" >/dev/null; done
+for tool in python3 xdotool openbox timeout; do command -v "$tool" >/dev/null; done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-page-new-window.XXXXXX")
 export TMPDIR="$scratch"
@@ -17,7 +17,7 @@ cleanup() {
   trap - EXIT
   if (( rc )); then
     printf 'Page Ctrl+N failed at %s.\n' "$phase" >&2
-    for log in requests paint.log ocr.log browser.log wm.log; do
+    for log in requests paint.log clipboard.log browser.log wm.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
     done
   fi
@@ -152,8 +152,6 @@ probe() {
   at "$1" || return 1
   timeout -k 1s 6s python3 - "$@" 2>"$scratch/paint.log" <<'PROBE'
 import ctypes as c
-import re
-import subprocess
 import sys
 
 xid, expected_width = map(int, sys.argv[1:3])
@@ -187,27 +185,6 @@ def start(stripe):
             return y
     return None
 
-def word_box(rows, left, top, label):
-    width, height, scale = len(rows[0]), len(rows), 4
-    data = b"".join(
-        bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
-        for row in rows
-    )
-    data = f"P6\n{width*scale} {height*scale}\n255\n".encode("ascii") + data
-    response = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
-                              input=data, capture_output=True, timeout=2, check=True)
-    words = [f for line in response.stdout.decode().splitlines()
-             if len(f := line.split("\t")) == 12 and f[0] == "5"]
-    text = "".join(re.sub(r"[^a-z]", "", f[11].casefold()) for f in words)
-    if text != label or not words:
-        raise SystemExit(f"expected synthetic label {label!r}, saw {text!r}")
-    boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
-    lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
-    rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
-    if not (2*scale <= lx < rx <= (width-2)*scale and scale <= ty < by <= (height-1)*scale):
-        raise SystemExit("expected complete native control text")
-    return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
-
 try:
     root, dx, dy = wid(), ii(), ii()
     width, height, border, depth = uu(), uu(), uu(), uu()
@@ -223,16 +200,173 @@ try:
         for top in (edge+12, 608):
             if any(p != 0x1D7358 for row in pixels(left, top, 8, 8) for p in row):
                 raise SystemExit("fixture paint did not reach the expected full viewport")
-    if len(sys.argv) == 3:
-        print(edge)
-    else:
-        base, mode = int(sys.argv[3]), sys.argv[4]
-        if base not in (86, 87) or mode != "draft" or edge != base:
-            raise SystemExit("address draft witness requires the exact closed compact page")
-        word_box(pixels(186, 8, 126, 28), 186, 8, "draftsignal")
+    print(edge)
 finally:
     x.XCloseDisplay(d)
 PROBE
+}
+# Read only this fixture's synthetic clipboard on the private Xvfb owned
+# by our xvfb-run ancestor. Never connect to or reset an existing desktop.
+clipboard() {
+  at "$1" && owns_wm || return 1
+  timeout -k 1s 3s python3 - "$2" 2>>"$scratch/clipboard.log" <<'CLIPBOARD'
+import ctypes as c
+import os
+from pathlib import Path
+import re
+import sys
+import time
+
+
+def proc(pid):
+    return Path("/proc") / str(pid)
+
+
+def cmdline(pid):
+    root = proc(pid)
+    if root.stat().st_uid != os.geteuid():
+        return []
+    return root.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+
+
+def parent(pid):
+    # comm is parenthesized and may itself contain spaces or parentheses.
+    return int(proc(pid).joinpath("stat").read_text().rsplit(")", 1)[1].split()[1])
+
+
+def private_xvfb():
+    display = os.environ.get("DISPLAY", "")
+    if not re.fullmatch(r":[0-9]{1,6}(?:\.0)?", display):
+        return False
+    auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
+    if auth.stat().st_uid != os.geteuid() or not auth.is_file():
+        return False
+    pid = os.getppid()
+    for _ in range(5):
+        if pid <= 1:
+            return False
+        argv = cmdline(pid)
+        if any(Path(os.fsdecode(v)).name == "xvfb-run" for v in argv[:2]):
+            matches = []
+            for child in (proc(pid) / "task" / str(pid) / "children").read_text().split():
+                try:
+                    args = cmdline(int(child))
+                except FileNotFoundError:
+                    continue
+                if not args or Path(os.fsdecode(args[0])).name != "Xvfb":
+                    continue
+                if display.split(".")[0].encode("ascii") not in args or b"-listen" in args:
+                    continue
+                if not any(a == b"-nolisten" and b == b"tcp" for a, b in zip(args, args[1:])):
+                    continue
+                paths = [Path(os.fsdecode(b)).resolve(strict=True)
+                         for a, b in zip(args, args[1:]) if a == b"-auth"]
+                if paths == [auth]:
+                    matches.append(child)
+            return len(matches) == 1
+        pid = parent(pid)
+    return False
+
+
+if os.geteuid() == 0 or not private_xvfb():
+    raise SystemExit("clipboard witness refuses a display not owned by this xvfb-run")
+mode = sys.argv[1]
+if mode not in ("clear", "read"):
+    raise SystemExit("invalid clipboard witness mode")
+
+ptr, xid, ii = c.c_void_p, c.c_ulong, c.c_int
+
+
+class Selection(c.Structure):
+    _fields_ = [("type", ii), ("serial", xid), ("send_event", ii), ("display", ptr),
+                ("requestor", xid), ("selection", xid), ("target", xid),
+                ("property", xid), ("time", xid)]
+
+
+class XEvent(c.Union):
+    _fields_ = [("type", ii), ("selection", Selection), ("pad", c.c_long * 24)]
+
+
+x = c.CDLL("libX11.so.6")
+px, pi = c.POINTER(xid), c.POINTER(ii)
+for name, args, result in (
+    ("XOpenDisplay", [c.c_char_p], ptr),
+    ("XCloseDisplay", [ptr], ii),
+    ("XDefaultRootWindow", [ptr], xid),
+    ("XInternAtom", [ptr, c.c_char_p, ii], xid),
+    ("XGetSelectionOwner", [ptr, xid], xid),
+    ("XSetSelectionOwner", [ptr, xid, xid, xid], ii),
+    ("XSync", [ptr, ii], ii),
+    ("XFlush", [ptr], ii),
+    ("XCreateSimpleWindow", [ptr, xid, ii, ii, c.c_uint, c.c_uint, c.c_uint, xid, xid], xid),
+    ("XConvertSelection", [ptr, xid, xid, xid, xid, xid], ii),
+    ("XPending", [ptr], ii),
+    ("XNextEvent", [ptr, c.POINTER(XEvent)], ii),
+    ("XGetWindowProperty", [ptr, xid, xid, c.c_long, c.c_long, ii, xid,
+                           px, pi, px, px, c.POINTER(ptr)], ii),
+    ("XFree", [ptr], ii),
+):
+    fn = getattr(x, name)
+    fn.argtypes, fn.restype = args, result
+d = x.XOpenDisplay(None)
+if not d:
+    raise SystemExit("could not authenticate to the exact private display")
+try:
+    clipboard = x.XInternAtom(d, b"CLIPBOARD", 0)
+    if mode == "clear":
+        x.XSetSelectionOwner(d, clipboard, 0, 0)
+        x.XSync(d, 0)
+        if x.XGetSelectionOwner(d, clipboard):
+            raise SystemExit("could not establish an empty disposable clipboard")
+        sys.exit(0)
+    draft = b"Draft Signal"
+    owner = x.XGetSelectionOwner(d, clipboard)
+    if not owner:
+        raise SystemExit("the physical Copy did not claim the cleared clipboard")
+    utf8 = x.XInternAtom(d, b"UTF8_STRING", 0)
+    prop = x.XInternAtom(d, b"SYMUL_TEST_NATIVE_DRAFT", 0)
+    window = x.XCreateSimpleWindow(d, x.XDefaultRootWindow(d), 0, 0, 1, 1, 0, 0, 0)
+    if not window:
+        raise SystemExit("could not create a disposable selection requestor")
+    x.XConvertSelection(d, clipboard, utf8, prop, window, 0)
+    x.XFlush(d)
+    event = XEvent()
+    deadline = time.monotonic() + 1.5
+    while time.monotonic() < deadline:
+        if not x.XPending(d):
+            time.sleep(0.01)
+            continue
+        x.XNextEvent(d, c.byref(event))
+        if event.type != 31:  # SelectionNotify
+            continue
+        selected = event.selection
+        if (selected.send_event == 0 or selected.requestor != window
+                or selected.selection != clipboard or selected.target != utf8
+                or selected.property != prop):
+            raise SystemExit("the UTF-8 clipboard reply did not match this request")
+        actual, count, extra, fmt, data = xid(), xid(), xid(), ii(), ptr()
+        status = x.XGetWindowProperty(
+            d, window, prop, 0, 8, 1, utf8, c.byref(actual), c.byref(fmt),
+            c.byref(count), c.byref(extra), c.byref(data),
+        )
+        try:
+            if (status != 0 or actual.value != utf8 or fmt.value != 8
+                    or count.value != len(draft) or extra.value or not data
+                    or x.XGetSelectionOwner(d, clipboard) != owner
+                    or c.string_at(data, count.value) != draft):
+                raise SystemExit("the new clipboard bytes did not match the exact synthetic draft")
+            sys.exit(0)
+        finally:
+            if data:
+                x.XFree(data)
+    raise SystemExit("timed out waiting for the bounded disposable clipboard reply")
+finally:
+    x.XCloseDisplay(d)
+CLIPBOARD
+}
+copy_exact_draft() {
+  clipboard "$1" clear && key "$1" ctrl+a && key "$1" ctrl+c &&
+    wait_for 4 clipboard "$1" read && at "$1"
 }
 closed() {
   measured=$(probe "$1" 320) && [[ "$measured" == 86 || "$measured" == 87 ]]
@@ -294,15 +428,11 @@ phase='native address editor protects the unsubmitted draft'
 go "$first" owner && wait_for 12 title "$first" 'Primary Ready' &&
   wait_for 8 closed "$first" || fail 'Missing the exact committed fixture page.'
 primary_ledger='/owner'
-base=$measured
-# The native Views Textfield does not paint its caret with a primary
-# selection. Select only for the exact text observations; End puts the caret
-# back after the unchanged draft before we send the shortcut under test.
 key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" 'Draft Signal' &&
-  key "$first" ctrl+a && wait_for 8 probe "$first" 320 "$base" draft ||
+  copy_exact_draft "$first" ||
   fail 'Could not read the exact selected draft before the shortcut.'
 key "$first" End && key "$first" ctrl+n && stable 1 "$primary_ledger" &&
-  key "$first" ctrl+a && wait_for 8 probe "$first" 320 "$base" draft &&
+  copy_exact_draft "$first" && clipboard "$first" clear &&
   current_page "$first" 'Primary Ready' ||
   fail 'An address edit was replaced, submitted, or opened a window.'
 key "$first" Escape && wait_for 8 closed "$first" || fail 'Could not clear the synthetic draft.'
