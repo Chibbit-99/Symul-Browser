@@ -1917,7 +1917,10 @@ mod tests {
         let c = model.open_tab("C").unwrap();
         assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
         let at = |model: &Chrome, index| {
-            select_from_order(model.view(u32::MAX).visible_tabs, TabSelection::Ordinal(index))
+            select_from_order(
+                model.view(u32::MAX).visible_tabs,
+                TabSelection::Ordinal(index),
+            )
         };
         assert_eq!(
             [at(&model, 0), at(&model, 1), at(&model, 2)],
