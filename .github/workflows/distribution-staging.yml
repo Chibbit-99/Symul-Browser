@@ -11,6 +11,8 @@ on:
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/release-candidate-receipt-fixture.py'
+      - 'scripts/test-release-candidate-receipt-fixture.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   push:
@@ -23,6 +25,8 @@ on:
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/release-candidate-receipt-fixture.py'
+      - 'scripts/test-release-candidate-receipt-fixture.py'
       - 'docs/*-distribution.md'
       - '.github/workflows/distribution-staging.yml'
   workflow_dispatch:
@@ -64,3 +68,5 @@ jobs:
       - name: Check offline CEF notice envelope with synthetic inputs
         if: matrix.platform == 'linux'
         run: python -I scripts/test-verify-linux-cef-notices.py -v
+      - name: Match synthetic outer artifact receipts against independent pins
+        run: python -I scripts/test-release-candidate-receipt-fixture.py -v
