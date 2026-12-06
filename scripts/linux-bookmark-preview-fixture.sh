@@ -482,7 +482,7 @@ try:
         row_codes = {
             "new window": "stock",
             "bookmark preview": "trigger",
-            "2 bookmarks 2 shown": "count",
+            "bookmarks 2 shown 2": "count",
             "proof alpha": "alpha",
             "proof beta": "beta",
             "no bookmarks in preview": "empty",
@@ -496,9 +496,9 @@ try:
             "bookmark": "trigger_first_word",
             "preview": "trigger_last_word",
             "newwindow": "joined_stock",
-            "2 bookmarks": "count_prefix",
-            "2 shown": "count_suffix",
-            "bookmarks 2 shown": "count_missing_first_digit",
+            "bookmarks 2": "count_prefix",
+            "shown 2": "count_suffix",
+            "bookmarks shown 2": "count_missing_first_digit",
         }
         for start, y, wide, high, expected in specs:
             if expected not in row_codes:
@@ -662,12 +662,12 @@ show_labels() {
       settled_edge "$edge" "$edge" >/dev/null ||
         fail 'The expanded valid preview did not occupy exactly three native lines.'
       require_lines valid_rows "$edge" \
-        8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
+        8 "$((collapsed + 2))" 304 17 'bookmarks 2 shown 2' \
         8 "$((collapsed + 23))" 304 17 'proof alpha' \
         8 "$((collapsed + 44))" 304 17 'proof beta'
       click_owned 60 "$((collapsed + 31))"
       require_lines valid_rows_after_click "$edge" \
-        8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
+        8 "$((collapsed + 2))" 304 17 'bookmarks 2 shown 2' \
         8 "$((collapsed + 23))" 304 17 'proof alpha' \
         8 "$((collapsed + 44))" 304 17 'proof beta'
       ;;

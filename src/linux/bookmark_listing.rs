@@ -185,8 +185,7 @@ impl BookmarkListing {
         let status = match preview {
             BookmarkPreview::Unavailable => "Bookmark preview unavailable".to_owned(),
             BookmarkPreview::Ready { total: 0, .. } => "No bookmarks in preview".to_owned(),
-            BookmarkPreview::Ready { total: 1, .. } => format!("1 bookmark · {shown} shown"),
-            BookmarkPreview::Ready { total, .. } => format!("{total} bookmarks · {shown} shown"),
+            BookmarkPreview::Ready { total, .. } => format!("Bookmarks: {total} · Shown: {shown}"),
         };
         set_line(&self.status, Some(&status));
         for (index, line) in self.titles.iter().enumerate() {
