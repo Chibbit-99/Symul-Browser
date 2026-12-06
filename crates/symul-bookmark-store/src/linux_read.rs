@@ -110,8 +110,8 @@ impl OwnedBookmarkDirectory {
 
     fn open_confirmed(&self, before: &Stat) -> Result<File, Error> {
         verify_file(before, self.uid)?;
-        let fd =
-            openat(&self.directory, DATA_FILE, FILE_FLAGS, Mode::empty()).map_err(io::Error::from)?;
+        let fd = openat(&self.directory, DATA_FILE, FILE_FLAGS, Mode::empty())
+            .map_err(io::Error::from)?;
         let stat = fstat(&fd).map_err(io::Error::from)?;
         verify_file(&stat, self.uid)?;
         verify_same_file(before, &stat)?;
