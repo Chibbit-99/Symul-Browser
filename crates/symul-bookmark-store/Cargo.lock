@@ -138,6 +138,7 @@ dependencies = [
 name = "symul-bookmark-store"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "serde",
  "serde_json",
  "symul-library-model",

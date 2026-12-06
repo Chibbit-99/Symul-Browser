@@ -45,6 +45,28 @@ no networking/HTTP client, URL parser, CEF callback, icon fetcher or background
 worker. Consumers must separately enforce navigation and display policy. Loading
 must not be used to imply that any stored address is safe to open.
 
+## Explicit Linux read-only directory
+
+`linux_read::OwnedBookmarkDirectory` is an independent Linux-only reader; it is
+not used by the browser and grants no save authority. Supply one existing
+literal absolute path (maximum 4096 bytes and 64 components); no home, XDG or
+profile lookup, symlink expansion, dot components or normalization. Ancestors
+must be owned by root or the effective UID and not group/other writable, except
+root-owned sticky ancestors such as `/tmp`. The final directory must be owned by
+the effective UID and have mode 0700 or 0500. The data entry must be an
+owner-owned, singly linked regular file of mode 0600 or 0400.
+
+The reader holds the opened directory, not its pathname. Renaming or replacing
+that pathname does not redirect it; opening a new capability is explicit.
+A detached directory is unavailable. A committed same-directory file rename is
+visible on a subsequent read; disappearance or replacement of a preflighted
+file during a read fails rather than following it or reporting empty.
+Only an absent data entry in the verified directory is empty; permission,
+type, mode and data errors remain errors. The reader never creates, writes,
+repairs, or follows symlink data and uses the same bounded version-1 decoder.
+As with other reads, the OS may update access time. This is not a same-UID
+attacker defense, mount/filesystem attestation, browser profile, or Windows API.
+
 ## Write and failure contract
 
 1. Encode the validated snapshot in memory.
@@ -74,15 +96,16 @@ remove another writer's newly created staging file.
 - Cooperating stale handles are rejected, not merged. There is no cross-process
   notification, generation counter, automatic conflict resolution or hostile
   filesystem defense.
-- File contents are synced before same-directory rename. Parent-directory fsync,
-  power-loss recovery, network-filesystem semantics and Windows behavior have
-  **not** been verified. This is normal-reopen persistence, not a power-failure
-  guarantee or a Windows acceptance claim.
+- File contents are synced before same-directory rename. Standalone normal
+  reopen is tested on Ubuntu and Windows; parent-directory fsync, power-loss
+  recovery, network-filesystem semantics and Windows ACLs are not verified.
+  Neither standalone reader establishes browser profile persistence.
 - Do not point a test at an existing browser profile. Every filesystem fixture
   uses its own `tempfile::TempDir`. The only socket fixture is an ephemeral
   loopback listener used to detect unintended URL connections; it never contacts
   an external host. `tempfile` is dev-only, with its optional OS-random feature
-  disabled; production code uses standard-library filesystem operations.
+  disabled. The original store uses standard-library filesystem operations;
+  the descriptor-bound Linux reader uses the pinned Rustix dependency.
 
 ## Focused checks
 
@@ -106,5 +129,6 @@ The private unit-test write seam injects failure **after writing part of the rea
 staging file**, without adding any public fault-injection API. A subsequent retry
 also proves that the failed operation did not change the handle's baseline.
 
-Existing workflows are untouched and do not invoke this standalone crate. Root
-CI success alone must not be reported as a passing bookmark-store test.
+The dedicated bookmark-store workflow tests this crate separately on Ubuntu
+and Windows. Root Foundation CI alone is not a bookmark-store test. The new
+owned-directory tests run on Linux only.
