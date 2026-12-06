@@ -162,9 +162,30 @@ impl FocusPanel {
         status.set_focusable(0);
         status.set_enabled(0);
         status.set_horizontal_alignment(HorizontalAlignment::LEFT);
-        let start = control(&tabs, Action::Start, START, "Start", "Start a 25-minute focus timer", 65)?;
-        let stop = control(&tabs, Action::Stop, STOP, "Stop", "Stop and reset the focus timer", 60)?;
-        let done = control(&tabs, Action::Done, DONE, "Done", "Hide the focus timer", 65)?;
+        let start = control(
+            &tabs,
+            Action::Start,
+            START,
+            "Start",
+            "Start a 25-minute focus timer",
+            65,
+        )?;
+        let stop = control(
+            &tabs,
+            Action::Stop,
+            STOP,
+            "Stop",
+            "Stop and reset the focus timer",
+            60,
+        )?;
+        let done = control(
+            &tabs,
+            Action::Done,
+            DONE,
+            "Done",
+            "Hide the focus timer",
+            65,
+        )?;
         for button in [&status, &start, &stop, &done] {
             panel.add_child_view(Some(&mut View::from(button)));
         }
@@ -186,10 +207,7 @@ impl FocusPanel {
     }
 
     pub(super) fn attach_before(&self, window: &Window, deck: &View) -> bool {
-        if !fits(window)
-            || window.view_for_id(PANEL).is_some()
-            || self.panel.is_attached() != 0
-        {
+        if !fits(window) || window.view_for_id(PANEL).is_some() || self.panel.is_attached() != 0 {
             return false;
         }
         let Some(index) = (0..window.child_view_count())
@@ -225,7 +243,9 @@ impl FocusPanel {
     }
 
     fn matches_owner(&self, tabs: &Tabs, window: &Window) -> bool {
-        fits(window) && self.registered(window) && tabs.focus_timer_owner(window) == Some(self.owner)
+        fits(window)
+            && self.registered(window)
+            && tabs.focus_timer_owner(window) == Some(self.owner)
     }
 
     pub(super) fn show(&self, tabs: &Tabs, window: &Window) -> bool {
@@ -282,13 +302,7 @@ impl FocusPanel {
             && self.panel.is_drawn() != 0
     }
 
-    fn invoke(
-        &self,
-        tabs: &Tabs,
-        window: &Window,
-        pressed: &Button,
-        action: Action,
-    ) -> bool {
+    fn invoke(&self, tabs: &Tabs, window: &Window, pressed: &Button, action: Action) -> bool {
         let expected = match action {
             Action::Start => &self.start,
             Action::Stop => &self.stop,
@@ -358,7 +372,8 @@ impl FocusPanel {
         } else {
             0xfff3effe
         };
-        self.status.set_text_color(ButtonState::DISABLED, foreground);
+        self.status
+            .set_text_color(ButtonState::DISABLED, foreground);
         self.shown.set(Some(view.receipt));
     }
 
@@ -556,7 +571,9 @@ mod tests {
         }
         assert_eq!(caption(State::Ready), "Focus timer: 25:00 ready");
         assert_eq!(
-            caption(State::Running { remaining_seconds: 1499 }),
+            caption(State::Running {
+                remaining_seconds: 1499
+            }),
             "Focus timer: 24:59 left"
         );
         assert_eq!(caption(State::Finished), "Focus timer: Finished");

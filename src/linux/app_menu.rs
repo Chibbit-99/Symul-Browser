@@ -466,7 +466,11 @@ impl AppMenu {
             return;
         }
         let show = focus_timer::fits(window)
-            && self.tabs.upgrade().and_then(|tabs| tabs.focus_timer_owner(window)).is_some();
+            && self
+                .tabs
+                .upgrade()
+                .and_then(|tabs| tabs.focus_timer_owner(window))
+                .is_some();
         if !show && self.focus_timer.has_focus() != 0 {
             self.items[usize::from(self.items[0].is_enabled() == 0)].request_focus();
         }
@@ -479,9 +483,9 @@ impl AppMenu {
             && self.panel.is_drawn() != 0
             && focus_timer::fits(window)
             && focus_timer::exact_control(window, &self.focus_timer, button)
-            && button.parent_view().is_some_and(|mut parent| {
-                self.rows[2].is_same(Some(&mut parent)) != 0
-            })
+            && button
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[2].is_same(Some(&mut parent)) != 0)
     }
 
     pub(super) fn sync_recent(&self, window: &Window) {

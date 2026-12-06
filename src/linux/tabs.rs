@@ -630,7 +630,9 @@ impl Tabs {
     }
 
     pub(super) fn focus_timer_done(&self, window: &Window) {
-        if self.focus_timer_owner(window).is_some() && let Some(menu) = self.menu() {
+        if self.focus_timer_owner(window).is_some()
+            && let Some(menu) = self.menu()
+        {
             menu.focus_trigger();
         }
     }
@@ -649,7 +651,11 @@ impl Tabs {
             return;
         }
         let timer = self.focus_timer_panel().or_else(|| {
-            let timer = Rc::new(FocusPanel::build(Rc::downgrade(self), owner, self.appearance.get())?);
+            let timer = Rc::new(FocusPanel::build(
+                Rc::downgrade(self),
+                owner,
+                self.appearance.get(),
+            )?);
             if !timer.attach_before(window, &window.view_for_id(CONTENT_DECK)?)
                 || self.focus_timer_owner(window) != Some(owner)
                 || !focus_timer::fits(window)
@@ -2277,7 +2283,9 @@ impl Tabs {
             return;
         }
         navigation::window_resized(window);
-        if !focus_timer::fits(window) && let Some(timer) = self.focus_timer_panel() {
+        if !focus_timer::fits(window)
+            && let Some(timer) = self.focus_timer_panel()
+        {
             let restore = timer.has_command_focus();
             if timer.hide(window) && restore {
                 self.focus_timer_done(window);
