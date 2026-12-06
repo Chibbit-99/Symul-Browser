@@ -20,6 +20,8 @@ const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
+const RESULT_TITLE_CHARS: usize = 52;
+const MUTED_RESULT_PREFIX: &str = "Muted · ";
 
 pub(super) struct Projection {
     caption: String,
@@ -36,7 +38,11 @@ struct Row {
     selected: bool,
 }
 
-pub(super) fn project(model: &Chrome, sound_muted: Option<bool>) -> Projection {
+pub(super) fn project(
+    model: &Chrome,
+    sound_muted: Option<bool>,
+    muted_rows: &[TabId],
+) -> Projection {
     let chrome = model.view(u32::MAX);
     let (caption, summary_name) =
         tab_audio::summary(chrome.active_title, chrome.tab_count, sound_muted);
@@ -48,17 +54,24 @@ pub(super) fn project(model: &Chrome, sound_muted: Option<bool>) -> Projection {
             .map(|tab| {
                 let id = tab.id();
                 let selected = view.selection == Some(id);
-                let title: String = tab.title().chars().take(52).collect();
-                let accessible_name = if selected {
-                    format!("{title}, selected")
+                let muted = muted_rows.contains(&id);
+                let title_budget = if muted {
+                    RESULT_TITLE_CHARS - MUTED_RESULT_PREFIX.chars().count()
                 } else {
-                    title.clone()
+                    RESULT_TITLE_CHARS
                 };
-                let caption = if selected {
-                    format!("› {title}")
-                } else {
-                    title
-                };
+                let title: String = tab.title().chars().take(title_budget).collect();
+                let mut accessible_name: String =
+                    tab.title().chars().take(RESULT_TITLE_CHARS).collect();
+                if muted {
+                    accessible_name.push_str(", sound muted");
+                }
+                if selected {
+                    accessible_name.push_str(", selected");
+                }
+                let selection_mark = if selected { "› " } else { "" };
+                let sound_mark = if muted { MUTED_RESULT_PREFIX } else { "" };
+                let caption = format!("{selection_mark}{sound_mark}{title}");
                 Row {
                     id,
                     caption,
@@ -552,7 +565,7 @@ mod tests {
             .open_tab("A second fixture with a long title")
             .unwrap();
 
-        let view = project(&model, None);
+        let view = project(&model, None, &[]);
         assert_eq!(view.caption, "A second fixture wit · 2 tabs");
         assert!(
             view.summary_name
@@ -563,6 +576,50 @@ mod tests {
     }
 
     #[test]
+    fn mute_markers_follow_live_row_ids_independently_of_selection() {
+        let mut model = Chrome::default();
+        let a = model.open_tab("Fixture A").unwrap();
+        let b = model.open_tab("Fixture B").unwrap();
+        model.open_switcher();
+
+        let view = project(&model, Some(false), &[a]);
+        assert!(!view.muted, "the active summary is not the background row");
+        assert_eq!(view.rows[0].id, a);
+        assert_eq!(view.rows[0].caption, "Muted · Fixture A");
+        assert_eq!(view.rows[0].accessible_name, "Fixture A, sound muted");
+        assert_eq!(view.rows[1].id, b);
+        assert_eq!(view.rows[1].caption, "› Fixture B");
+        assert_eq!(view.rows[1].accessible_name, "Fixture B, selected");
+
+        model.set_switcher_query("Fixture A");
+        let view = project(&model, Some(false), &[a]);
+        assert_eq!(view.rows.len(), 1);
+        assert_eq!(view.rows[0].caption, "› Muted · Fixture A");
+        assert_eq!(
+            view.rows[0].accessible_name,
+            "Fixture A, sound muted, selected"
+        );
+        assert_eq!(model.view(u32::MAX).active, Some(b));
+
+        let view = project(&model, Some(false), &[]);
+        assert_eq!(view.rows[0].caption, "› Fixture A");
+        assert_eq!(view.rows[0].accessible_name, "Fixture A, selected");
+    }
+
+    #[test]
+    fn a_long_title_leaves_room_for_a_muted_marker() {
+        let mut model = Chrome::default();
+        let id = model.open_tab(&"W".repeat(100)).unwrap();
+        model.open_switcher();
+        let view = project(&model, Some(true), &[id]);
+        let row = &view.rows[0];
+        assert!(row.caption.starts_with("› Muted · "));
+        assert!(row.caption.chars().count() <= RESULT_TITLE_CHARS + 2);
+        assert!(row.accessible_name.starts_with(&"W".repeat(RESULT_TITLE_CHARS)));
+        assert!(row.accessible_name.ends_with(", sound muted, selected"));
+    }
+
+    #[test]
     fn filtered_projection_selects_a_result_without_activating_it() {
         let mut model = Chrome::default();
         let first = model.open_tab("Navigation fixture").unwrap();
@@ -570,14 +627,14 @@ mod tests {
         model.open_switcher();
         assert!(model.set_switcher_query("navigation"));
 
-        let view = project(&model, None);
+        let view = project(&model, None, &[]);
         assert!(view.expanded);
         assert_eq!(view.rows.len(), 1);
         assert_eq!(view.rows[0].id, first);
         assert!(view.rows[0].selected);
         assert_eq!(model.view(u32::MAX).active, Some(second));
         assert!(model.set_switcher_query("not present"));
-        assert!(project(&model, None).rows.is_empty());
+        assert!(project(&model, None, &[]).rows.is_empty());
     }
 
     #[test]
@@ -588,10 +645,10 @@ mod tests {
             model.open_tab(name).unwrap();
         }
         model.open_switcher();
-        assert_eq!(project(&model, None).rows.len(), 6);
+        assert_eq!(project(&model, None, &[]).rows.len(), 6);
         for name in names {
             assert!(model.set_switcher_query(name));
-            let view = project(&model, None);
+            let view = project(&model, None, &[]);
             assert_eq!(view.rows.len(), 1);
             assert!(view.rows[0].accessible_name.starts_with(name));
         }

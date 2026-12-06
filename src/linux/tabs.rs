@@ -1125,6 +1125,64 @@ impl Tabs {
         }
     }
 
+    /// Observe the engine flag only for results in this live normal picker.
+    /// No audio state survives this paint and no native calls borrow the model.
+    fn picker_muted_rows(&self, window: &Window) -> Option<Vec<TabId>> {
+        let candidates = {
+            let model = self.model.try_borrow().ok()?;
+            let results = model.switcher_view()?.results;
+            let views = self.views.try_borrow().ok()?;
+            let browsers = self.browsers.try_borrow().ok()?;
+            let closing = self.tab_closes.try_borrow().ok()?;
+            results
+                .into_iter()
+                .take(MAX_TABS)
+                .filter_map(|tab| {
+                    let id = tab.id();
+                    if closing.contains_key(&id) || !browsers.contains(&id) {
+                        return None;
+                    }
+                    let view = views.iter().find(|entry| entry.id == id)?.view.clone();
+                    Some((id, view))
+                })
+                .collect::<Vec<_>>()
+        };
+        if candidates.is_empty() {
+            return Some(Vec::new());
+        }
+        if !self
+            .normal_window_request_source(window)
+            .is_some_and(|(owner, _)| owner.is_normal() && owner.owns(window))
+        {
+            return None;
+        }
+        let mut owner_view = View::from(window);
+        let mut deck = window.view_for_id(CONTENT_DECK)?;
+        let muted = candidates
+            .into_iter()
+            .filter_map(|(id, view)| {
+                if view.is_valid() == 0
+                    || view.is_attached() == 0
+                    || view.window()?.is_same(Some(&mut owner_view)) == 0
+                    || view.parent_view()?.is_same(Some(&mut deck)) == 0
+                {
+                    return None;
+                }
+                let mut browser = view.browser()?;
+                let mut actual_view = View::from(&view);
+                if browser.is_valid() == 0
+                    || browser_view_get_for_browser(Some(&mut browser))?
+                        .is_same(Some(&mut actual_view))
+                        == 0
+                {
+                    return None;
+                }
+                (super::tab_audio::read(&browser) == Some(true)).then_some(id)
+            })
+            .collect();
+        Some(muted)
+    }
+
     fn render_switcher(&self, window: &Window) {
         let picker = self.picker.borrow().clone();
         if let Some(picker) = picker {
@@ -1134,11 +1192,17 @@ impl Tabs {
                 .and_then(|view| view.browser())
                 .as_ref()
                 .and_then(super::tab_audio::read);
-            let projection = tab_switcher::project(&self.model.borrow(), sound_muted);
             let normal_picker = self
                 .window_owner
                 .get()
                 .is_some_and(|owner| owner.is_normal() && owner.owns(window));
+            let muted_rows = if normal_picker && !picker.recent_mode() {
+                self.picker_muted_rows(window).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let projection =
+                tab_switcher::project(&self.model.borrow(), sound_muted, &muted_rows);
             picker.render(
                 window,
                 &projection,
