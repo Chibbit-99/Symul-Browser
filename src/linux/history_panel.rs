@@ -465,7 +465,11 @@ impl Driver {
                 .as_ref()
                 .and_then(|snapshot| snapshot.filter("").ok())
                 .is_some_and(|rows| !rows.is_empty());
-            (Projection::for_session(session), session.mode.label(), has_sites)
+            (
+                Projection::for_session(session),
+                session.mode.label(),
+                has_sites,
+            )
         };
         set_label(&ui.group_mode, mode_label);
         ui.group_mode.set_visible(i32::from(has_sites));
