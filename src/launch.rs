@@ -405,7 +405,11 @@ mod tests {
         let (intro, guide) = WELCOME_HTML.split_once("<details>").unwrap();
         let (guide, shortcuts) = guide.split_once("</details>").unwrap();
         assert!(intro.contains("Enter a web address in the address bar above."));
-        assert!(guide.trim_start().starts_with("<summary>Quick start</summary>"));
+        assert!(
+            guide
+                .trim_start()
+                .starts_with("<summary>Quick start</summary>")
+        );
         assert!(guide.contains("Find an open tab."));
         assert!(guide.contains("Find a phrase."));
         assert!(!guide.contains("<details"));
