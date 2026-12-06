@@ -8,7 +8,9 @@ use std::{
 use cef::*;
 use symul_chrome::{TabId, TabMove};
 
-use super::{appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, tab_audio, tabs::Tabs};
+use super::{
+    appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, tab_audio, tabs::Tabs,
+};
 
 mod about;
 #[path = "bookmark_listing.rs"]
@@ -397,7 +399,8 @@ impl AppMenu {
     }
 
     pub(super) fn dismiss_bookmark_preview(&self, window: &Window) {
-        if self.clear_bookmark_preview(window) && window.is_valid() != 0 && window.is_closed() == 0 {
+        if self.clear_bookmark_preview(window) && window.is_valid() != 0 && window.is_closed() == 0
+        {
             window.layout();
         }
     }

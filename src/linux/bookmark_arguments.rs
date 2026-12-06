@@ -124,11 +124,7 @@ fn directory_argument(path: &[u8]) -> Result<PathBuf, BookmarksOptionError> {
         return Err(BookmarksOptionError::InvalidDirectory);
     }
     for (index, part) in path[1..].split(|&byte| byte == b'/').enumerate() {
-        if index >= MAX_DIRECTORY_COMPONENTS
-            || part.is_empty()
-            || part == b"."
-            || part == b".."
-        {
+        if index >= MAX_DIRECTORY_COMPONENTS || part.is_empty() || part == b"." || part == b".." {
             return Err(BookmarksOptionError::InvalidDirectory);
         }
     }

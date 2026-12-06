@@ -93,8 +93,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(test)]
     let primary_home = None;
     #[cfg(not(test))]
-    let primary_bookmarks =
-        bookmark_startup::load_preview(arguments.take_bookmarks()?.as_deref());
+    let primary_bookmarks = bookmark_startup::load_preview(arguments.take_bookmarks()?.as_deref());
     #[cfg(test)]
     let primary_bookmarks = None;
     let runtime = resource_directory()?;

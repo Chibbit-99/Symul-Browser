@@ -1,0 +1,733 @@
+#!/usr/bin/env bash
+# Draft native bookmark preview fixture. Validate the source-derived optical
+# bounds on a dedicated sandboxed Linux run before enabling in CI.
+set -euo pipefail
+umask 077
+fail() { printf '%s\n' "Bookmark fixture: $1" >&2; exit 1; }
+
+(( $# == 2 )) || fail 'Expected the trusted desktop binary and its exact libcef.so.'
+[[ $(id -u) != 0 && $(id -u) == "$(id -ru)" && $(id -g) == "$(id -rg)" ]] ||
+  fail 'An ordinary unprivileged user is required.'
+[[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -f ${XAUTHORITY:-} ]] ||
+  fail 'An authenticated dedicated Xvfb display is required.'
+for name in python3 openbox xdotool timeout realpath mktemp; do
+  command -v "$name" >/dev/null || fail 'A declared fixture dependency is unavailable.'
+done
+binary="$(realpath -e -- "$1" 2>/dev/null)" || fail 'Invalid trusted desktop binary.'
+lib="$(realpath -e -- "$2" 2>/dev/null)" || fail 'Invalid trusted CEF library.'
+[[ $binary == /*/symul && -f $binary && -x $binary && $lib == /*/libcef.so && -f $lib ]] ||
+  fail 'Expected the exact existing product binary and pinned CEF library.'
+runtime="${lib%/*}"
+[[ -f $runtime/resources.pak && -d $runtime/locales ]] ||
+  fail 'The pinned runtime resources are incomplete.'
+scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+[[ -r $scripts/linux-offline-x11-ready.py ]] || fail 'The existing X11 readiness helper is unavailable.'
+
+scratch="$(mktemp -d /tmp/symul-bookmark-fixture.XXXXXXXX)" || fail 'Could not allocate private scratch.'
+browser_pid='' server_pid='' wm_pid=''
+stop_job() {
+  local pid="$1"
+  [[ -n "$pid" ]] || return 0
+  if jobs -p | grep -Fxq -- "$pid"; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  wait "$pid" 2>/dev/null || true
+}
+cleanup() {
+  local result=$?
+  trap - EXIT
+  stop_job "$browser_pid"
+  stop_job "$server_pid"
+  stop_job "$wm_pid"
+  rm -rf -- "$scratch" 2>/dev/null || true
+  if (( result != 0 )); then
+    printf '%s\n' 'Bookmark fixture failed; private diagnostics were not printed.' >&2
+  fi
+  exit "$result"
+}
+trap cleanup EXIT
+
+# This helper reports status only. Never put process arguments, synthetic
+# records, test paths or localized exception bodies in the fixture output.
+fixture_data() {
+  python3 -I -B - "$@" 2>"$scratch/data.log" <<'PY'
+import hashlib
+import json
+import os
+import stat
+import sys
+from pathlib import Path
+
+def inventory(root):
+    root_info = root.lstat()
+    if not stat.S_ISDIR(root_info.st_mode) or root_info.st_uid != os.geteuid():
+        raise ValueError("unexpected fixture root identity")
+    result = {"": [root_info.st_dev, root_info.st_ino, root_info.st_mode, root_info.st_mtime_ns]}
+    for parent, directories, files in os.walk(root, followlinks=False):
+        if len(result) + len(directories) + len(files) > 32:
+            raise ValueError("unexpected fixture inventory size")
+        for label in sorted(directories + files):
+            path = Path(parent) / label
+            info = path.lstat()
+            identity = [
+                info.st_mode, info.st_dev, info.st_ino, info.st_nlink, info.st_uid,
+                info.st_gid, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            ]
+            content = None
+            if stat.S_ISLNK(info.st_mode):
+                content = os.readlink(path)
+            elif stat.S_ISREG(info.st_mode):
+                if info.st_size > 1_048_576:
+                    raise ValueError("unexpected file size")
+                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as f:
+                    opened = os.fstat(f.fileno())
+                    if (opened.st_dev, opened.st_ino, opened.st_mode, opened.st_size) != (
+                        info.st_dev, info.st_ino, info.st_mode, info.st_size
+                    ):
+                        raise ValueError("fixture entry changed while being inspected")
+                    body = f.read(1_048_577)
+                    if len(body) != info.st_size:
+                        raise ValueError("unexpected fixture read length")
+                    content = hashlib.sha256(body).hexdigest()
+            elif not stat.S_ISDIR(info.st_mode):
+                raise ValueError("unexpected fixture entry type")
+            result[str(path.relative_to(root))] = [identity, content]
+    return result
+
+step, raw_root, raw_ledger, *rest = sys.argv[1:]
+root = Path(raw_root)
+ledger = Path(raw_ledger)
+if step == "seed":
+    port, nonce = rest
+    if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
+        raise ValueError("unexpected fixture port")
+    if len(nonce) != 24 or any(c not in "0123456789abcdef" for c in nonce):
+        raise ValueError("unexpected fixture token")
+    root.mkdir(mode=0o700)
+    data = {
+        "version": 1,
+        "records": [
+            {"kind": "folder", "id": 1, "parent": None, "order": 0, "title": "Proof Folder"},
+            {"kind": "link", "id": 2, "parent": 1, "order": 0, "title": "Proof Alpha",
+             "url": f"http://127.0.0.1:{port}/trap/{nonce}/alpha"},
+            {"kind": "link", "id": 3, "parent": None, "order": 1, "title": "Proof Beta",
+             "url": f"http://127.0.0.1:{port}/trap/{nonce}/beta"},
+        ],
+    }
+    for case in ("valid", "absent", "corrupt", "symlink", "link-target", "decoy"):
+        (root / case).mkdir(mode=0o700)
+    for case in ("valid", "link-target"):
+        with (root / case / "bookmarks.json").open("x", encoding="ascii") as f:
+            json.dump(data, f, ensure_ascii=True, separators=(",", ":"))
+    with (root / "corrupt" / "bookmarks.json").open("xb") as f:
+        f.write(b"{incomplete synthetic document\n")
+    (root / "symlink" / "bookmarks.json").symlink_to("../link-target/bookmarks.json")
+    data["records"][1]["title"] = "Wrong Decoy"
+    with (root / "decoy" / "bookmarks.json").open("x", encoding="ascii") as f:
+        json.dump(data, f, ensure_ascii=True, separators=(",", ":"))
+    with ledger.open("x", encoding="ascii") as f:
+        json.dump(inventory(root), f, ensure_ascii=True, sort_keys=True)
+elif step == "unchanged" and not rest:
+    with ledger.open("r", encoding="ascii") as f:
+        expected = json.load(f)
+    if inventory(root) != expected:
+        raise ValueError("fixture store changed")
+else:
+    raise ValueError("unknown fixture step")
+PY
+}
+
+# Read only the exact app's /proc files and children named by its own task
+# children lists. Never enumerate other processes, environments or argv.
+owned_helper_argv() {
+  python3 -I -B - "$@" 2>"$scratch/process.log" <<'PY'
+import os
+import sys
+from itertools import islice
+from pathlib import Path
+
+raw_parent, raw_binary, raw_store = sys.argv[1:]
+pid = int(raw_parent)
+base = Path("/proc")
+binary_info = os.stat(raw_binary)
+exe = (binary_info.st_dev, binary_info.st_ino)
+uid = os.geteuid()
+flag = b"--bookmarks-dir="
+private_path = os.fsencode(raw_store)
+private_marker = os.fsencode(Path(raw_store).parent.name)
+if not private_marker.startswith(b"bookmark-source-"):
+    raise ValueError("unexpected scratch identifier")
+
+def read(path, limit=16_384):
+    with path.open("rb") as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("process read exceeds bound")
+    return data
+
+def identity(process):
+    fields = read(process / "stat", 4096).rpartition(b") ")[2].split()
+    if len(fields) < 20:
+        raise ValueError("incomplete process identity")
+    return int(fields[1]), int(fields[19])
+
+def exact_exe(process):
+    i = (process / "exe").stat()
+    return (i.st_dev, i.st_ino) == exe and process.stat().st_uid == uid
+
+def argv(process):
+    result = read(process / "cmdline")
+    if not result or not result.endswith(b"\0"):
+        raise ValueError("missing bounded process argv")
+    return result[:-1].split(b"\0")
+
+parent = base / str(pid)
+before = identity(parent)
+if not exact_exe(parent):
+    raise ValueError("unexpected rooted process identity")
+args = argv(parent)
+if args.count(flag + private_path) != 1 or sum(a.startswith(flag) for a in args) != 1:
+    raise ValueError("missing exact positive parent option")
+if any(a.startswith(b"--type=") for a in args) or identity(parent) != before:
+    raise ValueError("rooted process changed")
+thread_root = parent / "task"
+threads = list(islice(thread_root.iterdir(), 257))
+if not threads or len(threads) > 256:
+    raise ValueError("unexpected browser task count")
+children = set()
+for thread in threads:
+    if not thread.name.isascii() or not thread.name.isdecimal():
+        raise ValueError("unexpected rooted task identifier")
+    try:
+        words = read(thread / "children", 4096).split()
+    except FileNotFoundError:
+        continue  # a browser thread exited during the bounded scan
+    for word in words:
+        if not word.isdigit() or len(word) > 10:
+            raise ValueError("unexpected direct child identifier")
+        children.add(int(word))
+    if len(children) > 32:
+        raise ValueError("unexpected browser direct-child count")
+helper_types = {
+    b"--type=zygote", b"--type=renderer", b"--type=gpu-process", b"--type=utility",
+}
+count = 0
+for child in children:
+    member = base / str(child)
+    try:
+        start = identity(member)
+        if start[0] != pid or not exact_exe(member):
+            continue
+        arguments = argv(member)
+        if identity(member) != start or not exact_exe(member):
+            continue
+    except (FileNotFoundError, PermissionError):
+        continue  # exited or inaccessible direct children are never counted
+    types = [a for a in arguments if a.startswith(b"--type=")]
+    if len(types) != 1 or types[0] not in helper_types:
+        continue
+    if any(flag[:-1] in a or private_path in a or private_marker in a for a in arguments):
+        raise SystemExit(3)  # an observed leak is final, never retry it
+    count += 1
+if identity(parent) != before or not exact_exe(parent) or not count:
+    raise ValueError("no stable direct CEF helper positively verified")
+PY
+}
+
+start_loopback() {
+  local token="$1"
+  python3 -I -B - "$scratch/port" "$scratch/requests" "$token" \
+    >"$scratch/server.log" 2>&1 <<'PY' &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import sys
+
+port_path, ledger_path, trap_token = sys.argv[1:]
+fixtures = {"valid", "absent", "corrupt", "symlink", "default", "restart", "secondary"}
+page = b"""<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy
+content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<link rel=icon href="data:,"><title>Bookmark Fixture Ready</title>
+<style>html{background:#17ac79}body{margin:20px}</style><p>Disposable test page</p>
+<script>addEventListener('keydown',e=>{
+if(e.isTrusted&&e.key==='k')document.title='Bookmark Fixture Focus';
+});</script>"""
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        case = self.path.removeprefix("/fixture/")
+        if self.path == "/favicon.ico":
+            label, status, body = "favicon", 404, b""
+        elif self.path.startswith("/trap/" + trap_token + "/"):
+            label, status, body = "trap", 200, b"unexpected bookmark visit"
+        elif self.path.startswith("/fixture/") and case in fixtures:
+            label, status, body = case, 200, page
+        else:
+            label, status, body = "unknown", 404, b""
+        with Path(ledger_path).open("a", encoding="ascii") as log:
+            log.write(label + "\n")
+        self.send_response(status)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with HTTPServer(("127.0.0.1", 0), Handler) as server:
+    Path(ledger_path).touch(exist_ok=False)
+    temp = Path(port_path + ".new")
+    temp.write_text(str(server.server_port) + "\n", encoding="ascii")
+    temp.replace(port_path)
+    server.serve_forever()
+PY
+  server_pid=$!
+  local turn
+  for turn in {1..40}; do
+    [[ ! -s "$scratch/port" ]] || break
+    kill -0 "$server_pid" 2>/dev/null || fail 'The loopback fixture stopped before readiness.'
+    sleep 0.1
+  done
+  [[ -s "$scratch/port" ]] || fail 'Loopback readiness timed out.'
+  read -r port <"$scratch/port"
+  [[ $port =~ ^[0-9]{1,5}$ ]] && (( 10#$port > 0 && 10#$port <= 65535 )) ||
+    fail 'Unexpected loopback port receipt.'
+}
+
+start_wm() {
+  local openbox
+  openbox="$(type -P openbox)" || fail 'Openbox is unavailable.'
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B "$scripts/linux-offline-x11-ready.py" \
+    start "$scratch/wm.ready" "$openbox" >"$scratch/wm.log" 2>&1 &
+  wm_pid=$!
+  local turn wm_owner
+  for turn in {1..60}; do
+    [[ ! -s "$scratch/wm.ready" ]] || break
+    kill -0 "$wm_pid" 2>/dev/null || fail 'The dedicated window manager stopped.'
+    sleep 0.1
+  done
+  [[ -s "$scratch/wm.ready" ]] || fail 'Window manager readiness timed out.'
+  read -r wm_owner <"$scratch/wm.ready"
+  [[ $wm_owner =~ ^[0-9]{1,10}$ ]] && \
+    env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B "$scripts/linux-offline-x11-ready.py" \
+      verify "$wm_owner" >"$scratch/wm-verify.log" 2>&1 ||
+    fail 'The dedicated Openbox owner could not be verified.'
+}
+
+launch_owned_browser() {
+  local case="$1" selected="$2" private="$scratch/profile-$1" turn
+  [[ $case =~ ^(valid|absent|corrupt|symlink|default|restart)$ ]] ||
+    fail 'Unexpected fixed fixture case.'
+  mkdir -m 700 -- "$private" "$private/home" "$private/tmp" "$private/cache" "$private/config" \
+    "$private/data" "$private/state" "$private/run" 2>"$scratch/profile.log" ||
+    fail 'Could not initialize isolated profile directories.'
+  local opts=("--start-url=http://127.0.0.1:$port/fixture/$case")
+  if [[ -n $selected ]]; then
+    [[ $selected == "$store_root"/* ]] || fail 'Selection escaped the synthetic store.'
+    opts+=("--bookmarks-dir=$selected")
+  fi
+  env -i PATH=/usr/bin:/bin HOME="$private/home" TMPDIR="$private/tmp" \
+    XDG_CACHE_HOME="$private/cache" XDG_CONFIG_HOME="$private/config" \
+    XDG_DATA_HOME="$private/data" XDG_STATE_HOME="$private/state" \
+    XDG_RUNTIME_DIR="$private/run" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+    LC_ALL=C.UTF-8 SYMUL_CHROME_THEME=light SYMUL_CEF_RESOURCES="$runtime" \
+    LD_LIBRARY_PATH="$runtime" LD_PRELOAD="$lib" "$binary" "${opts[@]}" \
+    >"$scratch/browser.log" 2>&1 &
+  browser_pid=$!
+  window=''
+  for turn in {1..100}; do
+    window="$(xdotool search --all --onlyvisible --pid "$browser_pid" \
+      --name '^Symul \| Bookmark Fixture Ready$' 2>/dev/null || true)"
+    [[ $window =~ ^[0-9]{1,12}$ ]] && break
+    kill -0 "$browser_pid" 2>/dev/null || fail 'The ordinary browser exited before readiness.'
+    sleep 0.2
+  done
+  [[ $window =~ ^[0-9]{1,12}$ ]] && \
+    [[ $(xdotool getwindowpid "$window" 2>/dev/null) == "$browser_pid" ]] ||
+    fail 'Expected exactly one positively owned ready window.'
+  timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null ||
+    fail 'Could not activate the owned browser window.'
+  xdotool windowsize "$window" 320 620 2>/dev/null || fail 'Could not resize the owned window.'
+  for turn in {1..40}; do
+    if [[ $(xdotool getactivewindow 2>/dev/null) == "$window" ]] && \
+      xdotool getwindowgeometry --shell "$window" 2>/dev/null | grep -qx 'WIDTH=320'; then
+      return 0
+    fi
+    sleep 0.1
+  done
+  fail 'Exact 320px owner geometry was not observed.'
+}
+
+assert_requests() {
+  local expected="$1" actual
+  actual="$(grep -vFx 'favicon' "$scratch/requests" 2>/dev/null || true)"
+  [[ $actual == "$expected" ]] || fail 'Unexpected loopback route sequence.'
+}
+
+assert_store_unchanged() {
+  fixture_data unchanged "$store_root" "$scratch/baseline.json" ||
+    fail 'A controlled store, input link or absent entry changed unexpectedly.'
+}
+
+check_owned_helper_boundary() {
+  local selected="$1" turn status
+  for turn in {1..30}; do
+    if owned_helper_argv "$browser_pid" "$binary" "$selected"; then
+      printf '%s\n' 'Browser option present; positively owned direct CEF helper argv did not contain the private option or marker.'
+      return 0
+    else
+      status=$?
+      (( status != 3 )) || fail 'A directly owned CEF helper exposed a private option or marker.'
+    fi
+    kill -0 "$browser_pid" 2>/dev/null || break
+    sleep 0.15
+  done
+  fail 'The bounded direct CEF helper property could not be verified.'
+}
+
+close_owned_browser() {
+  local turn
+  [[ $(xdotool getwindowpid "$window" 2>/dev/null) == "$browser_pid" ]] ||
+    fail 'The native close target was not owned.'
+  timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null &&
+    [[ $(xdotool getactivewindow 2>/dev/null) == "$window" ]] &&
+    xdotool key --clearmodifiers alt+F4 2>/dev/null ||
+    fail 'Could not close the verified native owner.'
+  for turn in {1..80}; do
+    if ! kill -0 "$browser_pid" 2>/dev/null; then
+      wait "$browser_pid" 2>"$scratch/exit.log" || fail 'The normal close did not exit successfully.'
+      browser_pid=''
+      return 0
+    fi
+    sleep 0.15
+  done
+  fail 'Browser did not drain after the normal close.'
+}
+
+
+window_witness() {
+  # The captured pixels never leave memory. Reuse the existing single-line
+  # optical routine, not its History-specific positions or expected text.
+  python3 -I -B - "$scripts/linux-history-text.py" "$@" 2>"$scratch/paint.log" <<'PY'
+import ctypes as c
+import os
+import runpy
+import sys
+
+helper, window, operation, *fields = sys.argv[1:]
+xid = int(window)
+x = c.CDLL("libX11.so.6")
+ptr, wid = c.c_void_p, c.c_ulong
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+x.XCloseDisplay.argtypes, x.XCloseDisplay.restype = [ptr], c.c_int
+x.XGetGeometry.argtypes = [
+    ptr, wid, c.POINTER(wid), c.POINTER(c.c_int), c.POINTER(c.c_int),
+    c.POINTER(c.c_uint), c.POINTER(c.c_uint), c.POINTER(c.c_uint), c.POINTER(c.c_uint),
+]
+x.XGetGeometry.restype = c.c_int
+x.XGetImage.argtypes = [ptr, wid, c.c_int, c.c_int, c.c_uint, c.c_uint, wid, c.c_int]
+x.XGetImage.restype = ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, c.c_int, c.c_int], wid
+x.XDestroyImage.argtypes, x.XDestroyImage.restype = [ptr], c.c_int
+d = x.XOpenDisplay(None)
+if not d:
+    raise SystemExit(1)
+try:
+    root = wid()
+    left, top = c.c_int(), c.c_int()
+    width, height, border, depth = (c.c_uint() for _ in range(4))
+    if not x.XGetGeometry(d, xid, c.byref(root), c.byref(left), c.byref(top),
+                          c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
+        raise SystemExit(1)
+    if (width.value, height.value, depth.value) != (320, 620, 24):
+        raise SystemExit(1)
+
+    def pixels(left, top, width, height):
+        if not (0 <= left < 320 and 0 <= top < 620
+                and left + width <= 320 and top + height <= 620):
+            raise SystemExit(1)
+        image = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
+        if not image:
+            raise SystemExit(1)
+        try:
+            return [[x.XGetPixel(image, a, b) & 0xffffff for a in range(width)]
+                    for b in range(height)]
+        finally:
+            x.XDestroyImage(image)
+
+    if operation == "edge" and not fields:
+        color = 0x17ac79
+        ends = []
+        for pos in (4, 308):
+            stripe = pixels(pos, 0, 8, 430)
+            full_green = [all(p == color for p in row) for row in stripe]
+            faults = [i for i, is_green in enumerate(full_green) if not is_green]
+            end = faults[-1] + 1 if faults else 0
+            tail = pixels(pos, 606, 8, 10)
+            if not 40 <= end <= 400 or not all(p == color for row in tail for p in row):
+                raise SystemExit(1)
+            ends.append(end)
+        if ends[0] != ends[1]:
+            raise SystemExit(1)
+        print(ends[0])
+    elif operation == "lines" and len(fields) > 0 and (len(fields) - 1) % 5 == 0:
+        expected_edge = int(fields[0])
+        specs = list(zip(*[iter(fields[1:])] * 5, strict=True))
+        if not 1 <= len(specs) <= 4:
+            raise SystemExit(1)
+        optical_line = runpy.run_path(helper)["optical_line"]
+        env = {**os.environ, "OMP_THREAD_LIMIT": "1"}
+        for start, y, wide, high, expected in specs:
+            start, y, wide, high = map(int, (start, y, wide, high))
+            if not (8 <= start <= 20 and 16 <= high <= 30 and 96 <= wide <= 304
+                    and 40 <= y <= 400 and y + high <= expected_edge):
+                raise SystemExit(1)
+            image = pixels(start, y, wide, high)
+            # Mask siblings outside a verified control rectangle. Match the
+            # helper's fixed OCR input width using only constant padding.
+            rows = [row + [0xffffff] * (304 - wide) for row in image]
+            if optical_line(rows, env) != expected:
+                raise SystemExit(1)
+    else:
+        raise SystemExit(1)
+finally:
+    x.XCloseDisplay(d)
+PY
+}
+
+owned_active() {
+  [[ $window =~ ^[0-9]{1,12}$ &&
+    $(xdotool getwindowpid "$window" 2>/dev/null) == "$browser_pid" &&
+    $(xdotool getactivewindow 2>/dev/null) == "$window" ]]
+}
+
+key_owned() {
+  owned_active && xdotool key --clearmodifiers "$@" 2>/dev/null ||
+    fail 'The synthetic key recipient was not the active browser owner.'
+}
+
+click_owned() {
+  owned_active && xdotool mousemove --window "$window" "$1" "$2" click 1 2>/dev/null &&
+    xdotool mousemove --window "$window" 8 520 2>/dev/null ||
+    fail 'The synthetic pointer recipient was not the active browser owner.'
+}
+
+settled_edge() {
+  local low="$1" high="$2" turn edge previous=-1 consecutive=0
+  for turn in {1..36}; do
+    if owned_active && edge="$(window_witness "$window" edge)" &&
+      [[ $edge =~ ^[0-9]{2,3}$ ]] && (( edge >= low && edge <= high )); then
+      if [[ $edge == "$previous" ]]; then
+        consecutive=$((consecutive + 1))
+      else
+        consecutive=1
+        previous="$edge"
+      fi
+      if (( consecutive == 3 )); then
+        printf '%s\n' "$edge"
+        return 0
+      fi
+    else
+      consecutive=0
+    fi
+    sleep 0.12
+  done
+  return 1
+}
+
+require_lines() {
+  local edge="$1" turn consecutive=0 measured
+  shift
+  for turn in {1..12}; do
+    if owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )) &&
+      window_witness "$window" lines "$edge" "$@" &&
+      owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )); then
+      consecutive=$((consecutive + 1))
+      (( consecutive < 2 )) || return 0
+    else
+      consecutive=0
+    fi
+    sleep 0.12
+  done
+  fail 'Expected synthetic native labels did not settle in their measured rows.'
+}
+
+wait_title() {
+  local expected="$1" turn
+  for turn in {1..50}; do
+    if owned_active && [[ $(xdotool getwindowname "$window" 2>/dev/null) == "$expected" ]]; then
+      return 0
+    fi
+    sleep 0.12
+  done
+  fail 'The owned native title did not reach its expected synthetic state.'
+}
+
+assert_private_logs() {
+  # Never print a matched line. File and HTTP token are independent.
+  [[ -f $scratch/browser.log ]] || fail 'Expected private browser diagnostics log is missing.'
+  if grep -qF -- "$token" "$scratch/browser.log" ||
+    grep -qF -- "${store_root##*/}" "$scratch/browser.log"; then
+    fail 'Browser diagnostics included a private fixture token.'
+  fi
+}
+
+stock_menu() {
+  closed="$(settled_edge 42 170)" || fail 'Closed viewport edge was not stable.'
+  key_owned alt+f
+  local stock_low=$((closed + 70)) stock_high=$((closed + 130))
+  if [[ -n ${stock_delta:-} ]]; then
+    stock_low=$((closed + stock_delta))
+    stock_high=$stock_low
+  fi
+  stock="$(settled_edge "$stock_low" "$stock_high")" || fail 'Stock Menu did not match its witness.'
+  require_lines "$stock" 8 "$((closed + 5))" 112 26 'new window'
+  stock_delta=$((stock - closed))
+  key_owned Escape
+  settled_edge "$closed" "$closed" >/dev/null || fail 'Escape did not restore the closed viewport.'
+  # Opening by Space without refocusing validates the actual Menu-trigger
+  # focus restoration, not merely a change of panel visibility.
+  key_owned space
+  settled_edge "$stock" "$stock" >/dev/null || fail 'The restored Menu trigger did not reopen.'
+  require_lines "$stock" 8 "$((closed + 5))" 112 26 'new window'
+}
+
+opted_menu() {
+  closed="$(settled_edge 42 170)" || fail 'Opted-in closed viewport edge was not stable.'
+  stock=$((closed + stock_delta))
+  collapsed=$((stock + 34))
+  key_owned alt+f
+  check_collapsed
+}
+
+check_collapsed() {
+  settled_edge "$collapsed" "$collapsed" >/dev/null ||
+    fail 'The opted-in Menu did not show exactly one collapsed extra row.'
+  require_lines "$collapsed" \
+    8 "$((closed + 5))" 112 26 'new window' \
+    8 "$((stock + 5))" 162 24 'bookmark preview'
+}
+
+show_labels() {
+  local kind="$1" edge
+  check_collapsed
+  click_owned $((8 + 162 / 2)) "$((stock + 3 + 28 / 2))"
+  case "$kind" in
+    valid)
+      edge=$((collapsed + 3 * 21))
+      settled_edge "$edge" "$edge" >/dev/null ||
+        fail 'The expanded valid preview did not occupy exactly three native lines.'
+      require_lines "$edge" \
+        8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
+        8 "$((collapsed + 23))" 304 17 'proof alpha' \
+        8 "$((collapsed + 44))" 304 17 'proof beta'
+      click_owned 60 "$((collapsed + 31))"
+      require_lines "$edge" \
+        8 "$((collapsed + 2))" 304 17 '2 bookmarks 2 shown' \
+        8 "$((collapsed + 23))" 304 17 'proof alpha' \
+        8 "$((collapsed + 44))" 304 17 'proof beta'
+      ;;
+    absent|unavailable)
+      edge=$((collapsed + 21))
+      settled_edge "$edge" "$edge" >/dev/null ||
+        fail 'The empty or unavailable preview did not occupy exactly one native line.'
+      local caption='bookmark preview unavailable'
+      [[ $kind != absent ]] || caption='no bookmarks in preview'
+      require_lines "$edge" 8 "$((collapsed + 2))" 304 17 "$caption"
+      ;;
+    *) fail 'Unexpected fixed native evidence case.' ;;
+  esac
+  wait_title 'Symul | Bookmark Fixture Ready'
+  key_owned Escape
+  settled_edge "$closed" "$closed" >/dev/null ||
+    fail 'Escape did not close the opted-in Menu.'
+  key_owned space
+  check_collapsed
+}
+
+verify_secondary_stock() {
+  local primary="$window" candidate turn
+  check_collapsed
+  click_owned $((8 + 112 / 2)) "$((closed + 3 + 30 / 2))"
+  for turn in {1..60}; do
+    candidate="$(xdotool search --all --onlyvisible --pid "$browser_pid" \
+      --name '^Symul \| Start$' 2>/dev/null || true)"
+    [[ $candidate =~ ^[0-9]{1,12}$ && $candidate != "$primary" ]] && break
+    sleep 0.12
+  done
+  [[ $candidate =~ ^[0-9]{1,12}$ && $candidate != "$primary" &&
+    $(xdotool getwindowpid "$candidate" 2>/dev/null) == "$browser_pid" ]] ||
+    fail 'No exact same-process secondary owner reached Start.'
+  window="$candidate"
+  timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null ||
+    fail 'Secondary owner could not be activated.'
+  xdotool windowsize "$window" 320 620 2>/dev/null || fail 'Could not resize the secondary owner.'
+  key_owned ctrl+l ctrl+a
+  owned_active && xdotool type --clearmodifiers "http://127.0.0.1:$port/fixture/secondary" \
+    2>/dev/null || fail 'Could not enter the one scoped secondary fixture address.'
+  key_owned Return
+  wait_title 'Symul | Bookmark Fixture Ready'
+  stock_menu
+  key_owned Escape
+  key_owned alt+F4
+  for turn in {1..60}; do
+    xdotool getwindowpid "$candidate" >/dev/null 2>&1 || break
+    sleep 0.12
+  done
+  ! xdotool getwindowpid "$candidate" >/dev/null 2>&1 ||
+    fail 'Secondary owned window did not close.'
+  window="$primary"
+  timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null ||
+    fail 'Primary owner did not remain alive after secondary close.'
+}
+
+# One bounded run; case names and requests have fixed synthetic labels.
+command -v tesseract >/dev/null || fail 'The existing native OCR dependency is unavailable.'
+[[ -r $scripts/linux-history-text.py ]] || fail 'The existing native OCR helper is unavailable.'
+token="$(python3 -I -B -c 'import secrets; print(secrets.token_hex(12))')"
+store_tag="$(python3 -I -B -c 'import secrets; print(secrets.token_hex(12))')"
+store_root="$scratch/bookmark-source-$store_tag"
+start_wm
+start_loopback "$token"
+fixture_data seed "$store_root" "$scratch/baseline.json" "$port" "$token" ||
+  fail 'Could not seed the private synthetic bookmark fixtures.'
+stock_delta=''
+requests=''
+for case in default valid absent corrupt symlink restart; do
+  selected=''
+  case "$case" in
+    valid|absent|corrupt|symlink) selected="$store_root/$case" ;;
+    restart) selected="$store_root/valid" ;;
+  esac
+  launch_owned_browser "$case" "$selected"
+  if [[ -n $requests ]]; then requests+=$'\n'; fi
+  requests+="$case"
+  assert_requests "$requests"
+  if [[ $case == default ]]; then
+    stock_menu
+  else
+    if [[ $case == valid ]]; then
+      check_owned_helper_boundary "$selected"
+    fi
+    opted_menu
+    case "$case" in
+      valid|restart) show_labels valid ;;
+      absent) show_labels absent ;;
+      corrupt|symlink) show_labels unavailable ;;
+    esac
+    if [[ $case == valid ]]; then
+      verify_secondary_stock
+      requests+=$'\nsecondary'
+    fi
+  fi
+  assert_store_unchanged
+  assert_private_logs
+  assert_requests "$requests"
+  close_owned_browser
+  assert_private_logs
+  assert_requests "$requests"
+  assert_store_unchanged
+done
+printf '%s\n' 'Native bookmark fixture observed scoped read-only previews, restored Menu focus, and no trap visits.'
