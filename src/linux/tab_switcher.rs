@@ -6,7 +6,7 @@ use std::{
 };
 
 use cef::*;
-use symul_chrome::{Chrome, SwitcherKey, TabId};
+use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
 use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tab_audio, tabs::Tabs};
 
@@ -22,6 +22,27 @@ const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
+const ROW_HOST_SEPARATOR: &str = " · ";
+const SHORT_HOST_BYTES: usize = 14;
+
+// Leave the complete short ASCII host ahead of the title, which the
+// underlying Chromium label can elide at the tail. Never show a partial host.
+fn duplicate_title_host<'a>(tab: &'a Tab, live: &[Tab]) -> Option<&'a str> {
+    let host = tab.site_host()?;
+    (host.len() <= SHORT_HOST_BYTES
+        && live
+            .iter()
+            .any(|other| other.id() != tab.id() && other.title() == tab.title()))
+    .then_some(host)
+}
+
+// An untrusted title must not redirect the written hostname’s direction.
+fn bidi_format(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
 
 pub(super) struct Projection {
     caption: String,
@@ -55,14 +76,22 @@ pub(super) fn project(
                 let id = tab.id();
                 let selected = view.selection == Some(id);
                 let muted = muted_rows.contains(&id);
-                let title_budget = if muted {
-                    RESULT_TITLE_CHARS - MUTED_RESULT_PREFIX.chars().count()
-                } else {
-                    RESULT_TITLE_CHARS
+                let host = duplicate_title_host(tab, chrome.visible_tabs);
+                let sound_mark = if muted { MUTED_RESULT_PREFIX } else { "" };
+                let site_chars =
+                    host.map_or(0, |name| name.len() + ROW_HOST_SEPARATOR.chars().count());
+                let title_budget = RESULT_TITLE_CHARS - sound_mark.chars().count() - site_chars;
+                let title_chars = || {
+                    tab.title()
+                        .chars()
+                        .filter(|ch| host.is_none() || !bidi_format(*ch))
                 };
-                let title: String = tab.title().chars().take(title_budget).collect();
-                let mut accessible_name: String =
-                    tab.title().chars().take(RESULT_TITLE_CHARS).collect();
+                let title: String = title_chars().take(title_budget).collect();
+                let mut accessible_name: String = title_chars().take(RESULT_TITLE_CHARS).collect();
+                if let Some(host) = host {
+                    accessible_name.push_str(", site ");
+                    accessible_name.push_str(host);
+                }
                 if muted {
                     accessible_name.push_str(", sound muted");
                 }
@@ -70,8 +99,12 @@ pub(super) fn project(
                     accessible_name.push_str(", selected");
                 }
                 let selection_mark = if selected { "› " } else { "" };
-                let sound_mark = if muted { MUTED_RESULT_PREFIX } else { "" };
-                let caption = format!("{selection_mark}{sound_mark}{title}");
+                let caption = match host {
+                    Some(host) => format!(
+                        "\u{200e}{selection_mark}{sound_mark}{host}{ROW_HOST_SEPARATOR}{title}"
+                    ),
+                    None => format!("{selection_mark}{sound_mark}{title}"),
+                };
                 Row {
                     id,
                     caption,
@@ -573,6 +606,55 @@ mod tests {
         );
         assert!(!view.expanded);
         assert!(view.rows.is_empty());
+    }
+
+    #[test]
+    fn exact_duplicate_titles_keep_short_verified_hosts_even_when_filtered() {
+        let mut model = Chrome::default();
+        let duplicate_title = "Shared \u{202e}title";
+        let a = model.open_tab(duplicate_title).unwrap();
+        let b = model.open_tab(duplicate_title).unwrap();
+        let hostless = model.open_tab(duplicate_title).unwrap();
+        let unique = model.open_tab("Unique title").unwrap();
+        assert!(model.set_site_host(a, Some("127.0.0.1")));
+        assert!(model.set_site_host(b, Some("localhost")));
+        assert!(model.set_site_host(unique, Some("guard.test")));
+        model.open_switcher();
+
+        let both = project(&model, None, &[a]);
+        assert_eq!(
+            both.rows[0].caption,
+            "\u{200e}Muted · 127.0.0.1 · Shared title"
+        );
+        assert_eq!(
+            both.rows[0].accessible_name,
+            "Shared title, site 127.0.0.1, sound muted"
+        );
+        assert_eq!(both.rows[1].caption, "\u{200e}localhost · Shared title");
+        assert_eq!(both.rows[2].id, hostless);
+        assert_eq!(both.rows[2].caption, duplicate_title);
+        assert_eq!(both.rows[3].caption, "› Unique title");
+        assert!(!both.rows[3].accessible_name.contains("guard.test"));
+
+        assert!(model.set_switcher_query("localhost"));
+        let one = project(&model, None, &[]);
+        assert_eq!(one.rows.len(), 1);
+        assert_eq!(one.rows[0].id, b);
+        assert_eq!(one.rows[0].caption, "\u{200e}› localhost · Shared title");
+        assert_eq!(
+            one.rows[0].accessible_name,
+            "Shared title, site localhost, selected"
+        );
+        assert_eq!(model.view(u32::MAX).active, Some(unique));
+
+        assert!(model.set_switcher_query(""));
+        assert!(model.set_site_host(b, None));
+        assert!(model.set_site_host(a, Some("verylongsubdomain.example")));
+        let none = project(&model, None, &[]);
+        assert!(none.rows[0].caption.ends_with(duplicate_title));
+        assert!(!none.rows[0].caption.contains("verylong"));
+        assert!(!none.rows[0].accessible_name.contains("site "));
+        assert!(!none.rows[1].caption.contains("localhost"));
     }
 
     #[test]

@@ -49,6 +49,11 @@ impl Tab {
             &self.title
         }
     }
+
+    /// The current hostname verified by the browser adapter, never a URL.
+    pub fn site_host(&self) -> Option<&str> {
+        self.site_host.as_deref()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
