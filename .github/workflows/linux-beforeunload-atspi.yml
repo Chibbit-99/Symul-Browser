@@ -1,0 +1,35 @@
+name: Observe native beforeunload accessibility on Linux
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/linux-beforeunload-atspi.yml'
+      - 'scripts/linux-beforeunload-atspi-*'
+      - 'scripts/linux-beforeunload-witness.py'
+
+permissions:
+  contents: read
+
+jobs:
+  observe:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set the isolated CEF runtime path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Prepare Rust and disposable window accessibility dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb at-spi2-core dbus-x11 gir1.2-atspi-2.0 python3-gi
+      - name: Build normal Symul with locked dependencies
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Observe controls without interacting with the dialog
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#libraries[@]}" == 1 ]]
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -dpi 96' bash scripts/linux-beforeunload-atspi-probe.sh "$PWD/target/debug/symul" "${libraries[0]}"
