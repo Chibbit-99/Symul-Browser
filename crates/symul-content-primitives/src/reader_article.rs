@@ -62,7 +62,10 @@ impl<'a> ReaderArticle<'a> {
             if paragraph.trim().is_empty() {
                 return Err(ArticleError::EmptyParagraph(index));
             }
-            if paragraph.chars().any(|character| forbidden(character, true)) {
+            if paragraph
+                .chars()
+                .any(|character| forbidden(character, true))
+            {
                 return Err(ArticleError::ForbiddenParagraphCharacter(index));
             }
         }

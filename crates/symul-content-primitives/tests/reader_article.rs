@@ -19,7 +19,10 @@ fn the_fixture_shape_preserves_order_and_encodes_markup_as_literal_text() {
         article.title_text().to_string(),
         "A &amp; &quot;B&quot; &lt;/title&gt;",
     );
-    let text: Vec<_> = article.paragraph_text().map(|line| line.to_string()).collect();
+    let text: Vec<_> = article
+        .paragraph_text()
+        .map(|line| line.to_string())
+        .collect();
     assert_eq!(
         text,
         [
@@ -34,7 +37,11 @@ fn the_fixture_shape_preserves_order_and_encodes_markup_as_literal_text() {
 fn rejects_missing_structure_not_only_a_missing_whole_document() {
     reject(" ", &["Body"], ArticleError::EmptyTitle);
     reject("Title", &[], ArticleError::EmptyArticle);
-    reject("Title", &["First", " \n\t"], ArticleError::EmptyParagraph(1));
+    reject(
+        "Title",
+        &["First", " \n\t"],
+        ArticleError::EmptyParagraph(1),
+    );
 }
 
 #[test]
@@ -44,13 +51,22 @@ fn admits_paragraph_tab_and_line_breaks_but_not_other_invisible_controls() {
         article.paragraph_text().next().unwrap().to_string(),
         "一\t二\n三\r\n四",
     );
-    reject("bad\nTitle", &["Body"], ArticleError::ForbiddenTitleCharacter);
+    reject(
+        "bad\nTitle",
+        &["Body"],
+        ArticleError::ForbiddenTitleCharacter,
+    );
     reject(
         "bad\u{2028}Title",
         &["Body"],
         ArticleError::ForbiddenTitleCharacter,
     );
-    for body in ["nul\0", "\u{0085}hidden", "mixed\u{202e}order", "mixed\u{2066}order"] {
+    for body in [
+        "nul\0",
+        "\u{0085}hidden",
+        "mixed\u{202e}order",
+        "mixed\u{2066}order",
+    ] {
         reject(
             "Title",
             &["First", body],
