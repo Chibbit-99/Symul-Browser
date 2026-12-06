@@ -100,9 +100,9 @@ page.addEventListener("keydown", e => {
   if (!e.isTrusted || e.repeat || e.altKey || e.metaKey) return;
   const pageKey = document.activeElement === page && e.target === page;
   const editing = document.activeElement === editor && e.target === editor;
-  if (pageKey && !e.ctrlKey && !e.shiftKey && e.key === "j") {
+  if (pageKey && !e.ctrlKey && !e.shiftKey && (e.key === "j" || e.key === "u")) {
     e.preventDefault();
-    mark("Focused");
+    mark(e.key === "j" ? "Focused" : "After move key");
   }
   if (pageKey && e.ctrlKey && e.shiftKey && e.code === "Digit9") {
     e.preventDefault();
@@ -166,6 +166,13 @@ page_focus() {
   wait_for 8 edge "$1" "$2" && point "$1" 225 "$(($2 + 77))" &&
     key "$1" j && wait_for 8 title "$1" "Last $3 Focused"
 }
+expect_title() {
+  wait_for 8 title "$1" "$2" && at "$1" && return 0
+  local actual
+  actual=$(xdo getwindowname "$1" 2>/dev/null) || actual='unavailable'
+  printf 'Expected synthetic title %s, got %s\n' "$2" "$actual" >&2
+  return 1
+}
 single_end() { key "$1" ctrl+9 && at "$1" && title "$1" "$2"; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
@@ -197,12 +204,23 @@ front "$first" && page_focus "$first" "$base" C &&
   wait_for 8 title "$first" 'Last C Focused' && at "$first" && requests_are "$baseline" ||
   fail 'The first physical chord did not select the last existing renderer in the same window.'
 
-phase='reorder the live tabs and select the new last tab'
+phase='physical reorder keeps focus on the active page'
 page_focus "$first" "$base" C && key "$first" ctrl+shift+Prior &&
-  key "$first" ctrl+1 && wait_for 8 title "$first" 'Last A Focused' &&
-  page_focus "$first" "$base" A && key "$first" ctrl+9 &&
-  wait_for 8 title "$first" 'Last B Ready' && at "$first" && requests_are "$baseline" ||
-  fail 'Last tab did not follow the new logical order.'
+  key "$first" u && expect_title "$first" 'Last C After move key' ||
+  fail 'The originally active document did not receive a fresh key after the move chord.'
+
+phase='ordinary cycling independently proves the new tab order'
+# A/B/C before the move must become A/C/B, so cycling from C must
+# reach B before A. A one-step wrap straight to A is not a reorder.
+key "$first" ctrl+Tab && expect_title "$first" 'Last B Ready' &&
+  key "$first" ctrl+Tab && expect_title "$first" 'Last A Focused' &&
+  requests_are "$baseline" ||
+  fail 'The stock cycle did not observe C, B, A after the move.'
+
+phase='Ctrl+9 selects the independently proven new last tab'
+page_focus "$first" "$base" A && key "$first" ctrl+9 &&
+  expect_title "$first" 'Last B Ready' && requests_are "$baseline" ||
+  fail 'Ctrl+9 did not select B after the stock cycle proved the new order.'
 
 phase='already last, modified chord, editors and independent tab remain unchanged'
 page_focus "$first" "$base" B && single_end "$first" 'Last B Focused' &&
