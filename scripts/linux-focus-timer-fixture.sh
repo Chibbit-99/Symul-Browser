@@ -179,6 +179,7 @@ at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus -
 front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
 key() { at "$1" && xdo key --clearmodifiers "$2"; }
 point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1" && xdo click 1; }
+park_pointer() { at "$1" && xdo mousemove --window "$1" 48 420 && at "$1"; }
 title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
 find_title() {
   local -a hits
@@ -227,6 +228,8 @@ x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
 x.XCloseDisplay.argtypes = [ptr]
 x.XGetGeometry.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(ii), c.POINTER(ii)] + [c.POINTER(uu)]*4
 x.XGetGeometry.restype = ii
+x.XQueryPointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid)] + [c.POINTER(ii)]*4 + [c.POINTER(uu)]
+x.XQueryPointer.restype = ii
 x.XGetImage.argtypes, x.XGetImage.restype = [ptr, wid, ii, ii, uu, uu, wid, ii], ptr
 x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
 x.XDestroyImage.argtypes = [ptr]
@@ -242,6 +245,15 @@ def pixels(left, top, width, height):
         return [[x.XGetPixel(img, u, v) & 0xFFFFFF for u in range(width)] for v in range(height)]
     finally:
         x.XDestroyImage(img)
+
+def local_pointer():
+    root, child = wid(), wid()
+    gx, gy, local_x, local_y, keys = ii(), ii(), ii(), ii(), uu()
+    if not x.XQueryPointer(d, xid, *(c.byref(v) for v in
+                           (root, child, gx, gy, local_x, local_y, keys))):
+        return None
+    return local_x.value, local_y.value
+
 
 def start(stripe, color):
     for y in range(38, len(stripe)-9):
@@ -381,10 +393,14 @@ try:
     edge = edges[0]
     for left, wide in witness:
         for top in (edge+8, 608):
-            if any(p != color for row in pixels(left, top, wide, 8) for p in row):
+            raster = pixels(left, top, wide, 8)
+            if any(p != color for row in raster for p in row):
+                counts = Counter(p for row in raster for p in row).most_common(4)
+                palette = [(f"{p:06x}", count) for p, count in counts]
                 raise SystemExit(
                     f"{surface} paint did not reach the full measured viewport: "
-                    f"width={expected_width}, edge={edge}, crop={left},{top},{wide},8"
+                    f"width={expected_width}, edge={edge}, crop={left},{top},{wide},8, "
+                    f"colors={palette}, owned-client pointer={local_pointer()}"
                 )
     if len(sys.argv) == 3:
         print(edge)
@@ -421,7 +437,9 @@ try:
             if expected_width != 432 or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
-            if mode == "ready":
+            if mode in ("ready", "parked-ready"):
+                if mode == "parked-ready" and local_pointer() != (48, 420):
+                    raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
             elif mode == "running":
                 actual, _ = caption(pixels(9, top, 186, 28), 9, top)
@@ -476,6 +494,7 @@ open_timer() {
     point "$1" "$target_x" "$target_y" && wait_for 8 edge_is "$1" 432 "$((base+38))"
 }
 ready() { probe "$1" 432 "$base" ready; }
+parked_ready() { probe "$1" 432 "$base" parked-ready; }
 clock_below() {
   local got
   got=$(probe "$1" 432 "$base" running) &&
@@ -552,11 +571,15 @@ xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
   fail 'A stale compact coordinate could act, or resized countdown did not continue independently.'
 
 phase='pointer Stop resets the timer and a retired repaint never revives it'
-wait_for 8 hit_label "$primary" 432 stop && point "$primary" "$target_x" "$target_y" &&
-  wait_for 8 ready "$primary" || fail 'Physical Stop did not restore native 25:00 readiness.'
+wait_for 8 hit_label "$primary" 432 stop && point "$primary" "$target_x" "$target_y" ||
+  fail 'Could not physically press Stop in the owned timer panel.'
+# The Stop control has a native tooltip. Leave it by moving (not clicking)
+# into the inert synthetic page, so hover chrome is not a countdown witness.
+park_pointer "$primary" || fail 'Could not move away from the Stop tooltip.'
+wait_for 8 parked_ready "$primary" || fail 'Physical Stop did not restore native 25:00 readiness.'
 for _ in {1..5}; do
   sleep 0.3
-  ready "$primary" || fail 'A retired tick changed the stopped native view.'
+  parked_ready "$primary" || fail 'Lost the stopped Ready witness while a retired wake could run.'
 done
 
 phase='physical pointer Start, keyboard Stop, and Done restore Menu focus'
