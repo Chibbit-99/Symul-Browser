@@ -1722,8 +1722,8 @@ open_empty_root_shelf
 xdotool key --clearmodifiers space
 wait_title 'Session Site Root Ready'
 [[ "$(root_hits)" == 1 && "$(queried_root_hits)" == 1 ]]
-# Both Remove and Open become focusable only after a successful explicit Add.
-xdotool key --clearmodifiers --delay 120 shift+Tab shift+Tab space
+# From Add site, step past Remove and Name to activate Open explicitly.
+xdotool key --clearmodifiers --delay 120 shift+Tab shift+Tab shift+Tab space
 for _ in {1..40}; do
   [[ "$(root_hits)" == 2 ]] && break
   sleep 0.15

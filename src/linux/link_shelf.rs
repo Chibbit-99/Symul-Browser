@@ -53,8 +53,13 @@ const CANCEL_RENAME: i32 = 213;
 const CHOOSE_LINK: i32 = 214;
 const CHOICE_PANEL: i32 = 215;
 const CHOICE_ROWS: [i32; 6] = [216, 217, 218, 219, 220, 221];
-// URL roots are ASCII. Keep even an all-wide-glyph line compact, and never
-// shorten the exact text the user is approving.
+const NAME: i32 = 222;
+const NAME_FORM: i32 = 223;
+const NAME_INPUT: i32 = 224;
+const NAME_APPLY: i32 = 225;
+const NAME_CANCEL: i32 = 226;
+const NAME_BYTES: usize = 20;
+// Match the existing exact ASCII root review display bound.
 const ROOT_LINE_BYTES: usize = 24;
 const ROOT_PAGE_BYTES: usize = BULK_LINES.len() * ROOT_LINE_BYTES;
 const ROOT_REVIEW_BYTES: usize = 4 * ROOT_PAGE_BYTES;
@@ -75,6 +80,9 @@ enum Status {
     FolderCreated,
     FolderRenamed,
     FolderNameUnchanged,
+    LinkNamed,
+    LinkNameCleared,
+    InvalidName,
     FolderMissing,
     InvalidFolder,
     FolderExists,
@@ -101,6 +109,9 @@ impl Status {
             Self::FolderCreated => "Folder created",
             Self::FolderRenamed => "Folder renamed",
             Self::FolderNameUnchanged => "Name unchanged",
+            Self::LinkNamed => "Link name saved",
+            Self::LinkNameCleared => "Link name cleared",
+            Self::InvalidName => "Use up to 20 plain characters",
             Self::FolderMissing => "No session folder",
             Self::InvalidFolder => "Use 1–20 plain characters",
             Self::FolderExists => "One session folder already exists",
@@ -124,6 +135,42 @@ struct LinkRecord {
     order: u32,
     parent: Option<FolderId>,
     address: Url,
+    name: Option<String>,
+}
+
+impl LinkRecord {
+    fn label(&self) -> String {
+        self.name.as_ref().map_or_else(
+            || display_address(&self.address),
+            |name| format!("{name} · {}", self.address.host_str().unwrap_or_default()),
+        )
+    }
+
+    fn destination_hint(&self) -> Option<String> {
+        self.name.as_ref()?;
+        Some(format!(
+            "Destination: {} · {}",
+            &self.address[Position::BeforeHost..Position::AfterPort],
+            display_address(&self.address)
+        ))
+    }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct NameEdit {
+    scope: Scope,
+    record: BookmarkId,
+    revision: u64,
+}
+
+impl NameEdit {
+    fn matches(&self, owner: &WindowKey, links: &SessionLinks) -> bool {
+        self.scope == Scope::new(owner, links.parent)
+            && links
+                .scoped()
+                .get(links.selected)
+                .is_some_and(|row| row.id == self.record)
+    }
 }
 
 #[derive(Default)]
@@ -184,6 +231,7 @@ impl SessionLinks {
             order,
             parent: self.parent,
             address,
+            name: None,
         });
         self.selected = self.scoped().len().saturating_sub(1);
         Status::Added
@@ -222,6 +270,7 @@ impl SessionLinks {
                     order,
                     parent,
                     address,
+                    name: None,
                 }),
         );
         self.next_order = last;
@@ -294,6 +343,28 @@ impl SessionLinks {
                 EntryId::Folder(_) => None,
             })
             .collect()
+    }
+
+    fn apply_name(&mut self, owner: &WindowKey, edit: &NameEdit, raw: &str) -> Option<Status> {
+        if !edit.matches(owner, self) {
+            return None;
+        }
+        let name = raw.trim_matches(' ');
+        if raw.len() > NAME_BYTES
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_'))
+            || (!name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_alphanumeric()))
+        {
+            return Some(Status::InvalidName);
+        }
+        let row = self.records.iter_mut().find(|row| row.id == edit.record)?;
+        row.name = (!name.is_empty()).then(|| name.to_owned());
+        Some(if row.name.is_some() {
+            Status::LinkNamed
+        } else {
+            Status::LinkNameCleared
+        })
     }
 
     fn current(&self) -> Option<&Url> {
@@ -517,6 +588,9 @@ struct Driver {
     appearance: ChromeAppearance,
     folders_visible: Cell<bool>,
     renaming_folder: Cell<bool>,
+    name_edit: RefCell<Option<NameEdit>>,
+    name_revision: Cell<u64>,
+    pending_name: PendingChoice,
     review_visible: Cell<bool>,
     review_busy: Cell<bool>,
     review_epoch: Cell<u64>,
@@ -535,6 +609,7 @@ enum Action {
     ToggleFolders,
     SaveFolder,
     BeginRename,
+    BeginName,
     CancelRename,
     UseFolder,
     Unfiled,
@@ -578,6 +653,9 @@ impl LinkShelf {
             appearance,
             folders_visible: Cell::new(false),
             renaming_folder: Cell::new(false),
+            name_edit: RefCell::new(None),
+            name_revision: Cell::new(0),
+            pending_name: PendingChoice::default(),
             review_visible: Cell::new(false),
             review_busy: Cell::new(false),
             review_epoch: Cell::new(0),
@@ -653,6 +731,15 @@ impl LinkShelf {
         let add = control(&driver, appearance, Action::Add, 0, "Add", 62)?;
         form.add_child_view(Some(&mut View::from(&add)));
         panel.add_child_view(Some(&mut View::from(&form)));
+        let name_form = panel_create(None)?;
+        name_form.set_id(NAME_FORM);
+        name_form.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        name_form.set_visible(0);
+        panel.add_child_view(Some(&mut View::from(&name_form)));
 
         let status = control(&driver, appearance, Action::Display, STATUS, "", 180)?;
         panel.add_child_view(Some(&mut View::from(&status)));
@@ -671,16 +758,16 @@ impl LinkShelf {
 
         let (actions, _) = row()?;
         actions.set_id(LINK_ACTIONS);
-        let open = control(
-            &driver,
-            appearance,
-            Action::Open,
-            OPEN,
-            "Open in new tab",
-            144,
-        )?;
-        let remove = control(&driver, appearance, Action::Remove, REMOVE, "Remove", 82)?;
-        // 144 + 82 + 66 + two 6px gaps + two 8px panel insets = 320px.
+        let open = control(&driver, appearance, Action::Open, OPEN, "Open tab", 94)?;
+        let open_name = CefString::from("Open in new tab");
+        open.set_accessible_name(Some(&open_name));
+        open.set_tooltip_text(Some(&open_name));
+        let name = control(&driver, appearance, Action::BeginName, NAME, "Name", 50)?;
+        let edit_name = CefString::from("Name the selected session link");
+        name.set_accessible_name(Some(&edit_name));
+        name.set_tooltip_text(Some(&edit_name));
+        let remove = control(&driver, appearance, Action::Remove, REMOVE, "Remove", 76)?;
+        // 94 + 50 + 76 + 66 + three 6px gaps + two 8px panel insets = 320px.
         let add_site = control(
             &driver,
             appearance,
@@ -689,10 +776,11 @@ impl LinkShelf {
             "Add site",
             66,
         )?;
-        let name = CefString::from("Add the current site root to Session Links");
-        add_site.set_accessible_name(Some(&name));
-        add_site.set_tooltip_text(Some(&name));
+        let add_site_name = CefString::from("Add the current site root to Session Links");
+        add_site.set_accessible_name(Some(&add_site_name));
+        add_site.set_tooltip_text(Some(&add_site_name));
         actions.add_child_view(Some(&mut View::from(&open)));
+        actions.add_child_view(Some(&mut View::from(&name)));
         actions.add_child_view(Some(&mut View::from(&remove)));
         actions.add_child_view(Some(&mut View::from(&add_site)));
         panel.add_child_view(Some(&mut View::from(&actions)));
@@ -836,6 +924,10 @@ impl LinkShelf {
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // The shell passes restore_focus=true for its Escape accelerator;
         // programmatic dismissals must still hide and discard in one call.
+        if restore_focus && self.is_open() && self.driver.name_edit.borrow().is_some() {
+            finish_name_edit(window, &self.driver, Status::Ready);
+            return true;
+        }
         if restore_focus && self.is_open() && self.driver.choice.borrow().is_some() {
             finish_choice(window, &self.driver);
             return true;
@@ -945,6 +1037,7 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     window.remove_accelerator(CLOSE_SHELF);
     clear_choice(window, driver);
     clear_review(window, driver);
+    clear_name_edit(window, driver);
     let Some(panel) = visible_panel(window) else {
         return false;
     };
@@ -978,7 +1071,9 @@ fn render(window: &Window, driver: &Driver) {
     }
     set_visible(window, STATUS, true);
     let folders = driver.folders_visible.get();
-    let (label, status, previous, next, can_act, can_choose, folder_name, in_folder) = {
+    let naming = driver.name_edit.borrow().is_some();
+    set_visible(window, NAME_FORM, naming);
+    let (label, hint, status, previous, next, can_act, can_choose, folder_name, in_folder) = {
         let links = driver.links.borrow();
         let scoped = links.scoped();
         let current = scoped.get(links.selected);
@@ -989,12 +1084,13 @@ fn render(window: &Window, driver: &Driver) {
                     "{}/{}  {}",
                     links.selected + 1,
                     scoped.len(),
-                    display_address(&record.address)
+                    record.label()
                 )
             },
         );
         (
             label,
+            current.and_then(|record| record.destination_hint()),
             links.status,
             current.is_some() && links.selected > 0,
             current.is_some() && links.selected + 1 < scoped.len(),
@@ -1013,9 +1109,11 @@ fn render(window: &Window, driver: &Driver) {
     };
     set_label(window, HEADING, heading);
     set_label(window, MODE, if folders { "Links" } else { "Folders" });
+    set_enabled(window, MODE, !naming);
     set_visible(window, CHOOSE_LINK, !folders && can_choose);
-    set_enabled(window, CHOOSE_LINK, !folders && can_choose);
-    for id in [LINK_FORM, LINK_LIST, LINK_ACTIONS] {
+    set_enabled(window, CHOOSE_LINK, !folders && can_choose && !naming);
+    set_visible(window, LINK_FORM, !folders && !naming);
+    for id in [LINK_LIST, LINK_ACTIONS] {
         set_visible(window, id, !folders);
     }
     let renaming = folders && driver.renaming_folder.get() && folder_name.is_some();
@@ -1047,12 +1145,31 @@ fn render(window: &Window, driver: &Driver) {
     };
     set_label(window, FOLDER_LABEL, &folder_label);
     set_label(window, ENTRY, &label);
+    if let Some(entry) = button(window, ENTRY) {
+        let tooltip = hint.as_deref().map(CefString::from);
+        entry.set_tooltip_text(tooltip.as_ref());
+        if let Some(hint) = &hint {
+            let name = format!("{label}. {hint}");
+            entry.set_accessible_name(Some(&CefString::from(name.as_str())));
+        }
+    }
+    if let Some(open) = button(window, OPEN) {
+        let name = hint.map_or_else(
+            || "Open in new tab".to_owned(),
+            |hint| format!("Open in new tab. {hint}"),
+        );
+        let name = CefString::from(name.as_str());
+        open.set_accessible_name(Some(&name));
+        open.set_tooltip_text(Some(&name));
+    }
     set_label(window, STATUS, status.label());
     for (id, enabled) in [
-        (PREVIOUS, previous),
-        (NEXT, next),
-        (OPEN, can_act),
-        (REMOVE, can_act),
+        (PREVIOUS, previous && !naming),
+        (NEXT, next && !naming),
+        (OPEN, can_act && !naming),
+        (REMOVE, can_act && !naming),
+        (NAME, can_act && !naming),
+        (ADD_SITE, !naming),
         (USE_FOLDER, folder_name.is_some()),
     ] {
         if let Some(control) = button(window, id) {
@@ -1083,6 +1200,7 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
         || driver.review_visible.get()
         || driver.review_busy.get()
         || driver.choice.borrow().is_some()
+        || driver.name_edit.borrow().is_some()
     {
         return;
     }
@@ -1101,13 +1219,20 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
         let rows = scoped
             .into_iter()
             .enumerate()
-            .map(|(i, record)| (record.id, choice_caption(i + 1, &record.address)))
+            .map(|(i, record)| {
+                let caption = if record.name.is_some() {
+                    format!("{}. {}", i + 1, record.label())
+                } else {
+                    choice_caption(i + 1, &record.address)
+                };
+                (record.id, caption, record.destination_hint())
+            })
             .collect::<Vec<_>>();
         (links.parent, links.selected, rows)
     };
     let scope = Scope::new(&driver.window_key, parent);
     let mut controls = Vec::with_capacity(rows.len());
-    for (index, ((id, caption), view_id)) in rows.iter().zip(CHOICE_ROWS).enumerate() {
+    for (index, ((id, caption, hint), view_id)) in rows.iter().zip(CHOICE_ROWS).enumerate() {
         let target = ChoiceTarget {
             scope: scope.clone(),
             epoch,
@@ -1123,8 +1248,13 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
         control.set_id(view_id);
         control.set_focusable(1);
         control.set_horizontal_alignment(HorizontalAlignment::LEFT);
-        let accessible = format!("Select link {caption}");
+        let accessible = hint.as_ref().map_or_else(
+            || format!("Select link {caption}"),
+            |hint| format!("Select link {caption}. {hint}"),
+        );
         control.set_accessible_name(Some(&CefString::from(accessible.as_str())));
+        let tooltip = hint.as_deref().map(CefString::from);
+        control.set_tooltip_text(tooltip.as_ref());
         driver.appearance.apply_tab(&control, index == selected);
         controls.push(control);
     }
@@ -1132,7 +1262,7 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
     let _ = driver.choice.replace(Some(ChoiceView {
         scope,
         epoch,
-        order: rows.into_iter().map(|(id, _)| id).collect(),
+        order: rows.into_iter().map(|(id, _, _)| id).collect(),
     }));
     let still_current = || {
         driver
@@ -1462,6 +1592,140 @@ fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
     }
 }
 
+fn name_form(window: &Window) -> Option<Panel> {
+    window.view_for_id(NAME_FORM)?.as_panel()
+}
+
+fn name_source(window: &Window, source: &View, parent_id: i32, wrapped: bool) -> bool {
+    if window.is_valid() == 0
+        || window.is_active() == 0
+        || window.is_closed() != 0
+        || source.is_valid() == 0
+        || source.is_enabled() == 0
+        || source.is_drawn() == 0
+        || !attached_to(source, window)
+    {
+        return false;
+    }
+    let (Some(panel), Some(mut parent), Some(registered), Some(expected)) = (
+        visible_panel(window),
+        source.parent_view(),
+        window.view_for_id(source.id()),
+        window.view_for_id(parent_id),
+    ) else {
+        return false;
+    };
+    if wrapped {
+        let Some(container) = parent.parent_view() else {
+            return false;
+        };
+        parent = container;
+    }
+    expected.is_same(Some(&mut parent)) != 0
+        && registered.is_same(Some(&mut source.clone())) != 0
+        && parent
+            .parent_view()
+            .is_some_and(|mut owner| panel.is_same(Some(&mut owner)) != 0)
+}
+
+fn begin_name_edit(window: &Window, driver: &Rc<Driver>, source: &View) {
+    if currently_on(ThreadId::UI) == 0
+        || !name_source(window, source, LINK_ACTIONS, false)
+        || driver.folders_visible.get()
+        || driver.renaming_folder.get()
+        || driver.review_busy.get()
+        || driver.review_visible.get()
+        || driver.choice.borrow().is_some()
+        || driver.name_edit.borrow().is_some()
+    {
+        return;
+    }
+    let (Some(form), Some(revision), Some((editor_row, layout))) = (
+        name_form(window),
+        driver.name_revision.get().checked_add(1),
+        row(),
+    ) else {
+        return;
+    };
+    let Some((target, original)) = ({
+        let links = driver.links.borrow();
+        links.scoped().get(links.selected).map(|record| {
+            (
+                NameEdit {
+                    scope: Scope::new(&driver.window_key, links.parent),
+                    record: record.id,
+                    revision,
+                },
+                record.name.clone(),
+            )
+        })
+    }) else {
+        return;
+    };
+    let mut editor = SessionNameEditor::new();
+    let Some(input) = textfield_create(Some(&mut editor)) else {
+        return;
+    };
+    input.set_id(NAME_INPUT);
+    let label = CefString::from("Link name (blank clears it)");
+    input.set_accessible_name(Some(&label));
+    input.set_placeholder_text(Some(&label));
+    if let Some(original) = &original {
+        input.set_text(Some(&CefString::from(original.as_str())));
+    }
+    input.clear_edit_history();
+    add_flexible(&editor_row, &layout, View::from(&input));
+    for (id, title) in [(NAME_APPLY, "Apply"), (NAME_CANCEL, "Cancel")] {
+        let mut delegate = SessionNameButton::new(Rc::downgrade(driver), target.clone(), id);
+        let title = CefString::from(title);
+        let Some(button) = label_button_create(Some(&mut delegate), Some(&title)) else {
+            return;
+        };
+        button.set_id(id);
+        button.set_accessible_name(Some(&title));
+        button.set_focusable(1);
+        driver.appearance.apply_tab(&button, false);
+        editor_row.add_child_view(Some(&mut View::from(&button)));
+    }
+    driver.name_revision.set(revision);
+    let _ = driver.name_edit.replace(Some(target));
+    driver.links.borrow_mut().status = Status::Ready;
+    form.add_child_view(Some(&mut View::from(&editor_row)));
+    render(window, driver);
+    window.layout();
+    input.request_focus();
+}
+
+fn clear_name_edit(window: &Window, driver: &Driver) {
+    driver.pending_name.cancel();
+    if driver.name_edit.borrow_mut().take().is_some() {
+        clear_editor(window, NAME_INPUT);
+        if let Some(form) = name_form(window) {
+            form.set_visible(0);
+            form.remove_all_child_views();
+        }
+    }
+}
+
+fn finish_name_edit(window: &Window, driver: &Driver, status: Status) {
+    clear_name_edit(window, driver);
+    driver.links.borrow_mut().status = status;
+    render(window, driver);
+    window.layout();
+    focus_button(window, NAME);
+}
+
+fn current_name_edit(driver: &Driver, target: &NameEdit) -> bool {
+    let Ok(edit) = driver.name_edit.try_borrow() else {
+        return false;
+    };
+    edit.as_ref() == Some(target)
+        && driver
+            .links
+            .try_borrow()
+            .is_ok_and(|links| target.matches(&driver.window_key, &links))
+}
+
 fn dispatch(window: &Window, driver: &Driver, action: Action) {
     if visible_panel(window).is_none() {
         return;
@@ -1470,7 +1734,7 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         hide(window, driver, true);
         return;
     }
-    if driver.review_busy.get() {
+    if driver.review_busy.get() || driver.name_edit.borrow().is_some() {
         return;
     }
     if driver.choice.borrow().is_some() {
@@ -1624,6 +1888,7 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         | Action::SaveFolder
         | Action::BeginRename
         | Action::CancelRename
+        | Action::BeginName
         | Action::UseFolder
         | Action::Unfiled
         | Action::ReviewRoots
@@ -1657,6 +1922,7 @@ fn is_registered_scoped_action(window: &Window, button: &Button, action: Action)
         Action::BulkSave => BULK_SAVE,
         Action::ChooseLink => CHOOSE_LINK,
         Action::ToggleFolders => MODE,
+        Action::BeginName => NAME,
         _ => return true,
     };
     button.id() == id
@@ -1711,9 +1977,107 @@ wrap_button_delegate! {
             {
                 if matches!(self.action, Action::ChooseLink) {
                     start_choice(&window, &self.driver);
+                } else if matches!(self.action, Action::BeginName) {
+                    begin_name_edit(&window, &self.driver, &View::from(&*button));
                 } else {
                     dispatch(&window, &self.driver, self.action);
                 }
+            }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct SessionNameEditor {}
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 120, height: ROW_HEIGHT }
+        }
+    }
+    impl TextfieldDelegate {}
+}
+
+wrap_button_delegate! {
+    struct SessionNameButton {
+        driver: Weak<Driver>,
+        target: NameEdit,
+        id: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 65, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let (Some(driver), Some(button)) = (self.driver.upgrade(), button) else { return };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            if source.id() != self.id
+                || !name_source(&window, &source, NAME_FORM, true)
+                || !current_name_edit(&driver, &self.target)
+                || !driver.pending_name.offer(self.target.revision)
+            {
+                return;
+            }
+            let mut task = CommitName::new(self.driver.clone(), self.target.clone(), self.id, window, source);
+            // Native Views still uses the button after its press callback.
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                driver.pending_name.consume(self.target.revision);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitName {
+        driver: Weak<Driver>,
+        target: NameEdit,
+        id: i32,
+        window: Window,
+        source: View,
+    }
+    impl Task {
+        fn execute(&self) {
+            let Some(driver) = self.driver.upgrade() else { return };
+            if !driver.pending_name.consume(self.target.revision)
+                || self.source.id() != self.id
+                || !name_source(&self.window, &self.source, NAME_FORM, true)
+                || !current_name_edit(&driver, &self.target)
+            {
+                return;
+            }
+            if self.id == NAME_CANCEL {
+                finish_name_edit(&self.window, &driver, Status::Ready);
+                return;
+            }
+            let Some(input) = input_for(&self.window, NAME_INPUT) else { return };
+            if self.id != NAME_APPLY || !name_source(&self.window, &View::from(&input), NAME_FORM, true) {
+                return;
+            }
+            let raw = input.text();
+            let data: Option<&sys::_cef_string_utf16_t> = (&raw).into();
+            if data.is_some_and(|data| data.length > NAME_BYTES) {
+                driver.links.borrow_mut().status = Status::InvalidName;
+                render(&self.window, &driver);
+                input.request_focus();
+                return;
+            }
+            let text = CefString::from(&raw).to_string();
+            let status = driver.links.borrow_mut().apply_name(&driver.window_key, &self.target, &text);
+            match status {
+                Some(Status::InvalidName) => {
+                    driver.links.borrow_mut().status = Status::InvalidName;
+                    render(&self.window, &driver);
+                    input.request_focus();
+                }
+                Some(status) => finish_name_edit(&self.window, &driver, status),
+                None => {}
             }
         }
     }
@@ -1858,6 +2222,54 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn optional_name_cannot_change_identity_destination_scope_or_order() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.add("http://localhost/one"), Status::Added);
+        assert_eq!(
+            links.add("http://127.0.0.1:8123/two?hidden=secret#fragment"),
+            Status::Added
+        );
+        let records = |links: &SessionLinks| {
+            links
+                .records
+                .iter()
+                .map(|row| (row.id, row.parent, row.order, row.address.clone()))
+                .collect::<Vec<_>>()
+        };
+        let original = records(&links);
+        let edit = NameEdit {
+            scope: Scope::new(&owner, None),
+            record: links.records[1].id,
+            revision: 1,
+        };
+        assert_eq!(links.apply_name(&other, &edit, "Notes"), None);
+        links.step(false);
+        assert_eq!(links.apply_name(&owner, &edit, "Notes"), None);
+        links.step(true);
+        assert_eq!(
+            links.apply_name(&owner, &edit, "foo://bar"),
+            Some(Status::InvalidName)
+        );
+        assert_eq!(
+            links.apply_name(&owner, &edit, "  Notes  "),
+            Some(Status::LinkNamed)
+        );
+        assert_eq!(links.records[1].name.as_deref(), Some("Notes"));
+        let hint = links.records[1].destination_hint().unwrap();
+        assert!(hint.contains("127.0.0.1:8123"));
+        assert!(!hint.contains("secret") && !hint.contains("fragment"));
+        assert_eq!(records(&links), original);
+        assert_eq!(
+            links.apply_name(&owner, &edit, ""),
+            Some(Status::LinkNameCleared)
+        );
+        assert_eq!(links.records[1].name, None);
+        assert_eq!(records(&links), original);
+    }
 
     #[test]
     fn chooser_accepts_only_exact_id_scope_and_generation_without_leaking_query() {
