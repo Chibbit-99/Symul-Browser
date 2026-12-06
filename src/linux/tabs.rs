@@ -1201,8 +1201,7 @@ impl Tabs {
             } else {
                 Vec::new()
             };
-            let projection =
-                tab_switcher::project(&self.model.borrow(), sound_muted, &muted_rows);
+            let projection = tab_switcher::project(&self.model.borrow(), sound_muted, &muted_rows);
             picker.render(
                 window,
                 &projection,

@@ -615,7 +615,10 @@ mod tests {
         let row = &view.rows[0];
         assert!(row.caption.starts_with("› Muted · "));
         assert!(row.caption.chars().count() <= RESULT_TITLE_CHARS + 2);
-        assert!(row.accessible_name.starts_with(&"W".repeat(RESULT_TITLE_CHARS)));
+        assert!(
+            row.accessible_name
+                .starts_with(&"W".repeat(RESULT_TITLE_CHARS))
+        );
         assert!(row.accessible_name.ends_with(", sound muted, selected"));
     }
 
