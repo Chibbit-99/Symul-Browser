@@ -68,8 +68,18 @@ enum Cycle {
     Backward,
 }
 
-fn tab_at_slot(tabs: &[Tab], index: usize) -> Option<TabId> {
-    tabs.get(index).map(Tab::id)
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum TabSelection {
+    Ordinal(usize),
+    Last,
+}
+
+fn select_from_order(tabs: &[Tab], selection: TabSelection) -> Option<TabId> {
+    match selection {
+        TabSelection::Ordinal(index) => tabs.get(index),
+        TabSelection::Last => tabs.last(),
+    }
+    .map(Tab::id)
 }
 
 fn adjacent_tab(model: &Chrome, direction: Cycle) -> Option<TabId> {
@@ -863,7 +873,7 @@ impl Tabs {
         Some(())
     }
 
-    pub(super) fn select_tab_slot(&self, window: &Window, source: TabId, index: usize) {
+    pub(super) fn select_tab(&self, window: &Window, source: TabId, selection: TabSelection) {
         if self.destroyed.get()
             || window.is_closed() != 0
             || window.is_active() == 0
@@ -878,7 +888,7 @@ impl Tabs {
             if strip.active != Some(source) || model.switcher_view().is_some() {
                 return;
             }
-            tab_at_slot(strip.visible_tabs, index)
+            select_from_order(strip.visible_tabs, selection)
         };
         let Some(target) = target.filter(|target| *target != source) else {
             return;
@@ -1906,7 +1916,12 @@ mod tests {
         let b = model.open_tab("B").unwrap();
         let c = model.open_tab("C").unwrap();
         assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
-        let at = |model: &Chrome, index| tab_at_slot(model.view(u32::MAX).visible_tabs, index);
+        let at = |model: &Chrome, index| {
+            select_from_order(
+                model.view(u32::MAX).visible_tabs,
+                TabSelection::Ordinal(index),
+            )
+        };
         assert_eq!(
             [at(&model, 0), at(&model, 1), at(&model, 2)],
             [Some(a), Some(b), Some(c)]
@@ -1918,6 +1933,26 @@ mod tests {
         assert_eq!(at(&model, 2), Some(b));
         assert!(model.close_tab(b));
         assert_eq!(at(&model, 2), None);
+    }
+
+    #[test]
+    fn last_tab_follows_order_without_fitted_chips_or_recency() {
+        let mut model = Chrome::default();
+        let last = |model: &Chrome| {
+            select_from_order(model.view(u32::MAX).visible_tabs, TabSelection::Last)
+        };
+        assert_eq!(last(&model), None);
+        let a = model.open_tab("A").unwrap();
+        assert_eq!(last(&model), Some(a));
+        let b = model.open_tab("B").unwrap();
+        let c = model.open_tab("C").unwrap();
+        assert!(model.view(strip_model_width(320)).visible_tabs.is_empty());
+        assert_eq!(last(&model), Some(c));
+        assert!(model.move_active_tab(TabMove::Earlier));
+        assert_eq!(model.view(u32::MAX).active, Some(c));
+        assert_eq!(last(&model), Some(b));
+        assert!(model.close_tab(b));
+        assert_eq!(last(&model), Some(c));
     }
 
     #[test]

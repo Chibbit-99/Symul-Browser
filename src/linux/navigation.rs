@@ -12,7 +12,11 @@ use symul::launch;
 use symul_chrome::{TabId, TabMove};
 use url::Url;
 
-use super::{address_suggestions::Key as SuggestionKey, tab_audio, tabs::Tabs};
+use super::{
+    address_suggestions::Key as SuggestionKey,
+    tab_audio,
+    tabs::{TabSelection, Tabs},
+};
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
 pub(super) const ADDRESS: i32 = 102;
@@ -30,6 +34,7 @@ const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const KEY_ONE: i32 = 0x31;
 const KEY_SIX: i32 = 0x36;
+const KEY_NINE: i32 = 0x39;
 const KEY_D: i32 = 68;
 const KEY_L: i32 = 76;
 const KEY_R: i32 = 82;
@@ -520,7 +525,7 @@ enum Shortcut {
     Reload,
     ToggleAudio,
     MoveTab(TabMove),
-    SelectTab(usize),
+    SelectTab(TabSelection),
     IgnoreRepeat,
 }
 
@@ -559,8 +564,9 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         (CTRL, key @ KEY_ONE..=KEY_SIX) => {
-            Shortcut::SelectTab(usize::try_from(key - KEY_ONE).ok()?)
+            Shortcut::SelectTab(TabSelection::Ordinal(usize::try_from(key - KEY_ONE).ok()?))
         }
+        (CTRL, KEY_NINE) if ordinary_key => Shortcut::SelectTab(TabSelection::Last),
         _ => return None,
     };
     Some(
@@ -654,9 +660,9 @@ wrap_input_handler! {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
                     let _ = tabs.move_active_tab(&window, self.id, direction);
                 }
-                Shortcut::SelectTab(index) => {
+                Shortcut::SelectTab(selection) => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
-                    tabs.select_tab_slot(&window, self.id, index);
+                    tabs.select_tab(&window, self.id, selection);
                 }
                 Shortcut::IgnoreRepeat => {}
             }
@@ -1071,7 +1077,7 @@ mod tests {
             event.modifiers = ctrl;
             assert_eq!(
                 page_shortcut(&event, false),
-                Some(Shortcut::SelectTab(index))
+                Some(Shortcut::SelectTab(TabSelection::Ordinal(index)))
             );
             assert_eq!(page_shortcut(&event, true), None);
             event.modifiers |= EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
@@ -1100,6 +1106,45 @@ mod tests {
             event.modifiers = ctrl;
             assert_eq!(page_shortcut(&event, false), None);
         }
+    }
+
+    #[test]
+    fn control_nine_selects_the_last_tab_only_for_an_ordinary_page_key() {
+        let ctrl = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        let mut event = shortcut_event(KEY_NINE);
+        event.modifiers = ctrl;
+        assert_eq!(
+            page_shortcut(&event, false),
+            Some(Shortcut::SelectTab(TabSelection::Last))
+        );
+        assert_eq!(page_shortcut(&event, true), None);
+        event.modifiers = ctrl | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+        for extra in [
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0,
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+        ] {
+            event.modifiers = ctrl | extra;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = ctrl;
+        event.is_system_key = 1;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.is_system_key = 0;
+        for kind in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = kind;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        let mut no_control = shortcut_event(KEY_NINE);
+        no_control.modifiers = 0;
+        assert_eq!(page_shortcut(&no_control, false), None);
     }
 
     #[test]
