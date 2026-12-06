@@ -43,7 +43,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-22.04
+          - runner: ubuntu-24.04
             platform: linux
           - runner: windows-2022
             platform: windows
@@ -61,7 +61,11 @@ jobs:
         run: python -I scripts/test-check-linux-installed-layout.py -v
       - name: Check inert deb control and data ownership
         if: matrix.platform == 'linux'
-        run: python -I scripts/test-linux-synthetic-deb.py -v
+        run: |
+          /usr/bin/dpkg --version
+          /usr/bin/dpkg-deb --version
+          python --version
+          python -I scripts/test-linux-synthetic-deb.py -v
       - name: Verify inert inventory role and notice examples
         if: matrix.platform == 'linux'
         run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
