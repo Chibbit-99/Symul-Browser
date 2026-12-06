@@ -39,6 +39,7 @@ const KEY_D: i32 = 68;
 const KEY_L: i32 = 76;
 const KEY_R: i32 = 82;
 const KEY_F5: i32 = 116;
+const KEY_F6: i32 = 117;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
 const WIDE_BUTTON_WIDTH: i32 = 76;
@@ -190,7 +191,7 @@ pub(super) fn focus_address(window: &Window) -> bool {
     true
 }
 
-// The page-only Alt+D path must not reuse the global Ctrl+L handler:
+// The page-only Alt+D and F6 paths must not reuse the global Ctrl+L handler:
 // that handler closes native overlays and can run outside a focused page.
 fn focus_address_from_page(
     tabs: &Tabs,
@@ -560,6 +561,7 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 39) => Shortcut::Run(PageNavigation::Forward),
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
         (ALT, KEY_D) if event.is_system_key != 0 && not_keypad => Shortcut::FocusAddress,
+        (0, KEY_F6) if ordinary_key => Shortcut::FocusAddress,
         (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
         (CTRL, KEY_PAGE_UP) if ordinary_key => {
             Shortcut::SelectTab(TabSelection::Relative(Cycle::Backward))
@@ -959,6 +961,41 @@ mod tests {
         event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
         for other in [KeyEventType::KEYDOWN, KeyEventType::CHAR] {
             event.type_ = other;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn f6_matches_only_a_plain_ordinary_page_press() {
+        let mut event = shortcut_event(KEY_F6);
+        event.modifiers = 0;
+        event.is_system_key = 0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::FocusAddress));
+        assert_eq!(page_shortcut(&event, true), None);
+        for wrong in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+        ] {
+            event.modifiers = wrong.0;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+        assert_eq!(page_shortcut(&event, true), None);
+        event.modifiers = 0;
+        event.is_system_key = 1;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.is_system_key = 0;
+        for event_type in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = event_type;
             assert_eq!(page_shortcut(&event, false), None);
         }
     }
