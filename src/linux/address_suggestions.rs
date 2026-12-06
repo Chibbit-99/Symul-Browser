@@ -370,7 +370,10 @@ wrap_button_delegate! {
         }
 
         fn on_theme_changed(&self, view: Option<&mut View>) {
-            if let Some(row) = view.and_then(|view| view.as_label_button()) {
+            if let Some(row) = view
+                .and_then(|view| view.as_button())
+                .and_then(|button| button.as_label_button())
+            {
                 paint_calculator_row(self.appearance, &row);
             }
         }

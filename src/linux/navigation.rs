@@ -95,7 +95,7 @@ impl Density {
 pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
     let mut address_delegate =
-        AddressEditor::new(tabs.clone(), Cell::new(false), RefCell::default());
+        AddressEditor::new(tabs.clone(), Cell::new(false), Rc::default());
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -884,7 +884,7 @@ wrap_textfield_delegate! {
     struct AddressEditor {
         tabs: Weak<Tabs>,
         draft_edited: Cell<bool>,
-        last_calculator: RefCell<Option<CalculatorDraft>>,
+        last_calculator: Rc<RefCell<Option<CalculatorDraft>>>,
     }
 
     impl ViewDelegate {
