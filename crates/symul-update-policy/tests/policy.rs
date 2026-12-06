@@ -542,6 +542,90 @@ fn concurrent_winner_cannot_be_overwritten_and_must_be_reloaded() {
 }
 
 #[test]
+fn matching_measurement_does_not_prove_shared_checkpoint_freshness() {
+    use std::cell::Cell;
+
+    struct Shared<'a>(&'a Cell<(Option<Checkpoint>, usize)>);
+    impl CheckpointStore for Shared<'_> {
+        fn compare_and_store(
+            &mut self,
+            expected: Option<Checkpoint>,
+            next: Checkpoint,
+        ) -> Result<(), CheckpointWriteError> {
+            let (observed, writes) = self.0.get();
+            if observed != expected {
+                return Err(CheckpointWriteError::Conflict);
+            }
+            self.0.set((Some(next), writes + 1));
+            Ok(())
+        }
+    }
+
+    let first = manifest(10, LATER);
+    let newest_measurement = ArtifactMeasurement {
+        bytes: ARTIFACT.bytes + 1,
+        sha256: [0x6b; 32],
+    };
+    let mut newer = manifest(11, FUTURE_VERSION);
+    put_word(&mut newer, 42, newest_measurement.bytes);
+    newer[50..].copy_from_slice(&newest_measurement.sha256);
+    let durable = Cell::new((None, 0));
+    let open = || {
+        Policy::new(
+            TARGET,
+            Stable(INSTALLED),
+            durable.get().0,
+            FixtureOnly::from_payloads([first, newer]),
+            Shared(&durable),
+        )
+        .unwrap()
+    };
+
+    let mut left = open();
+    let old_offer = available(left.evaluate(&first, SIGNATURE, NOW));
+    let old_checkpoint = left.checkpoint().unwrap();
+    assert_eq!(old_checkpoint.sequence, 10);
+    assert_eq!(durable.get(), (Some(old_checkpoint), 1));
+    assert_eq!(
+        left.match_artifact_measurement(&old_offer, ARTIFACT, NOW),
+        Ok(())
+    );
+
+    let mut right = open();
+    let new_offer = available(right.evaluate(&newer, SIGNATURE, NOW + 1));
+    let new_checkpoint = right.checkpoint().unwrap();
+    assert_eq!(new_checkpoint.sequence, 11);
+    assert_eq!(new_checkpoint.artifact, newest_measurement);
+
+    // The still-live left instance never writes again. This equality result
+    // is local, not install eligibility or evidence of authoritative freshness.
+    // Replace this characterization when a serialized, authoritative handoff
+    // exists; that future layer must not accept the superseded offer.
+    assert_eq!(
+        left.match_artifact_measurement(&old_offer, ARTIFACT, NOW + 2),
+        Ok(())
+    );
+    assert_eq!(left.checkpoint(), Some(old_checkpoint));
+    assert_eq!(durable.get(), (Some(new_checkpoint), 2));
+
+    assert_eq!(
+        right.match_artifact_measurement(&old_offer, ARTIFACT, NOW + 2),
+        Err(Reject::StaleOffer)
+    );
+    assert_eq!(
+        right.match_artifact_measurement(&new_offer, newest_measurement, NOW + 2),
+        Ok(())
+    );
+    let mut reopened = open();
+    assert_eq!(reopened.checkpoint(), Some(new_checkpoint));
+    assert_eq!(
+        reopened.match_artifact_measurement(&old_offer, ARTIFACT, NOW + 2),
+        Err(Reject::StaleOffer)
+    );
+    assert_eq!(durable.get(), (Some(new_checkpoint), 2));
+}
+
+#[test]
 fn restart_before_download_requires_fresh_metadata_without_losing_high_water() {
     use std::{cell::Cell, rc::Rc};
 
