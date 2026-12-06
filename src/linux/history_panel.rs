@@ -8,7 +8,7 @@ use std::{
 
 use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
-use symul_library_model::tab_history::{MAX_QUERY_BYTES, Snapshot};
+use symul_library_model::tab_history::{MAX_QUERY_BYTES, Snapshot, Visit};
 
 pub(super) const CLOSE_HISTORY: i32 = 820;
 const PANEL: i32 = 821;
@@ -17,6 +17,8 @@ const DONE: i32 = 823;
 const PREVIOUS: i32 = 824;
 const NEXT: i32 = 825;
 const STATUS: i32 = 826;
+const GROUP_MODE: i32 = 827;
+const GROUP_ROWS: [i32; PAGE_ROWS] = [830, 831, 832];
 const KEY_ESCAPE: i32 = 27;
 const KEY_ENTER: i32 = 13;
 const KEY_PAGE_UP: i32 = 33;
@@ -45,17 +47,65 @@ struct Controls {
     next: LabelButton,
     status: LabelButton,
     rows: [LabelButton; PAGE_ROWS],
+    group_mode: LabelButton,
+    groups: [LabelButton; PAGE_ROWS],
+}
+
+#[derive(Default)]
+enum Mode {
+    #[default]
+    Chronological,
+    Sites,
+    Site(String),
+}
+
+impl Mode {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Chronological => "By site",
+            Self::Sites => "In order",
+            Self::Site(_) => "All sites",
+        }
+    }
+
+    fn toggled(&self) -> Self {
+        match self {
+            Self::Chronological | Self::Site(_) => Self::Sites,
+            Self::Sites => Self::Chronological,
+        }
+    }
 }
 
 struct Session {
     snapshot: Option<Snapshot>,
     query: Option<String>,
     page: usize,
+    mode: Mode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct SiteGroup<'a> {
+    site: &'a str,
+    count: usize,
+}
+
+fn group_sites<'a>(matches: &[&'a Visit]) -> Vec<SiteGroup<'a>> {
+    let mut groups: Vec<SiteGroup<'a>> = Vec::new();
+    for row in matches {
+        let site = row.site();
+        if let Some(group) = groups.iter_mut().find(|group| group.site == site) {
+            group.count += 1;
+        } else {
+            groups.push(SiteGroup { site, count: 1 });
+        }
+    }
+    groups
 }
 
 struct Projection {
     status: String,
     rows: [Option<String>; PAGE_ROWS],
+    groups: [Option<String>; PAGE_ROWS],
     can_filter: bool,
     can_previous: bool,
     can_next: bool,
@@ -66,6 +116,7 @@ impl Projection {
         Self {
             status: status.to_owned(),
             rows: Default::default(),
+            groups: Default::default(),
             can_filter,
             can_previous: false,
             can_next: false,
@@ -79,14 +130,40 @@ impl Projection {
         let Some(query) = &session.query else {
             return Self::message("Filter not accepted", true);
         };
-        let Ok(matches) = snapshot.filter(query) else {
+        let Ok(mut matches) = snapshot.filter(query) else {
             return Self::message("Filter not accepted", true);
         };
+        if let Mode::Site(site) = &session.mode {
+            matches.retain(|row| row.site() == site.as_str());
+        }
         if matches.is_empty() {
             return if query.trim().is_empty() {
                 Self::message("No earlier pages in this tab", false)
             } else {
                 Self::message("0 matches", true)
+            };
+        }
+        if matches!(session.mode, Mode::Sites) {
+            let groups = group_sites(&matches);
+            let count = groups.len();
+            let pages = count.div_ceil(PAGE_ROWS);
+            session.page = session.page.min(pages - 1);
+            let label = format!("Sites found: {count}");
+            return Self {
+                status: if pages == 1 {
+                    label
+                } else {
+                    format!("{label} · {}/{}", session.page + 1, pages)
+                },
+                rows: Default::default(),
+                groups: std::array::from_fn(|index| {
+                    let group = groups.get(session.page * PAGE_ROWS + index)?;
+                    let unit = if group.count == 1 { "page" } else { "pages" };
+                    Some(format!("{} · {} {unit}", group.site, group.count))
+                }),
+                can_filter: true,
+                can_previous: session.page > 0,
+                can_next: session.page + 1 < pages,
             };
         }
         let count = matches.len();
@@ -118,6 +195,7 @@ impl Projection {
         Self {
             status,
             rows,
+            groups: Default::default(),
             can_filter: true,
             can_previous: session.page > 0,
             can_next: session.page + 1 < pages,
@@ -145,7 +223,9 @@ impl HistoryPanel {
         let (header, header_layout) = container(true, 6, 0)?;
         let heading = button(&weak, Command::Display, 0, "This tab’s history", 155)?;
         let done = button(&weak, Command::Done, DONE, "Done", 58)?;
+        let group_mode = button(&weak, Command::GroupMode, GROUP_MODE, "By site", 78)?;
         add_flex(&header, &header_layout, View::from(&heading));
+        header.add_child_view(Some(&mut View::from(&group_mode)));
         header.add_child_view(Some(&mut View::from(&done)));
         panel.add_child_view(Some(&mut View::from(&header)));
 
@@ -164,6 +244,18 @@ impl HistoryPanel {
         for row in &rows {
             row.set_visible(0);
             panel.add_child_view(Some(&mut View::from(row)));
+        }
+
+        let groups = [
+            button(&weak, Command::GroupRow(0), GROUP_ROWS[0], "", 40)?,
+            button(&weak, Command::GroupRow(1), GROUP_ROWS[1], "", 40)?,
+            button(&weak, Command::GroupRow(2), GROUP_ROWS[2], "", 40)?,
+        ];
+        for group in &groups {
+            group.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            group.set_visible(0);
+            group.set_enabled(0);
+            panel.add_child_view(Some(&mut View::from(group)));
         }
 
         let (pager, pager_layout) = container(true, 4, 0)?;
@@ -187,6 +279,8 @@ impl HistoryPanel {
                 next,
                 status,
                 rows,
+                group_mode,
+                groups,
             })
             .ok()?;
         Some(Self { driver })
@@ -260,6 +354,7 @@ impl HistoryPanel {
             snapshot,
             query: Some(String::new()),
             page: 0,
+            mode: Mode::Chronological,
         });
         drop(state);
         self.driver.scrub_input(ui);
@@ -354,21 +449,47 @@ fn set_label(label: &LabelButton, value: &str) {
 
 impl Driver {
     fn refresh(&self, ui: &Controls) -> bool {
-        let projection = {
+        let (projection, mode_label, has_sites) = {
             let Ok(mut state) = self.session.try_borrow_mut() else {
                 return false;
             };
             let Some(session) = state.as_mut() else {
                 return false;
             };
-            Projection::for_session(session)
+            let has_sites = session
+                .snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.filter("").ok())
+                .is_some_and(|rows| !rows.is_empty());
+            (
+                Projection::for_session(session),
+                session.mode.label(),
+                has_sites,
+            )
         };
+        set_label(&ui.group_mode, mode_label);
+        ui.group_mode.set_visible(i32::from(has_sites));
+        ui.group_mode.set_enabled(i32::from(has_sites));
         set_label(&ui.status, &projection.status);
         ui.input.set_visible(i32::from(projection.can_filter));
         ui.input.set_enabled(i32::from(projection.can_filter));
         for (label, value) in ui.rows.iter().zip(projection.rows) {
             set_label(label, value.as_deref().unwrap_or_default());
             label.set_visible(i32::from(value.is_some()));
+        }
+        for (group, caption) in ui.groups.iter().zip(projection.groups) {
+            set_label(group, caption.as_deref().unwrap_or_default());
+            if let Some(caption) = caption {
+                let accessible = format!("Show earlier pages: {caption}");
+                group.set_accessible_name(Some(&CefString::from(accessible.as_str())));
+                group.set_tooltip_text(Some(&CefString::from(accessible.as_str())));
+                group.set_visible(1);
+                group.set_enabled(1);
+            } else {
+                group.set_tooltip_text(None);
+                group.set_enabled(0);
+                group.set_visible(0);
+            }
         }
         let has_multiple = projection.can_previous || projection.can_next;
         for (label, enabled) in [
@@ -401,8 +522,9 @@ impl Driver {
     fn scrub(&self, ui: &Controls) {
         self.scrub_input(ui);
         set_label(&ui.status, "");
-        for label in &ui.rows {
+        for label in ui.rows.iter().chain(&ui.groups) {
             set_label(label, "");
+            label.set_tooltip_text(None);
         }
     }
 
@@ -517,12 +639,24 @@ impl Driver {
             Command::Done => &ui.done,
             Command::Previous => &ui.previous,
             Command::Next => &ui.next,
+            Command::GroupMode => &ui.group_mode,
+            Command::GroupRow(index) => match ui.groups.get(index) {
+                Some(group) => group,
+                None => return,
+            },
         };
-        if button.is_enabled() == 0 || !same(&View::from(button), &View::from(expected)) {
+        if button.is_drawn() == 0
+            || button.is_enabled() == 0
+            || !same(&View::from(button), &View::from(expected))
+        {
             return;
         }
         if command == Command::Done {
             self.dismiss(true);
+            return;
+        }
+        if matches!(command, Command::GroupMode | Command::GroupRow(_)) {
+            self.change_group(ui, &window, command);
             return;
         }
         if !self.step_page(ui, &window, command) {
@@ -539,6 +673,50 @@ impl Driver {
             } else {
                 ui.input.request_focus();
             }
+        }
+    }
+
+    fn change_group(&self, ui: &Controls, window: &Window, command: Command) {
+        {
+            let Ok(mut state) = self.session.try_borrow_mut() else {
+                return;
+            };
+            let Some(session) = state.as_mut() else {
+                return;
+            };
+            if let Command::GroupRow(index) = command {
+                if !matches!(session.mode, Mode::Sites) || index >= PAGE_ROWS {
+                    return;
+                }
+                let Some(site) = session
+                    .snapshot
+                    .as_ref()
+                    .zip(session.query.as_deref())
+                    .and_then(|(snapshot, query)| snapshot.filter(query).ok())
+                    .and_then(|matches| {
+                        let groups = group_sites(&matches);
+                        let slot = session.page.checked_mul(PAGE_ROWS)?.checked_add(index)?;
+                        groups.get(slot).map(|group| group.site.to_owned())
+                    })
+                else {
+                    return;
+                };
+                session.mode = Mode::Site(site);
+            } else if command == Command::GroupMode {
+                session.mode = session.mode.toggled();
+            } else {
+                return;
+            }
+            session.page = 0;
+        }
+        if !self.refresh(ui) {
+            self.dismiss(false);
+            return;
+        }
+        window.layout();
+        // A group row is now hidden. Never send its focus to the web page.
+        if ui.group_mode.is_drawn() != 0 && ui.group_mode.is_enabled() != 0 {
+            ui.group_mode.request_focus();
         }
     }
 
@@ -617,6 +795,8 @@ impl Driver {
                 || ui.done.has_focus() != 0
                 || ui.previous.has_focus() != 0
                 || ui.next.has_focus() != 0
+                || ui.group_mode.has_focus() != 0
+                || ui.groups.iter().any(|group| group.has_focus() != 0)
         });
         if !inside {
             self.dismiss(false);
@@ -640,6 +820,8 @@ enum Command {
     Done,
     Previous,
     Next,
+    GroupMode,
+    GroupRow(usize),
 }
 
 // Native Views sends a non-character KeyPressed as RAWKEYDOWN; do not
@@ -783,7 +965,7 @@ wrap_task! {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symul_library_model::tab_history::{Scan, Visit};
+    use symul_library_model::tab_history::Scan;
 
     fn session(titles: &[&str]) -> Session {
         let mut scan = Scan::default();
@@ -797,6 +979,7 @@ mod tests {
             snapshot: Some(scan.finish().unwrap()),
             query: Some(String::new()),
             page: 0,
+            mode: Mode::Chronological,
         }
     }
 
@@ -814,6 +997,54 @@ mod tests {
         assert_eq!(last.rows[0].as_deref(), Some("local.test · One"));
         assert!(last.rows[1..].iter().all(Option::is_none));
         assert!(last.can_previous && !last.can_next);
+    }
+
+    #[test]
+    fn group_order_counts_and_selected_site_use_only_filtered_snapshot_rows() {
+        let mut scan = Scan::default();
+        for (index, (host, title)) in [
+            ("a.test", "Alpha"),
+            ("b.test", "Beta"),
+            ("a.test", "Another"),
+            ("b.test", "Better"),
+            ("b.test", "Both"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            scan.observe(index, 6, false, Visit::new(host, title))
+                .unwrap();
+        }
+        scan.observe(5, 6, true, None).unwrap();
+        let mut state = Session {
+            snapshot: Some(scan.finish().unwrap()),
+            query: Some(String::new()),
+            page: 0,
+            mode: Mode::Sites,
+        };
+        let grouped = Projection::for_session(&mut state);
+        assert_eq!(grouped.status, "Sites found: 2");
+        assert_eq!(grouped.groups[0].as_deref(), Some("b.test · 3 pages"));
+        assert_eq!(grouped.groups[1].as_deref(), Some("a.test · 2 pages"));
+        assert!(grouped.rows.iter().all(Option::is_none));
+        state.query = Some("beta".to_owned());
+        let filtered = Projection::for_session(&mut state);
+        assert_eq!(filtered.status, "Sites found: 1");
+        assert_eq!(filtered.groups[0].as_deref(), Some("b.test · 1 page"));
+        assert!(filtered.groups[1].is_none());
+
+        state.mode = Mode::Site("b.test".to_owned());
+        let selected = Projection::for_session(&mut state);
+        assert_eq!(selected.status, "1 match");
+        assert_eq!(selected.rows[0].as_deref(), Some("b.test · Beta"));
+        state.query = Some("Alpha".to_owned());
+        let excluded = Projection::for_session(&mut state);
+        assert_eq!(excluded.status, "0 matches");
+        assert!(excluded.can_filter && excluded.rows.iter().all(Option::is_none));
+
+        state.mode = state.mode.toggled().toggled();
+        let restored = Projection::for_session(&mut state);
+        assert_eq!(restored.rows[0].as_deref(), Some("a.test · Alpha"));
     }
 
     #[test]
