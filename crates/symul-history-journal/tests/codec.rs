@@ -25,7 +25,11 @@ fn canonical_round_trip_preserves_only_host_and_ordinal() {
     expected.extend_from_slice(&[1; 16]);
     expected.extend_from_slice(&3_u64.to_le_bytes());
     expected.extend_from_slice(&3_u16.to_le_bytes());
-    for (id, host) in [(1_u64, "notes.example"), (2, "review-2.example"), (3, "notes.example")] {
+    for (id, host) in [
+        (1_u64, "notes.example"),
+        (2, "review-2.example"),
+        (3, "notes.example"),
+    ] {
         expected.extend_from_slice(&id.to_le_bytes());
         expected.push(host.len() as u8);
         expected.extend_from_slice(host.as_bytes());
@@ -44,10 +48,16 @@ fn foreign_scope_cannot_read_change_or_encode_the_journal() {
     let mut state = Journal::empty(left);
     state.append(left, "notes.example").unwrap();
     let original = state.encode(left).unwrap();
-    assert_eq!(Journal::decode(right, &original).err(), Some(Error::WrongScope));
+    assert_eq!(
+        Journal::decode(right, &original).err(),
+        Some(Error::WrongScope)
+    );
     assert_eq!(state.visits(right).err(), Some(Error::WrongScope));
     assert_eq!(state.encode(right).err(), Some(Error::WrongScope));
-    assert_eq!(state.append(right, "foreign.example"), Err(Error::WrongScope));
+    assert_eq!(
+        state.append(right, "foreign.example"),
+        Err(Error::WrongScope)
+    );
     assert_eq!(state.remove(right, 1), Err(Error::WrongScope));
     assert_eq!(state.clear(right), Err(Error::WrongScope));
     assert_eq!(state.encode(left).unwrap(), original);
@@ -64,7 +74,11 @@ fn exact_remove_and_clear_round_trip_without_reusing_old_ids() {
     assert!(state.remove(work, 2).unwrap());
     assert!(!state.remove(work, 2).unwrap());
     let bytes = state.encode(work).unwrap();
-    assert!(!bytes.windows(b"second.example".len()).any(|part| part == b"second.example"));
+    assert!(
+        !bytes
+            .windows(b"second.example".len())
+            .any(|part| part == b"second.example")
+    );
     let mut reopened = Journal::decode(work, &bytes).unwrap();
     assert_eq!(visits(&reopened, work), [(1, "first.example")]);
     assert_eq!(reopened.append(work, "third.example"), Ok(3));
@@ -110,7 +124,10 @@ fn strict_host_only_input_and_exact_capacity() {
     assert_eq!(state.append(work, &too_long_label), Err(Error::InvalidSite));
     let max = format!("{max_label}.{max_label}.{max_label}.{}", "z".repeat(61));
     assert_eq!(max.len(), MAX_SITE_BYTES);
-    assert_eq!(state.append(work, &(max.clone() + "x")), Err(Error::InvalidSite));
+    assert_eq!(
+        state.append(work, &(max.clone() + "x")),
+        Err(Error::InvalidSite)
+    );
     for expected in 1..=MAX_VISITS as u64 {
         assert_eq!(state.append(work, &max), Ok(expected));
     }
@@ -118,7 +135,14 @@ fn strict_host_only_input_and_exact_capacity() {
     assert_eq!(bytes.len(), MAX_BYTES);
     assert_eq!(state.append(work, "another.example"), Err(Error::Full));
     assert_eq!(state.encode(work).unwrap(), bytes);
-    assert_eq!(Journal::decode(work, &bytes).unwrap().visits(work).unwrap().len(), MAX_VISITS);
+    assert_eq!(
+        Journal::decode(work, &bytes)
+            .unwrap()
+            .visits(work)
+            .unwrap()
+            .len(),
+        MAX_VISITS
+    );
 }
 
 #[test]
@@ -129,14 +153,17 @@ fn malformed_bytes_never_decode_as_empty_or_partial() {
     state.append(work, "two.example").unwrap();
     let valid = state.encode(work).unwrap();
     for prefix in 0..valid.len() {
-        assert_eq!(Journal::decode(work, &valid[..prefix]).err(), Some(Error::InvalidBytes));
+        assert_eq!(
+            Journal::decode(work, &valid[..prefix]).err(),
+            Some(Error::InvalidBytes)
+        );
     }
     for (offset, replacement) in [
-        (6, 2),   // unknown version
-        (24, 0),  // high-water lower than row count
-        (32, 65), // too many rows
-        (34, 0),  // zero ID
-        (42, 0),  // empty site length
+        (6, 2),    // unknown version
+        (24, 0),   // high-water lower than row count
+        (32, 65),  // too many rows
+        (34, 0),   // zero ID
+        (42, 0),   // empty site length
         (42, 254), // overlong site length
         (43, b'/'),
         (43, 0xff),
@@ -145,15 +172,27 @@ fn malformed_bytes_never_decode_as_empty_or_partial() {
     ] {
         let mut invalid = valid.clone();
         invalid[offset] = replacement;
-        assert_eq!(Journal::decode(work, &invalid).err(), Some(Error::InvalidBytes));
+        assert_eq!(
+            Journal::decode(work, &invalid).err(),
+            Some(Error::InvalidBytes)
+        );
     }
     let mut zero_scope = valid.clone();
     zero_scope[8..24].fill(0);
-    assert_eq!(Journal::decode(work, &zero_scope).err(), Some(Error::InvalidBytes));
+    assert_eq!(
+        Journal::decode(work, &zero_scope).err(),
+        Some(Error::InvalidBytes)
+    );
     let mut extra = valid;
     extra.push(0);
-    assert_eq!(Journal::decode(work, &extra).err(), Some(Error::InvalidBytes));
-    assert_eq!(Journal::decode(work, &vec![0; MAX_BYTES + 1]).err(), Some(Error::InvalidBytes));
+    assert_eq!(
+        Journal::decode(work, &extra).err(),
+        Some(Error::InvalidBytes)
+    );
+    assert_eq!(
+        Journal::decode(work, &vec![0; MAX_BYTES + 1]).err(),
+        Some(Error::InvalidBytes)
+    );
 }
 
 #[test]
@@ -162,7 +201,10 @@ fn high_water_exhaustion_cannot_wrap_after_clear() {
     let mut bytes = Journal::empty(work).encode(work).unwrap();
     bytes[24..32].copy_from_slice(&u64::MAX.to_le_bytes());
     let mut state = Journal::decode(work, &bytes).unwrap();
-    assert_eq!(state.append(work, "no-wrap.example"), Err(Error::IdExhausted));
+    assert_eq!(
+        state.append(work, "no-wrap.example"),
+        Err(Error::IdExhausted)
+    );
     state.clear(work).unwrap();
     assert_eq!(state.encode(work).unwrap(), bytes);
 }

@@ -1,9 +1,12 @@
 #!/usr/bin/python3 -I
-"""Offline comparison of two notice members in a previously approved CEF archive.
+"""Offline comparison of notices in a previously reviewed CEF archive.
 
 No extraction, browser execution or network. The caller must supply independent
 SHA-256 pins for the exact archive and already reviewed raw CREDITS.html bytes.
 Matching the known SHA-1 catalog metadata is extra consistency, not approval.
+With an additional independent digest, compare the one exact archive member
+Release/libcef.so to the expected flattened component. The helper does not open
+a flattened library or determine whether a runtime may be distributed.
 Ordinary GNU/USTAR layouts are supported; the actual vendor dialect is untested.
 """
 
@@ -26,6 +29,8 @@ CHUNK = 64 * 1024
 BLOCK = 512
 MAX_LONG = 1024
 MAX_CREDITS = 32 * 1024**2
+LIBCEF_NAME = "libcef.so"
+LIBCEF_MEMBER = f"Release/{LIBCEF_NAME}"
 MAX_TAR_TAIL = 2 * tarfile.RECORDSIZE
 SAMPLE_MARKER = b"this is sample credits page"
 SAMPLE_SHA256 = "c2a338c4f1f5f5e19d3020a25f8dc47e394ba4fed1ec2d8dc5b2a915170e02bc"
@@ -121,11 +126,12 @@ def data_digest(decoder, size, *, credits=False):
     return digest.hexdigest()
 
 
-def scan_tar(decoder):
+def scan_tar(decoder, *, bind_libcef=False):
     dialect = None
     pending_long = None
     seen = set()
     results = {}
+    libcef = None
     root_seen = False
     count = 0
     while (header := decoder.exact(BLOCK)) != bytes(BLOCK):
@@ -179,6 +185,15 @@ def scan_tar(decoder):
                     require(0 < member.size <= MAX_CREDITS, "Invalid or oversized credits member.")
                 digest = data_digest(decoder, member.size, credits=name == "CREDITS.html")
                 results[name] = {"bytes": member.size, "sha256": digest}
+            elif bind_libcef and name.rsplit("/", 1)[-1].lower() == LIBCEF_NAME:
+                require(name == LIBCEF_MEMBER, "Unexpected libcef.so path or case alias.")
+                require(not extended and not prefix and raw_name == path
+                        and kind == tarfile.REGTYPE and not any(header[157:257])
+                        and member.size > 0,
+                        "libcef.so must be one nonempty short regular archive member.")
+                require(magic != tarfile.GNU_MAGIC or not any(header[369:]),
+                        "Unsupported GNU metadata on libcef.so.")
+                libcef = {"bytes": member.size, "sha256": data_digest(decoder, member.size)}
             elif kind == tarfile.DIRTYPE:
                 require(member.size == 0, "Unexpected data in tar directory.")
             else:
@@ -195,12 +210,15 @@ def scan_tar(decoder):
         require(tail <= MAX_TAR_TAIL and not any(extra), "Unexpected trailing tar data.")
     require(tail % BLOCK == 0 and set(results) == {"LICENSE.txt", "CREDITS.html"},
             "Incomplete archive envelope or missing notice member.")
-    return ("gnu" if dialect == tarfile.GNU_MAGIC else "ustar"), results
+    return ("gnu" if dialect == tarfile.GNU_MAGIC else "ustar"), results, libcef
 
 
-def verify(stream, archive_pin, credits_pin, *, policy=VENDOR):
+def verify(stream, archive_pin, credits_pin, *, libcef_pin=None, policy=VENDOR):
     require(SHA256.fullmatch(archive_pin) and SHA256.fullmatch(credits_pin),
             "Supply independent lowercase SHA-256 pins for the archive and reviewed credits.")
+    if libcef_pin is not None:
+        require(type(libcef_pin) is str and SHA256.fullmatch(libcef_pin),
+                "Supply an independent lowercase SHA-256 pin for the flattened libcef.so.")
     outer = hashlib.sha256()
     catalog = hashlib.sha1(usedforsecurity=False)  # Legacy consistency only.
     count = 0
@@ -216,7 +234,7 @@ def verify(stream, archive_pin, credits_pin, *, policy=VENDOR):
     # decoder sees, in case the source inode changes between passes.
     stream.seek(0)
     decoder = Decoder(stream, policy)
-    dialect, notices = scan_tar(decoder)
+    dialect, notices, libcef = scan_tar(decoder, bind_libcef=libcef_pin is not None)
     require(decoder.compressed == count and decoder.digest.hexdigest() == archive_pin,
             "Archive bytes changed during verification.")
     require(notices["LICENSE.txt"]["sha256"] == policy.license_sha256,
@@ -224,7 +242,7 @@ def verify(stream, archive_pin, credits_pin, *, policy=VENDOR):
     observed = notices["CREDITS.html"]["sha256"]
     require(observed != SAMPLE_SHA256 and observed == credits_pin,
             "Chromium credits differ from the reviewed pin or are a known sample.")
-    return {
+    evidence = {
         "format": "linux-cef-notice-preflight-v1",
         "archive_sha256": archive_pin,
         "archive_compressed_bytes": count,
@@ -233,6 +251,16 @@ def verify(stream, archive_pin, credits_pin, *, policy=VENDOR):
         "notice_members": notices,
         "archive_origin_or_redistribution_approved_here": False,
     }
+    if libcef_pin is not None:
+        require(libcef is not None, "Missing exact Release/libcef.so archive member.")
+        require(libcef["sha256"] == libcef_pin,
+                "Archive libcef.so differs from the independent flattened SHA-256 pin.")
+        evidence["runtime_member"] = {
+            "source_member": LIBCEF_MEMBER,
+            "flattened_name": LIBCEF_NAME,
+            **libcef,
+        }
+    return evidence
 
 
 def main():
@@ -240,6 +268,7 @@ def main():
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--archive-sha256", required=True)
     parser.add_argument("--credits-sha256", required=True)
+    parser.add_argument("--libcef-sha256", help="Independent optional flattened libcef.so pin")
     args = parser.parse_args()
     try:
         require(args.archive.is_absolute() and args.archive.name == ARCHIVE,
@@ -250,7 +279,8 @@ def main():
             require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1
                     and info.st_size == VENDOR.archive_bytes,
                     "Expected the pinned size and a regular, single-link archive input.")
-            evidence = verify(stream, args.archive_sha256, args.credits_sha256)
+            evidence = verify(stream, args.archive_sha256, args.credits_sha256,
+                              libcef_pin=args.libcef_sha256)
         print(json.dumps(evidence, indent=2, sort_keys=True))
     except (OSError, ValueError, EOFError, tarfile.TarError) as error:
         parser.exit(1, f"CEF notice preflight: {error}\n")

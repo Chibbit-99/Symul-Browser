@@ -113,7 +113,12 @@ impl Journal {
     /// then rows of LE ID, one-byte host length and canonical ASCII host.
     pub fn encode(&self, scope: Scope) -> Result<Vec<u8>, Error> {
         self.check_scope(scope)?;
-        let size = HEADER_BYTES + self.visits.iter().map(|row| 9 + row.site.len()).sum::<usize>();
+        let size = HEADER_BYTES
+            + self
+                .visits
+                .iter()
+                .map(|row| 9 + row.site.len())
+                .sum::<usize>();
         let mut bytes = Vec::with_capacity(size);
         bytes.extend_from_slice(MAGIC);
         bytes.extend_from_slice(&scope.0);
@@ -158,8 +163,8 @@ impl Journal {
             if !(1..=MAX_SITE_BYTES).contains(&length) {
                 return Err(Error::InvalidBytes);
             }
-            let site = std::str::from_utf8(take(&mut bytes, length)?)
-                .map_err(|_| Error::InvalidBytes)?;
+            let site =
+                std::str::from_utf8(take(&mut bytes, length)?).map_err(|_| Error::InvalidBytes)?;
             if !canonical_site(site) {
                 return Err(Error::InvalidBytes);
             }
@@ -182,13 +187,17 @@ impl Journal {
 
 fn take<'a>(bytes: &mut &'a [u8], length: usize) -> Result<&'a [u8], Error> {
     let remaining = *bytes;
-    let (head, tail) = remaining.split_at_checked(length).ok_or(Error::InvalidBytes)?;
+    let (head, tail) = remaining
+        .split_at_checked(length)
+        .ok_or(Error::InvalidBytes)?;
     *bytes = tail;
     Ok(head)
 }
 
 fn read_id(bytes: &mut &[u8]) -> Result<u64, Error> {
-    let value = take(bytes, 8)?.try_into().map_err(|_| Error::InvalidBytes)?;
+    let value = take(bytes, 8)?
+        .try_into()
+        .map_err(|_| Error::InvalidBytes)?;
     Ok(u64::from_le_bytes(value))
 }
 
@@ -205,8 +214,8 @@ fn canonical_site(site: &str) -> bool {
                 && label.len() <= 63
                 && !label.starts_with('-')
                 && !label.ends_with('-')
-                && label.bytes().all(|byte| {
-                    byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-'
-                })
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
         })
 }
