@@ -75,7 +75,11 @@ pub(super) enum TabSelection {
     Relative(Cycle),
 }
 
-fn select_from_order(tabs: &[Tab], source: Option<TabId>, selection: TabSelection) -> Option<TabId> {
+fn select_from_order(
+    tabs: &[Tab],
+    source: Option<TabId>,
+    selection: TabSelection,
+) -> Option<TabId> {
     match selection {
         TabSelection::Ordinal(index) => tabs.get(index),
         TabSelection::Last => tabs.last(),
