@@ -11,6 +11,9 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt as _;
+
 use serde::{Deserialize, Serialize};
 use symul_library_model::bookmark_tree::{
     BookmarkId, BookmarkTree, Entry, EntryId, FolderId, InvalidTree,
@@ -292,10 +295,13 @@ impl Pending {
     fn create(path: PathBuf) -> io::Result<Self> {
         // create_new also rejects symlinks and stale staging files. A failed
         // create never constructs this guard, so it cannot delete another file.
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        // The pending file becomes the committed file on rename. Set the
+        // creation mode here, before bookmark data is written.
+        #[cfg(unix)]
+        options.mode(0o600);
+        let file = options.open(&path)?;
         Ok(Self {
             path,
             file: Some(file),

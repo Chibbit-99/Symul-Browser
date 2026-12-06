@@ -295,10 +295,15 @@ go "$first" owner && wait_for 12 title "$first" 'Primary Ready' &&
   wait_for 8 closed "$first" || fail 'Missing the exact committed fixture page.'
 primary_ledger='/owner'
 base=$measured
+# The native Views Textfield does not paint its caret with a primary
+# selection. Select only for the exact text observations; End puts the caret
+# back after the unchanged draft before we send the shortcut under test.
 key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" 'Draft Signal' &&
-  wait_for 8 probe "$first" 320 "$base" draft &&
-  key "$first" ctrl+n && stable 1 "$primary_ledger" &&
-  wait_for 8 probe "$first" 320 "$base" draft && current_page "$first" 'Primary Ready' ||
+  key "$first" ctrl+a && wait_for 8 probe "$first" 320 "$base" draft ||
+  fail 'Could not read the exact selected draft before the shortcut.'
+key "$first" End && key "$first" ctrl+n && stable 1 "$primary_ledger" &&
+  key "$first" ctrl+a && wait_for 8 probe "$first" 320 "$base" draft &&
+  current_page "$first" 'Primary Ready' ||
   fail 'An address edit was replaced, submitted, or opened a window.'
 key "$first" Escape && wait_for 8 closed "$first" || fail 'Could not clear the synthetic draft.'
 
