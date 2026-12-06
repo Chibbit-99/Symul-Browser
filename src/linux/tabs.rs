@@ -664,7 +664,11 @@ impl Tabs {
         true
     }
 
-    pub(super) fn keeps_page_window_source(&self, window: &Window, source: PageWindowSource) -> bool {
+    pub(super) fn keeps_page_window_source(
+        &self,
+        window: &Window,
+        source: PageWindowSource,
+    ) -> bool {
         self.page_window_source(window, source.tab) == Some(source)
     }
 

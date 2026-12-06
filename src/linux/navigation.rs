@@ -986,7 +986,10 @@ mod tests {
         let mut event = shortcut_event(KEY_N);
         let control = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
         event.modifiers = control;
-        assert_eq!(page_shortcut(&event, false), Some(Shortcut::NewNormalWindow));
+        assert_eq!(
+            page_shortcut(&event, false),
+            Some(Shortcut::NewNormalWindow)
+        );
         assert_eq!(page_shortcut(&event, true), None);
         for wrong in [
             EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
@@ -1005,7 +1008,11 @@ mod tests {
         event.is_system_key = 1;
         assert_eq!(page_shortcut(&event, false), None);
         event.is_system_key = 0;
-        for phase in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+        for phase in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
             event.type_ = phase;
             assert_eq!(page_shortcut(&event, false), None);
         }
