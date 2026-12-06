@@ -270,10 +270,16 @@ other=$found
 baseline=$'127.0.0.1 /alpha-path?private=orchid\nlocalhost /beta-path?private=quartz\n127.0.0.1 /unique\nlocalhost /other'
 requests_are "$baseline" || fail 'Unexpected fixture visits.'
 
+phase='return to known green Cedar while keeping the hostless Start row'
+# Branded Start does not have the fixture's synthetic solid-green paint.
+key "$first" ctrl+shift+Tab && wait_for 8 title "$first" 'Cedar Page' &&
+  wait_for 8 closed "$first" && requests_are "$baseline" ||
+  fail 'Could not reselect the existing green fixture without changing visits.'
+
 phase='exact visible rows show only complete short host names for duplicates'
 open_picker "$first" &&
-  wait_for 8 witness_rows "$first" 4 '0:muted 127001 twin page' '0:localhost twin page' '0:cedar page' '1:start' &&
-  title "$first" Start && requests_are "$baseline" ||
+  wait_for 8 witness_rows "$first" 4 '0:muted 127001 twin page' '0:localhost twin page' '1:cedar page' '0:start' &&
+  title "$first" 'Cedar Page' && requests_are "$baseline" ||
   fail 'The narrow rows did not keep exact viewport, text, mute or selection boundaries.'
 
 phase='filter and clear retain the hostname label and do not activate'
@@ -281,7 +287,7 @@ fill "$first" localhost &&
   wait_for 8 witness_rows "$first" 1 '1:localhost twin page' &&
   key "$first" ctrl+a && key "$first" BackSpace &&
   wait_for 8 witness_rows "$first" 4 '0:muted 127001 twin page' '1:localhost twin page' '0:cedar page' '0:start' &&
-  title "$first" Start && requests_are "$baseline" ||
+  title "$first" 'Cedar Page' && requests_are "$baseline" ||
   fail 'Filtering lost the duplicate identity, leaked another label or switched the page.'
 
 phase='explicitly choose the same-title hostname and verify the original renderer'
