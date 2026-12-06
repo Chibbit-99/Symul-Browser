@@ -106,12 +106,7 @@ stop_child() {
 cleanup() {
   local result=$?
   trap - EXIT
-  # Never issue an unscoped gesture as cleanup. Release only on the owned
-  # disposable test window while it is still the foreground window.
-  if (( held )) && owned_window; then xdo mouseup 1 || true; fi
-  stop_child "$browser"
-  stop_child "$server"
-  stop_child "$manager"
+  set +e
   if (( result )); then
     printf 'Split revocation failed: %s / %s\n' "$case_name" "$phase" >&2
     if [[ -n "${case_root:-}" && -f "$case_root/browser.log" ]]; then
@@ -119,6 +114,12 @@ cleanup() {
         "$case_root/browser.log" | tail -n 18 >&2 || true
     fi
   fi
+  # Never issue an unscoped gesture as cleanup. Release only on the owned
+  # disposable test window while it is still the foreground window.
+  if (( held )) && owned_window; then xdo mouseup 1 || true; fi
+  stop_child "$browser"
+  stop_child "$server"
+  stop_child "$manager"
   rm -rf -- "$scratch"
   exit "$result"
 }
@@ -178,8 +179,11 @@ import sys
 
 xid, edge = map(int, sys.argv[1:3])
 mode = sys.argv[3]
-if not 0 < xid < 2**32 or not 42 <= edge <= 218 or mode not in {"address", "base", "released"}:
+if not 0 < xid < 2**32 or mode not in {"address-a", "address-b", "resized", "base", "released"}:
     raise SystemExit(1)
+if mode in {"base", "released"} and not 42 <= edge <= 218:
+    raise SystemExit(1)
+GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
 x = c.CDLL("libX11.so.6")
 ptr, win, uint, num = c.c_void_p, c.c_ulong, c.c_uint, c.c_int
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -216,9 +220,14 @@ try:
     if not x.XGetGeometry(d, xid, *map(c.byref, parts)):
         raise SystemExit(1)
     _, _, _, width, height, _, depth = [part.value for part in parts]
-    if (width, height, depth) != (1000, 650, 24):
+    if (width, height, depth) != ((920 if mode == "resized" else 1000), 650, 24):
         raise SystemExit(1)
-    if mode == "address":
+    if mode in {"address-a", "address-b"}:
+        # Calibrate with each actual single active pane. The stock split
+        # edge probe deliberately recognizes only green A, not blue B.
+        background = GREEN if mode == "address-a" else BLUE
+        if sample(4, 300, 8, 8) != [background] * 64:
+            raise SystemExit(1)
         pixels = sample(345, 10, 580, 24)
         # A solid/empty address crop cannot calibrate the native witness.
         if len(set(pixels)) < 8:
@@ -227,8 +236,22 @@ try:
         for pixel in pixels:
             digest.update(pixel.to_bytes(3, "big"))
         print(digest.hexdigest())
+    elif mode == "resized":
+        # 920px keeps the held pointer inside the right pane. Require the
+        # whole resized pair, not merely an X11 window size or left color.
+        stripe = sample(4, 42, 4, 188)
+        edge = next(
+            (42 + dy for dy in range(179) if stripe[4 * dy:4 * dy + 40] == [GREEN] * 40),
+            None,
+        )
+        if edge is None:
+            raise SystemExit(1)
+        expected = [GREEN] * 456 + [GUTTER] * 8 + [BLUE] * 456
+        for row in (edge + 16, (edge + height) // 2, height - 12):
+            if sample(0, row, width, 1) != expected:
+                raise SystemExit(1)
     else:
-        expected = 0xF9D65C if mode == "released" else 0x29689D
+        expected = 0xF9D65C if mode == "released" else BLUE
         if any(pixel != expected for pixel in sample(524, edge + 82, 12, 12)):
             raise SystemExit(1)
 finally:
@@ -253,16 +276,21 @@ edge_now() {
     (( edge >= 42 && edge <= 218 ))
 }
 geometry() {
-  width_is "$1" && python3 "$paint" "$window" "$1" "$2" "$3" >/dev/null
+  width_is "$1" || return 1
+  if [[ "$1" == 920 && "$2" == 456 && "$3" == 456 ]]; then
+    paint_sample resized
+  else
+    python3 "$paint" "$window" "$1" "$2" "$3" >/dev/null
+  fi
 }
 paint_sample() {
-  owned_window && python3 "$scratch/paint-witness.py" "$window" "$edge" "$1"
+  owned_window && python3 "$scratch/paint-witness.py" "$window" "${edge:-0}" "$1"
 }
 stable_address() {
-  local previous="" now="" consecutive=0
+  local mode="$1" previous="" now="" consecutive=0
   local deadline=$((SECONDS + 8))
   while (( SECONDS < deadline )); do
-    if now="$(paint_sample address)"; then
+    if now="$(paint_sample "$mode")"; then
       if [[ "$previous" == "$now" ]]; then (( consecutive += 1 ))
       else consecutive=1; previous="$now"; fi
       if (( consecutive >= 3 )); then
@@ -370,11 +398,10 @@ PY
   key ctrl+t && wait_for 8 title Start
   navigate b B
   local b_address a_address final_address reason
-  wait_for 8 edge_now
-  b_address="$(stable_address)"
+  phase='calibrate the two painted single-pane addresses'
+  b_address="$(stable_address address-b)"
   key ctrl+Tab && wait_for 8 title 'Split Geometry A' && only_two_gets
-  wait_for 8 edge_now
-  a_address="$(stable_address)"
+  a_address="$(stable_address address-a)"
   [[ "$a_address" != "$b_address" ]]
 
   phase='existing layout gates join both pane owners'
@@ -394,7 +421,7 @@ PY
   wait_for 8 has_line 'Split pointer: native chrome action fenced while peer focus was unrelated.'
   point 500 "$((edge - 15))" && xdo click 1
   wait_for 8 has_line 'Split pointer: left native owner restored for physical click.'
-  [[ "$(stable_address)" == "$a_address" ]]
+  [[ "$(stable_address address-a)" == "$a_address" ]]
   point 752 "$((edge + 130))" && xdo mousedown 1
   held=1
   wait_for 8 has_line 'Split pointer: down witnessed while toolbar still belongs to the left.'
@@ -421,7 +448,7 @@ PY
   owned_window && xdo mouseup 1
   held=0
   wait_for 8 paint_sample released
-  final_address="$(stable_address)"
+  final_address="$(stable_address address-a)"
   [[ "$final_address" == "$a_address" && "$final_address" != "$b_address" ]]
   title 'Split Geometry A' && geometry 1000 496 496 && only_two_gets
   [[ "$(grep -xcF "$reason" "$case_root/browser.log")" == 1 ]]
