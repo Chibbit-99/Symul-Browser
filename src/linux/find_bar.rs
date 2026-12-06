@@ -182,6 +182,20 @@ impl FindState {
         Ok(Some(Self::start(session, track, true, false)))
     }
 
+    fn replacement_end(&self, browser: i32, mode: Mode, displayed: &str) -> Option<u32> {
+        let session = self.session.as_ref()?;
+        if mode != Mode::IgnoreCase
+            || session.mode != mode
+            || session.browser != browser
+            || displayed.is_empty()
+            || displayed.contains('\u{fffd}')
+            || session.desired != displayed
+        {
+            return None;
+        }
+        u32::try_from(displayed.encode_utf16().count()).ok()
+    }
+
     fn toggle_mode(&mut self, browser: i32) -> Result<(Mode, Option<Command>), ()> {
         let session = self
             .session
@@ -416,13 +430,16 @@ impl FindBar {
             // Allow native text editing (especially uncommitted address drafts).
             return false;
         }
-        let Some((_, browser)) = active(window).filter(|(_, browser)| browser.is_valid() != 0)
+        let Some((view, browser)) = active(window).filter(|(_, browser)| browser.is_valid() != 0)
         else {
             return false;
         };
         let Some(field) = input(window) else {
             return false;
         };
+        if mode == Mode::IgnoreCase && self.select_visible_query(window, &view, &browser, &field) {
+            return true;
+        }
         let Ok(change) = self.state.borrow_mut().open(browser.identifier(), mode) else {
             return false;
         };
@@ -436,6 +453,59 @@ impl FindBar {
             field.request_focus();
         }
         dispatch(&browser, change);
+        true
+    }
+
+    fn select_visible_query(
+        &self,
+        window: &Window,
+        view: &BrowserView,
+        browser: &Browser,
+        field: &Textfield,
+    ) -> bool {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_active() == 0
+            || window.is_closed() != 0
+            || view.is_valid() == 0
+            || view.is_attached() == 0
+            || view.is_drawn() == 0
+            || self.panel.is_valid() == 0
+            || self.panel.is_drawn() == 0
+            || field.is_valid() == 0
+            || field.is_drawn() == 0
+            || field.is_enabled() == 0
+            || field.has_focus() == 0
+        {
+            return false;
+        }
+        let (Some(mut focused), Some(mut panel), Some(mut field_panel)) = (
+            window.focused_view(),
+            window.view_for_id(PANEL_ID),
+            field.parent_view().and_then(|row| row.parent_view()),
+        ) else {
+            return false;
+        };
+        if field.is_same(Some(&mut focused)) == 0
+            || self.panel.is_same(Some(&mut panel)) == 0
+            || self.panel.is_same(Some(&mut field_panel)) == 0
+        {
+            return false;
+        }
+
+        let browser_id = browser.identifier();
+        let text = CefString::from(&field.text()).to_string();
+        let end = self
+            .state
+            .try_borrow()
+            .ok()
+            .and_then(|state| state.replacement_end(browser_id, Mode::IgnoreCase, &text));
+        let Some(end) = end else {
+            return false;
+        };
+        // Views SetSelectedRange changes selection without writing to the
+        // primary-selection clipboard. Do not call Find, change focus, or
+        // hold the state borrow through this native operation.
+        field.select_range(Some(&Range { from: 0, to: end }));
         true
     }
 
@@ -796,6 +866,23 @@ mod tests {
 
     fn badge(state: &FindState) -> &Badge {
         &state.session.as_ref().unwrap().badge
+    }
+
+    #[test]
+    fn replacement_range_uses_only_the_same_ordinary_browser_query_and_utf16() {
+        let mut state = FindState::default();
+        assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
+        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, ""), None);
+        assert!(state.edit(7, "é🎈".to_owned()).is_some());
+        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é🎈"), Some(3));
+        assert_eq!(state.replacement_end(8, Mode::IgnoreCase, "é🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::MatchCase, "é🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é"), None);
+        assert_eq!(state.edit(7, "é🎈".to_owned()), None);
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é🎈"), None);
+        assert_eq!(state.close(), Some(7));
+        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é🎈"), None);
     }
 
     #[test]
