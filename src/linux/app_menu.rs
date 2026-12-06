@@ -244,8 +244,7 @@ impl AppMenu {
         let order_button = |direction, caption: &str, accessible_name: &str| {
             let mut delegate =
                 TabOrderButton::new(tabs.clone(), direction, Rc::clone(&order_targets));
-            let button =
-                label_button_create(Some(&mut delegate), Some(&CefString::from(caption)))?;
+            let button = label_button_create(Some(&mut delegate), Some(&CefString::from(caption)))?;
             button.set_accessible_name(Some(&CefString::from(accessible_name)));
             button.set_focusable(1);
             button.set_enabled(0);

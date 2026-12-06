@@ -583,10 +583,7 @@ impl Tabs {
         self.on_accelerator(window, command);
     }
 
-    pub(super) fn tab_order_targets(
-        &self,
-        window: &Window,
-    ) -> Option<[Option<TabOrderTarget>; 2]> {
+    pub(super) fn tab_order_targets(&self, window: &Window) -> Option<[Option<TabOrderTarget>; 2]> {
         let (owner, browser_id) = self.normal_window_request_source(window)?;
         if !owner.is_normal()
             || !owner.owns(window)
