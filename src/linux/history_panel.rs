@@ -6,6 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul_library_model::tab_history::{MAX_QUERY_BYTES, Snapshot};
 
