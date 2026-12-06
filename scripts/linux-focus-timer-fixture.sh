@@ -188,15 +188,23 @@ find_title() {
 }
 requests_are() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 
-# Witness exact owned 320px client geometry and page edges.
+# Match the already passing stock About fixture's exact package-version witness.
+mapfile -t versions < <(sed -n 's/^version = "\([0-9A-Za-z.+-]*\)"$/\1/p' "$here/../Cargo.toml")
+[[ ${#versions[@]} == 1 && ${versions[0]} =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$ ]] ||
+  fail 'Expected one package version in the current trusted fixture source.'
+version=${versions[0]}
+
+# Witness exact owned client geometry and page edges at all three widths.
 probe() {
   at "$1" || return 1
-  timeout -k 1s 6s python3 - "$@" 2>"$scratch/paint.log" <<'PROBE'
+  timeout -k 1s 6s python3 - "$@" "$version" 2>"$scratch/paint.log" <<'PROBE'
+from collections import Counter
 import ctypes as c
 import re
 import subprocess
 import sys
 
+version = sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
 if expected_width not in (320, 431, 432) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
@@ -233,14 +241,32 @@ def caption(rgb, left, top):
     # pad it so OCR sees the complete label with no neighboring widgets.
     strong = [(x, y) for y, row in enumerate(rgb) for x, p in enumerate(row)
               if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 160]
+    def reject(reason):
+        bounds = (
+            (min(x for x, y in strong), max(x for x, y in strong),
+             min(y for x, y in strong), max(y for x, y in strong))
+            if strong else None
+        )
+        runs = tuple(
+            sum((x, y)[axis] == position for x, y in strong)
+            for axis, position in
+            ((0, 0), (0, len(rgb[0])-1), (1, 0), (1, len(rgb)-1))
+        )
+        colors = Counter(rgb[y][x] for x, y in strong).most_common(5)
+        raise SystemExit(
+            f"{reason}: width={expected_width} base={sys.argv[3]} mode={sys.argv[4]} "
+            f"crop={left},{top},{len(rgb[0])},{len(rgb)} "
+            f"ink={len(strong)} extent={bounds} edge-counts={runs} "
+            f"dark-colors={[(f'{value:06x}', count) for value, count in colors]}"
+        )
     if len(strong) < 12:
-        raise SystemExit("the native timer row has no visible dark caption ink")
+        reject("the native timer row has no visible dark caption ink")
     x0, x1 = min(x for x, y in strong), max(x for x, y in strong)
     if not 1 <= x0 < x1 < len(rgb[0])-1:
-        raise SystemExit("timer caption touches a neighbor crop boundary")
+        reject("timer caption touches a neighbor crop boundary")
     y0, y1 = min(y for x, y in strong), max(y for x, y in strong)
     if not 1 <= y0 < y1 < len(rgb)-1:
-        raise SystemExit("timer caption touches a neighboring row")
+        reject("timer caption touches a neighboring row")
     scale, pad = 4, 6
     width = (x1-x0+1 + 2*pad)*scale
     border = b"\xff" * width
@@ -263,8 +289,44 @@ def caption(rgb, left, top):
 def expect_label(left, top, wide, tall, label):
     actual, hit = caption(pixels(left, top, wide, tall), left, top)
     if actual != label:
-        raise SystemExit(f"expected exact synthetic caption {label}, saw {actual}")
+        raise SystemExit(
+            f"expected exact synthetic caption {label}, saw {actual}: "
+            f"width={expected_width} base={sys.argv[3]} mode={sys.argv[4]} "
+            f"crop={left},{top},{wide},{tall}"
+        )
     return hit
+
+def about_caption(crop):
+    # The stock disclosure is a disabled, left-aligned full-row label. Use its
+    # existing full-row contrast witness instead of a centered button ink box.
+    gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
+            for row in crop]
+    values = sorted(value for row in gray for value in row)
+    low, high = values[len(values) // 200], values[len(values) * 3 // 4]
+    if high - low < 32:
+        raise SystemExit(f"stock About caption contrast mismatch at {expected_width}px")
+    scale, pad = 4, 16
+    out_width = len(gray[0]) * scale + 2 * pad
+    raster = [b"\xff" * out_width] * pad
+    for row in gray:
+        samples = bytes(max(0, min(255, (value-low)*255//(high-low))) for value in row)
+        expanded = b"\xff" * pad + b"".join(bytes([value]) * scale for value in samples) + b"\xff" * pad
+        raster.extend([expanded] * scale)
+    raster.extend([b"\xff" * out_width] * pad)
+    header = f"P5\n{out_width} {len(raster)}\n255\n".encode("ascii")
+    completed = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+        input=header + b"".join(raster), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=True, timeout=3)
+    words = lambda value: re.findall(r"[a-z0-9]+", value.casefold())
+    expected = words(f"Symul {version} Linux developer preview")
+    actual = words(completed.stdout.decode("utf-8"))
+    if actual != expected:
+        raise SystemExit(
+            f"expected exact stock About words at width={expected_width}, "
+            f"saw={actual} expected={expected}"
+        )
+
 
 try:
     root, dx, dy = wid(), ii(), ii()
@@ -309,13 +371,15 @@ try:
                 if any(p != 0xF3F2F8 for row in pixels(298, edge-29, min(110, expected_width-308), 24)
                        for p in row):
                     raise SystemExit("a button occupied the compact blank timer slot")
-                expect_label(214, edge-29, 70, 24, "closetab")
+                # Native Close tab spans x219..290; exclude its perimeter
+                # and the preceding History gap, keeping the centered text.
+                expect_label(222, edge-29, 66, 22, "closetab")
             elif mode == "about-button":
-                print(*expect_label(126, base+4, 112, 27, "aboutsymul"))
+                # Native About spans x126..237, y=base+3..base+32.
+                # Only its interior can contain the centered button caption.
+                print(*expect_label(131, base+7, 102, 22, "aboutsymul"))
             else:
-                text, _ = caption(pixels(8, edge-31, 304, 28), 8, edge-31)
-                if not re.fullmatch(r"symul[0-9]+linuxdeveloperpreview", text):
-                    raise SystemExit(f"expected stock About caption, saw {text}")
+                about_caption(pixels(8, edge-31, 304, 28))
         else:
             if expected_width != 432 or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
