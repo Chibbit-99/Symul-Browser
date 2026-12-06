@@ -38,6 +38,16 @@ def regular(path, body=NOTICE):
     return path, tarfile.REGTYPE, body
 
 
+def revise_header(raw, offset, field_start, value):
+    """Create a digest-valid hostile fixture independently of the collector."""
+    changed = bytearray(raw)
+    changed[offset + field_start:offset + field_start + len(value)] = value
+    changed[offset + 148:offset + 156] = b" " * 8
+    total = sum(changed[offset:offset + 512])
+    changed[offset + 148:offset + 156] = f"{total:06o}".encode("ascii") + b"\0 "
+    return bytes(changed)
+
+
 def fixture(raw, *, version="1.2.3", notice="LICENSE"):
     archive = gzip.compress(raw, mtime=0)
     pin = SourcePin("fixture-crate", version, MODEL["REGISTRY"],
@@ -108,10 +118,65 @@ class RustNoticeSourceTest(unittest.TestCase):
         ):
             with self.subTest(entry=entry):
                 self.rejects(reason, tar_bytes(self.entries + [entry]))
-        self.rejects("unsupported tar header", tar_bytes(self.entries, archive_format=tarfile.GNU_FORMAT))
         self.rejects("unsupported tar member", tar_bytes(
             self.entries + [regular(f"{ROOT}/" + "z" * 101)], archive_format=tarfile.PAX_FORMAT
         ))
+
+    def test_gnu_ordinary_header_and_exact_full_width_name(self):
+        raw = tar_bytes(self.entries, archive_format=tarfile.GNU_FORMAT)
+        self.assertEqual(raw[257:265], b"ustar  \0")
+        # The selected regular file follows one directory block.
+        raw = revise_header(raw, 512, 345, b"01234567012\0" * 2)
+        pin, archive = fixture(raw)
+        result = collect_notice(pin, archive)
+        self.assertEqual(result.pin, pin)
+        self.assertEqual(result.notice_bytes, len(NOTICE))
+        self.assertEqual(result.notice_sha256, hashlib.sha256(NOTICE).hexdigest())
+
+        notice = "z" * (100 - len(ROOT) - 1)
+        full = f"{ROOT}/{notice}"
+        raw = tar_bytes([regular(full)], archive_format=tarfile.GNU_FORMAT)
+        self.assertEqual(len(full), 100)
+        self.assertEqual(raw[:100], full.encode("ascii"))
+        pin, archive = fixture(raw, notice=notice)
+        self.assertEqual(collect_notice(pin, archive).notice_bytes, len(NOTICE))
+        with self.assertRaisesRegex(InvalidArchive, "exact notice missing"):
+            collect_notice(replace(pin, notice_path=notice.upper()), archive)
+
+    def test_gnu_unproved_metadata_and_extension_records_fail_after_selected_notice(self):
+        raw = tar_bytes(self.entries, archive_format=tarfile.GNU_FORMAT)
+        late = 512 * 3
+        for start, value, reason in (
+            (345, b"prefix/", "unsupported tar numeric field"),
+            (357, b"\x80", "unsupported tar numeric field"),
+            (369, b"01", "unsupported GNU extension metadata"),
+            (386, b"01", "unsupported GNU extension metadata"),
+            (482, b"1", "unsupported GNU extension metadata"),
+            (483, b"01", "unsupported GNU extension metadata"),
+            (329, b"0000001\0", "unsupported GNU device metadata"),
+            (156, b"K", "unsupported tar member"),
+            (156, b"S", "unsupported tar member"),
+            (156, b"x", "unsupported tar member"),
+            (257, b"ustar\0" + b"00", "mixed tar header dialects"),
+        ):
+            with self.subTest(start=start, value=value):
+                self.rejects(reason, revise_header(raw, late, start, value))
+        long_path = f"{ROOT}/" + "z" * (101 - len(ROOT) - 1)
+        self.rejects("unsupported tar member", tar_bytes(
+            self.entries + [regular(long_path)], archive_format=tarfile.GNU_FORMAT
+        ))
+        for member in (
+            regular(f"{ROOT}/license"),
+            (f"{ROOT}/link", tarfile.LNKTYPE, b""),
+            (f"{ROOT}/link", tarfile.SYMTYPE, b""),
+        ):
+            reason = "duplicate or case-colliding" if member[0].endswith("license") else (
+                "unsupported tar member"
+            )
+            with self.subTest(member=member):
+                self.rejects(reason, tar_bytes(
+                    self.entries + [member], archive_format=tarfile.GNU_FORMAT
+                ))
 
     def test_late_duplicates_and_case_collisions_fail(self):
         for path in (f"{ROOT}/LICENSE", f"{ROOT}/license", f"{ROOT}/SRC/lib.rs"):

@@ -16,6 +16,8 @@ MAX_NOTICE = 1024 * 1024
 MAX_MEMBERS = 4096
 BLOCK = 512
 ZERO = bytes(BLOCK)
+USTAR = b"ustar\0" + b"00"
+GNU = b"ustar  \0"
 DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 COMPONENT = re.compile(r"[A-Za-z0-9._+-]{1,100}", re.ASCII)
 PACKAGE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", re.ASCII)
@@ -103,8 +105,10 @@ def string(field):
 
 
 def member(header):
-    # Deliberately reject PAX/GNU, metadata overrides, sparse data and link targets.
-    require(header[257:265] == b"ustar\0" + b"00", "unsupported tar header")
+    # Cargo's package writer uses ordinary GNU headers. This supports only
+    # the short name field, never GNU extension records or sparse metadata.
+    dialect = header[257:265]
+    require(dialect in (USTAR, GNU), "unsupported tar header")
     checksum = sum(header[:148]) + 8 * ord(" ") + sum(header[156:])
     require(octal(header[148:156]) == checksum, "invalid tar checksum")
     require(octal(header[100:108]) <= 0o7777, "unsupported tar mode")
@@ -114,13 +118,26 @@ def member(header):
             "unsupported tar member type or link target")
     name = string(header[:100])
     require(bool(name), "missing tar member name")
-    prefix = string(header[345:500])
-    path = f"{prefix}/{name}" if prefix else name
+    if dialect == USTAR:
+        prefix = string(header[345:500])
+        path = f"{prefix}/{name}" if prefix else name
+    else:
+        # GNU offsets 345..368 are optional atime and ctime, not a USTAR
+        # path prefix. The remainder must carry no extension semantics.
+        for start in (345, 357):
+            time = header[start:start + 12]
+            if any(time):
+                octal(time)
+        require(not any(header[369:]), "unsupported GNU extension metadata")
+        for start in (329, 337):
+            device = header[start:start + 8]
+            require(not any(device) or octal(device) == 0, "unsupported GNU device metadata")
+        path = name
     directory = kind == b"5"
     if directory:
         require(size == 0, "nonempty directory")
         path = path.removesuffix("/")
-    return path, directory, size
+    return dialect, path, directory, size
 
 
 def collect_notice(pin, archive):
@@ -136,6 +153,7 @@ def collect_notice(pin, archive):
     wanted = f"{root}/{pin.notice_path}"
     seen = set()
     selected = None
+    archive_dialect = None
     offset = 0
     while offset + BLOCK <= end:
         header = raw[offset:offset + BLOCK]
@@ -147,7 +165,10 @@ def collect_notice(pin, archive):
             start, size = selected
             body = memoryview(raw)[start:start + size]
             return NoticeReceipt(pin, size, hashlib.sha256(body).hexdigest())
-        path, directory, size = member(header)
+        dialect, path, directory, size = member(header)
+        if archive_dialect is None:
+            archive_dialect = dialect
+        require(dialect == archive_dialect, "mixed tar header dialects")
         segments = parts(path)
         require(segments[0] == root and (len(segments) > 1 or directory), "wrong package root")
         folded = path.lower()  # ASCII only; selection itself remains case-sensitive.
