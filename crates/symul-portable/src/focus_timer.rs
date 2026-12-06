@@ -71,8 +71,7 @@ impl FocusTimer {
         let state = match self.phase {
             Phase::Ready => State::Ready,
             Phase::Running { deadline } => {
-                let remaining =
-                    deadline.saturating_sub(self.last_sample.unwrap_or(Duration::ZERO));
+                let remaining = deadline.saturating_sub(self.last_sample.unwrap_or(Duration::ZERO));
                 let remaining_seconds =
                     remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
                 State::Running { remaining_seconds }
