@@ -17,8 +17,8 @@ cleanup() {
   trap - EXIT
   if (( rc )); then
     printf 'Menu recently closed failed at %s.\n' "$phase" >&2
-    for log in requests paint.log ocr.log browser.log wm.log; do
-      [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
+    for log in requests paint.log pointer.log browser.log wm.log; do
+      [[ ! -f "$scratch/$log" ]] || tail -n "$([[ "$log" == pointer.log ]] && echo 25 || echo 18)" "$scratch/$log" >&2
     done
   fi
   for pid in "$browser" "$server" "$wm"; do
@@ -143,6 +143,8 @@ x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
 x.XCloseDisplay.argtypes = [ptr]
 x.XGetGeometry.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(ii), c.POINTER(ii)] + [c.POINTER(uu)]*4
 x.XGetGeometry.restype = ii
+x.XQueryPointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid)] + [c.POINTER(ii)]*4 + [c.POINTER(uu)]
+x.XQueryPointer.restype = ii
 x.XGetImage.argtypes, x.XGetImage.restype = [ptr, wid, ii, ii, uu, uu, wid, ii], ptr
 x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
 x.XDestroyImage.argtypes = [ptr]
@@ -165,7 +167,7 @@ def start(stripe):
             return y
     return None
 
-def word_box(rows, left, top, label):
+def word_box(rows, left, top, label=None):
     width, height, scale = len(rows[0]), len(rows), 4
     data = b"".join(
         bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
@@ -177,6 +179,8 @@ def word_box(rows, left, top, label):
     words = [f for line in response.stdout.decode().splitlines()
              if len(f := line.split("\t")) == 12 and f[0] == "5"]
     text = "".join(re.sub(r"[^a-z]", "", f[11].casefold()) for f in words)
+    if label is None:
+        return text
     if text != label or not words:
         raise SystemExit(f"expected synthetic label {label!r}, saw {text!r}")
     boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
@@ -207,7 +211,36 @@ try:
         base, mode = int(sys.argv[3]), sys.argv[4]
         if base not in (86, 87):
             raise SystemExit(f"invalid closed-page base {base}")
-        if mode in ("menu-recent", "menu-cutoff", "menu-compact"):
+        if mode == "pointer":
+            if expected_width != 456 or edge != base+102 or len(sys.argv) != 7:
+                raise SystemExit("pointer must be measured over the exact wide Menu")
+            root_x, root_y, local_x, local_y, child, mask = ii(), ii(), ii(), ii(), wid(), uu()
+            if not x.XQueryPointer(d, xid, c.byref(root), c.byref(child), c.byref(root_x),
+                                   c.byref(root_y), c.byref(local_x), c.byref(local_y),
+                                   c.byref(mask)):
+                raise SystemExit("pointer is not on the same display as the owned client")
+            expected = tuple(map(int, sys.argv[5:7]))
+            current = (local_x.value, local_y.value)
+            print(f"owned client {xid}: pointer {current}, expected {expected}")
+            if current != expected:
+                raise SystemExit("pointer motion did not reach the intended local point")
+        elif mode == "pointer-diagnostic":
+            if expected_width != 456:
+                raise SystemExit("diagnostic requires the exact wide client")
+            print(f"post-click deck growth: {edge-base}")
+            # Distinct regions: stock Menu rows, Recent header/status and two
+            # possible result bands. Diagnostics cannot pass any assertion.
+            crops = [("menu window", 8, base+4, 112, 28),
+                     ("menu recent", 302, base+39, 136, 26),
+                     ("menu close", 214, base+73, 72, 24),
+                     ("picker status", 8, base+6, 316, 28),
+                     ("picker mode", 330, base+6, 116, 28),
+                     ("picker first", 8, base+42, 440, 24),
+                     ("picker second", 8, base+70, 440, 24)]
+            for tag, left, top, width, height in crops:
+                if top+height <= edge:
+                    print(f"{tag}: {word_box(pixels(left, top, width, height), left, top)!r}")
+        elif mode in ("menu-recent", "menu-cutoff", "menu-compact"):
             if edge != base+102:
                 raise SystemExit(f"the stock Menu edge moved from {base}+102 to {edge}")
             if mode == "menu-recent" and expected_width == 456:
@@ -287,11 +320,35 @@ baseline=$'/a\n/seed\n/remote'
 requests_are "$baseline" || fail 'Unexpected setup requests.'
 
 phase='measured menu label opens only the native Recent projection'
-front "$first" && open_menu "$first" 456 && wait_for 8 button_hit "$first" &&
-  point "$first" "$hit_x" "$hit_y" &&
-  wait_for 8 probe "$first" 456 "$stock_base" recent-row &&
-  current_page "$first" 'Active Page' && title "$other" 'Other Page' && requests_are "$baseline" ||
+front "$first" && open_menu "$first" 456 && wait_for 8 button_hit "$first" ||
+  fail 'Could not identify the exact painted Recent command.'
+xdo mousemove --window "$first" "$hit_x" "$hit_y" &&
+  probe "$first" 456 "$stock_base" pointer "$hit_x" "$hit_y" >>"$scratch/pointer.log" &&
+  at "$first" && xdo click 1 ||
+  fail 'The pointer did not reach the correct owned client and label.'
+if ! wait_for 8 probe "$first" 456 "$stock_base" recent-row; then
+  {
+    cat "$scratch/paint.log"
+    probe "$first" 456 "$stock_base" pointer-diagnostic || true
+    if probe "$first" 456 "$stock_base" menu-recent; then
+      # Only with the original specific menu measured, try a distinct physical
+      # keyboard route. Even if it works, this run still fails pointer proof.
+      if key "$first" Escape && open_menu "$first" 456 &&
+        key "$first" Tab && key "$first" Tab && key "$first" Tab && key "$first" Tab &&
+        key "$first" Return &&
+        wait_for 8 probe "$first" 456 "$stock_base" recent-row; then
+        echo 'Keyboard control opened the exact Recent row after pointer rejection.'
+        key "$first" Escape || true
+      else
+        echo 'Keyboard control did not open the exact Recent row after pointer rejection.'
+        probe "$first" 456 "$stock_base" pointer-diagnostic || true
+      fi
+    fi
+  } >>"$scratch/pointer.log" 2>&1
   fail 'The real pointer did not open the one-row projection without navigation.'
+fi
+current_page "$first" 'Active Page' && title "$other" 'Other Page' && requests_are "$baseline" ||
+  fail 'Opening Recent changed document ownership or made a request.'
 key "$first" Escape && wait_for 8 closed "$first" 456 &&
   key "$first" Return && wait_for 8 probe "$first" 456 "$measured" live &&
   key "$first" Escape && wait_for 8 closed "$first" 456 && requests_are "$baseline" ||
