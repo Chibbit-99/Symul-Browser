@@ -95,8 +95,8 @@ fn a_competing_create_never_overwrites_the_winning_snapshot() {
             barrier.wait();
             (snapshot.clone(), writer.create(&snapshot))
         };
-        let a = scope.spawn(|| run("Alpha"));
-        let b = scope.spawn(|| run("Bravo"));
+        let a = scope.spawn(move || run("Alpha"));
+        let b = scope.spawn(move || run("Bravo"));
         [a.join().unwrap(), b.join().unwrap()]
     });
     let winners: Vec<_> = results
