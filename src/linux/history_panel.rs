@@ -6,6 +6,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul_library_model::tab_history::{MAX_QUERY_BYTES, Snapshot};
 
@@ -18,6 +19,8 @@ const NEXT: i32 = 825;
 const STATUS: i32 = 826;
 const KEY_ESCAPE: i32 = 27;
 const KEY_ENTER: i32 = 13;
+const KEY_PAGE_UP: i32 = 33;
+const KEY_PAGE_DOWN: i32 = 34;
 const PAGE_ROWS: usize = 3;
 
 #[derive(Clone)]
@@ -522,24 +525,9 @@ impl Driver {
             self.dismiss(true);
             return;
         }
-        {
-            let Ok(mut state) = self.session.try_borrow_mut() else {
-                return;
-            };
-            let Some(session) = state.as_mut() else {
-                return;
-            };
-            session.page = match command {
-                Command::Previous => session.page.saturating_sub(1),
-                Command::Next => session.page.saturating_add(1),
-                _ => return,
-            };
-        }
-        if !self.refresh(ui) {
-            self.dismiss(false);
+        if !self.step_page(ui, &window, command) {
             return;
         }
-        window.layout();
         if expected.is_enabled() == 0 {
             let other = if command == Command::Previous {
                 &ui.next
@@ -552,6 +540,52 @@ impl Driver {
                 ui.input.request_focus();
             }
         }
+    }
+
+    fn page_from_filter(&self, field: &Textfield, command: Command) -> bool {
+        let Some((ui, window)) = self.live_controls() else {
+            return false;
+        };
+        if field.is_valid() == 0
+            || field.is_drawn() == 0
+            || field.is_enabled() == 0
+            || field.has_focus() == 0
+            || !same(&View::from(field), &View::from(&ui.input))
+        {
+            return false;
+        }
+        let pager = match command {
+            Command::Previous => &ui.previous,
+            Command::Next => &ui.next,
+            _ => return false,
+        };
+        if pager.is_enabled() != 0 {
+            self.step_page(ui, &window, command);
+        }
+        // An edge is a no-op, not a fallback to a different action.
+        true
+    }
+
+    fn step_page(&self, ui: &Controls, window: &Window, command: Command) -> bool {
+        {
+            let Ok(mut state) = self.session.try_borrow_mut() else {
+                return false;
+            };
+            let Some(session) = state.as_mut() else {
+                return false;
+            };
+            session.page = match command {
+                Command::Previous => session.page.saturating_sub(1),
+                Command::Next => session.page.saturating_add(1),
+                _ => return false,
+            };
+        }
+        if !self.refresh(ui) {
+            self.dismiss(false);
+            return false;
+        }
+        window.layout();
+        true
     }
 
     fn defer_blur(self: &Rc<Self>) {
@@ -606,6 +640,29 @@ enum Command {
     Done,
     Previous,
     Next,
+}
+
+// Native Views sends a non-character KeyPressed as RAWKEYDOWN; do not
+// accept a second phase, modified/system keys, keypad aliases or repeats.
+fn filter_page_key(event: &KeyEvent) -> Option<Command> {
+    const OTHER_FLAGS: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0
+        | EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0;
+    if event.type_ != KeyEventType::RAWKEYDOWN
+        || event.is_system_key != 0
+        || event.modifiers & OTHER_FLAGS != 0
+    {
+        return None;
+    }
+    match event.windows_key_code {
+        KEY_PAGE_UP => Some(Command::Previous),
+        KEY_PAGE_DOWN => Some(Command::Next),
+        _ => None,
+    }
 }
 
 fn button(
@@ -699,7 +756,10 @@ wrap_textfield_delegate! {
             match event.windows_key_code {
                 KEY_ESCAPE => i32::from(driver.dismiss(true)),
                 KEY_ENTER => 1,
-                _ => 0,
+                _ => i32::from(
+                    filter_page_key(event)
+                        .is_some_and(|command| driver.page_from_filter(field, command)),
+                ),
             }
         }
     }
@@ -754,6 +814,46 @@ mod tests {
         assert_eq!(last.rows[0].as_deref(), Some("local.test · One"));
         assert!(last.rows[1..].iter().all(Option::is_none));
         assert!(last.can_previous && !last.can_next);
+    }
+
+    #[test]
+    fn pager_key_accepts_only_unmodified_physical_nonrepeating_page_keys() {
+        let mut event = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            windows_key_code: KEY_PAGE_DOWN,
+            ..KeyEvent::default()
+        };
+        assert!(filter_page_key(&event) == Some(Command::Next));
+        event.windows_key_code = KEY_PAGE_UP;
+        assert!(filter_page_key(&event) == Some(Command::Previous));
+
+        for flag in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+            EventFlags::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            event.modifiers = flag.0;
+            assert!(filter_page_key(&event).is_none());
+        }
+        event.modifiers = 0;
+        event.is_system_key = 1;
+        assert!(filter_page_key(&event).is_none());
+        event.is_system_key = 0;
+        for phase in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = phase;
+            assert!(filter_page_key(&event).is_none());
+        }
+        event.type_ = KeyEventType::RAWKEYDOWN;
+        event.windows_key_code = KEY_ENTER;
+        assert!(filter_page_key(&event).is_none());
     }
 
     #[test]
