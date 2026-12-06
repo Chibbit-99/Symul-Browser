@@ -59,14 +59,8 @@ enum Phase {
     Down(Receipt),
     Up,
     AwaitRevokedUp(Receipt),
-    Drained {
-        release_time: i64,
-        generation: u64,
-    },
-    Rearmed {
-        release_time: i64,
-        generation: u64,
-    },
+    Drained { release_time: i64, generation: u64 },
+    Rearmed { release_time: i64, generation: u64 },
     RecoveryUp(Receipt),
     Right,
     Verified,
@@ -387,11 +381,16 @@ pub(super) fn restore(window: &Window, button: &Button) -> bool {
         let (fixture, phase, _) = state()?;
         let next = match phase {
             Phase::LateObserved => Phase::Ready,
-            Phase::Drained { release_time, generation }
-                if fixture.recovery_documents_match()
-                    && layout_generation(&fixture) == Some(generation) =>
+            Phase::Drained {
+                release_time,
+                generation,
+            } if fixture.recovery_documents_match()
+                && layout_generation(&fixture) == Some(generation) =>
             {
-                Phase::Rearmed { release_time, generation }
+                Phase::Rearmed {
+                    release_time,
+                    generation,
+                }
             }
             _ => return None,
         };
@@ -409,7 +408,9 @@ pub(super) fn restore(window: &Window, button: &Button) -> bool {
         .then_some(next)
     })();
     if matches!(restore, Some(Phase::Rearmed { .. })) {
-        println!("Split pointer recovery: physical Apply rearmed the settled layout and restored left focus.");
+        println!(
+            "Split pointer recovery: physical Apply rearmed the settled layout and restored left focus."
+        );
     } else if restore.is_some() {
         println!("Split pointer: left native owner restored for physical click.");
     } else {
@@ -471,9 +472,17 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
     };
     match (phase, event.type_) {
         (Phase::Ready | Phase::Rearmed { .. }, MouseInputEventType::DOWN) => {
-            let recovery_generation = if let Phase::Rearmed { release_time, generation } = phase {
-                if !fresh_down(release_time, generation, event.timestamp, layout_generation(&fixture))
-                    || !fixture.recovery_documents_match()
+            let recovery_generation = if let Phase::Rearmed {
+                release_time,
+                generation,
+            } = phase
+            {
+                if !fresh_down(
+                    release_time,
+                    generation,
+                    event.timestamp,
+                    layout_generation(&fixture),
+                ) || !fixture.recovery_documents_match()
                 {
                     fail("fresh recovery down did not match the settled generation");
                     return;
@@ -518,7 +527,9 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                 if recovery_generation.is_some() {
                     println!("Split pointer recovery: newer down kept the toolbar on the left.");
                 } else {
-                    println!("Split pointer: down witnessed while toolbar still belongs to the left.");
+                    println!(
+                        "Split pointer: down witnessed while toolbar still belongs to the left."
+                    );
                 }
             }
         }
@@ -548,10 +559,15 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                     generation,
                 },
             ) {
-                println!("Split pointer recovery: revoked release drained without a toolbar action.");
+                println!(
+                    "Split pointer recovery: revoked release drained without a toolbar action."
+                );
             }
         }
-        (Phase::AwaitRevokedUp(_), MouseInputEventType::DOWN | MouseInputEventType::CONTEXT_MENU)
+        (
+            Phase::AwaitRevokedUp(_),
+            MouseInputEventType::DOWN | MouseInputEventType::CONTEXT_MENU,
+        )
         | (Phase::Rearmed { .. }, MouseInputEventType::UP) => {
             fail("crossed recovery gesture lacked a new press");
         }
@@ -592,7 +608,8 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
             | MouseInputEventType::DOWN
             | MouseInputEventType::CONTEXT_MENU,
         )
-        | (Phase::Up | Phase::RecoveryUp(_), MouseInputEventType::DOWN | MouseInputEventType::UP) => {
+        | (Phase::Up | Phase::RecoveryUp(_), MouseInputEventType::DOWN | MouseInputEventType::UP) =>
+        {
             fail("a second or ambiguous gesture invalidated the candidate");
         }
         _ => {}
@@ -648,7 +665,9 @@ fn verify_release(expected: Phase) {
         return;
     }
     if fixture.recovery.is_some() {
-        println!("Split pointer recovery: newer matched release projected the right native toolbar.");
+        println!(
+            "Split pointer recovery: newer matched release projected the right native toolbar."
+        );
     }
     println!("Split pointer: matched release projected the right native toolbar.");
 }
