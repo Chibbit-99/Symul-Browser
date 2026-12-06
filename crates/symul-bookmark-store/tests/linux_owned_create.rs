@@ -36,11 +36,20 @@ fn explicit_first_create_is_private_and_reopens_without_a_staging_entry() {
     owner_dir(&path);
     let snapshot = sample("Synthetic first bookmark");
     let writer = FirstBookmarkWriter::open(&path).unwrap();
-    assert_eq!(writer.create(&snapshot).unwrap(), CreateOutcome::CreatedAndSynced);
+    assert_eq!(
+        writer.create(&snapshot).unwrap(),
+        CreateOutcome::CreatedAndSynced
+    );
     let entry = path.join(DATA_FILE);
-    assert_eq!(fs::metadata(entry).unwrap().permissions().mode() & 0o7777, 0o600);
+    assert_eq!(
+        fs::metadata(entry).unwrap().permissions().mode() & 0o7777,
+        0o600
+    );
     drop(writer);
-    assert_eq!(OwnedBookmarkDirectory::open(&path).unwrap().read().unwrap(), snapshot);
+    assert_eq!(
+        OwnedBookmarkDirectory::open(&path).unwrap().read().unwrap(),
+        snapshot
+    );
     assert!(!path.join(STAGING_FILE).exists());
 }
 
@@ -53,12 +62,18 @@ fn any_existing_destination_or_pending_name_is_left_unchanged() {
     let data = path.join(DATA_FILE);
     let pending = path.join(STAGING_FILE);
     fs::write(&data, b"foreign non-json").unwrap();
-    assert!(matches!(writer.create(&sample("New")), Err(Error::ChangedOnDisk)));
+    assert!(matches!(
+        writer.create(&sample("New")),
+        Err(Error::ChangedOnDisk)
+    ));
     assert_eq!(fs::read(&data).unwrap(), b"foreign non-json");
     assert!(!pending.exists());
     fs::remove_file(&data).unwrap();
     symlink("missing", &data).unwrap();
-    assert!(matches!(writer.create(&sample("New")), Err(Error::ChangedOnDisk)));
+    assert!(matches!(
+        writer.create(&sample("New")),
+        Err(Error::ChangedOnDisk)
+    ));
     assert_eq!(fs::read_link(&data).unwrap(), Path::new("missing"));
     fs::remove_file(&data).unwrap();
     fs::write(&pending, b"foreign pending").unwrap();
@@ -84,7 +99,10 @@ fn a_competing_create_never_overwrites_the_winning_snapshot() {
         let b = scope.spawn(|| run("Bravo"));
         [a.join().unwrap(), b.join().unwrap()]
     });
-    let winners: Vec<_> = results.iter().filter(|(_, result)| result.is_ok()).collect();
+    let winners: Vec<_> = results
+        .iter()
+        .filter(|(_, result)| result.is_ok())
+        .collect();
     assert_eq!(winners.len(), 1);
     let current = OwnedBookmarkDirectory::open(&path).unwrap().read().unwrap();
     assert_eq!(&current, &winners[0].0);

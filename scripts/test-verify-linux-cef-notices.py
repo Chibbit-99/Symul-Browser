@@ -13,6 +13,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest.mock import patch
 
 SUBJECT = runpy.run_path(str(Path(__file__).with_name("verify-linux-cef-notices.py")))
 ROOT = SUBJECT["ROOT"]
@@ -20,6 +21,8 @@ LICENSE = b"synthetic bytes; not the CEF license\n"
 CREDITS = b"<!doctype html><title>fake synthetic credits only</title>"
 L = ROOT + "/LICENSE.txt"
 C = ROOT + "/CREDITS.html"
+B = ROOT + "/Release/libcef.so"
+LIB_BYTES = b"inert containment fixture; not a shared library\n"
 
 
 def sha(raw):
@@ -49,11 +52,12 @@ def fixture_policy(packed, **overrides):
                    license_bytes=len(LICENSE), license_sha256=sha(LICENSE), **overrides)
 
 
-def verify(packed, *, policy=None, outer=None, credits=None, stream=None):
+def verify(packed, *, policy=None, outer=None, credits=None, stream=None, libcef=None):
     return SUBJECT["verify"](
         BytesIO(packed) if stream is None else stream,
         sha(packed) if outer is None else outer,
         sha(CREDITS) if credits is None else credits,
+        libcef_pin=libcef,
         policy=fixture_policy(packed) if policy is None else policy,
     )
 
@@ -75,6 +79,103 @@ class NoticePreflightTest(unittest.TestCase):
         self.assertGreater(len(path), 100)
         got = verify(bz2.compress(tar_bytes([(path, b"inert header")])))
         self.assertEqual(set(got["notice_members"]), {"LICENSE.txt", "CREDITS.html"})
+
+    def test_opt_in_libcef_binding_only_compares_the_short_regular_member(self):
+        expected_flattened = sha(LIB_BYTES)
+        for dialect in (tarfile.GNU_FORMAT, tarfile.USTAR_FORMAT):
+            with self.subTest(dialect=dialect):
+                self.assertLess(len(B), 100)
+                packed = bz2.compress(tar_bytes([(B, LIB_BYTES)], dialect=dialect))
+                notice_only = verify(packed)
+                self.assertNotIn("runtime_member", notice_only)
+                got = verify(packed, libcef=expected_flattened)
+                self.assertEqual(got.pop("runtime_member"), {
+                    "source_member": "Release/libcef.so",
+                    "flattened_name": "libcef.so",
+                    "bytes": len(LIB_BYTES),
+                    "sha256": expected_flattened,
+                })
+                self.assertEqual(got, notice_only)
+
+    def test_opt_in_does_not_accept_mismatched_or_missing_flattened_identity(self):
+        packed = bz2.compress(tar_bytes([(B, LIB_BYTES)]))
+        altered = b"X" + LIB_BYTES[1:]
+        with self.assertRaisesRegex(ValueError, "differs from the independent flattened"):
+            verify(packed, libcef=sha(altered))
+        with self.assertRaisesRegex(ValueError, "Missing exact Release/libcef.so"):
+            verify(bz2.compress(tar_bytes()), libcef=sha(LIB_BYTES))
+        with patch.object(bz2, "BZ2Decompressor", wraps=bz2.BZ2Decompressor) as decoder:
+            with self.assertRaisesRegex(ValueError, "independent lowercase SHA-256 pin"):
+                verify(packed, libcef="wrong")
+            with self.assertRaisesRegex(ValueError, "Archive SHA-256 differs"):
+                verify(packed, outer="0" * 64, libcef=sha(LIB_BYTES))
+            decoder.assert_not_called()
+
+    def test_opt_in_rejects_aliases_even_after_exact_member(self):
+        for alias in (
+            ROOT + "/libcef.so", ROOT + "/release/libcef.so",
+            ROOT + "/Release/LibCef.so", ROOT + "/Resources/libcef.so",
+            ROOT + "/sdk/" + "subdir/" * 10 + "libcef.so",
+        ):
+            with self.subTest(alias=alias):
+                packed = bz2.compress(tar_bytes([(B, LIB_BYTES), (alias, LIB_BYTES)]))
+                # The original notice-only format neither selects nor binds a library.
+                self.assertNotIn("runtime_member", verify(packed))
+                with self.assertRaisesRegex(ValueError, "libcef.so path or case alias"):
+                    verify(packed, libcef=sha(LIB_BYTES))
+        with self.assertRaisesRegex(ValueError, "Duplicate archive member"):
+            verify(bz2.compress(tar_bytes([(B, LIB_BYTES), (B, LIB_BYTES)])),
+                   libcef=sha(LIB_BYTES))
+
+    def test_opt_in_rejects_a_link_empty_or_alternative_short_header(self):
+        for kind in (tarfile.DIRTYPE, tarfile.SYMTYPE, tarfile.LNKTYPE):
+            member = tarfile.TarInfo(B)
+            member.type = kind
+            if kind != tarfile.DIRTYPE:
+                member.linkname = C
+            with self.subTest(kind=kind), self.assertRaisesRegex(
+                ValueError, "Unsupported tar record|nonempty short regular"
+            ):
+                verify(bz2.compress(tar_bytes([(member, b"")])), libcef=sha(LIB_BYTES))
+        with self.assertRaisesRegex(ValueError, "nonempty short regular"):
+            verify(bz2.compress(tar_bytes([(B, b"")])), libcef=sha(LIB_BYTES))
+
+        def rewrite(offset, value, dialect):
+            raw = bytearray(tar_bytes([(B, LIB_BYTES)], dialect=dialect))
+            block = 5 * 512  # root, then two one-block notice bodies and their headers
+            raw[block + offset:block + offset + len(value)] = value
+            raw[block + 148:block + 156] = b" " * 8
+            digest = sum(raw[block:block + 512])
+            raw[block + 148:block + 156] = f"{digest:06o}".encode("ascii") + b"\0 "
+            return bz2.compress(raw)
+
+        with self.assertRaisesRegex(ValueError, "Unsupported GNU metadata"):
+            verify(rewrite(482, b"1", tarfile.GNU_FORMAT), libcef=sha(LIB_BYTES))
+        # Independently forge a USTAR path-prefix alias of the same logical
+        # leaf. It is syntactically readable, but not the one short identity.
+        raw = bytearray(tar_bytes([(B, LIB_BYTES)], dialect=tarfile.USTAR_FORMAT))
+        block = 5 * 512
+        raw[block:block + 100] = b"libcef.so".ljust(100, b"\0")
+        raw[block + 345:block + 500] = (ROOT + "/Release").encode().ljust(155, b"\0")
+        raw[block + 148:block + 156] = b" " * 8
+        digest = sum(raw[block:block + 512])
+        raw[block + 148:block + 156] = f"{digest:06o}".encode("ascii") + b"\0 "
+        with self.assertRaisesRegex(ValueError, "nonempty short regular"):
+            verify(bz2.compress(raw), libcef=sha(LIB_BYTES))
+
+    def test_opt_in_never_emits_a_receipt_before_notices_and_end_of_archive(self):
+        raw = tar_bytes([(B, LIB_BYTES)])
+        packed = bz2.compress(raw)
+        for damaged, reason in (
+            (packed[:-7], "Truncated BZip2"),
+            (packed + bz2.compress(b"late"), "trailing compressed data"),
+            (bz2.compress(raw + b"damaged end"), "trailing tar data"),
+            (bz2.compress(tar_bytes([(B, LIB_BYTES)],
+                                    notices=[(L, LICENSE), (C, b"other credits")])),
+             "credits differ"),
+        ):
+            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, reason):
+                verify(damaged, libcef=sha(LIB_BYTES))
 
     def test_catalog_consistency_cannot_cover_a_bad_outer_pin(self):
         packed = bz2.compress(tar_bytes())

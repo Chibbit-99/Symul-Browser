@@ -1,16 +1,19 @@
 //! First-write-only initialization using the verified Linux directory descriptor.
+use super::{OwnedBookmarkDirectory, verify_file, verify_same_file};
+use crate::{DATA_FILE, Error, FORMAT_VERSION, MAX_FILE_BYTES, Record, STAGING_FILE, Snapshot};
+use rustix::{
+    fs::{
+        AtFlags, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, openat, renameat_with, statat,
+        unlinkat,
+    },
+    io::Errno,
+};
+use serde::Serialize;
 use std::{
     fs::File,
     io::{self, Write},
     path::Path,
 };
-use rustix::{
-    fs::{AtFlags, Mode, OFlags, RenameFlags, fchmod, fstat, fsync, openat, renameat_with, statat, unlinkat},
-    io::Errno,
-};
-use serde::Serialize;
-use super::{OwnedBookmarkDirectory, verify_file, verify_same_file};
-use crate::{DATA_FILE, Error, FORMAT_VERSION, MAX_FILE_BYTES, Record, STAGING_FILE, Snapshot};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CreateOutcome {
@@ -50,13 +53,17 @@ impl FirstBookmarkWriter {
         }
 
         let mut bytes = BoundedBytes::default();
-        serde_json::to_writer_pretty(&mut bytes, &Document {
-            version: FORMAT_VERSION,
-            records: snapshot.records(),
-        })?;
+        serde_json::to_writer_pretty(
+            &mut bytes,
+            &Document {
+                version: FORMAT_VERSION,
+                records: snapshot.records(),
+            },
+        )?;
         bytes.write_all(b"\n")?;
         let permissions = Mode::RUSR | Mode::WUSR;
-        let flags = OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+        let flags =
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         let fd = openat(directory, STAGING_FILE, flags, permissions).map_err(io::Error::from)?;
         let mut pending = Pending {
             directory,
@@ -71,14 +78,20 @@ impl FirstBookmarkWriter {
         pending.file.sync_all()?;
         self.verify_writable()?;
         let staged = fstat(&pending.file).map_err(io::Error::from)?;
-        let named = statat(directory, STAGING_FILE, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(io::Error::from)?;
+        let named =
+            statat(directory, STAGING_FILE, AtFlags::SYMLINK_NOFOLLOW).map_err(io::Error::from)?;
         verify_file(&staged, self.0.uid)?;
         verify_file(&named, self.0.uid)?;
         verify_same_file(&staged, &named)?;
         // Atomically refuse all existing final entries, including malformed
         // stores and dangling symlinks. There is no fallback rename path.
-        match renameat_with(directory, STAGING_FILE, directory, DATA_FILE, RenameFlags::NOREPLACE) {
+        match renameat_with(
+            directory,
+            STAGING_FILE,
+            directory,
+            DATA_FILE,
+            RenameFlags::NOREPLACE,
+        ) {
             Ok(()) => {}
             Err(Errno::EXIST) => return Err(Error::ChangedOnDisk),
             Err(error) => return Err(io::Error::from(error).into()),
@@ -97,7 +110,9 @@ impl FirstBookmarkWriter {
         self.0.verify_directory()?;
         let stat = fstat(&self.0.directory).map_err(io::Error::from)?;
         if stat.st_mode & 0o7777 != 0o700 {
-            return Err(Error::InvalidData("bookmark directory must be owner-writable"));
+            return Err(Error::InvalidData(
+                "bookmark directory must be owner-writable",
+            ));
         }
         Ok(())
     }
