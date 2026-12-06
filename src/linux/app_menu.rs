@@ -9,7 +9,8 @@ use cef::*;
 use symul_chrome::{TabId, TabMove};
 
 use super::{
-    appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, tab_audio, tabs::Tabs,
+    appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, focus_timer, tab_audio,
+    tabs::Tabs,
 };
 
 mod about;
@@ -94,6 +95,7 @@ pub(super) struct AppMenu {
     tab_bar_appearance: LabelButton,
     history: LabelButton,
     close_tab: LabelButton,
+    focus_timer: LabelButton,
     recent: LabelButton,
     recent_browser: Rc<Cell<Option<i32>>>,
     new_window: LabelButton,
@@ -227,6 +229,12 @@ impl AppMenu {
         appearance_row.add_child_view(Some(&mut View::from(&tab_bar_appearance)));
         appearance_row.add_child_view(Some(&mut View::from(&history)));
         appearance_row.add_child_view(Some(&mut View::from(&close_tab)));
+        // 299px existing row + 6px gap + 112px timer = 417px. Preserve
+        // the existing controls and give the new entry 15px headroom.
+        let focus_timer = focus_timer::menu_button(&tabs)?;
+        focus_timer.set_enabled(0);
+        focus_timer.set_visible(0);
+        appearance_row.add_child_view(Some(&mut View::from(&focus_timer)));
         let window_row = panel_create(None)?;
         window_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
@@ -292,6 +300,7 @@ impl AppMenu {
             tab_bar_appearance,
             history,
             close_tab,
+            focus_timer,
             recent,
             recent_browser: Rc::new(Cell::new(None)),
             new_window,
@@ -359,6 +368,7 @@ impl AppMenu {
         self.panel.set_visible(1);
         self.sync_recent(window);
         self.sync_tab_order(window);
+        self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
@@ -378,6 +388,8 @@ impl AppMenu {
             return false;
         }
         self.panel.set_visible(0);
+        self.focus_timer.set_enabled(0);
+        self.focus_timer.set_visible(0);
         self.recent.set_enabled(0);
         self.recent.set_visible(0);
         for button in &self.tab_order {
@@ -447,6 +459,33 @@ impl AppMenu {
         }) {
             window.layout();
         }
+    }
+
+    pub(super) fn sync_focus_timer(&self, window: &Window) {
+        if !self.is_open() {
+            return;
+        }
+        let show = focus_timer::fits(window)
+            && self
+                .tabs
+                .upgrade()
+                .and_then(|tabs| tabs.focus_timer_owner(window))
+                .is_some();
+        if !show && self.focus_timer.has_focus() != 0 {
+            self.items[usize::from(self.items[0].is_enabled() == 0)].request_focus();
+        }
+        self.focus_timer.set_enabled(i32::from(show));
+        self.focus_timer.set_visible(i32::from(show));
+    }
+
+    pub(super) fn accepts_focus_timer(&self, window: &Window, button: &Button) -> bool {
+        self.is_open()
+            && self.panel.is_drawn() != 0
+            && focus_timer::fits(window)
+            && focus_timer::exact_control(window, &self.focus_timer, button)
+            && button
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[2].is_same(Some(&mut parent)) != 0)
     }
 
     pub(super) fn sync_recent(&self, window: &Window) {
@@ -539,6 +578,7 @@ impl AppMenu {
         self.appearance.apply_tab(&self.tab_bar_appearance, false);
         self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
+        self.appearance.apply_tab(&self.focus_timer, false);
         self.appearance.apply_tab(&self.recent, false);
         self.appearance.apply_tab(&self.new_window, false);
         self.appearance.apply_tab(&self.page_audio, false);

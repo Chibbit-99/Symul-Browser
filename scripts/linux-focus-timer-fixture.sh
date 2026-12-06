@@ -1,0 +1,603 @@
+#!/usr/bin/env bash
+# Physical Focus timer on the two owned windows of authenticated Ubuntu Xvfb.
+set -euo pipefail
+phase='startup'
+fail() { printf 'Focus timer (%s): %s\n' "$phase" "$*" >&2; exit 1; }
+[[ $# == 2 && "$1" == /* && -x "$1" && "$2" == /*/libcef.so && -r "$2" ]] ||
+  fail 'Pass the ordinary Symul executable and pinned libcef.so.'
+[[ "$UID" != 0 && ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n ${XAUTHORITY:-} ]] ||
+  fail 'Use private authenticated Xvfb as a non-root user.'
+for tool in python3 xdotool openbox timeout tesseract; do command -v "$tool" >/dev/null; done
+# Refuse native input and paint inspection on any X server
+# other than the isolated Xvfb already started by our own wrapper.
+python3 - <<'DISPLAY_CHECK' || fail 'Could not attest the dedicated Xvfb.'
+import os
+from pathlib import Path
+import re
+
+
+def proc(pid):
+    return Path("/proc") / str(pid)
+
+
+def cmdline(pid):
+    root = proc(pid)
+    if root.stat().st_uid != os.geteuid():
+        return []
+    return root.joinpath("cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+
+
+def parent(pid):
+    # comm is parenthesized and may itself contain spaces or parentheses.
+    return int(proc(pid).joinpath("stat").read_text().rsplit(")", 1)[1].split()[1])
+
+
+def private_xvfb():
+    display = os.environ.get("DISPLAY", "")
+    if not re.fullmatch(r":[0-9]{1,6}(?:\.0)?", display):
+        return False
+    auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
+    if auth.stat().st_uid != os.geteuid() or not auth.is_file():
+        return False
+    pid = os.getppid()
+    for _ in range(5):
+        if pid <= 1:
+            return False
+        argv = cmdline(pid)
+        if any(Path(os.fsdecode(v)).name == "xvfb-run" for v in argv[:2]):
+            matches = []
+            for child in (proc(pid) / "task" / str(pid) / "children").read_text().split():
+                try:
+                    args = cmdline(int(child))
+                except FileNotFoundError:
+                    continue
+                if not args or Path(os.fsdecode(args[0])).name != "Xvfb":
+                    continue
+                if display.split(".")[0].encode("ascii") not in args or b"-listen" in args:
+                    continue
+                if not any(a == b"-nolisten" and b == b"tcp" for a, b in zip(args, args[1:])):
+                    continue
+                paths = [Path(os.fsdecode(b)).resolve(strict=True)
+                         for a, b in zip(args, args[1:]) if a == b"-auth"]
+                if paths == [auth]:
+                    matches.append(child)
+            return len(matches) == 1
+        pid = parent(pid)
+    return False
+
+
+if os.geteuid() == 0 or not private_xvfb():
+    raise SystemExit("focus timer fixture requires the private Xvfb owned by this xvfb-run")
+DISPLAY_CHECK
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-focus-timer.XXXXXX")
+export TMPDIR="$scratch"
+wm='' server='' browser=''
+cleanup() {
+  local rc=$? pid
+  trap - EXIT
+  if (( rc )); then
+    printf 'Focus timer failed at %s.\n' "$phase" >&2
+    for log in requests paint.log browser.log wm.log; do
+      [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
+    done
+  fi
+  for pid in "$browser" "$server" "$wm"; do
+    [[ -n "$pid" ]] || continue
+    kill "$pid" 2>/dev/null || true
+    for _ in {1..20}; do
+      if ! jobs -pr | grep -Fxq -- "$pid"; then break; fi
+      sleep 0.1
+    done
+    if jobs -pr | grep -Fxq -- "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$scratch"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+wait_for() {
+  local end=$((SECONDS + $1)); shift
+  while (( SECONDS < end )); do
+    if "$@"; then return 0; fi
+    sleep 0.15
+  done
+  return 1
+}
+xdo() { timeout -k 1s 3s xdotool "$@"; }
+env -u LD_PRELOAD -u LD_LIBRARY_PATH timeout -k 3s 240s python3 \
+  "$here/linux-offline-x11-ready.py" start "$scratch/wm" "$(type -P openbox)" >"$scratch/wm.log" 2>&1 &
+wm=$!
+owns_wm() {
+  local pid
+  [[ -s "$scratch/wm" ]] && kill -0 "$wm" 2>/dev/null || return 1
+  pid=$(cat -- "$scratch/wm") || return 1
+  [[ "$pid" =~ ^[1-9][0-9]{0,9}$ ]] || return 1
+  timeout -k 1s 2s python3 "$here/linux-offline-x11-ready.py" verify "$pid" >/dev/null 2>&1
+}
+wait_for 25 owns_wm || fail 'Missing the exact owned window manager.'
+: >"$scratch/requests"
+python3 -u - "$scratch" <<'SERVER' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+import sys
+
+root = Path(sys.argv[1])
+routes = {"/primary": "Primary Ready"}
+lock = Lock()
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        route = self.path if (self.path in routes and
+                             self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}") else "unexpected"
+        with lock, (root / "requests").open("a", encoding="ascii") as record:
+            print(route, file=record)
+        if route == "unexpected":
+            self.send_error(409)
+            return
+        html = """<!doctype html><meta charset=utf-8><title>ROLE</title>
+<link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
+<style>html,body { margin: 0; width: 100%; height: 100%; background: #1d7358 }</style>
+<body tabindex="0">
+<script>
+document.addEventListener("keydown", event => {
+  if (event.isTrusted && !event.ctrlKey && !event.altKey && event.key === "v")
+    document.title = "Primary Focus";
+});
+</script>
+""".replace("ROLE", routes[route]).encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(html)
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+    pending = root / ".port-stage"
+    pending.write_text(str(server.server_port), encoding="ascii")
+    pending.replace(root / "port")
+    server.serve_forever()
+SERVER
+server=$!
+wait_for 8 test -s "$scratch/port" || fail 'Missing disposable loopback server.'
+port=$(cat -- "$scratch/port")
+[[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || fail 'Invalid loopback port.'
+root="http://127.0.0.1:$port"
+env -u LD_PRELOAD -u LD_LIBRARY_PATH SYMUL_CHROME_THEME=light \
+  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" "--start-url=$root/primary" \
+  >"$scratch/browser.log" 2>&1 &
+browser=$!
+
+owned() { [[ $(xdo getwindowpid "$1" 2>/dev/null) == "$browser" ]]; }
+at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus -f) == "$1" ]]; }
+front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
+key() { at "$1" && xdo key --clearmodifiers "$2"; }
+point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1" && xdo click 1; }
+park_pointer() { at "$1" && xdo mousemove --window "$1" 48 420 && at "$1"; }
+title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
+find_title() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" 2>/dev/null || true)
+  [[ ${#hits[@]} == 1 && ${hits[0]} =~ ^[1-9][0-9]*$ ]] && owned "${hits[0]}" || return 1
+  found=${hits[0]}
+}
+requests_are() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
+
+# Match the already passing stock About fixture's exact package-version witness.
+mapfile -t versions < <(sed -n 's/^version = "\([0-9A-Za-z.+-]*\)"$/\1/p' "$here/../Cargo.toml")
+[[ ${#versions[@]} == 1 && ${versions[0]} =~ ^[0-9]+\.[0-9]+\.[0-9]+([.+-][A-Za-z0-9.+-]+)?$ ]] ||
+  fail 'Expected one package version in the current trusted fixture source.'
+version=${versions[0]}
+
+# Witness exact owned client geometry and page edges at all three widths.
+probe() {
+  local surface
+  at "$1" || return 1
+  if [[ -n ${secondary:-} && "$1" == "$secondary" && "$1" != "$primary" ]]; then
+    title "$1" Start || return 1
+    surface=offline-start
+  elif [[ "$1" == "$primary" ]]; then
+    surface=solid-primary
+  else
+    return 1
+  fi
+  timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
+from collections import Counter
+import ctypes as c
+import re
+import subprocess
+import sys
+
+surface, version = sys.argv.pop(), sys.argv.pop()
+xid, expected_width = map(int, sys.argv[1:3])
+if expected_width not in (320, 431, 432) or not 0 < xid < 2**32:
+    raise SystemExit("invalid isolated window probe")
+if surface not in ("solid-primary", "offline-start") or (
+    surface == "offline-start" and expected_width != 432
+):
+    raise SystemExit("invalid fixture surface and width")
+x = c.CDLL("libX11.so.6")
+ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+x.XCloseDisplay.argtypes = [ptr]
+x.XGetGeometry.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(ii), c.POINTER(ii)] + [c.POINTER(uu)]*4
+x.XGetGeometry.restype = ii
+x.XQueryPointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid)] + [c.POINTER(ii)]*4 + [c.POINTER(uu)]
+x.XQueryPointer.restype = ii
+x.XGetImage.argtypes, x.XGetImage.restype = [ptr, wid, ii, ii, uu, uu, wid, ii], ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
+x.XDestroyImage.argtypes = [ptr]
+d = x.XOpenDisplay(None)
+if not d:
+    raise SystemExit("no dedicated display")
+
+def pixels(left, top, width, height):
+    img = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
+    if not img:
+        raise SystemExit("could not read exact synthetic pixels")
+    try:
+        return [[x.XGetPixel(img, u, v) & 0xFFFFFF for u in range(width)] for v in range(height)]
+    finally:
+        x.XDestroyImage(img)
+
+def local_pointer():
+    root, child = wid(), wid()
+    gx, gy, local_x, local_y, keys = ii(), ii(), ii(), ii(), uu()
+    if not x.XQueryPointer(d, xid, *(c.byref(v) for v in
+                           (root, child, gx, gy, local_x, local_y, keys))):
+        return None
+    return local_x.value, local_y.value
+
+
+def start(stripe, color):
+    for y in range(38, len(stripe)-9):
+        if all(pixel == color for row in stripe[y:y+10] for pixel in row):
+            return y
+    return None
+
+def caption(rgb, left, top):
+    # Crop only the dark-ink envelope within the bounded native row, then
+    # pad it so OCR sees the complete label with no neighboring widgets.
+    strong = [(x, y) for y, row in enumerate(rgb) for x, p in enumerate(row)
+              if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 160]
+    def reject(reason):
+        bounds = (
+            (min(x for x, y in strong), max(x for x, y in strong),
+             min(y for x, y in strong), max(y for x, y in strong))
+            if strong else None
+        )
+        runs = tuple(
+            sum((x, y)[axis] == position for x, y in strong)
+            for axis, position in
+            ((0, 0), (0, len(rgb[0])-1), (1, 0), (1, len(rgb)-1))
+        )
+        colors = Counter(rgb[y][x] for x, y in strong).most_common(5)
+        raise SystemExit(
+            f"{reason}: width={expected_width} base={sys.argv[3]} mode={sys.argv[4]} "
+            f"crop={left},{top},{len(rgb[0])},{len(rgb)} "
+            f"ink={len(strong)} extent={bounds} edge-counts={runs} "
+            f"dark-colors={[(f'{value:06x}', count) for value, count in colors]}"
+        )
+    if len(strong) < 12:
+        reject("the native timer row has no visible dark caption ink")
+    x0, x1 = min(x for x, y in strong), max(x for x, y in strong)
+    if not 1 <= x0 < x1 < len(rgb[0])-1:
+        reject("timer caption touches a neighbor crop boundary")
+    y0, y1 = min(y for x, y in strong), max(y for x, y in strong)
+    if not 1 <= y0 < y1 < len(rgb)-1:
+        reject("timer caption touches a neighboring row")
+    scale, pad = 4, 6
+    width = (x1-x0+1 + 2*pad)*scale
+    border = b"\xff" * width
+    rows = [border] * (pad*scale)
+    for line in rgb[y0:y1+1]:
+        gray = [(77*((p >> 16)&255)+150*((p >> 8)&255)+29*(p&255)) >> 8
+                for p in line[x0:x1+1]]
+        row = b"\xff"*(pad*scale) + b"".join(bytes([a])*scale for a in gray) + b"\xff"*(pad*scale)
+        rows.extend([row]*scale)
+    rows.extend([border]*(pad*scale))
+    response = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+        input=f"P5\n{width} {len(rows)}\n255\n".encode("ascii")+b"".join(rows),
+        capture_output=True, timeout=2, check=True,
+    )
+    normalized = "".join(re.findall(r"[a-z0-9]+", response.stdout.decode("ascii", errors="ignore").lower()))
+    return normalized, (left+(x0+x1)//2, top+(y0+y1)//2)
+
+
+def expect_label(left, top, wide, tall, label):
+    actual, hit = caption(pixels(left, top, wide, tall), left, top)
+    if actual != label:
+        raise SystemExit(
+            f"expected exact synthetic caption {label}, saw {actual}: "
+            f"width={expected_width} base={sys.argv[3]} mode={sys.argv[4]} "
+            f"crop={left},{top},{wide},{tall}"
+        )
+    return hit
+
+def about_caption(crop):
+    # The stock disclosure is a disabled, left-aligned full-row label. Use its
+    # existing full-row contrast witness instead of a centered button ink box.
+    gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
+            for row in crop]
+    values = sorted(value for row in gray for value in row)
+    low, high = values[len(values) // 200], values[len(values) * 3 // 4]
+    if high - low < 32:
+        raise SystemExit(f"stock About caption contrast mismatch at {expected_width}px")
+    scale, pad = 4, 16
+    out_width = len(gray[0]) * scale + 2 * pad
+    raster = [b"\xff" * out_width] * pad
+    for row in gray:
+        samples = bytes(max(0, min(255, (value-low)*255//(high-low))) for value in row)
+        expanded = b"\xff" * pad + b"".join(bytes([value]) * scale for value in samples) + b"\xff" * pad
+        raster.extend([expanded] * scale)
+    raster.extend([b"\xff" * out_width] * pad)
+    header = f"P5\n{out_width} {len(raster)}\n255\n".encode("ascii")
+    completed = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+        input=header + b"".join(raster), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=True, timeout=3)
+    words = lambda value: re.findall(r"[a-z0-9]+", value.casefold())
+    expected = words(f"Symul {version} Linux developer preview")
+    actual = words(completed.stdout.decode("utf-8"))
+    if actual != expected:
+        raise SystemExit(
+            f"expected exact stock About words at width={expected_width}, "
+            f"saw={actual} expected={expected}"
+        )
+
+
+try:
+    root, dx, dy = wid(), ii(), ii()
+    width, height, border, depth = uu(), uu(), uu(), uu()
+    if not x.XGetGeometry(d, xid, *(c.byref(v) for v in (root, dx, dy, width, height, border, depth))):
+        raise SystemExit("missing exact client geometry")
+    if (width.value, height.value, depth.value) != (expected_width, 620, 24):
+        raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
+    sample = pixels(4, 608, 8, 8)
+    color = sample[0][0]
+    if surface == "solid-primary":
+        allowed_colors = (0x1D7358,)
+        right = expected_width-12, 8
+        witness = ((4, 8), (expected_width//2-4, 8), right)
+    else:
+        allowed_colors = (0xF8F7FC, 0x1A1825)
+        # Unlike the flat HTTP fixture, the exact offline Start page is a
+        # scrollable CSS document (launch.rs). At 432px it has 5vw padding.
+        # Sample its near-right canvas margin at x=411..414 instead of
+        # x=420..427, where a traditional scrollbar can paint.
+        # Do not derive this secondary's geometry from the primary window.
+        right = expected_width-21, 4
+        witness = ((4, 8), right)
+    if color not in allowed_colors:
+        raise SystemExit(f"unexpected {surface} viewport canvas {color:#x}")
+    stripes = [pixels(left, 0, wide, 260) for left, wide in ((4, 8), right)]
+    edges = [start(stripe, color) for stripe in stripes]
+    if edges[0] is None or edges[0] != edges[1]:
+        row = edges[0] if edges[0] is not None else 86
+        outer = pixels(expected_width-12, row, 8, 10)
+        def colors(block):
+            counts = Counter(p for span in block for p in span).most_common(4)
+            return [(f"{p:06x}", n) for p, n in counts]
+        raise SystemExit(
+            f"disagreeing {surface} fixture edges: {edges}; width={expected_width}; "
+            f"canvas={color:06x} row={row} near-right={right}:"
+            f"{colors(stripes[1][row:row+10])}, outer-right={colors(outer)}"
+        )
+    edge = edges[0]
+    for left, wide in witness:
+        for top in (edge+8, 608):
+            raster = pixels(left, top, wide, 8)
+            if any(p != color for row in raster for p in row):
+                counts = Counter(p for row in raster for p in row).most_common(4)
+                palette = [(f"{p:06x}", count) for p, count in counts]
+                raise SystemExit(
+                    f"{surface} paint did not reach the full measured viewport: "
+                    f"width={expected_width}, edge={edge}, crop={left},{top},{wide},8, "
+                    f"colors={palette}, owned-client pointer={local_pointer()}"
+                )
+    if len(sys.argv) == 3:
+        print(edge)
+    else:
+        base, mode = int(sys.argv[3]), sys.argv[4]
+        if base not in (86, 87):
+            raise SystemExit("invalid exact compact baseline")
+        if mode in ("entry", "no-entry", "about-button", "about-open"):
+            if mode == "about-open":
+                if not 132 <= edge-base <= 136 or expected_width not in (320, 431):
+                    raise SystemExit("stock About disclosure has wrong compact height")
+            elif edge != base+102:
+                raise SystemExit(f"stock Menu edge mismatch at exact width {expected_width}: {edge-base}")
+            if mode == "entry":
+                if expected_width != 432:
+                    raise SystemExit("timer entry test requires exact cutoff width")
+                print(*expect_label(298, edge-29, 110, 25, "focustimer"))
+            elif mode == "no-entry":
+                if expected_width == 432:
+                    raise SystemExit("absence requires compact cutoff")
+                if any(p != 0xF3F2F8 for row in pixels(298, edge-29, min(110, expected_width-308), 24)
+                       for p in row):
+                    raise SystemExit("a button occupied the compact blank timer slot")
+                # Native Close tab spans x219..290; exclude its perimeter
+                # and the preceding History gap, keeping the centered text.
+                expect_label(222, edge-29, 66, 22, "closetab")
+            elif mode == "about-button":
+                # Native About spans x126..237, y=base+3..base+32.
+                # Only its interior can contain the centered button caption.
+                print(*expect_label(131, base+7, 102, 22, "aboutsymul"))
+            else:
+                about_caption(pixels(8, edge-31, 304, 28))
+        else:
+            if expected_width != 432 or edge != base+38:
+                raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
+            top = edge-33
+            if mode in ("ready", "parked-ready"):
+                if mode == "parked-ready" and local_pointer() != (48, 420):
+                    raise SystemExit("pointer not at the exact inert point in the owned page")
+                expect_label(9, top, 186, 28, "focustimer2500ready")
+            elif mode == "running":
+                actual, _ = caption(pixels(9, top, 186, 28), 9, top)
+                token = re.fullmatch(r"focustimer([0-9]{2})([0-9]{2})[a-z]+", actual)
+                if not token:
+                    raise SystemExit(f"expected measured digits in the timer status, saw {actual}")
+                minutes, seconds = map(int, token.groups())
+                if not 0 <= seconds <= 59 or not 1 <= 60*minutes+seconds <= 1500:
+                    raise SystemExit(f"invalid real timer clock: {minutes:02}:{seconds:02}")
+                print(60*minutes+seconds)
+            elif mode == "start":
+                print(*expect_label(203, top, 63, 28, "start"))
+            elif mode == "stop":
+                print(*expect_label(274, top, 58, 28, "stop"))
+            elif mode == "done":
+                print(*expect_label(340, top, 63, 28, "done"))
+            else:
+                raise SystemExit("unknown timer witness")
+finally:
+    x.XCloseDisplay(d)
+PROBE
+}
+closed() {
+  measured=$(probe "$1" "$2") && [[ "$measured" == 86 || "$measured" == 87 ]]
+}
+count_windows() {
+  local want=$1
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul \|' 2>/dev/null || true)
+  [[ ${#hits[@]} == "$want" ]] || return 1
+  local id
+  for id in "${hits[@]}"; do
+    [[ "$id" =~ ^[1-9][0-9]*$ ]] && owned "$id" || return 1
+  done
+}
+edge_is() {
+  local actual
+  actual=$(probe "$1" "$2") && [[ "$actual" == "$3" ]]
+}
+open_menu() {
+  wait_for 8 closed "$1" "$2" || return 1
+  base=$measured
+  key "$1" alt+f && wait_for 8 edge_is "$1" "$2" "$((base+102))"
+}
+hit_label() {
+  local raw
+  raw=$(probe "$1" "$2" "$base" "$3") && [[ "$raw" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r target_x target_y <<<"$raw"
+}
+open_timer() {
+  open_menu "$1" 432 && wait_for 8 hit_label "$1" 432 entry &&
+    point "$1" "$target_x" "$target_y" && wait_for 8 edge_is "$1" 432 "$((base+38))"
+}
+ready() { probe "$1" 432 "$base" ready; }
+parked_ready() { probe "$1" 432 "$base" parked-ready; }
+clock_below() {
+  local got
+  got=$(probe "$1" 432 "$base" running) &&
+    [[ "$got" =~ ^[0-9]{3,4}$ ]] &&
+    (( got < $2 && got >= $2-60 )) || return 1
+  clock_seconds=$got
+}
+clock_close_enough() {
+  local got
+  got=$(probe "$1" 432 "$base" running) &&
+    [[ "$got" =~ ^[0-9]{3,4}$ ]] &&
+    (( got <= $2 && got >= $2-30 )) || return 1
+  clock_seconds=$got
+}
+gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
+browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
+
+phase='exact compact menu cutoff and unaffected About disclosure'
+wait_for 25 find_title 'Primary Ready' || fail 'Missing the exact primary fixture window.'
+primary=$found
+front "$primary" || fail 'Could not activate our owned primary window.'
+for width in 320 431; do
+  xdo windowsize "$primary" "$width" 620 && open_menu "$primary" "$width" &&
+    wait_for 8 probe "$primary" "$width" "$base" no-entry &&
+    wait_for 8 hit_label "$primary" "$width" about-button &&
+    point "$primary" "$target_x" "$target_y" &&
+    wait_for 8 probe "$primary" "$width" "$base" about-open &&
+    key "$primary" Escape && wait_for 8 closed "$primary" "$width" ||
+    fail 'A narrow timer entry appeared or the stock About disclosure changed.'
+done
+requests_are '/primary' || fail 'The exact one-request baseline changed.'
+
+phase='same-process secondary opens offline and is independently ready'
+xdo windowsize "$primary" 432 620 && wait_for 8 closed "$primary" 432 &&
+  point "$primary" 234 "$((measured+92))" &&
+  key "$primary" v && wait_for 8 title "$primary" 'Primary Focus' &&
+  key "$primary" ctrl+n && wait_for 8 find_title Start ||
+  fail 'Could not open the existing normal secondary from the live source.'
+secondary=$found
+[[ "$primary" != "$secondary" ]] && front "$secondary" &&
+  xdo windowsize "$secondary" 432 620 && open_timer "$secondary" &&
+  wait_for 8 ready "$secondary" && wait_for 8 hit_label "$secondary" 432 done &&
+  point "$secondary" "$target_x" "$target_y" && wait_for 8 closed "$secondary" 432 &&
+  title "$secondary" Start && count_windows 2 && requests_are '/primary' ||
+  fail 'The same-process secondary did not start with an independent ready timer.'
+
+phase='native keyboard Start, exact 25:00 preset and actual elapsed time'
+front "$primary" && open_timer "$primary" && wait_for 8 ready "$primary" &&
+  key "$primary" Return && wait_for 12 clock_below "$primary" 1500 ||
+  fail 'Native Start focus did not begin a visibly advancing real timer.'
+before_deactivation=$clock_seconds
+wait_for 8 clock_close_enough "$primary" "$before_deactivation" ||
+  fail 'A second observed native clock sample did not stay monotonic.'
+before_deactivation=$clock_seconds
+
+phase='active window switch hides the old panel without transferring its timer'
+front "$secondary" && title "$secondary" Start && wait_for 8 closed "$secondary" 432 &&
+  open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  wait_for 8 hit_label "$secondary" 432 done &&
+  point "$secondary" "$target_x" "$target_y" && wait_for 8 closed "$secondary" 432 &&
+  front "$primary" && wait_for 8 closed "$primary" 432 &&
+  open_timer "$primary" && wait_for 12 clock_below "$primary" "$before_deactivation" ||
+  fail 'Deactivation retained the old panel, leaked state, or lost elapsed real time.'
+before_resize=$clock_seconds
+
+phase='resize revokes the stale hit and reopening reflects elapsed real time'
+xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
+  open_menu "$primary" 431 && wait_for 8 probe "$primary" 431 "$base" no-entry &&
+  point "$primary" 353 "$((base+102-17))" &&
+  wait_for 8 probe "$primary" 431 "$base" no-entry &&
+  key "$primary" Escape && wait_for 8 closed "$primary" 431 &&
+  xdo windowsize "$primary" 432 620 && open_timer "$primary" &&
+  wait_for 12 clock_below "$primary" "$before_resize" ||
+  fail 'A stale compact coordinate could act, or resized countdown did not continue independently.'
+
+phase='pointer Stop resets the timer and a retired repaint never revives it'
+wait_for 8 hit_label "$primary" 432 stop && point "$primary" "$target_x" "$target_y" ||
+  fail 'Could not physically press Stop in the owned timer panel.'
+# The Stop control has a native tooltip. Leave it by moving (not clicking)
+# into the inert synthetic page, so hover chrome is not a countdown witness.
+park_pointer "$primary" || fail 'Could not move away from the Stop tooltip.'
+wait_for 8 parked_ready "$primary" || fail 'Physical Stop did not restore native 25:00 readiness.'
+for _ in {1..5}; do
+  sleep 0.3
+  parked_ready "$primary" || fail 'Lost the stopped Ready witness while a retired wake could run.'
+done
+
+phase='physical pointer Start, keyboard Stop, and Done restore Menu focus'
+wait_for 8 hit_label "$primary" 432 start && point "$primary" "$target_x" "$target_y" &&
+  wait_for 12 clock_below "$primary" 1500 &&
+  key "$primary" Return && wait_for 8 ready "$primary" &&
+  wait_for 8 hit_label "$primary" 432 done && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 closed "$primary" 432 && key "$primary" space &&
+  wait_for 8 hit_label "$primary" 432 entry &&
+  key "$primary" Escape && wait_for 8 closed "$primary" 432 &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'The reverse input paths or native Menu focus restoration changed the source.'
+
+phase='close the two exact ordinary windows normally'
+front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
+  front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
+  fail 'The exact ordinary clients did not close normally.'
+wait "$browser"
+browser=''
+requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
+echo 'Native Focus timer respected 432/431px ownership, real time, Start/Stop and stale revocation, independent windows, and the unchanged one-request ledger.'

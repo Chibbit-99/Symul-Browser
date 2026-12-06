@@ -9,6 +9,7 @@ pub mod address_completion;
 pub mod address_suggestions;
 pub mod appearance;
 pub mod tab_pins;
+pub mod work_tab_set;
 
 pub const PRODUCT_NAME: &str = "Symul";
 const UNNAMED_TAB: &str = "Untitled tab";

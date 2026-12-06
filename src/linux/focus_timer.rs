@@ -1,0 +1,597 @@
+//! Owned native focus timer. Delayed CEF work carries no native/Rc handles.
+
+use std::{
+    cell::{Cell, RefCell},
+    num::NonZeroU64,
+    rc::{Rc, Weak},
+    time::Instant,
+};
+
+use cef::*;
+use symul_portable::focus_timer::{FocusTimer, Receipt, State};
+
+use super::{
+    appearance::ChromeAppearance,
+    tabs::Tabs,
+    window_lifetime::WindowId,
+    window_lifetime_host::{OwnedWindows, inconsistent},
+};
+
+pub(super) const MENU_WIDTH: i32 = 112;
+pub(super) const CLIENT_MIN: i32 = 432;
+const MENU_BUTTON: i32 = 9020;
+const PANEL: i32 = 9021;
+const START: i32 = 9022;
+const STOP: i32 = 9023;
+const DONE: i32 = 9024;
+const ROW_HEIGHT: i32 = 30;
+const SAMPLE_MS: i64 = 1000;
+
+thread_local! {
+    // Reuse the application's live owner registry. Nothing here retains
+    // a window, registers timer state, or keeps a browser process alive.
+    static OWNERS: RefCell<Weak<OwnedWindows>> = const { RefCell::new(Weak::new()) };
+}
+
+pub(super) struct OwnerRouting(Weak<OwnedWindows>);
+
+pub(super) fn install_routing(owners: &Rc<OwnedWindows>) -> OwnerRouting {
+    let weak = Rc::downgrade(owners);
+    OWNERS.with(|current| {
+        let mut current = current.borrow_mut();
+        if current.upgrade().is_some() {
+            inconsistent("focus timer routing already installed");
+        }
+        *current = weak.clone();
+    });
+    OwnerRouting(weak)
+}
+
+impl Drop for OwnerRouting {
+    fn drop(&mut self) {
+        let _ = OWNERS.try_with(|current| {
+            let mut current = current.borrow_mut();
+            if current.ptr_eq(&self.0) {
+                *current = Weak::new();
+            }
+        });
+    }
+}
+
+fn owned_tabs(id: WindowId) -> Option<Rc<Tabs>> {
+    if currently_on(ThreadId::UI) == 0 {
+        return None;
+    }
+    let owners = OWNERS
+        .try_with(|current| current.try_borrow().ok()?.upgrade())
+        .ok()??;
+    let live = owners.try_borrow().ok()?;
+    live.get(&id).cloned()
+}
+
+pub(super) fn fits_width(width: i32) -> bool {
+    width >= CLIENT_MIN
+}
+
+pub(super) fn fits(window: &Window) -> bool {
+    window.is_valid() != 0
+        && window.is_closed() == 0
+        && fits_width(window.client_area_bounds_in_screen().width)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Pulse {
+    ticket: u64,
+    presentation: u64,
+    state: Receipt,
+}
+
+#[derive(Default)]
+struct WakeQueue {
+    ticket: Cell<u64>,
+    pending: Cell<Option<Pulse>>,
+}
+
+impl WakeQueue {
+    fn arm(&self, presentation: u64, state: Receipt) -> Option<Pulse> {
+        if self.pending.get().is_some() {
+            return None;
+        }
+        let ticket = self.ticket.get().checked_add(1)?;
+        let pulse = Pulse {
+            ticket,
+            presentation,
+            state,
+        };
+        self.ticket.set(ticket);
+        self.pending.set(Some(pulse));
+        Some(pulse)
+    }
+
+    fn receive(&self, pulse: Pulse) -> bool {
+        if self.pending.get() != Some(pulse) {
+            return false;
+        }
+        self.pending.set(None);
+        true
+    }
+}
+
+pub(super) struct FocusPanel {
+    owner: WindowId,
+    origin: Instant,
+    model: RefCell<FocusTimer>,
+    presentation: Cell<u64>,
+    shown: Cell<Option<Receipt>>,
+    wake: WakeQueue,
+    panel: Panel,
+    status: LabelButton,
+    start: LabelButton,
+    stop: LabelButton,
+    done: LabelButton,
+    appearance: ChromeAppearance,
+}
+
+impl FocusPanel {
+    pub(super) fn build(
+        tabs: Weak<Tabs>,
+        owner: WindowId,
+        appearance: ChromeAppearance,
+    ) -> Option<Self> {
+        let id = u64::try_from(owner.native_view_id()?).ok()?;
+        let model = FocusTimer::new(NonZeroU64::new(id)?);
+        let panel = panel_create(None)?;
+        panel.set_id(PANEL);
+        panel.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            inside_border_insets: Insets {
+                top: 4,
+                left: 8,
+                bottom: 4,
+                right: 8,
+            },
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let mut status_delegate = TimerStatus::new();
+        let status = label_button_create(
+            Some(&mut status_delegate),
+            Some(&CefString::from("Focus timer")),
+        )?;
+        status.set_focusable(0);
+        status.set_enabled(0);
+        status.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        let start = control(
+            &tabs,
+            Action::Start,
+            START,
+            "Start",
+            "Start a 25-minute focus timer",
+            65,
+        )?;
+        let stop = control(
+            &tabs,
+            Action::Stop,
+            STOP,
+            "Stop",
+            "Stop and reset the focus timer",
+            60,
+        )?;
+        let done = control(
+            &tabs,
+            Action::Done,
+            DONE,
+            "Done",
+            "Hide the focus timer",
+            65,
+        )?;
+        for button in [&status, &start, &stop, &done] {
+            panel.add_child_view(Some(&mut View::from(button)));
+        }
+        panel.set_visible(0);
+        Some(Self {
+            owner,
+            origin: Instant::now(),
+            model: RefCell::new(model),
+            presentation: Cell::new(0),
+            shown: Cell::new(None),
+            wake: WakeQueue::default(),
+            panel,
+            status,
+            start,
+            stop,
+            done,
+            appearance,
+        })
+    }
+
+    pub(super) fn attach_before(&self, window: &Window, deck: &View) -> bool {
+        if !fits(window) || window.view_for_id(PANEL).is_some() || self.panel.is_attached() != 0 {
+            return false;
+        }
+        let Some(index) = (0..window.child_view_count())
+            .filter_map(|index| i32::try_from(index).ok())
+            .find(|&index| {
+                window
+                    .child_view_at(index)
+                    .is_some_and(|child| same(&child, deck))
+            })
+        else {
+            return false;
+        };
+        window.add_child_view_at(Some(&mut View::from(&self.panel)), index);
+        self.registered(window)
+    }
+
+    pub(super) fn remove_if_attached(&self, window: &Window) {
+        if self.registered(window) {
+            window.remove_child_view(Some(&mut View::from(&self.panel)));
+        }
+    }
+
+    fn registered(&self, window: &Window) -> bool {
+        window.is_valid() != 0
+            && window.is_closed() == 0
+            && window
+                .view_for_id(PANEL)
+                .is_some_and(|view| same(&view, &View::from(&self.panel)))
+            && self
+                .panel
+                .parent_view()
+                .is_some_and(|parent| same(&parent, &View::from(window)))
+    }
+
+    fn matches_owner(&self, tabs: &Tabs, window: &Window) -> bool {
+        fits(window)
+            && self.registered(window)
+            && tabs.focus_timer_owner(window) == Some(self.owner)
+    }
+
+    pub(super) fn show(&self, tabs: &Tabs, window: &Window) -> bool {
+        if !self.matches_owner(tabs, window) {
+            return false;
+        }
+        let Some(presentation) = self.presentation.get().checked_add(1) else {
+            return false;
+        };
+        self.presentation.set(presentation);
+        self.panel.set_visible(1);
+        if !self.sample_and_paint() {
+            self.hide(window);
+            return false;
+        }
+        window.layout();
+        if !self.can_update(tabs, window) {
+            self.hide(window);
+            return false;
+        }
+        self.focus_command();
+        if self.can_update(tabs, window) {
+            self.arm();
+            true
+        } else {
+            self.hide(window);
+            false
+        }
+    }
+
+    pub(super) fn has_command_focus(&self) -> bool {
+        [&self.start, &self.stop, &self.done]
+            .iter()
+            .any(|control| control.has_focus() != 0)
+    }
+
+    pub(super) fn hide(&self, window: &Window) -> bool {
+        if !self.registered(window) || self.panel.is_visible() == 0 {
+            return false;
+        }
+        // Hide invalidates rendering without creating a second pending task.
+        self.shown.set(None);
+        self.panel.set_visible(0);
+        let empty = CefString::from("");
+        self.status.set_text(Some(&empty));
+        self.status.set_accessible_name(Some(&empty));
+        window.layout();
+        true
+    }
+
+    fn can_update(&self, tabs: &Tabs, window: &Window) -> bool {
+        self.matches_owner(tabs, window)
+            && self.panel.is_visible() != 0
+            && self.panel.is_drawn() != 0
+    }
+
+    fn invoke(&self, tabs: &Tabs, window: &Window, pressed: &Button, action: Action) -> bool {
+        let expected = match action {
+            Action::Start => &self.start,
+            Action::Stop => &self.stop,
+            Action::Done => &self.done,
+            Action::Menu => return false,
+        };
+        if !self.can_update(tabs, window)
+            || !exact_control(window, expected, pressed)
+            || !pressed
+                .parent_view()
+                .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
+        {
+            return false;
+        }
+        if action == Action::Done {
+            return self.hide(window);
+        }
+        let Some(receipt) = self.shown.get() else {
+            return false;
+        };
+        let now = self.origin.elapsed();
+        {
+            let mut timer = self.model.borrow_mut();
+            let changed = if action == Action::Start {
+                timer.start(receipt, now)
+            } else {
+                timer.stop(receipt, now)
+            };
+            if changed.is_err() {
+                return false;
+            }
+        }
+        self.paint();
+        if self.can_update(tabs, window) {
+            self.focus_command();
+            self.arm();
+        }
+        false
+    }
+
+    fn sample_and_paint(&self) -> bool {
+        {
+            let mut timer = self.model.borrow_mut();
+            let receipt = timer.view().receipt;
+            if timer.observe(receipt, self.origin.elapsed()).is_err() {
+                return false;
+            }
+        }
+        self.paint();
+        true
+    }
+
+    fn paint(&self) {
+        let view = self.model.borrow().view();
+        let caption = CefString::from(caption(view.state).as_str());
+        self.status.set_text(Some(&caption));
+        self.status.set_accessible_name(Some(&caption));
+        self.start
+            .set_enabled(i32::from(!matches!(view.state, State::Running { .. })));
+        self.stop.set_enabled(i32::from(view.state != State::Ready));
+        self.appearance.apply_tab_strip(&self.panel);
+        for control in [&self.status, &self.start, &self.stop, &self.done] {
+            self.appearance.apply_tab(control, false);
+        }
+        let foreground = if ((self.panel.background_color() >> 16) & 0xff) >= 128 {
+            0xff252138
+        } else {
+            0xfff3effe
+        };
+        self.status
+            .set_text_color(ButtonState::DISABLED, foreground);
+        self.shown.set(Some(view.receipt));
+    }
+
+    fn focus_command(&self) {
+        if self.start.is_enabled() != 0 {
+            self.start.request_focus();
+        } else {
+            self.stop.request_focus();
+        }
+    }
+
+    fn arm(&self) {
+        let view = self.model.borrow().view();
+        if !matches!(view.state, State::Running { .. }) {
+            return;
+        }
+        let Some(pulse) = self.wake.arm(self.presentation.get(), view.receipt) else {
+            return;
+        };
+        let mut task = TimerTick::new(self.owner, pulse);
+        if post_delayed_task(ThreadId::UI, Some(&mut task), SAMPLE_MS) == 0 {
+            self.wake.receive(pulse);
+            let warning = CefString::from("Reopen to refresh timer");
+            self.status.set_text(Some(&warning));
+            self.status.set_accessible_name(Some(&warning));
+        }
+    }
+
+    fn tick(&self, tabs: &Tabs, pulse: Pulse) {
+        if !self.wake.receive(pulse) {
+            return;
+        }
+        let Some(window) = self.panel.window() else {
+            return;
+        };
+        if !self.can_update(tabs, &window) {
+            return;
+        }
+        let state = self.model.borrow().view().receipt;
+        if pulse.presentation == self.presentation.get()
+            && pulse.state == state
+            && !self.sample_and_paint()
+        {
+            self.hide(&window);
+            return;
+        }
+        // A stale wake only releases its slot. If the current live panel
+        // still needs sampling, it may arm a fresh ticket, never a catch-up.
+        if self.can_update(tabs, &window) {
+            self.arm();
+        }
+    }
+}
+
+fn caption(state: State) -> String {
+    match state {
+        State::Ready => "Focus timer: 25:00 ready".into(),
+        State::Running { remaining_seconds } => format!(
+            "Focus timer: {:02}:{:02} left",
+            remaining_seconds / 60,
+            remaining_seconds % 60
+        ),
+        State::Finished => "Focus timer: Finished".into(),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Action {
+    Menu,
+    Start,
+    Stop,
+    Done,
+}
+
+pub(super) fn menu_button(tabs: &Weak<Tabs>) -> Option<LabelButton> {
+    control(
+        tabs,
+        Action::Menu,
+        MENU_BUTTON,
+        "Focus timer",
+        "Open the focus timer",
+        MENU_WIDTH,
+    )
+}
+
+pub(super) fn exact_control(window: &Window, expected: &LabelButton, button: &Button) -> bool {
+    let button_view = View::from(button);
+    button.is_valid() != 0
+        && button.is_drawn() != 0
+        && button.is_enabled() != 0
+        && same(&button_view, &View::from(expected))
+        && window
+            .view_for_id(expected.id())
+            .is_some_and(|registered| same(&registered, &button_view))
+}
+
+fn same(a: &View, b: &View) -> bool {
+    a.is_same(Some(&mut b.clone())) != 0
+}
+
+fn control(
+    tabs: &Weak<Tabs>,
+    action: Action,
+    id: i32,
+    title: &str,
+    accessible: &str,
+    width: i32,
+) -> Option<LabelButton> {
+    let mut delegate = TimerButton::new(tabs.clone(), action, width);
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
+    let name = CefString::from(accessible);
+    button.set_id(id);
+    button.set_focusable(1);
+    button.set_accessible_name(Some(&name));
+    button.set_tooltip_text(Some(&name));
+    Some(button)
+}
+
+wrap_button_delegate! {
+    struct TimerStatus {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 188, height: ROW_HEIGHT }
+        }
+    }
+    impl ButtonDelegate {}
+}
+
+wrap_button_delegate! {
+    struct TimerButton {
+        tabs: Weak<Tabs>,
+        action: Action,
+        width: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.width, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some(button) = button else { return };
+            let (Some(tabs), Some(window)) = (self.tabs.upgrade(), button.window()) else {
+                return;
+            };
+            if self.action == Action::Menu {
+                tabs.open_focus_timer(&window, button);
+            } else if let Some(timer) = tabs.focus_timer_panel()
+                && timer.invoke(&tabs, &window, button, self.action)
+            {
+                tabs.focus_timer_done(&window);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct TimerTick {
+        owner: WindowId,
+        pulse: Pulse,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            // The queued payload is only two Copy values. A CEF task dropped
+            // without executing cannot destroy a Rust Rc or native view.
+            if let Some(tabs) = owned_tabs(self.owner)
+                && let Some(timer) = tabs.focus_timer_panel()
+            {
+                timer.tick(&tabs, self.pulse);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::num::NonZeroU64;
+
+    use super::*;
+
+    #[test]
+    fn wide_entry_threshold_and_countdown_label_are_exact() {
+        for width in [320, 419, 431] {
+            assert!(!fits_width(width));
+        }
+        for width in [432, 455, 456, 560] {
+            assert!(fits_width(width));
+        }
+        assert_eq!(caption(State::Ready), "Focus timer: 25:00 ready");
+        assert_eq!(
+            caption(State::Running {
+                remaining_seconds: 1499
+            }),
+            "Focus timer: 24:59 left"
+        );
+        assert_eq!(caption(State::Finished), "Focus timer: Finished");
+    }
+
+    #[test]
+    fn queued_payload_is_send_and_stale_wake_cannot_clear_later_wake() {
+        fn send_only<T: Send>() {}
+        send_only::<(WindowId, Pulse)>();
+        let timer = FocusTimer::new(NonZeroU64::MIN);
+        let state = timer.view().receipt;
+        let queue = WakeQueue::default();
+        let old = queue.arm(1, state).unwrap();
+        assert!(queue.arm(2, state).is_none());
+        assert!(queue.receive(old));
+        let new = queue.arm(2, state).unwrap();
+        assert!(!queue.receive(old));
+        assert!(queue.receive(new));
+        assert!(queue.pending.get().is_none());
+    }
+}
