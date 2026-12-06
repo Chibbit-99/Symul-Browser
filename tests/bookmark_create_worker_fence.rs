@@ -95,12 +95,9 @@ impl Worker {
 impl Drop for Ui {
     fn drop(&mut self) {
         // A disappearing UI also revokes queued work. Never touch Running.
-        let _ = self.phase.compare_exchange(
-            QUEUED,
-            CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
+        let _ = self
+            .phase
+            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire);
     }
 }
 
@@ -125,12 +122,10 @@ impl Ui {
     }
 
     fn cancel_or_unverified(&self) -> State {
-        match self.phase.compare_exchange(
-            QUEUED,
-            CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match self
+            .phase
+            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) | Err(CANCELLED) => State::NotStarted,
             Err(_) => State::Unverified,
         }
@@ -288,13 +283,12 @@ mod tests {
             });
             rendezvous.wait();
             let state = ui.close();
-            assert_eq!(
-                worker_thread.join().unwrap(),
-                state != State::NotStarted
-            );
+            assert_eq!(worker_thread.join().unwrap(), state != State::NotStarted);
             assert!(matches!(
                 state,
-                State::NotStarted | State::Unverified | State::Verified(Outcome::RefusedBeforePublish)
+                State::NotStarted
+                    | State::Unverified
+                    | State::Verified(Outcome::RefusedBeforePublish)
             ));
         }
     }
