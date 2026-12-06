@@ -14,11 +14,13 @@ SYNTHETIC_MATCH = "synthetic-consistency"
 HEX40 = re.compile(r"[0-9a-f]{40}", re.ASCII)
 HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 TOKEN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+-]{0,119}", re.ASCII)
-NUMBER = r"(?:0|[1-9][0-9]*)"
+# Bound each capture before converting it to a number. These are the offline
+# update policy's u16 base components and nonzero u32 preview ordinal.
+NUMBER = r"(0|[1-9][0-9]{0,4})"
 BASE = rf"{NUMBER}\.{NUMBER}\.{NUMBER}"
 VERSIONS = {
     "stable": re.compile(BASE, re.ASCII),
-    "preview": re.compile(rf"{BASE}-preview\.[1-9][0-9]*", re.ASCII),
+    "preview": re.compile(rf"{BASE}-preview\.([1-9][0-9]{{0,9}})", re.ASCII),
 }
 
 
@@ -59,13 +61,18 @@ def _match(pattern, value):
 
 def _basename(pin):
     _require(pin.architecture == "x86_64", "unsupported fixture architecture")
+    pattern = VERSIONS.get(pin.channel) if isinstance(pin.channel, str) else None
+    match = (
+        pattern.fullmatch(pin.version)
+        if pattern is not None and isinstance(pin.version, str) and len(pin.version) <= 36
+        else None
+    )
+    _require(match is not None, "invalid fixture version for channel")
+    components = match.groups()
     _require(
-        isinstance(pin.channel, str)
-        and pin.channel in VERSIONS
-        and isinstance(pin.version, str)
-        and len(pin.version) <= 64
-        and _match(VERSIONS[pin.channel], pin.version),
-        "invalid fixture version for channel",
+        all(int(part) <= 0xFFFF for part in components[:3])
+        and (len(components) == 3 or int(components[3]) <= 0xFFFFFFFF),
+        "fixture version component exceeds its numeric bound",
     )
     _require(_match(HEX40, pin.source_commit), "invalid source commit")
     if (pin.platform, pin.kind) == ("linux", "preview-tar") and pin.channel == "preview":

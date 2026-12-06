@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 import runpy
 import unittest
+from unittest.mock import patch
 
 MODEL = runpy.run_path(str(Path(__file__).with_name("release-candidate-receipt-fixture.py")))
 Fixture = MODEL["Fixture"]
@@ -86,6 +87,63 @@ class ReceiptFixtureTests(unittest.TestCase):
                 fixture({**fields, "basename": basename}, pin=replace(PIN, **fields))
             )
         self.assertEqual(verify_inventory(tuple(examples)), "synthetic-consistency")
+
+    def test_maximum_version_components_match_only_in_their_own_channel(self):
+        stable = "65535.65535.65535"
+        preview = "65535.65535.65535-preview.4294967295"
+        cases = (
+            ("stable", "deb", stable, "symul-65535.65535.65535-linux-amd64.deb"),
+            (
+                "preview", "preview-tar", preview,
+                "symul-65535.65535.65535-preview.4294967295-linux-x86_64-0123456789ab.tar.gz",
+            ),
+        )
+        examples = []
+        for channel, kind, version, basename in cases:
+            fields = {"channel": channel, "version": version, "kind": kind}
+            examples.append(fixture({**fields, "basename": basename}, pin=replace(PIN, **fields)))
+        self.assertEqual(verify_inventory(tuple(examples)), "synthetic-consistency")
+
+        for channel, version in (("stable", preview), ("preview", stable)):
+            fields = {"channel": channel, "version": version, "kind": "deb"}
+            receipt = fixture(
+                {**fields, "basename": f"symul-{version}-linux-amd64.deb"},
+                pin=replace(PIN, **fields),
+            )
+            with self.subTest(channel=channel), self.assertRaisesRegex(
+                FixtureMismatch, "invalid fixture version for channel"
+            ):
+                verify_inventory((receipt,))
+
+    def test_agreeing_overflowed_pin_and_statement_fail_before_hashing(self):
+        bound_error = "fixture version component exceeds its numeric bound"
+        syntax_error = "invalid fixture version for channel"
+        cases = (
+            ("stable", "65536.1.0", bound_error),
+            ("stable", "0.65536.0", bound_error),
+            ("stable", "0.1.65536", bound_error),
+            ("preview", "65536.1.0-preview.1", bound_error),
+            ("preview", "0.65536.0-preview.1", bound_error),
+            ("preview", "0.1.65536-preview.1", bound_error),
+            ("preview", "0.1.0-preview.4294967296", bound_error),
+            ("stable", "100000.1.0", syntax_error),
+            ("preview", "0.1.0-preview.10000000000", syntax_error),
+            ("stable", "9" * 1024 + ".1.0", syntax_error),
+        )
+        self.assertEqual(len(ARTIFACT), PIN.artifact_size)
+        self.assertEqual(hashlib.sha256(ARTIFACT).hexdigest(), PIN.artifact_sha256)
+        for channel, version, reason in cases:
+            fields = {"channel": channel, "version": version, "kind": "deb"}
+            receipt = fixture(
+                {**fields, "basename": f"symul-{version}-linux-amd64.deb"},
+                pin=replace(PIN, **fields),
+            )
+            with self.subTest(channel=channel, version=version[:48]):
+                # Observe calls without replacing the real digest computation.
+                with patch.object(hashlib, "sha256", wraps=hashlib.sha256) as sha256:
+                    with self.assertRaisesRegex(FixtureMismatch, reason):
+                        verify_inventory((receipt,))
+                    sha256.assert_not_called()
 
     def test_wrong_scope_aliases_and_source_or_cef_drift(self):
         cases = (
