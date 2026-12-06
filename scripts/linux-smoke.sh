@@ -1851,6 +1851,10 @@ timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'fresh window after Session Links folder fixture'
 echo 'Native 320px Session Links folders verified explicit selection, duplicate isolation, explicit Open, and a clean fresh window.'
 
+# Optional, offline Start guidance, using a fresh exact browser session.
+source "$(dirname "$0")/linux-start-guide-fixture.sh"
+linux_start_guide_smoke "$1" "$2"
+
 # Independent real-browser receipt for bulk review, no product fixture bridge.
 source "$(dirname "$0")/linux-session-bulk-smoke.sh"
 linux_session_bulk_smoke "$1" "$2"

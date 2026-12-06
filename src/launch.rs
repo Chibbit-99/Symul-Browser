@@ -54,6 +54,10 @@ const WELCOME_HTML: &str = r#"<!doctype html>
     .eyebrow { margin: 0; color: var(--accent); font-weight: 600; }
     h1 { margin: 0; font-size: clamp(2.25rem, 9vw, 3.5rem); line-height: 1.2; }
     header p:last-child { margin: .65rem 0 0; color: var(--muted); }
+    details { margin-block-start: 1rem; }
+    summary { color: var(--accent); cursor: pointer; }
+    details ol { padding-inline-start: 1.5rem; }
+    details li + li { margin-block-start: .4rem; }
     section { margin-block-start: 2rem; }
     h2 { margin: 0; font-size: 1rem; }
     dl { margin: .5rem 0 0; }
@@ -87,6 +91,15 @@ const WELCOME_HTML: &str = r#"<!doctype html>
       <h1>Symul</h1>
       <p>Enter a web address in the address bar above.</p>
     </header>
+    <details>
+      <summary>Quick start</summary>
+      <ol>
+        <li><strong>Find an open tab.</strong> Open another tab with <kbd>Ctrl + T</kbd>,
+            then press <kbd>Ctrl + Shift + A</kbd> and choose a tab from the list.</li>
+        <li><strong>Find a phrase.</strong> Press <kbd>Ctrl + F</kbd> and look for
+            “Browser shortcuts” on this page. Press <kbd>Esc</kbd> to close Find.</li>
+      </ol>
+    </details>
     <section aria-labelledby="shortcuts">
       <h2 id="shortcuts">Browser shortcuts</h2>
       <dl>
@@ -385,6 +398,22 @@ mod tests {
         for absent in ["<script", "<form", "<button", "<a ", "src=", "url("] {
             assert!(!WELCOME_HTML.contains(absent), "{absent}");
         }
+    }
+
+    #[test]
+    fn quick_start_is_a_closed_disclosure_with_local_tasks() {
+        let (intro, guide) = WELCOME_HTML.split_once("<details>").unwrap();
+        let (guide, shortcuts) = guide.split_once("</details>").unwrap();
+        assert!(intro.contains("Enter a web address in the address bar above."));
+        assert!(
+            guide
+                .trim_start()
+                .starts_with("<summary>Quick start</summary>")
+        );
+        assert!(guide.contains("Find an open tab."));
+        assert!(guide.contains("Find a phrase."));
+        assert!(!guide.contains("<details"));
+        assert!(shortcuts.contains("<h2 id=\"shortcuts\">Browser shortcuts</h2>"));
     }
 
     #[test]
