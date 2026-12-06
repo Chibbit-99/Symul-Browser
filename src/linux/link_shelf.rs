@@ -776,9 +776,9 @@ impl LinkShelf {
             "Add site",
             66,
         )?;
-        let name = CefString::from("Add the current site root to Session Links");
-        add_site.set_accessible_name(Some(&name));
-        add_site.set_tooltip_text(Some(&name));
+        let add_site_name = CefString::from("Add the current site root to Session Links");
+        add_site.set_accessible_name(Some(&add_site_name));
+        add_site.set_tooltip_text(Some(&add_site_name));
         actions.add_child_view(Some(&mut View::from(&open)));
         actions.add_child_view(Some(&mut View::from(&name)));
         actions.add_child_view(Some(&mut View::from(&remove)));
