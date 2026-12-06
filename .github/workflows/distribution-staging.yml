@@ -10,6 +10,7 @@ on:
       - 'scripts/test-verify-linux-cef-notices.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'scripts/release-candidate-receipt-fixture.py'
       - 'scripts/test-release-candidate-receipt-fixture.py'
@@ -24,6 +25,7 @@ on:
       - 'scripts/test-verify-linux-cef-notices.py'
       - 'scripts/*check-linux-installed-layout.py'
       - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'scripts/release-candidate-receipt-fixture.py'
       - 'scripts/test-release-candidate-receipt-fixture.py'
@@ -66,6 +68,9 @@ jobs:
           /usr/bin/dpkg-deb --version
           python --version
           python -I scripts/test-linux-synthetic-deb.py -v
+      - name: Check proposed Debian channel paths with inert manifests
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-linux-deb-channel-paths.py -v
       - name: Verify inert inventory role and notice examples
         if: matrix.platform == 'linux'
         run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
