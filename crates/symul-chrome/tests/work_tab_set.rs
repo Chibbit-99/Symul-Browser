@@ -104,7 +104,10 @@ fn matching_local_ids_in_distinct_windows_do_not_share_rows_or_actions() {
     assert!(second_work.observe(second_live).unwrap().rows().is_empty());
     assert!(!second_work.set_active_member(&first_rows, second_live, true));
     assert_eq!(second_work.chosen_member(&first_rows, second_live, b), None);
-    assert_eq!(first_work.chosen_member(&first_rows, first_live, a), Some(a));
+    assert_eq!(
+        first_work.chosen_member(&first_rows, first_live, a),
+        Some(a)
+    );
 }
 
 #[test]
