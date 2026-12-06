@@ -94,7 +94,11 @@ fn only_names(directory: &Path, expected: &[&str]) {
         .map(|entry| entry.unwrap().file_name())
         .collect();
     entries.sort_unstable();
-    let expected: Vec<_> = expected.iter().copied().map(std::ffi::OsString::from).collect();
+    let expected: Vec<_> = expected
+        .iter()
+        .copied()
+        .map(std::ffi::OsString::from)
+        .collect();
     assert_eq!(entries, expected);
 }
 
@@ -123,7 +127,12 @@ fn try_wait_for(child: &mut Child, budget: Duration) -> Option<ExitStatus> {
 
 fn run_checkpoint(root: &Path, phase: Checkpoint, control_bytes: &[u8]) -> ExitObservation {
     let mut child = Command::new(env::current_exe().unwrap())
-        .args(["--exact", "checkpoint_child", "--nocapture", "--test-threads=1"])
+        .args([
+            "--exact",
+            "checkpoint_child",
+            "--nocapture",
+            "--test-threads=1",
+        ])
         .current_dir(root)
         .env(ROLE, phase.name())
         .stdin(Stdio::piped())
