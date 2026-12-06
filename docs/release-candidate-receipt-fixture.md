@@ -33,8 +33,11 @@ Canonical naming examples are case-sensitive. The only fixture architecture
 is `x86_64`; `amd64` and `x64` below are fixed naming mappings, not accepted
 alternative architecture values. Version is exactly `X.Y.Z` on stable or
 `X.Y.Z-preview.N` on preview, with no leading zeroes or arbitrary suffixes
-and a positive preview number. This is filename identity, not an updater
-version-ordering rule, Debian control version or Windows product identity.
+and a positive preview number. Each base component is 0–65,535, and the
+preview number is 1–4,294,967,295. These bounds match the offline updater
+model and Debian version fixture without making this receipt an updater
+protocol, version-ordering rule, Debian control version, or Windows product
+identity.
 
 | Kind / target | Exact example | Scope |
 | --- | --- | --- |
@@ -67,7 +70,8 @@ level only.
 | Single mutation unless specified | Expected offline result |
 | --- | --- |
 | Exact bytes and matching tuple, size, digest, source, and CEF fixture pin | Pass fixture comparisons; no native or release claim |
-| Unknown architecture/channel; preview version on stable; Windows with `deb`; wrong DEB/Windows naming alias | Reject target or name |
+| Unknown architecture/channel; preview version on stable; stable version on preview; Windows with `deb`; wrong DEB/Windows naming alias | Reject target or name |
+| Base component or preview number exceeds its numeric bound, even if the independent pin names the same version | Reject before artifact hashing |
 | `../` prefix, backslash, case change, extra extension, or duplicate inventory entry | Reject name or collision before any artifact read |
 | Truncate or append one byte; replace one byte without changing length; modify declared count/hash alone | Reject byte count or digest |
 | Replace bytes and update stated digest and size together | Reject with the separately pinned expected artifact digest; without it this may be internally consistent, but proves no approved identity |
