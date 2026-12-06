@@ -100,15 +100,18 @@ width_scaled, height_scaled = 320 * scale, tall * scale
 lines = recognize(raster, width_scaled, height_scaled, 11)
 visible = [" ".join(word for word, _ in words) for words in lines]
 summary = list(summary_centers(lines))
-if phase == "open" and not summary:
-    # Sparse OCR can skip the summary when the disclosure is expanded. Anchor
-    # a second single-line read between the painted address hint and first
-    # exercise, not at the closed position (the centered page can move).
+narrow_status = "not needed"
+if not summary:
+    # Sparse OCR can skip the summary. The centered page shifts when opening,
+    # so anchor a same-raster single-line read to the labels in this state.
+    after_summary = "find an open tab" if phase == "open" else "browser shortcuts"
     hints = list(with_phrase(lines, "address bar above"))
-    first_tasks = list(with_phrase(lines, "find an open tab"))
-    if len(hints) == len(first_tasks) == 1:
+    followers = list(with_phrase(lines, after_summary))
+    narrow_status = f"address anchors: {len(hints)}; {after_summary!r} anchors: {len(followers)}"
+    if len(hints) == len(followers) == 1:
         upper = box(hints[0])[3] + 3 * scale
-        lower = box(first_tasks[0])[1] - 3 * scale
+        lower = box(followers[0])[1] - 3 * scale
+        narrow_status = f"anchor strip y={upper // scale}:{lower // scale}"
         left, right = 25 * scale, 248 * scale
         if 0 <= upper < lower <= height_scaled and 12 * scale <= lower - upper <= 82 * scale:
             cropped = b"".join(
@@ -116,18 +119,19 @@ if phase == "open" and not summary:
                 for row in range(upper, lower)
             )
             narrow = recognize(cropped, right - left, lower - upper, 7)
+            narrow_status += ": " + repr([" ".join(w for w, _ in row) for row in narrow])
             summary = list(summary_centers(narrow, left, upper))
 tasks = tuple(any(f" {target} " in f" {line} " for line in visible)
               for target in ("find an open tab", "find a phrase"))
 required = (True, True) if phase == "open" else (False, False)
 if len(summary) != 1 or "browser shortcuts" not in visible or tasks != required:
-    raise SystemExit(f"Quick start {phase} witness did not match: {visible!r}")
+    raise SystemExit(f"Quick start {phase} witness did not match: {visible!r}; narrow: {narrow_status}")
 print(*summary[0])
 PY
 }
 
 wait_start_guide() {
-  local phase="$1" sample='' previous='' attempt
+  local phase="$1" stage="$2" sample='' previous='' attempt
   for attempt in {1..16}; do
     if [[ "$(xdotool getactivewindow)" == "$window" &&
           "$(xdotool getwindowpid "$window")" == "$browser_pid" &&
@@ -144,7 +148,7 @@ wait_start_guide() {
     sleep 0.12
   done
   cat "$scratch/start-guide-paint.log" >&2 || true
-  printf 'Could not confirm Quick start %s in the owned compact window.\n' "$phase" >&2
+  printf 'Could not confirm Quick start %s at stage %s in the owned compact window.\n' "$phase" "$stage" >&2
   return 1
 }
 
@@ -154,30 +158,30 @@ linux_start_guide_smoke() {
   baseline="$(wc -c < "$scratch/fixture.log")"
   # Existing helper launches a fresh no-start-url process and confirms its 320px window.
   folder_launch "$1" "$2"
-  coords="$(wait_start_guide closed)"
+  coords="$(wait_start_guide closed first-start)"
   read -r x y <<< "$coords"
   xdotool mousemove --window "$window" "$x" "$y" click 1
-  coords="$(wait_start_guide open)"
+  coords="$(wait_start_guide open pointer-open)"
   read -r x y <<< "$coords"
   xdotool mousemove --window "$window" "$x" "$y" click 1
-  wait_start_guide closed >/dev/null
+  wait_start_guide closed pointer-close >/dev/null
   # The summary now owns actual page focus from the two physical clicks.
   xdotool key --clearmodifiers space
-  wait_start_guide open >/dev/null
+  wait_start_guide open space-open >/dev/null
   xdotool key --clearmodifiers space
-  wait_start_guide closed >/dev/null
+  wait_start_guide closed space-close >/dev/null
   xdotool key --clearmodifiers space
-  wait_start_guide open >/dev/null
+  wait_start_guide open space-reopen >/dev/null
   xdotool key --clearmodifiers ctrl+t
-  wait_start_guide closed >/dev/null
+  wait_start_guide closed second-start >/dev/null
   # The fresh Start is closed; selecting the other live Start proves the
   # advertised switcher action using their distinct disclosure states.
   xdotool key --clearmodifiers --delay 100 ctrl+shift+a Down Return
-  wait_start_guide open >/dev/null
+  wait_start_guide open switcher-original >/dev/null
   xdotool key --clearmodifiers ctrl+Tab
-  wait_start_guide closed >/dev/null
+  wait_start_guide closed cycle-second >/dev/null
   xdotool key --clearmodifiers ctrl+w
-  wait_start_guide open >/dev/null
+  wait_start_guide open close-second >/dev/null
   timeout 5 xdotool windowactivate --sync "$window" key alt+F4
   wait_browser_exit 'optional offline Quick start fixture'
   [[ "$(wc -c < "$scratch/fixture.log")" == "$baseline" ]] || {
