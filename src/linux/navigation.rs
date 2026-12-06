@@ -15,7 +15,7 @@ use url::Url;
 use super::{
     address_suggestions::Key as SuggestionKey,
     tab_audio,
-    tabs::{TabSelection, Tabs},
+    tabs::{Cycle, TabSelection, Tabs},
 };
 
 pub(super) const ACTIVE_VIEW_ID: i32 = 101;
@@ -561,6 +561,12 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
         (ALT, KEY_D) if event.is_system_key != 0 && not_keypad => Shortcut::FocusAddress,
         (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
+        (CTRL, KEY_PAGE_UP) if ordinary_key => {
+            Shortcut::SelectTab(TabSelection::Relative(Cycle::Backward))
+        }
+        (CTRL, KEY_PAGE_DOWN) if ordinary_key => {
+            Shortcut::SelectTab(TabSelection::Relative(Cycle::Forward))
+        }
         (CTRL_SHIFT, KEY_PAGE_UP) => Shortcut::MoveTab(TabMove::Earlier),
         (CTRL_SHIFT, KEY_PAGE_DOWN) => Shortcut::MoveTab(TabMove::Later),
         (CTRL, key @ KEY_ONE..=KEY_SIX) => {
@@ -1055,7 +1061,6 @@ mod tests {
             assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
             for wrong in [
                 0,
-                EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
                 mods | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
                 mods | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
                 mods | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
@@ -1066,6 +1071,47 @@ mod tests {
             event.modifiers = mods;
             event.type_ = KeyEventType::KEYUP;
             assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn exact_control_page_keys_cycle_only_outside_editors() {
+        let ctrl = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        for (key, direction) in [
+            (KEY_PAGE_UP, Cycle::Backward),
+            (KEY_PAGE_DOWN, Cycle::Forward),
+        ] {
+            let mut event = shortcut_event(key);
+            assert_eq!(page_shortcut(&event, false), None, "bare Page key");
+            event.modifiers = ctrl;
+            assert_eq!(
+                page_shortcut(&event, false),
+                Some(Shortcut::SelectTab(TabSelection::Relative(direction)))
+            );
+            assert_eq!(page_shortcut(&event, true), None, "editor");
+            event.modifiers = ctrl | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+            assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+            for extra in [
+                EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0,
+            ] {
+                event.modifiers = ctrl | extra;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
+            event.modifiers = ctrl;
+            event.is_system_key = 1;
+            assert_eq!(page_shortcut(&event, false), None);
+            event.is_system_key = 0;
+            for kind in [
+                KeyEventType::KEYDOWN,
+                KeyEventType::KEYUP,
+                KeyEventType::CHAR,
+            ] {
+                event.type_ = kind;
+                assert_eq!(page_shortcut(&event, false), None);
+            }
         }
     }
 
