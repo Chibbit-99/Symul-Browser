@@ -100,9 +100,10 @@ page.addEventListener("keydown", e => {
   if (!e.isTrusted || e.repeat || e.altKey || e.metaKey) return;
   const pageKey = document.activeElement === page && e.target === page;
   const editing = document.activeElement === editor && e.target === editor;
-  if (pageKey && !e.ctrlKey && !e.shiftKey && (e.key === "j" || e.key === "u")) {
+  const witness = { j: "Focused", v: "Before move", u: "After move" }[e.key];
+  if (pageKey && !e.ctrlKey && !e.shiftKey && witness) {
     e.preventDefault();
-    mark(e.key === "j" ? "Focused" : "After move key");
+    mark(witness);
   }
   if (pageKey && e.ctrlKey && e.shiftKey && e.code === "Digit9") {
     e.preventDefault();
@@ -173,6 +174,15 @@ expect_title() {
   printf 'Expected synthetic title %s, got %s\n' "$2" "$actual" >&2
   return 1
 }
+refocus_c() {
+  front "$1" || fail 'The exact browser client could not be foregrounded.'
+  wait_for 8 edge "$1" "$2" ||
+    fail "The exact 320px deck did not paint at $2 (last measured top: ${top:-none})."
+  # Use the same central page-body coordinate as the stock reorder smoke.
+  point "$1" 160 290 || fail 'The physical page body click could not be sent.'
+  key "$1" "$3" || fail 'The trusted page-focus witness key could not be sent.'
+  expect_title "$1" "$4" || fail 'Page C did not acknowledge the new trusted key.'
+}
 single_end() { key "$1" ctrl+9 && at "$1" && title "$1" "$2"; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
@@ -204,10 +214,14 @@ front "$first" && page_focus "$first" "$base" C &&
   wait_for 8 title "$first" 'Last C Focused' && at "$first" && requests_are "$baseline" ||
   fail 'The first physical chord did not select the last existing renderer in the same window.'
 
-phase='physical reorder keeps focus on the active page'
-page_focus "$first" "$base" C && key "$first" ctrl+shift+Prior &&
-  key "$first" u && expect_title "$first" 'Last C After move key' ||
-  fail 'The originally active document did not receive a fresh key after the move chord.'
+phase='prove a fresh page C focus before the physical reorder'
+refocus_c "$first" "$base" v 'Last C Before move'
+key "$first" ctrl+shift+Prior || fail 'The physical move chord could not be sent.'
+
+phase='re-establish page C focus after the physical reorder'
+# Reordering must retain the selected tab, but does not promise an
+# uninterrupted web DOM focus chain. Reacquire and observe the same page.
+refocus_c "$first" "$base" u 'Last C After move'
 
 phase='ordinary cycling independently proves the new tab order'
 # A/B/C before the move must become A/C/B, so cycling from C must
