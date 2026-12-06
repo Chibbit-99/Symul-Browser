@@ -114,9 +114,8 @@ server=$!
 wait_for 8 test -s "$scratch/port" || fail 'Missing disposable loopback server.'
 port=$(cat -- "$scratch/port")
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || fail 'Invalid loopback port.'
-root="http://127.0.0.1:$port"
 env -u LD_PRELOAD -u LD_LIBRARY_PATH SYMUL_CHROME_THEME=light \
-  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" "--start-url=$root/alpha-path?private=orchid" \
+  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" \
   >"$scratch/browser.log" 2>&1 &
 browser=$!
 
@@ -247,9 +246,13 @@ gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
 phase='prepare two same-title web tabs and one uniquely titled tab'
-wait_for 25 find_title 'Twin Page' || fail 'Missing the unique initial client.'
+wait_for 25 find_title Start || fail 'Missing the unique offline launch client.'
 first=$found
-front "$first" && xdo windowsize "$first" 320 620 && wait_for 8 closed "$first" &&
+# Like the stock verified-host fixture, navigate from an existing Start
+# document. A process's first remote URL need not have a prior frame token.
+front "$first" && xdo windowsize --sync "$first" 320 620 &&
+  go "$first" 127.0.0.1 'alpha-path?private=orchid' &&
+  wait_for 8 title "$first" 'Twin Page' && wait_for 8 closed "$first" &&
   point "$first" 160 290 && key "$first" ctrl+shift+m &&
   open_tab "$first" localhost 'beta-path?private=quartz' &&
   wait_for 8 title "$first" 'Twin Page' &&
