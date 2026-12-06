@@ -157,15 +157,19 @@ deck() {
   local out
   at "$1" && out=$(timeout -k 1s 3s python3 "$here/linux-deck-paint.py" "$1" 320 one \
     2>"$scratch/paint.log") || return 1
-  [[ "$out" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
+  [[ "$out" =~ ^([0-9]{2,3})\ ([0-9]{3})$ ]] || return 1
   top=${BASH_REMATCH[1]}
+  extent=${BASH_REMATCH[2]}
+  (( top + extent == 620 ))
 }
 edge() { deck "$1" && (( top == $2 )); }
-closed() { deck "$1" && (( top < 116 )); }
+# The owned 320x620 paint probe has observed both closed edge rows.
+# Keep exactly that pair, not a tolerance that could include open chrome.
+closed() { deck "$1" && (( top == 86 || top == 87 )); }
 open_tab() { key "$1" ctrl+t && wait_for 8 title "$1" Start && go "$1" "$2"; }
 page_focus() {
-  wait_for 8 edge "$1" "$2" && point "$1" 225 "$(($2 + 77))" &&
-    key "$1" j && wait_for 8 title "$1" "Last $3 Focused"
+  wait_for 8 closed "$1" && point "$1" 160 290 &&
+    key "$1" j && expect_title "$1" "Last $2 Focused"
 }
 expect_title() {
   wait_for 8 title "$1" "$2" && at "$1" && return 0
@@ -176,12 +180,12 @@ expect_title() {
 }
 refocus_c() {
   front "$1" || fail 'The exact browser client could not be foregrounded.'
-  wait_for 8 edge "$1" "$2" ||
-    fail "The exact 320px deck did not paint at $2 (last measured top: ${top:-none})."
+  wait_for 8 closed "$1" ||
+    fail "The closed 320x620 deck did not paint at 86 or 87 (last top/extent: ${top:-none}/${extent:-none})."
   # Use the same central page-body coordinate as the stock reorder smoke.
   point "$1" 160 290 || fail 'The physical page body click could not be sent.'
-  key "$1" "$3" || fail 'The trusted page-focus witness key could not be sent.'
-  expect_title "$1" "$4" || fail 'Page C did not acknowledge the new trusted key.'
+  key "$1" "$2" || fail 'The trusted page-focus witness key could not be sent.'
+  expect_title "$1" "$3" || fail 'Page C did not acknowledge the new trusted key.'
 }
 single_end() { key "$1" ctrl+9 && at "$1" && title "$1" "$2"; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
@@ -198,8 +202,10 @@ open_tab "$first" b && wait_for 8 title "$first" 'Last B Ready' &&
   fail 'Could not attach the second and third fixture pages.'
 
 phase='open an unrelated ordinary window'
-key "$first" alt+f && wait_for 8 edge "$first" "$((base + 102))" &&
-  point "$first" 64 "$((base + 18))" && wait_for 12 find_title Start ||
+wait_for 8 closed "$first" || fail 'Missing the narrow closed deck before the menu.'
+menu_base=$top
+key "$first" alt+f && wait_for 8 edge "$first" "$((menu_base + 102))" &&
+  point "$first" 64 "$((menu_base + 18))" && wait_for 12 find_title Start ||
   fail 'Could not open an independent native client.'
 other=$found
 [[ "$first" != "$other" ]] && go "$other" remote && wait_for 8 title "$other" 'Last Remote Ready' ||
@@ -208,20 +214,20 @@ baseline=$'/a\n/b\n/c\n/remote'
 requests_are "$baseline" || fail 'The setup request ledger is not exact.'
 
 phase='physical Ctrl+9 resolves the true last tab, not a ninth slot'
-front "$first" && page_focus "$first" "$base" C &&
+front "$first" && page_focus "$first" C &&
   key "$first" ctrl+1 && wait_for 8 title "$first" 'Last A Ready' &&
-  page_focus "$first" "$base" A && key "$first" ctrl+9 &&
+  page_focus "$first" A && key "$first" ctrl+9 &&
   wait_for 8 title "$first" 'Last C Focused' && at "$first" && requests_are "$baseline" ||
   fail 'The first physical chord did not select the last existing renderer in the same window.'
 
 phase='prove a fresh page C focus before the physical reorder'
-refocus_c "$first" "$base" v 'Last C Before move'
+refocus_c "$first" v 'Last C Before move'
 key "$first" ctrl+shift+Prior || fail 'The physical move chord could not be sent.'
 
 phase='re-establish page C focus after the physical reorder'
 # Reordering must retain the selected tab, but does not promise an
 # uninterrupted web DOM focus chain. Reacquire and observe the same page.
-refocus_c "$first" "$base" u 'Last C After move'
+refocus_c "$first" u 'Last C After move'
 
 phase='ordinary cycling independently proves the new tab order'
 # A/B/C before the move must become A/C/B, so cycling from C must
@@ -232,14 +238,14 @@ key "$first" ctrl+Tab && expect_title "$first" 'Last B Ready' &&
   fail 'The stock cycle did not observe C, B, A after the move.'
 
 phase='Ctrl+9 selects the independently proven new last tab'
-page_focus "$first" "$base" A && key "$first" ctrl+9 &&
+page_focus "$first" A && key "$first" ctrl+9 &&
   expect_title "$first" 'Last B Ready' && requests_are "$baseline" ||
   fail 'Ctrl+9 did not select B after the stock cycle proved the new order.'
 
 phase='already last, modified chord, editors and independent tab remain unchanged'
-page_focus "$first" "$base" B && single_end "$first" 'Last B Focused' &&
+page_focus "$first" B && single_end "$first" 'Last B Focused' &&
   key "$first" ctrl+1 && wait_for 8 title "$first" 'Last A Focused' &&
-  page_focus "$first" "$base" A && key "$first" ctrl+shift+9 &&
+  page_focus "$first" A && key "$first" ctrl+shift+9 &&
   wait_for 8 title "$first" 'Last A Modifiers passed through' &&
   point "$first" 86 "$((base + 40))" && fill "$first" 'stay on this page' &&
   wait_for 8 title "$first" 'Last A Draft' && key "$first" ctrl+9 && key "$first" k &&
@@ -247,8 +253,7 @@ page_focus "$first" "$base" B && single_end "$first" 'Last B Focused' &&
   fail 'A guarded chord selected a tab or discarded the focused editor draft.'
 front "$other" && xdo windowsize "$other" 320 620 && wait_for 8 closed "$other" ||
   fail 'Could not qualify the independent narrow client.'
-other_base=$top
-page_focus "$other" "$other_base" Remote && single_end "$other" 'Last Remote Focused' &&
+page_focus "$other" Remote && single_end "$other" 'Last Remote Focused' &&
   title "$first" 'Last A Draft retained' && requests_are "$baseline" ||
   fail 'One-window tab targeting changed the other window or requested a page.'
 
