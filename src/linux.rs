@@ -21,6 +21,7 @@ mod closed_pages;
 mod content_deck;
 mod find_bar;
 mod focus_owner;
+mod focus_timer;
 #[cfg(test)]
 pub(super) mod history_fixture;
 mod history_panel;
@@ -109,6 +110,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         ..Settings::default()
     };
     let owners = Rc::new(OwnedWindows::default());
+    let timer_routing = focus_timer::install_routing(&owners);
     let lifetime = Rc::new(ProcessLifetime::new(
         &owners,
         primary_home,
@@ -134,6 +136,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     if !lifetime.finished() {
         inconsistent("the CEF loop stopped before the application drained");
     }
+    drop(timer_routing);
     shutdown();
     drop(app);
     drop(owners);
@@ -330,6 +333,7 @@ wrap_window_delegate! {
                 return 1;
             }
             i32::from(if command == navigation::FOCUS_ADDRESS {
+                self.tabs.dismiss_focus_timer(window);
                 self.tabs.dismiss_history(false);
                 self.tabs.dismiss_menu(window);
                 self.tabs.dismiss_shelf(window);
@@ -369,6 +373,7 @@ wrap_window_delegate! {
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
                 if let Some(window) = window.as_deref() {
+                    self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
                     self.tabs.dismiss_address_calculation(window);
                 }

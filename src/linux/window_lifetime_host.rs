@@ -199,6 +199,15 @@ impl WindowOwner {
         Some(symul::launch::start_page())
     }
 
+    pub(super) fn focus_timer_key(&self, window: &Window) -> Option<WindowId> {
+        (self.is_normal()
+            && self.owns(window)
+            && !self.destroying.get()
+            && window.is_closed() == 0
+            && window.is_active() != 0)
+            .then_some(self.id)
+    }
+
     pub(super) fn bookmark_preview_for(&self, window: &Window) -> Option<&BookmarkPreview> {
         if self.kind != OwnerKind::Primary
             || !self.owns(window)
