@@ -40,7 +40,7 @@ try:
     if not image:
         raise SystemExit("The Quick start viewport did not paint.")
     try:
-        raster = bytearray(f"P5\n{320 * scale} {tall * scale}\n255\n".encode("ascii"))
+        raster = bytearray()
         for row in range(tall):
             line = bytearray()
             for col in range(320):
@@ -54,27 +54,69 @@ try:
 finally:
     x.XCloseDisplay(display)
 
-result = subprocess.run(
-    ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "11", "tsv"],
-    input=raster, capture_output=True, check=True, timeout=3,
-    env=dict(os.environ, OMP_THREAD_LIMIT="1"),
-)
-lines = {}
-for row in csv.DictReader(StringIO(result.stdout.decode("utf-8")), delimiter="\t"):
-    words = re.findall(r"[a-z0-9]+", row["text"].lower())
-    if words:
-        key = tuple(row[field] for field in ("block_num", "par_num", "line_num"))
-        lines.setdefault(key, []).extend((word, row) for word in words)
-visible = [" ".join(word for word, _ in words) for words in lines.values()]
-summary = []
-for words in lines.values():
-    for first, second in zip(words, words[1:]):
-        if (first[0], second[0]) == ("quick", "start"):
-            a, b = first[1], second[1]
-            xx = (int(a["left"]) + int(b["left"]) + int(b["width"])) // (2 * scale)
-            yy = crop_top + (int(a["top"]) + int(a["height"]) // 2) // scale
-            if 20 <= xx < 300 and crop_top < yy < height.value:
-                summary.append((xx, yy))
+def recognize(pixels, width, height, mode):
+    header = f"P5\n{width} {height}\n255\n".encode("ascii")
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", str(mode), "tsv"],
+        input=header + pixels, capture_output=True, check=True, timeout=3,
+        env=dict(os.environ, OMP_THREAD_LIMIT="1"),
+    )
+    lines = {}
+    for row in csv.DictReader(StringIO(result.stdout.decode("utf-8")), delimiter="\t"):
+        words = re.findall(r"[a-z0-9]+", row["text"].lower())
+        if words:
+            key = tuple(row[field] for field in ("block_num", "par_num", "line_num"))
+            lines.setdefault(key, []).extend((word, row) for word in words)
+    return lines.values()
+
+
+def with_phrase(lines, phrase):
+    words = phrase.split()
+    for rows in lines:
+        for idx in range(len(rows) - len(words) + 1):
+            subset = rows[idx:idx + len(words)]
+            if [word for word, _ in subset] == words:
+                yield [row for _, row in subset]
+
+
+def box(rows):
+    left = min(int(row["left"]) for row in rows)
+    top = min(int(row["top"]) for row in rows)
+    right = max(int(row["left"]) + int(row["width"]) for row in rows)
+    bottom = max(int(row["top"]) + int(row["height"]) for row in rows)
+    return left, top, right, bottom
+
+
+def summary_centers(lines, x_offset=0, y_offset=0):
+    for match in with_phrase(lines, "quick start"):
+        left, top, right, bottom = box(match)
+        xx = (left + right + 2 * x_offset) // (2 * scale)
+        yy = crop_top + (top + bottom + 2 * y_offset) // (2 * scale)
+        if 20 <= xx < 300 and crop_top < yy < height.value:
+            yield xx, yy
+
+
+width_scaled, height_scaled = 320 * scale, tall * scale
+lines = recognize(raster, width_scaled, height_scaled, 11)
+visible = [" ".join(word for word, _ in words) for words in lines]
+summary = list(summary_centers(lines))
+if phase == "open" and not summary:
+    # Sparse OCR can skip the summary when the disclosure is expanded. Anchor
+    # a second single-line read between the painted address hint and first
+    # exercise, not at the closed position (the centered page can move).
+    hints = list(with_phrase(lines, "address bar above"))
+    first_tasks = list(with_phrase(lines, "find an open tab"))
+    if len(hints) == len(first_tasks) == 1:
+        upper = box(hints[0])[3] + 3 * scale
+        lower = box(first_tasks[0])[1] - 3 * scale
+        left, right = 25 * scale, 248 * scale
+        if 0 <= upper < lower <= height_scaled and 12 * scale <= lower - upper <= 82 * scale:
+            cropped = b"".join(
+                raster[row * width_scaled + left:row * width_scaled + right]
+                for row in range(upper, lower)
+            )
+            narrow = recognize(cropped, right - left, lower - upper, 7)
+            summary = list(summary_centers(narrow, left, upper))
 tasks = tuple(any(f" {target} " in f" {line} " for line in visible)
               for target in ("find an open tab", "find a phrase"))
 required = (True, True) if phase == "open" else (False, False)
