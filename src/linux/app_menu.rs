@@ -35,6 +35,8 @@ const CLOSE_TAB_NAME: &str = "Close active tab (Ctrl+W)";
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
 const BUTTON_HEIGHT: i32 = 30;
+const RECENT_WIDTH: i32 = 136;
+const RECENT_CLIENT_MIN: i32 = 456;
 const TAB_ORDER_WIDTH: i32 = 112;
 const TAB_ORDER_CLIENT_MIN: i32 = 560;
 pub(super) const TAB_ORDER_DIRECTIONS: [TabMove; 2] = [TabMove::Earlier, TabMove::Later];
@@ -87,6 +89,8 @@ pub(super) struct AppMenu {
     tab_bar_appearance: LabelButton,
     history: LabelButton,
     close_tab: LabelButton,
+    recent: LabelButton,
+    recent_browser: Rc<Cell<Option<i32>>>,
     new_window: LabelButton,
     about: AboutDisclosure,
     page_audio: LabelButton,
@@ -160,6 +164,18 @@ impl AppMenu {
         for item in &items {
             action_row.add_child_view(Some(&mut View::from(item)));
         }
+        // 304px for the existing action row plus the new 136px button and a 6px gap.
+        // Show it only at 456px or wider; no stock row or narrow focus changes.
+        let mut recent_delegate = RecentButton::new(tabs.clone());
+        let recent = label_button_create(
+            Some(&mut recent_delegate),
+            Some(&CefString::from("Recently closed")),
+        )?;
+        recent.set_accessible_name(Some(&CefString::from("Show recently closed tabs")));
+        recent.set_focusable(1);
+        recent.set_enabled(0);
+        recent.set_visible(0);
+        action_row.add_child_view(Some(&mut View::from(&recent)));
         let appearance_row = panel_create(None)?;
         // 124 + 75 + 72 + two gaps + both insets = 299px.
         // Keep the tile actions on the existing second row.
@@ -270,6 +286,8 @@ impl AppMenu {
             tab_bar_appearance,
             history,
             close_tab,
+            recent,
+            recent_browser: Rc::new(Cell::new(None)),
             new_window,
             about,
             page_audio,
@@ -326,7 +344,13 @@ impl AppMenu {
             .map(|(_, target)| target);
         self.audio_target.set(target);
         show_page_audio(&self.page_audio, target);
+        self.recent_browser.set(
+            self.tabs
+                .upgrade()
+                .and_then(|tabs| tabs.recent_menu_browser(window)),
+        );
         self.panel.set_visible(1);
+        self.sync_recent(window);
         self.sync_tab_order(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
@@ -340,10 +364,13 @@ impl AppMenu {
         window.remove_accelerator(CLOSE_MENU);
         self.audio_target.set(None);
         self.order_targets.set([None; 2]);
+        self.recent_browser.set(None);
         if !self.is_open() {
             return false;
         }
         self.panel.set_visible(0);
+        self.recent.set_enabled(0);
+        self.recent.set_visible(0);
         for button in &self.tab_order {
             button.set_enabled(0);
             button.set_visible(0);
@@ -355,6 +382,41 @@ impl AppMenu {
             self.trigger.request_focus();
         }
         true
+    }
+
+    pub(super) fn sync_recent(&self, window: &Window) {
+        if !self.is_open() {
+            return;
+        }
+        let show = window.client_area_bounds_in_screen().width >= RECENT_CLIENT_MIN
+            && self.recent_browser.get().is_some();
+        if !show && self.recent.has_focus() != 0 {
+            self.items[usize::from(self.items[0].is_enabled() == 0)].request_focus();
+        }
+        self.recent.set_enabled(i32::from(show));
+        self.recent.set_visible(i32::from(show));
+    }
+
+    pub(super) fn owned_recent_button(&self, window: &Window, button: &Button) -> Option<i32> {
+        if window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || !self.is_open()
+            || self.panel.is_drawn() == 0
+            || button.is_valid() == 0
+            || button.is_drawn() == 0
+            || button.is_enabled() == 0
+            || window.client_area_bounds_in_screen().width < RECENT_CLIENT_MIN
+        {
+            return None;
+        }
+        let browser_id = self.recent_browser.get()?;
+        let mut parent = button.parent_view()?;
+        let mut owner = View::from(&self.panel.window()?);
+        (window.is_same(Some(&mut owner)) != 0
+            && self.rows[1].is_same(Some(&mut parent)) != 0
+            && self.recent.is_same(Some(&mut View::from(button))) != 0)
+            .then_some(browser_id)
     }
 
     pub(super) fn sync_tab_order(&self, window: &Window) {
@@ -412,6 +474,7 @@ impl AppMenu {
         self.appearance.apply_tab(&self.tab_bar_appearance, false);
         self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
+        self.appearance.apply_tab(&self.recent, false);
         self.appearance.apply_tab(&self.new_window, false);
         self.appearance.apply_tab(&self.page_audio, false);
         for button in &self.tab_order {
@@ -592,6 +655,31 @@ wrap_button_delegate! {
                         .is_some_and(|panel| panel.is_visible() != 0))
             {
                 tabs.app_menu_action(&window, self.action);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RecentButton {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: RECENT_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.open_recent_from_menu(&window, button);
             }
         }
     }
