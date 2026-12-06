@@ -2,6 +2,7 @@
 """Loopback-only cross-origin image fixture; no Symul policy implementation."""
 import json
 import sys
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -49,6 +50,21 @@ document.body.appendChild(image);
         self.wfile.write(body)
 
 
+def publish_port(port_file, port):
+    ready = Path(port_file)
+    # Publish only a complete, closed file to both existence and size pollers.
+    staged = tempfile.NamedTemporaryFile(
+        mode="w", encoding="ascii", dir=ready.parent, prefix=f".{ready.name}.", delete=False,
+    )
+    pending = Path(staged.name)
+    try:
+        with staged:
+            staged.write(str(port))
+        pending.replace(ready)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
 def serve(port_file):
     with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as top, \
             ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as frame:
@@ -57,7 +73,7 @@ def serve(port_file):
             server.top_port = top.server_port
             server.frame_port = frame.server_port
         threading.Thread(target=frame.serve_forever, daemon=True).start()
-        Path(port_file).write_text(str(top.server_port), encoding="ascii")
+        publish_port(port_file, top.server_port)
         top.serve_forever()
 
 
