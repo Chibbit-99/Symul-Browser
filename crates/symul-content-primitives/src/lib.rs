@@ -7,4 +7,5 @@ pub mod export_name;
 pub mod icon_directory;
 pub mod page_coverage;
 pub mod page_zoom;
+pub mod reader_article;
 pub mod reader_preferences;
