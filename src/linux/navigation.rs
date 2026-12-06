@@ -40,6 +40,7 @@ const KEY_D: i32 = 68;
 const KEY_L: i32 = 76;
 const KEY_N: i32 = 78;
 const KEY_R: i32 = 82;
+const KEY_W: i32 = 87;
 const KEY_F5: i32 = 116;
 const KEY_F6: i32 = 117;
 const MAX_ADDRESS_BYTES: usize = 16 * 1024;
@@ -94,8 +95,7 @@ impl Density {
 
 pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
-    let mut address_delegate =
-        AddressEditor::new(tabs.clone(), Cell::new(false), Rc::default());
+    let mut address_delegate = AddressEditor::new(tabs.clone(), Cell::new(false), Rc::default());
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -616,6 +616,7 @@ enum Shortcut {
     Run(PageNavigation),
     FocusAddress,
     NewNormalWindow,
+    CloseNormalWindow,
     Reload,
     ToggleAudio,
     MoveTab(TabMove),
@@ -638,6 +639,13 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         | CTRL_SHIFT
         | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
         | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+    const CLOSE_EVENT_FLAGS: u32 = CTRL_SHIFT
+        | EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+        | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0
+        | EventFlags::CEF_EVENTFLAG_SCROLL_LOCK_ON.0
+        | EventFlags::CEF_EVENTFLAG_IS_LEFT.0
+        | EventFlags::CEF_EVENTFLAG_IS_RIGHT.0
+        | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
 
     // BrowserView input arrives as RAWKEYDOWN. Leave char and release events
     // alone; accepting both keydown presentations could route one key twice.
@@ -659,6 +667,9 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
             if ordinary_key && event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 =>
         {
             Shortcut::NewNormalWindow
+        }
+        (CTRL_SHIFT, KEY_W) if ordinary_key && event.modifiers & !CLOSE_EVENT_FLAGS == 0 => {
+            Shortcut::CloseNormalWindow
         }
         (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
         (CTRL, KEY_PAGE_UP) if ordinary_key => {
@@ -738,6 +749,18 @@ wrap_input_handler! {
                     let mut current_browser = active.clone();
                     if browser.is_same(Some(&mut current_browser)) == 0
                         || !tabs.request_normal_window_from_page(&window, self.id, identifier)
+                    {
+                        return 0;
+                    }
+                }
+                Shortcut::CloseNormalWindow => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    let mut current_browser = active.clone();
+                    // The CEF browser process handles this before renderer dispatch.
+                    // Page-created DOM events never enter this route. On Linux the
+                    // CEF OS-event handle does not attest physical input provenance.
+                    if browser.is_same(Some(&mut current_browser)) == 0
+                        || !tabs.request_normal_window_close_from_page(&window, self.id, identifier)
                     {
                         return 0;
                     }
@@ -1098,6 +1121,54 @@ mod tests {
         assert_eq!(page_shortcut(&home, false), Some(Shortcut::IgnoreRepeat));
         home.type_ = KeyEventType::KEYUP;
         assert_eq!(page_shortcut(&home, false), None);
+    }
+
+    #[test]
+    fn close_window_requires_one_exact_ordinary_noneditable_ctrl_shift_w_key() {
+        let mut event = shortcut_event(KEY_W);
+        let chord =
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0 | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        event.modifiers = chord;
+        assert_eq!(
+            page_shortcut(&event, false),
+            Some(Shortcut::CloseNormalWindow)
+        );
+        assert_eq!(page_shortcut(&event, true), None);
+        event.modifiers = chord | EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0;
+        assert_eq!(
+            page_shortcut(&event, false),
+            Some(Shortcut::CloseNormalWindow)
+        );
+        event.modifiers = chord | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::IgnoreRepeat));
+
+        for extra in [
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_FN_DOWN,
+            EventFlags::CEF_EVENTFLAG_SYMBOL_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+            EventFlags::CEF_EVENTFLAG_LEFT_MOUSE_BUTTON,
+            EventFlags::CEF_EVENTFLAG_FROM_TOUCH,
+        ] {
+            event.modifiers = chord | extra.0;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.modifiers = chord;
+        event.is_system_key = 1;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.is_system_key = 0;
+        for phase in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::CHAR,
+            KeyEventType::KEYUP,
+        ] {
+            event.type_ = phase;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
     }
 
     #[test]
