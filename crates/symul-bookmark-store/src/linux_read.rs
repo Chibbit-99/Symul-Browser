@@ -1,4 +1,7 @@
-//! An explicit descriptor-bound, read-only Linux bookmark directory.
+//! Explicit descriptor-bound Linux bookmark access. The reader never writes.
+
+mod create;
+pub use create::{CreateOutcome, FirstBookmarkWriter};
 
 use std::{ffi::OsStr, fs::File, io, os::unix::ffi::OsStrExt, path::Path};
 
