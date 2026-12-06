@@ -148,11 +148,7 @@ impl Projection {
             let count = groups.len();
             let pages = count.div_ceil(PAGE_ROWS);
             session.page = session.page.min(pages - 1);
-            let label = if count == 1 {
-                "1 site".to_owned()
-            } else {
-                format!("{count} sites")
-            };
+            let label = format!("Sites found: {count}");
             return Self {
                 status: if pages == 1 {
                     label
@@ -1027,13 +1023,13 @@ mod tests {
             mode: Mode::Sites,
         };
         let grouped = Projection::for_session(&mut state);
-        assert_eq!(grouped.status, "2 sites");
+        assert_eq!(grouped.status, "Sites found: 2");
         assert_eq!(grouped.groups[0].as_deref(), Some("b.test · 3 pages"));
         assert_eq!(grouped.groups[1].as_deref(), Some("a.test · 2 pages"));
         assert!(grouped.rows.iter().all(Option::is_none));
         state.query = Some("beta".to_owned());
         let filtered = Projection::for_session(&mut state);
-        assert_eq!(filtered.status, "1 site");
+        assert_eq!(filtered.status, "Sites found: 1");
         assert_eq!(filtered.groups[0].as_deref(), Some("b.test · 1 page"));
         assert!(filtered.groups[1].is_none());
 

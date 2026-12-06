@@ -280,7 +280,7 @@ sample = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sample)
 expected = {
     "order": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "7 earlier pages 1 3"),
-    "groups": ("127001 4 pages", "localhost 3 pages", "2 sites"),
+    "groups": ("127001 4 pages", "localhost 3 pages", "sites found 2"),
     "local": ("localhost trail foxtrot", "localhost trail delta", "localhost trail bravo", "3 earlier pages"),
     "bravo": ("localhost trail bravo", "1 match"),
     "numeric": ("127001 trail golf", "127001 trail echo", "127001 trail charlie", "4 earlier pages 1 2"),
