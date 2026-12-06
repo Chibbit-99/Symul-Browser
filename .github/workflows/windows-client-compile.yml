@@ -1,0 +1,77 @@
+name: Windows client compile-only
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'crates/symul-windows-preview/**'
+      - 'scripts/stage-windows-cef-sdk.py'
+      - '.github/workflows/windows-client-compile.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  compile:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Stage exact official CEF build inputs without launching them
+        run: |
+          $path = Join-Path $env:RUNNER_TEMP 'symul-verified-windows-sdk'
+          python scripts/stage-windows-cef-sdk.py $path
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$path" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+      - name: Set up Rust MSVC stable and x64 target
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy --component rustfmt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustup target add x86_64-pc-windows-msvc --toolchain stable
+      - name: Resolve and verify exact CEF package pins
+        working-directory: crates/symul-windows-preview
+        run: |
+          if (-not (Test-Path Cargo.lock)) { throw 'Compile-only dependency lock is required.' }
+          python -c "import os,tomllib; p={row['name']: row for row in tomllib.load(open('Cargo.lock','rb'))['package']}; assert all(p[n]['version']=='158.0.0+158.0.6' and p[n]['source']=='registry+https://github.com/rust-lang/crates.io-index' for n in ['cef','cef-dll-sys']); print('Exact CEF lock verified.')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable fetch --locked --target x86_64-pc-windows-msvc
+      - name: Build the client DLL without loading it
+        working-directory: crates/symul-windows-preview
+        env:
+          CEF_DOWNLOAD_URL: 'not-an-archive-url'
+        run: cargo +stable build --target x86_64-pc-windows-msvc --locked --offline
+      - name: Check source formatting and strict Windows lint
+        working-directory: crates/symul-windows-preview
+        env:
+          CEF_DOWNLOAD_URL: 'not-an-archive-url'
+        run: |
+          cargo +stable fmt --all -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable clippy --target x86_64-pc-windows-msvc --locked --offline --all-targets -- -D warnings
+      - name: Inspect x64 machine and exact export without loading the DLL
+        working-directory: crates/symul-windows-preview
+        run: |
+          $locator = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $visual = & $locator -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or -not $visual) { throw 'Microsoft C++ tools not found.' }
+          $tools = Get-ChildItem (Join-Path $visual 'VC\Tools\MSVC') -Directory |
+            Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+          $dumpbin = Join-Path $tools.FullName 'bin\Hostx64\x64\dumpbin.exe'
+          $dll = Join-Path $env:CARGO_TARGET_DIR 'x86_64-pc-windows-msvc\debug\symul_windows_preview.dll'
+          if (-not (Test-Path -LiteralPath $dll) -or -not (Test-Path -LiteralPath $dumpbin)) {
+            throw 'Expected compile-only DLL or trusted dumpbin is missing.'
+          }
+          $head = & $dumpbin /headers $dll
+          if ($LASTEXITCODE -ne 0 -or -not ($head -match '8664 machine \(x64\)')) { throw 'Not an x64 PE DLL.' }
+          $exports = & $dumpbin /exports $dll
+          if ($LASTEXITCODE -ne 0 -or -not ($exports -match '^\s*\d+\s+[0-9A-F]+\s+[0-9A-F]+\s+RunWinMain(?:\s+=.*)?\s*$')) {
+            throw 'The exact exported RunWinMain symbol is missing.'
+          }
+          Write-Host 'Verified Windows x64 RunWinMain export. The DLL was not loaded or run.'

@@ -1,0 +1,13 @@
+[package]
+name = "symul-windows-preview"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[target.x86_64-pc-windows-msvc.dependencies]
+cef = { version = "=158.0.0", default-features = false, features = ["sandbox"] }
+cef-dll-sys = { version = "=158.0.0", default-features = false }
+tempfile = "=3.27.0"
