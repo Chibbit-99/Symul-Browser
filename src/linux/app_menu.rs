@@ -6,6 +6,7 @@ use std::{
 };
 
 use cef::*;
+use symul_chrome::{TabId, TabMove};
 
 use super::{appearance::ChromeAppearance, tab_audio, tabs::Tabs};
 
@@ -34,6 +35,36 @@ const CLOSE_TAB_NAME: &str = "Close active tab (Ctrl+W)";
 const KEY_F: i32 = 70;
 const KEY_ESCAPE: i32 = 27;
 const BUTTON_HEIGHT: i32 = 30;
+const TAB_ORDER_WIDTH: i32 = 112;
+const TAB_ORDER_CLIENT_MIN: i32 = 560;
+pub(super) const TAB_ORDER_DIRECTIONS: [TabMove; 2] = [TabMove::Earlier, TabMove::Later];
+
+#[derive(Clone, Copy)]
+pub(super) struct TabOrderTarget {
+    pub(super) tab: TabId,
+    pub(super) browser_id: i32,
+    pub(super) neighbor: TabId,
+    pub(super) from: usize,
+    pub(super) to: usize,
+}
+
+impl TabOrderTarget {
+    pub(super) fn same_move(self, other: Self) -> bool {
+        self.tab == other.tab
+            && self.browser_id == other.browser_id
+            && self.neighbor == other.neighbor
+            && self.from == other.from
+            && self.to == other.to
+    }
+}
+
+pub(super) fn tab_order_slot(direction: TabMove) -> usize {
+    usize::from(direction == TabMove::Later)
+}
+
+fn can_fit_tab_order(width: i32) -> bool {
+    width >= TAB_ORDER_CLIENT_MIN
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Action {
@@ -60,6 +91,8 @@ pub(super) struct AppMenu {
     about: AboutDisclosure,
     page_audio: LabelButton,
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
+    tab_order: [LabelButton; 2],
+    order_targets: Rc<Cell<[Option<TabOrderTarget>; 2]>>,
     tabs: Weak<Tabs>,
     appearance: ChromeAppearance,
 }
@@ -205,6 +238,25 @@ impl AppMenu {
         show_page_audio(&page_audio, None);
         // Preserve the first two controls. 112 + 112 + 64 + 12 + 16 = 316px.
         window_row.add_child_view(Some(&mut View::from(&page_audio)));
+        // Two 112px buttons and two gaps add 236px after the existing 316px.
+        // At 560px the controls fit without shifting existing siblings.
+        let order_targets = Rc::new(Cell::new([None; 2]));
+        let order_button = |direction, caption: &str, accessible_name: &str| {
+            let mut delegate =
+                TabOrderButton::new(tabs.clone(), direction, Rc::clone(&order_targets));
+            let button =
+                label_button_create(Some(&mut delegate), Some(&CefString::from(caption)))?;
+            button.set_accessible_name(Some(&CefString::from(accessible_name)));
+            button.set_focusable(1);
+            button.set_enabled(0);
+            button.set_visible(0);
+            window_row.add_child_view(Some(&mut View::from(&button)));
+            Some(button)
+        };
+        let tab_order = [
+            order_button(TabMove::Earlier, "Move earlier", "Move active tab earlier")?,
+            order_button(TabMove::Later, "Move later", "Move active tab later")?,
+        ];
         // Keep the established action rows next to the web-page edge.
         panel.add_child_view(Some(&mut View::from(&window_row)));
         panel.add_child_view(Some(&mut View::from(&action_row)));
@@ -223,6 +275,8 @@ impl AppMenu {
             about,
             page_audio,
             audio_target,
+            tab_order,
+            order_targets,
             tabs,
             appearance,
         })
@@ -274,6 +328,7 @@ impl AppMenu {
         self.audio_target.set(target);
         show_page_audio(&self.page_audio, target);
         self.panel.set_visible(1);
+        self.sync_tab_order(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
         window.layout();
@@ -285,10 +340,15 @@ impl AppMenu {
         // Also revoke any stale registration when the panel is already hidden.
         window.remove_accelerator(CLOSE_MENU);
         self.audio_target.set(None);
+        self.order_targets.set([None; 2]);
         if !self.is_open() {
             return false;
         }
         self.panel.set_visible(0);
+        for button in &self.tab_order {
+            button.set_enabled(0);
+            button.set_visible(0);
+        }
         self.about.reset();
         self.paint();
         window.layout();
@@ -296,6 +356,49 @@ impl AppMenu {
             self.trigger.request_focus();
         }
         true
+    }
+
+    pub(super) fn sync_tab_order(&self, window: &Window) {
+        if !self.is_open() {
+            return;
+        }
+        let targets = if can_fit_tab_order(window.client_area_bounds_in_screen().width) {
+            self.tabs
+                .upgrade()
+                .and_then(|tabs| tabs.tab_order_targets(window))
+        } else {
+            None
+        };
+        self.order_targets.set(targets.unwrap_or([None; 2]));
+        for (button, target) in self.tab_order.iter().zip(self.order_targets.get()) {
+            button.set_enabled(i32::from(target.is_some()));
+            button.set_visible(i32::from(targets.is_some()));
+        }
+    }
+
+    pub(super) fn owns_tab_order_button(
+        &self,
+        window: &Window,
+        button: &Button,
+        direction: TabMove,
+        shown: TabOrderTarget,
+    ) -> bool {
+        if window.is_valid() == 0 || window.is_closed() != 0 || window.is_active() == 0 {
+            return false;
+        }
+        let index = tab_order_slot(direction);
+        let Some(mut parent) = button.parent_view() else {
+            return false;
+        };
+        let Some(mut owner) = self.panel.window().map(|owner| View::from(&owner)) else {
+            return false;
+        };
+        window.is_same(Some(&mut owner)) != 0
+            && self.panel.is_drawn() != 0
+            && self.rows[0].is_same(Some(&mut parent)) != 0
+            && self.tab_order[index].is_same(Some(&mut View::from(button))) != 0
+            && self.order_targets.get()[index].is_some_and(|active| active.same_move(shown))
+            && can_fit_tab_order(window.client_area_bounds_in_screen().width)
     }
 
     fn paint(&self) {
@@ -312,6 +415,12 @@ impl AppMenu {
         self.appearance.apply_tab(&self.close_tab, false);
         self.appearance.apply_tab(&self.new_window, false);
         self.appearance.apply_tab(&self.page_audio, false);
+        for button in &self.tab_order {
+            self.appearance.apply_tab(button, false);
+            let light = ((button.background_color() >> 16) & 0xff) >= 128;
+            let color = if light { 0xff6a6374 } else { 0xffaea4bf };
+            button.set_text_color(ButtonState::DISABLED, color);
+        }
         self.about.paint(self.appearance);
     }
 }
@@ -411,6 +520,39 @@ wrap_button_delegate! {
     }
 }
 
+wrap_button_delegate! {
+    struct TabOrderButton {
+        tabs: Weak<Tabs>,
+        direction: TabMove,
+        targets: Rc<Cell<[Option<TabOrderTarget>; 2]>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: TAB_ORDER_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let (Some(tabs), Some(button), Some(shown)) = (
+                self.tabs.upgrade(),
+                button,
+                self.targets.get()[tab_order_slot(self.direction)],
+            ) else { return };
+            if button.is_valid() == 0 || button.is_enabled() == 0 || button.is_drawn() == 0 {
+                return;
+            }
+            if let Some(window) = button.window() {
+                tabs.move_tab_from_menu(&window, button, self.direction, shown);
+            }
+        }
+    }
+}
+
 fn button(
     tabs: &Weak<Tabs>,
     action: Action,
@@ -493,5 +635,20 @@ mod page_audio_tests {
             page_audio_labels(None),
             ("Mute", "Page sound control unavailable")
         );
+    }
+}
+
+#[cfg(test)]
+mod tab_order_tests {
+    use super::*;
+
+    #[test]
+    fn tab_order_never_reflows_the_compact_menu() {
+        assert_eq!(316 + 2 * (TAB_ORDER_WIDTH + 6), 552);
+        assert!(!can_fit_tab_order(320));
+        assert!(!can_fit_tab_order(559));
+        assert!(can_fit_tab_order(560));
+        assert_eq!(tab_order_slot(TabMove::Earlier), 0);
+        assert_eq!(tab_order_slot(TabMove::Later), 1);
     }
 }

@@ -14,7 +14,7 @@ use symul_chrome::{
 use super::{
     APP_NAME, PageClient, PageViewStyle,
     address_suggestions::{Key as SuggestionKey, Outcome as SuggestionOutcome, SuggestionList},
-    app_menu::{self, Action as MenuAction, AppMenu},
+    app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
@@ -581,6 +581,63 @@ impl Tabs {
             }
         };
         self.on_accelerator(window, command);
+    }
+
+    pub(super) fn tab_order_targets(
+        &self,
+        window: &Window,
+    ) -> Option<[Option<TabOrderTarget>; 2]> {
+        let (owner, browser_id) = self.normal_window_request_source(window)?;
+        if !owner.is_normal()
+            || !owner.owns(window)
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+        {
+            return None;
+        }
+        let model = self.model.try_borrow().ok()?;
+        let ordered = model.view(u32::MAX);
+        let tab = ordered.active?;
+        let live = self.browsers.try_borrow().ok()?;
+        if model.switcher_view().is_some() || live.len() != ordered.tab_count {
+            return None;
+        }
+        Some(app_menu::TAB_ORDER_DIRECTIONS.map(|direction| {
+            let (from, to) = model.active_move_positions(direction)?;
+            let neighbor = ordered.visible_tabs.get(to)?.id();
+            live.contains(&neighbor).then_some(TabOrderTarget {
+                tab,
+                browser_id,
+                neighbor,
+                from,
+                to,
+            })
+        }))
+    }
+
+    pub(super) fn move_tab_from_menu(
+        &self,
+        window: &Window,
+        source: &Button,
+        direction: TabMove,
+        shown: TabOrderTarget,
+    ) {
+        let Some(menu) = self.menu() else {
+            return;
+        };
+        let slot = app_menu::tab_order_slot(direction);
+        let still_current = || {
+            self.tab_order_targets(window)
+                .and_then(|targets| targets[slot])
+                .is_some_and(|target| target.same_move(shown))
+        };
+        if !menu.owns_tab_order_button(window, source, direction, shown)
+            || !still_current()
+            || !menu.close(window, true)
+            || !still_current()
+        {
+            return;
+        }
+        let _ = self.move_active_tab(window, shown.tab, direction);
     }
 
     pub(super) fn owned_home_destination(&self, window: &Window, browser: i32) -> Option<&str> {
@@ -1884,6 +1941,9 @@ impl Tabs {
         navigation::window_resized(window);
         if self.strip_width.get() != client_width(window) && window.view_for_id(TAB_STRIP).is_some()
         {
+            if let Some(menu) = self.menu() {
+                menu.sync_tab_order(window);
+            }
             self.update_labels(window);
         }
     }
