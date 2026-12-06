@@ -11,6 +11,7 @@ use url::Url;
 
 use super::{
     HostWindow, Tabs,
+    bookmark_startup::BookmarkPreview,
     tabs::PageWindowSource,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
 };
@@ -23,16 +24,22 @@ pub(super) struct ProcessLifetime {
     // and hence the ProcessLifetime; keep only a weak link in the other direction.
     owned: Weak<OwnedWindows>,
     pending_primary_home: Cell<Option<Url>>,
+    pending_primary_bookmarks: Cell<Option<BookmarkPreview>>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
 }
 
 impl ProcessLifetime {
-    pub(super) fn new(owned: &Rc<OwnedWindows>, primary_home: Option<Url>) -> Self {
+    pub(super) fn new(
+        owned: &Rc<OwnedWindows>,
+        primary_home: Option<Url>,
+        primary_bookmarks: Option<BookmarkPreview>,
+    ) -> Self {
         Self {
             state: RefCell::default(),
             owned: Rc::downgrade(owned),
             pending_primary_home: Cell::new(primary_home),
+            pending_primary_bookmarks: Cell::new(primary_bookmarks),
             pending_error: Cell::default(),
             finished: Cell::default(),
         }
@@ -89,6 +96,11 @@ impl ProcessLifetime {
             } else {
                 None
             },
+            bookmark_preview: if kind == OwnerKind::Primary {
+                self.pending_primary_bookmarks.take()
+            } else {
+                None
+            },
             destroying: Cell::new(false),
             queued_open: Cell::new(false),
         })
@@ -140,6 +152,7 @@ pub(super) struct WindowOwner {
     marker: i32,
     kind: OwnerKind,
     home_override: Option<Url>,
+    bookmark_preview: Option<BookmarkPreview>,
     destroying: Cell<bool>,
     queued_open: Cell<bool>,
 }
@@ -184,6 +197,18 @@ impl WindowOwner {
         }
         // Secondary and fixture owners never inherit the primary override.
         Some(symul::launch::start_page())
+    }
+
+    pub(super) fn bookmark_preview_for(&self, window: &Window) -> Option<&BookmarkPreview> {
+        if self.kind != OwnerKind::Primary
+            || !self.owns(window)
+            || self.destroying.get()
+            || window.is_closed() != 0
+            || window.is_active() == 0
+        {
+            return None;
+        }
+        self.bookmark_preview.as_ref()
     }
 
     pub(super) fn can_request_normal_window(&self, window: &Window, browser_id: i32) -> bool {

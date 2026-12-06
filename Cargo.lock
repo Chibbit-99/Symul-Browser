@@ -952,11 +952,22 @@ name = "symul"
 version = "0.1.0"
 dependencies = [
  "cef",
+ "symul-bookmark-store",
  "symul-chrome",
  "symul-layout",
  "symul-library-model",
  "tempfile",
  "url",
+]
+
+[[package]]
+name = "symul-bookmark-store"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "serde",
+ "serde_json",
+ "symul-library-model",
 ]
 
 [[package]]

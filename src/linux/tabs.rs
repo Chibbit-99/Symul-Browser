@@ -17,6 +17,7 @@ use super::{
     app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
+    bookmark_startup::BookmarkPreview,
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     content_deck,
     find_bar::{self, FindBar},
@@ -503,6 +504,28 @@ impl Tabs {
     pub(super) fn dismiss_menu(&self, window: &Window) {
         if let Some(menu) = self.menu() {
             menu.close(window, false);
+        }
+    }
+
+    pub(super) fn bookmark_preview(&self, window: &Window) -> Option<&BookmarkPreview> {
+        let (owner, _) = self.normal_window_request_source(window)?;
+        owner.bookmark_preview_for(window)
+    }
+
+    pub(super) fn toggle_bookmarks_from_menu(&self, window: &Window, source: &Button) {
+        let Some(menu) = self.menu().filter(AppMenu::is_open) else {
+            return;
+        };
+        if let Some(preview) = self.bookmark_preview(window) {
+            menu.toggle_bookmark_preview(window, source, preview);
+        } else {
+            menu.dismiss_bookmark_preview(window);
+        }
+    }
+
+    pub(super) fn dismiss_bookmark_preview(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.dismiss_bookmark_preview(window);
         }
     }
 
@@ -2165,6 +2188,10 @@ impl Tabs {
             return;
         }
         navigation::window_resized(window);
+        if let Some(menu) = self.menu() {
+            // The disposable preview's visible row cap also depends on height.
+            menu.sync_bookmark_preview(window);
+        }
         if self.strip_width.get() != client_width(window) && window.view_for_id(TAB_STRIP).is_some()
         {
             if let Some(menu) = self.menu() {
