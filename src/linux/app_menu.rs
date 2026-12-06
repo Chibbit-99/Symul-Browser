@@ -1,17 +1,22 @@
 //! Native browser actions scoped to the current trusted host window.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
 use cef::*;
 use symul_chrome::{TabId, TabMove};
 
-use super::{appearance::ChromeAppearance, tab_audio, tabs::Tabs};
+use super::{
+    appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, tab_audio, tabs::Tabs,
+};
 
 mod about;
+#[path = "bookmark_listing.rs"]
+mod bookmark_listing;
 use about::AboutDisclosure;
+use bookmark_listing::BookmarkListing;
 
 pub(super) const OPEN_MENU: i32 = 141;
 pub(super) const CLOSE_MENU: i32 = 142;
@@ -93,6 +98,7 @@ pub(super) struct AppMenu {
     recent_browser: Rc<Cell<Option<i32>>>,
     new_window: LabelButton,
     about: AboutDisclosure,
+    bookmarks: Rc<RefCell<Option<BookmarkListing>>>,
     page_audio: LabelButton,
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
     tab_order: [LabelButton; 2],
@@ -290,6 +296,7 @@ impl AppMenu {
             recent_browser: Rc::new(Cell::new(None)),
             new_window,
             about,
+            bookmarks: Rc::new(RefCell::new(None)),
             page_audio,
             audio_target,
             tab_order,
@@ -352,6 +359,7 @@ impl AppMenu {
         self.panel.set_visible(1);
         self.sync_recent(window);
         self.sync_tab_order(window);
+        self.sync_bookmark_preview(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
         window.layout();
@@ -365,6 +373,7 @@ impl AppMenu {
         self.audio_target.set(None);
         self.order_targets.set([None; 2]);
         self.recent_browser.set(None);
+        self.clear_bookmark_preview(window);
         if !self.is_open() {
             return false;
         }
@@ -382,6 +391,62 @@ impl AppMenu {
             self.trigger.request_focus();
         }
         true
+    }
+
+    fn clear_bookmark_preview(&self, window: &Window) -> bool {
+        let listing = self.bookmarks.borrow().clone();
+        listing.is_some_and(|listing| listing.close(window, &self.panel))
+    }
+
+    pub(super) fn dismiss_bookmark_preview(&self, window: &Window) {
+        if self.clear_bookmark_preview(window) && window.is_valid() != 0 && window.is_closed() == 0
+        {
+            window.layout();
+        }
+    }
+
+    pub(super) fn sync_bookmark_preview(&self, window: &Window) {
+        if !self.is_open() {
+            return;
+        }
+        let tabs = self.tabs.upgrade();
+        let preview = tabs.as_ref().and_then(|tabs| tabs.bookmark_preview(window));
+        if preview.is_none() {
+            self.dismiss_bookmark_preview(window);
+            return;
+        }
+        let listing = self.bookmarks.borrow().clone();
+        let listing = listing.or_else(|| {
+            let listing = BookmarkListing::build(self.tabs.clone())?;
+            listing.attach(&self.panel);
+            *self.bookmarks.borrow_mut() = Some(listing.clone());
+            Some(listing)
+        });
+        if let Some(listing) = listing {
+            // Creation/layout is native and potentially reentrant: take an
+            // exact live primary-owner receipt again before any presentation.
+            let preview = tabs.as_ref().and_then(|tabs| tabs.bookmark_preview(window));
+            listing.sync(window, &self.panel, preview);
+            listing.paint(self.appearance);
+        }
+    }
+
+    pub(super) fn toggle_bookmark_preview(
+        &self,
+        window: &Window,
+        button: &Button,
+        preview: &BookmarkPreview,
+    ) {
+        let listing = self.bookmarks.borrow().clone();
+        if listing.is_some_and(|listing| {
+            if !listing.toggle(window, &self.panel, button, preview) {
+                return false;
+            }
+            listing.paint(self.appearance);
+            true
+        }) {
+            window.layout();
+        }
     }
 
     pub(super) fn sync_recent(&self, window: &Window) {
