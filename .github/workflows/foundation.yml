@@ -17,7 +17,7 @@ concurrency:
 jobs:
   linux:
     name: Ubuntu Rust and CEF launch
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     timeout-minutes: 35
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -53,7 +53,21 @@ jobs:
       - name: Install the isolated Linux test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          sudo apt-get install -y --no-install-recommends libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Record the native test environment
+        run: |
+          test "$(id -u)" -ne 0
+          . /etc/os-release
+          test "$ID" = ubuntu
+          test "$VERSION_ID" = 24.04
+          test "$(uname -m)" = x86_64
+          printf 'OS: %s; kernel: %s; architecture: %s\n' "$PRETTY_NAME" "$(uname -r)" "$(uname -m)"
+          for policy in /proc/sys/kernel/apparmor_restrict_unprivileged_userns /proc/sys/kernel/unprivileged_userns_clone; do
+            if test -r "$policy"; then printf '%s: ' "$policy"; cat "$policy"; fi
+          done
+          dpkg-query -W libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          python3 --version
+          tesseract --list-langs
       - name: Build the native executable
         run: cargo +stable build --locked --bin symul --features desktop
       - name: Validate lint
@@ -72,6 +86,13 @@ jobs:
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
           ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
+          sha256sum "${libraries[0]}"
+          readelf --version-info target/debug/symul
+          for binary in target/debug/symul "${libraries[0]}"; do
+            deps="$(ldd "$binary")"
+            printf '%s dependencies:\n%s\n' "$binary" "$deps"
+            if grep -Fq 'not found' <<< "$deps"; then exit 1; fi
+          done
           native_test_json="$(cargo +stable test --locked --features desktop --bin symul --no-run --message-format=json)"
           native_test="$(printf '%s\n' "$native_test_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("profile",{}).get("test") and o.get("target",{}).get("name")=="symul"]; assert len(paths)==1, paths; print(paths[0])')"
           listed="$(env LD_PRELOAD="${libraries[0]}" "$native_test" --list)"
