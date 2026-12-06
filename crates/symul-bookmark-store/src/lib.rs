@@ -19,6 +19,9 @@ use symul_library_model::bookmark_tree::{
     BookmarkId, BookmarkTree, Entry, EntryId, FolderId, InvalidTree,
 };
 
+#[cfg(target_os = "linux")]
+pub mod linux_read;
+
 pub const FORMAT_VERSION: u64 = 1;
 pub const DATA_FILE: &str = "bookmarks.json";
 /// Exclusive staging name. A leftover file blocks saving rather than being removed.
@@ -275,14 +278,18 @@ fn read_data(path: &Path) -> Result<Option<Vec<u8>>, Error> {
     if !metadata.file_type().is_file() {
         return Err(Error::InvalidData("data path is not a regular file"));
     }
+    read_bounded(File::open(path)?).map(Some)
+}
+
+fn read_bounded(reader: impl Read) -> Result<Vec<u8>, Error> {
     let mut bytes = Vec::new();
-    File::open(path)?
+    reader
         .take((MAX_FILE_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
     if bytes.len() > MAX_FILE_BYTES {
         return Err(Error::InvalidData("document exceeds the byte limit"));
     }
-    Ok(Some(bytes))
+    Ok(bytes)
 }
 
 struct Pending {

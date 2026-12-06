@@ -11,6 +11,7 @@ use url::Url;
 
 use super::{
     HostWindow, Tabs,
+    tabs::PageWindowSource,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
 };
 
@@ -199,17 +200,35 @@ impl WindowOwner {
     }
 
     pub(super) fn request_normal_window(self: &Rc<Self>, window: &Window, browser_id: i32) {
+        self.queue_normal_window(window, browser_id, None);
+    }
+
+    pub(super) fn request_normal_window_from_page(
+        self: &Rc<Self>,
+        window: &Window,
+        browser_id: i32,
+        source: PageWindowSource,
+    ) {
+        self.queue_normal_window(window, browser_id, Some(source));
+    }
+
+    fn queue_normal_window(
+        self: &Rc<Self>,
+        window: &Window,
+        browser_id: i32,
+        page: Option<PageWindowSource>,
+    ) {
         if !self.can_request_normal_window(window, browser_id) {
             return;
         }
         self.queued_open.set(true);
-        let mut task = OpenNormalWindow::new(Rc::downgrade(self), browser_id);
+        let mut task = OpenNormalWindow::new(Rc::downgrade(self), browser_id, page);
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             self.queued_open.set(false);
         }
     }
 
-    fn handle_normal_window_request(&self, browser_id: i32) {
+    fn handle_normal_window_request(&self, browser_id: i32, page: Option<PageWindowSource>) {
         if !self.queued_open.replace(false) {
             return;
         }
@@ -219,7 +238,10 @@ impl WindowOwner {
         let Some((window, current)) = tabs.normal_window_source() else {
             return;
         };
-        if current == browser_id && self.can_request_normal_window(&window, browser_id) {
+        if current == browser_id
+            && page.is_none_or(|source| tabs.keeps_page_window_source(&window, source))
+            && self.can_request_normal_window(&window, browser_id)
+        {
             self.process.open_normal_window(self.id, browser_id);
         }
     }
@@ -386,12 +408,13 @@ wrap_task! {
     struct OpenNormalWindow {
         source: Weak<WindowOwner>,
         browser_id: i32,
+        page: Option<PageWindowSource>,
     }
 
     impl Task {
         fn execute(&self) {
             if let Some(source) = self.source.upgrade() {
-                source.handle_normal_window_request(self.browser_id);
+                source.handle_normal_window_request(self.browser_id, self.page);
             }
         }
     }
