@@ -30,7 +30,14 @@ pub struct FirstBookmarkWriter(OwnedBookmarkDirectory);
 
 impl FirstBookmarkWriter {
     pub fn open(path: &Path) -> Result<Self, Error> {
-        let writer = Self(OwnedBookmarkDirectory::open(path)?);
+        Self::from_confirmed_selection(OwnedBookmarkDirectory::open(path)?)
+    }
+
+    /// Consume the existing directory descriptor after a separate explicit
+    /// write opt-in. This does not reopen a possibly replaced pathname.
+    /// The caller must establish consent; a read-only preview is not consent.
+    pub fn from_confirmed_selection(directory: OwnedBookmarkDirectory) -> Result<Self, Error> {
+        let writer = Self(directory);
         writer.verify_writable()?;
         Ok(writer)
     }

@@ -149,3 +149,39 @@ fn a_read_only_directory_or_oversized_snapshot_is_not_written() {
     assert!(!path.join(DATA_FILE).exists());
     assert!(!path.join(STAGING_FILE).exists());
 }
+
+#[test]
+fn confirmed_selection_carries_the_original_directory_without_reopening_its_path() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("chosen");
+    let original = root.path().join("original");
+    owner_dir(&path);
+    let selection = OwnedBookmarkDirectory::open(&path).unwrap();
+
+    fs::rename(&path, &original).unwrap();
+    owner_dir(&path);
+    let writer = FirstBookmarkWriter::from_confirmed_selection(selection).unwrap();
+    let snapshot = sample("Confirmed original");
+    assert_eq!(
+        writer.create(&snapshot).unwrap(),
+        CreateOutcome::CreatedAndSynced,
+    );
+    let restored = OwnedBookmarkDirectory::open(&original)
+        .unwrap()
+        .read()
+        .unwrap();
+    assert_eq!(restored, snapshot);
+    assert!(!path.join(DATA_FILE).exists());
+}
+
+#[test]
+fn write_opt_in_rechecks_the_descriptor_mode_after_read_selection() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("chosen");
+    owner_dir(&path);
+    let selection = OwnedBookmarkDirectory::open(&path).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o500)).unwrap();
+    assert!(FirstBookmarkWriter::from_confirmed_selection(selection).is_err());
+    assert!(!path.join(DATA_FILE).exists());
+    assert!(!path.join(STAGING_FILE).exists());
+}
