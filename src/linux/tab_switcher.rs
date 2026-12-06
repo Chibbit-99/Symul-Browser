@@ -622,7 +622,10 @@ mod tests {
         model.open_switcher();
 
         let both = project(&model, None, &[a]);
-        assert_eq!(both.rows[0].caption, "\u{200e}Muted · 127.0.0.1 · Shared title");
+        assert_eq!(
+            both.rows[0].caption,
+            "\u{200e}Muted · 127.0.0.1 · Shared title"
+        );
         assert_eq!(
             both.rows[0].accessible_name,
             "Shared title, site 127.0.0.1, sound muted"
