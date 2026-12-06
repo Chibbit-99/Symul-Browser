@@ -71,6 +71,36 @@ pub(super) struct PageWindowSource {
     generation: u64,
 }
 
+#[derive(Default)]
+struct PageWindowCloseQueue {
+    serial: Cell<u64>,
+    pending: Cell<Option<u64>>,
+}
+
+impl PageWindowCloseQueue {
+    fn reserve(&self) -> Option<u64> {
+        if self.pending.get().is_some() {
+            return None;
+        }
+        let ticket = self.serial.get().checked_add(1)?;
+        self.serial.set(ticket);
+        self.pending.set(Some(ticket));
+        Some(ticket)
+    }
+
+    fn take(&self, ticket: u64) -> bool {
+        if self.pending.get() != Some(ticket) {
+            return false;
+        }
+        self.cancel();
+        true
+    }
+
+    fn cancel(&self) {
+        self.pending.set(None);
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Cycle {
     Forward,
@@ -185,6 +215,7 @@ pub(super) struct Tabs {
     views: RefCell<Vec<LiveView>>,
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
+    window_close_from_page: PageWindowCloseQueue,
     closed_pages: RefCell<ClosedPages>,
     status_tab: Cell<Option<TabId>>,
     page_status: RefCell<PageStatus>,
@@ -685,6 +716,80 @@ impl Tabs {
         }
         owner.request_normal_window_from_page(window, browser_id, source);
         true
+    }
+
+    pub(super) fn request_normal_window_close_from_page(
+        self: &Rc<Self>,
+        window: &Window,
+        tab: TabId,
+        browser_id: i32,
+    ) -> bool {
+        if !self
+            .normal_window_request_source(window)
+            .is_some_and(|(_, current)| current == browser_id)
+        {
+            return false;
+        }
+        let Some(source) = self.page_window_close_source(window, tab) else {
+            return false;
+        };
+        let Some(ticket) = self.window_close_from_page.reserve() else {
+            return false;
+        };
+        let mut task =
+            CloseNormalWindowFromPage::new(Rc::downgrade(self), ticket, browser_id, source);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.window_close_from_page.take(ticket);
+            return false;
+        }
+        true
+    }
+
+    fn page_window_close_source(&self, window: &Window, tab: TabId) -> Option<PageWindowSource> {
+        if !self.tab_closes.try_borrow().ok()?.is_empty() {
+            return None;
+        }
+        let source = self.page_window_source(window, tab)?;
+        let browser = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        let frame = browser.main_frame()?;
+        let entry = browser.host()?.visible_navigation_entry()?;
+        if frame.is_valid() == 0 || frame.is_main() == 0 || entry.is_valid() == 0 {
+            return None;
+        }
+        // A visible error, pending or destination-only entry is not a
+        // successful committed page. This comparison never stores an address.
+        // This is not a replay, so it does not infer the page's request method.
+        let status = entry.http_status_code();
+        if !(200..300).contains(&status) || matches!(status, 204 | 205) {
+            return None;
+        }
+        let committed = CefString::from(&entry.url()).to_string();
+        let current = CefString::from(&frame.url()).to_string();
+        (committed == current).then_some(source)
+    }
+
+    fn finish_normal_window_close_from_page(
+        &self,
+        ticket: u64,
+        browser_id: i32,
+        source: PageWindowSource,
+    ) {
+        if !self.window_close_from_page.take(ticket) {
+            return;
+        }
+        let Some((window, current)) = self.normal_window_source() else {
+            return;
+        };
+        if current == browser_id
+            && self.page_window_close_source(&window, source.tab) == Some(source)
+        {
+            // Normal host close, including CEF's existing per-browser
+            // beforeunload handling. No extra close call if the user vetoes it.
+            window.close();
+        }
     }
 
     pub(super) fn keeps_page_window_source(
@@ -1972,6 +2077,9 @@ impl Tabs {
     }
 
     pub(super) fn can_close_window(&self) -> bool {
+        // A normal close already in progress supersedes any posted shortcut
+        // intent. Its stale task cannot take a later request's ticket.
+        self.window_close_from_page.cancel();
         // A genuine host-window close supersedes every individual-tab intent.
         // Any already queued tab tasks will see that their intent is gone.
         self.closed_pages.borrow_mut().cancel_pending();
@@ -2171,6 +2279,23 @@ wrap_button_delegate! {
 }
 
 wrap_task! {
+    struct CloseNormalWindowFromPage {
+        tabs: Weak<Tabs>,
+        ticket: u64,
+        browser_id: i32,
+        source: PageWindowSource,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_normal_window_close_from_page(self.ticket, self.browser_id, self.source);
+            }
+        }
+    }
+}
+
+wrap_task! {
     struct FinishTabClose {
         tabs: Weak<Tabs>,
         id: TabId,
@@ -2188,6 +2313,22 @@ wrap_task! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn posted_window_close_ticket_is_single_use_and_cannot_take_a_later_request() {
+        let queue = PageWindowCloseQueue::default();
+        let first = queue.reserve().unwrap();
+        assert_eq!(queue.reserve(), None);
+        queue.cancel();
+        let second = queue.reserve().unwrap();
+        assert_ne!(first, second);
+        assert!(!queue.take(first));
+        assert_eq!(queue.reserve(), None);
+        assert!(queue.take(second));
+        assert!(!queue.take(second));
+        queue.serial.set(u64::MAX);
+        assert_eq!(queue.reserve(), None);
+    }
 
     #[test]
     fn ordinal_slots_follow_live_order_even_when_the_strip_has_no_chips() {
