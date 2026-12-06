@@ -62,6 +62,14 @@ fn client_width(window: &Window) -> u32 {
     .unwrap_or(0)
 }
 
+/// A page-only request must still come from this tab and active document
+/// generation when the queued native window action executes.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct PageWindowSource {
+    tab: TabId,
+    generation: u64,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Cycle {
     Forward,
@@ -635,6 +643,75 @@ impl Tabs {
             return;
         }
         let _ = self.move_active_tab(window, shown.tab, direction);
+    }
+
+    pub(super) fn request_normal_window_from_page(
+        &self,
+        window: &Window,
+        tab: TabId,
+        browser_id: i32,
+    ) -> bool {
+        let Some((owner, current)) = self.normal_window_request_source(window) else {
+            return false;
+        };
+        let Some(source) = self.page_window_source(window, tab) else {
+            return false;
+        };
+        if browser_id != current {
+            return false;
+        }
+        owner.request_normal_window_from_page(window, browser_id, source);
+        true
+    }
+
+    pub(super) fn keeps_page_window_source(&self, window: &Window, source: PageWindowSource) -> bool {
+        self.page_window_source(window, source.tab) == Some(source)
+    }
+
+    fn page_window_source(&self, window: &Window, tab: TabId) -> Option<PageWindowSource> {
+        let owner = self.window_owner.get()?;
+        let generation = self.link_generation.get();
+        let model = self.model.try_borrow().ok()?;
+        if !owner.is_normal()
+            || !owner.owns(window)
+            || generation == u64::MAX
+            || model.view(u32::MAX).active != Some(tab)
+            || model.switcher_view().is_some()
+        {
+            return None;
+        }
+        drop(model);
+        if self.menu().is_some_and(|menu| menu.is_open())
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return None;
+        }
+
+        // The BrowserView must actually own focus. An address/control focus
+        // can never forward this request, even while its page is still drawn.
+        let page = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?;
+        let browser = page.browser()?;
+        if page.is_drawn() == 0
+            || page.has_focus() == 0
+            || browser.is_valid() == 0
+            || browser.has_document() == 0
+            || browser.is_loading() != 0
+        {
+            return None;
+        }
+        let frame = browser.main_frame()?;
+        if frame.is_valid() == 0 || frame.is_main() == 0 {
+            return None;
+        }
+        // Not Start or internal documents. This observation does not
+        // save/replay the address or pass it to the newly opened window.
+        let address = url::Url::parse(&CefString::from(&frame.url()).to_string()).ok()?;
+        (matches!(address.scheme(), "http" | "https") && address.has_host())
+            .then_some(PageWindowSource { tab, generation })
     }
 
     pub(super) fn owned_home_destination(&self, window: &Window, browser: i32) -> Option<&str> {

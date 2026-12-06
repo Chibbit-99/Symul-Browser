@@ -37,6 +37,7 @@ const KEY_SIX: i32 = 0x36;
 const KEY_NINE: i32 = 0x39;
 const KEY_D: i32 = 68;
 const KEY_L: i32 = 76;
+const KEY_N: i32 = 78;
 const KEY_R: i32 = 82;
 const KEY_F5: i32 = 116;
 const KEY_F6: i32 = 117;
@@ -523,6 +524,7 @@ fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
 enum Shortcut {
     Run(PageNavigation),
     FocusAddress,
+    NewNormalWindow,
     Reload,
     ToggleAudio,
     MoveTab(TabMove),
@@ -562,6 +564,11 @@ fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut>
         (ALT, 36) => Shortcut::Run(PageNavigation::Home),
         (ALT, KEY_D) if event.is_system_key != 0 && not_keypad => Shortcut::FocusAddress,
         (0, KEY_F6) if ordinary_key => Shortcut::FocusAddress,
+        (CTRL, KEY_N)
+            if ordinary_key && event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0 =>
+        {
+            Shortcut::NewNormalWindow
+        }
         (CTRL, KEY_R) | (0, KEY_F5) if ordinary_key => Shortcut::Reload,
         (CTRL, KEY_PAGE_UP) if ordinary_key => {
             Shortcut::SelectTab(TabSelection::Relative(Cycle::Backward))
@@ -632,6 +639,15 @@ wrap_input_handler! {
                 Shortcut::FocusAddress => {
                     let Some(tabs) = self.tabs.upgrade() else { return 0 };
                     if !focus_address_from_page(&tabs, self.id, &window, browser, &active) {
+                        return 0;
+                    }
+                }
+                Shortcut::NewNormalWindow => {
+                    let Some(tabs) = self.tabs.upgrade() else { return 0 };
+                    let mut current_browser = active.clone();
+                    if browser.is_same(Some(&mut current_browser)) == 0
+                        || !tabs.request_normal_window_from_page(&window, self.id, identifier)
+                    {
                         return 0;
                     }
                 }
@@ -961,6 +977,36 @@ mod tests {
         event.modifiers = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0;
         for other in [KeyEventType::KEYDOWN, KeyEventType::CHAR] {
             event.type_ = other;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+    }
+
+    #[test]
+    fn new_window_matches_only_one_exact_control_n_page_press() {
+        let mut event = shortcut_event(KEY_N);
+        let control = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        event.modifiers = control;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::NewNormalWindow));
+        assert_eq!(page_shortcut(&event, true), None);
+        for wrong in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+            EventFlags::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            event.modifiers = control | wrong.0;
+            assert_eq!(page_shortcut(&event, false), None);
+        }
+        event.modifiers = 0;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.modifiers = control;
+        event.is_system_key = 1;
+        assert_eq!(page_shortcut(&event, false), None);
+        event.is_system_key = 0;
+        for phase in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+            event.type_ = phase;
             assert_eq!(page_shortcut(&event, false), None);
         }
     }
