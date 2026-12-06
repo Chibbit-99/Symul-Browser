@@ -20,6 +20,8 @@ on:
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/rust-notice-source-receipt.py'
+      - 'scripts/test-rust-notice-source-receipt.py'
       - 'scripts/release-candidate-receipt-fixture.py'
       - 'scripts/test-release-candidate-receipt-fixture.py'
       - 'docs/*-distribution.md'
@@ -43,6 +45,8 @@ on:
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/rust-notice-source-receipt.py'
+      - 'scripts/test-rust-notice-source-receipt.py'
       - 'scripts/release-candidate-receipt-fixture.py'
       - 'scripts/test-release-candidate-receipt-fixture.py'
       - 'docs/*-distribution.md'
@@ -90,6 +94,9 @@ jobs:
       - name: Verify inert inventory role and notice examples
         if: matrix.platform == 'linux'
         run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
+      - name: Verify notice source bytes in invented Rust archives
+        if: matrix.platform == 'linux'
+        run: python -I -B scripts/test-rust-notice-source-receipt.py -v
       - name: Check offline CEF notice envelope with synthetic inputs
         if: matrix.platform == 'linux'
         run: python -I scripts/test-verify-linux-cef-notices.py -v
