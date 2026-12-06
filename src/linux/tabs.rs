@@ -10,6 +10,7 @@ use cef::*;
 use symul_chrome::{
     Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove, address_suggestions::OpenTab,
 };
+use symul_portable::calculator::Calculation;
 
 use super::{
     APP_NAME, PageClient, PageViewStyle,
@@ -370,6 +371,23 @@ impl Tabs {
     pub(super) fn address_blurred(&self, window: &Window, text: &str) {
         if let Some(list) = self.suggestions() {
             list.dismiss(window, Some(text));
+        }
+    }
+
+    pub(super) fn show_address_calculation(&self, window: &Window, result: Calculation) {
+        if let Some(list) = self.suggestions() {
+            list.show_calculation(window, result);
+        }
+    }
+
+    pub(super) fn calculator_draft_is_current(&self, window: &Window) -> bool {
+        self.suggestions()
+            .is_some_and(|list| list.calculator_draft_is_current(window))
+    }
+
+    pub(super) fn dismiss_address_calculation(&self, window: &Window) {
+        if let Some(list) = self.suggestions() {
+            list.dismiss_calculator(window);
         }
     }
 

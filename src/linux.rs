@@ -370,6 +370,7 @@ wrap_window_delegate! {
                 self.tabs.dismiss_history(false);
                 if let Some(window) = window.as_deref() {
                     self.tabs.dismiss_bookmark_preview(window);
+                    self.tabs.dismiss_address_calculation(window);
                 }
             }
         }

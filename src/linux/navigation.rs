@@ -1,7 +1,7 @@
 //! Native controls for the visible Symul browser tab.
 
 use std::{
-    cell::Cell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -10,6 +10,7 @@ use cef::*;
 #[cfg(test)]
 use symul::launch;
 use symul_chrome::{TabId, TabMove};
+use symul_portable::calculator::{Calculation, MAX_INPUT_BYTES, calculate, claims_input};
 use url::Url;
 
 use super::{
@@ -93,7 +94,8 @@ impl Density {
 
 pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
     let toolbar = panel_create(None)?;
-    let mut address_delegate = AddressEditor::new(tabs.clone(), Cell::new(false));
+    let mut address_delegate =
+        AddressEditor::new(tabs.clone(), Cell::new(false), RefCell::default());
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
@@ -295,6 +297,92 @@ pub(super) fn address_text(window: &Window) -> Option<String> {
 
 fn field_text(field: &Textfield) -> String {
     CefString::from(&field.text()).to_string()
+}
+
+// The Userfree value owns the native allocation. A borrowed CEF string
+// wrapper keeps the span scoped to this call: no extra whole-field copy,
+// raw pointer dereference in Symul, or UTF-8 conversion of oversized input.
+fn with_address_units<T>(field: &Textfield, read: impl FnOnce(&[u16]) -> T) -> T {
+    let native = field.text();
+    let raw: Option<&cef::sys::_cef_string_utf16_t> = (&native).into();
+    let borrowed = raw.map(|value| {
+        CefString::from(cef::sys::_cef_string_utf16_t {
+            str_: value.str_,
+            length: value.length,
+            dtor: None,
+        })
+    });
+    read(borrowed.as_ref().and_then(CefString::as_slice).unwrap_or_default())
+}
+
+fn calculator_claims_units(units: &[u16]) -> bool {
+    units.first().is_some_and(|&unit| {
+        u8::try_from(unit).is_ok_and(|byte| {
+            std::str::from_utf8(&[byte]).is_ok_and(claims_input)
+        })
+    })
+}
+
+pub(super) fn calculator_address_claimed(window: &Window) -> bool {
+    address_field(window).is_some_and(|field| with_address_units(&field, calculator_claims_units))
+}
+
+fn suggestion_baseline(field: &Textfield) -> String {
+    if with_address_units(field, calculator_claims_units) {
+        String::new()
+    } else {
+        field_text(field)
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum CalculatorDraft {
+    Bounded(Vec<u16>),
+    Oversized,
+}
+
+impl CalculatorDraft {
+    fn capture(units: &[u16]) -> Option<Self> {
+        if !calculator_claims_units(units) {
+            return None;
+        }
+        Some(if units.len() <= MAX_INPUT_BYTES {
+            Self::Bounded(units.to_vec())
+        } else {
+            Self::Oversized
+        })
+    }
+
+    fn calculate(&self) -> Calculation {
+        let Self::Bounded(units) = self else {
+            return Calculation::Invalid;
+        };
+        // The portable grammar is ASCII. Reject non-ASCII before creating a
+        // String so the one transient conversion stays within the byte cap.
+        if units.iter().any(|&unit| unit > 0x7f) {
+            return Calculation::Invalid;
+        }
+        String::from_utf16(units).map_or(Calculation::Invalid, |text| calculate(&text))
+    }
+}
+
+fn owns_calculator_field(tabs: &Tabs, window: &Window, field: &Textfield) -> bool {
+    if field.is_valid() == 0
+        || field.is_attached() == 0
+        || field.is_drawn() == 0
+        || field.has_focus() == 0
+    {
+        return false;
+    }
+    let Some((owned, _)) = tabs.normal_window_source() else {
+        return false;
+    };
+    let mut owned_view = View::from(&owned);
+    let mut actual_field = View::from(field);
+    window.is_same(Some(&mut owned_view)) != 0
+        && window
+            .view_for_id(ADDRESS)
+            .is_some_and(|registered| registered.is_same(Some(&mut actual_field)) != 0)
 }
 
 /// Plain arrow keys step through visible suggestions; modified arrows keep
@@ -732,6 +820,7 @@ fn visible_address(text: &str) -> String {
 fn input_destination(input: &str) -> Option<Url> {
     let input = input.trim();
     if input.is_empty()
+        || claims_input(input)
         || input.len() > MAX_ADDRESS_BYTES
         || input.chars().any(char::is_whitespace)
         || input.chars().any(char::is_control)
@@ -792,20 +881,23 @@ wrap_textfield_delegate! {
     struct AddressEditor {
         tabs: Weak<Tabs>,
         draft_edited: Cell<bool>,
+        last_calculator: RefCell<Option<CalculatorDraft>>,
     }
 
     impl ViewDelegate {
         fn on_focus(&self, view: Option<&mut View>) {
             self.draft_edited.set(false);
+            *self.last_calculator.borrow_mut() = None;
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
             if let Some(tabs) = self.tabs.upgrade() {
-                tabs.address_focused(&window, &field_text(&field));
+                tabs.address_focused(&window, &suggestion_baseline(&field));
             }
         }
 
         fn on_blur(&self, view: Option<&mut View>) {
             self.draft_edited.set(false);
+            *self.last_calculator.borrow_mut() = None;
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
             if let Some(browser) = content_view(&window).and_then(|view| view.browser()) {
@@ -813,7 +905,7 @@ wrap_textfield_delegate! {
             }
             // Focus moved to another control: hide the in-window suggestions.
             if let Some(tabs) = self.tabs.upgrade() {
-                tabs.address_blurred(&window, &field_text(&field));
+                tabs.address_blurred(&window, &suggestion_baseline(&field));
             }
         }
     }
@@ -825,6 +917,24 @@ wrap_textfield_delegate! {
                 return;
             }
             let Some(window) = field.window() else { return };
+            if let Some(draft) = with_address_units(field, CalculatorDraft::capture) {
+                let Some(tabs) = self.tabs.upgrade() else { return };
+                if !owns_calculator_field(&tabs, &window, field) {
+                    return;
+                }
+                // Selection changes can also call OnAfterUserAction. In
+                // particular, don't reopen an Escape-hidden identical draft.
+                if self.last_calculator.borrow().as_ref() != Some(&draft)
+                    || !tabs.calculator_draft_is_current(&window)
+                {
+                    self.draft_edited.set(true);
+                    let result = draft.calculate();
+                    *self.last_calculator.borrow_mut() = Some(draft);
+                    tabs.show_address_calculation(&window, result);
+                }
+                return;
+            }
+            *self.last_calculator.borrow_mut() = None;
             let text = field_text(field);
             if !self.draft_edited.get() {
                 self.draft_edited.set(
@@ -847,6 +957,13 @@ wrap_textfield_delegate! {
             let Some(window) = field.window() else { return 0 };
             #[cfg(test)]
             super::window_fullscreen_fixture::address_key(&window, field, event);
+            // The current field text, not the visibility or validity of its
+            // preview, reserves every Return variant before either submit path.
+            if event.windows_key_code == KEY_ENTER
+                && with_address_units(field, calculator_claims_units)
+            {
+                return 1;
+            }
             if let Some(eligible) = address_new_tab_key(event) {
                 if eligible && self.draft_edited.get() && let Some(tabs) = self.tabs.upgrade() {
                     open_typed_address_in_new_tab(&tabs, &window, field);
@@ -891,6 +1008,24 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn calculator_claims_literal_prefix_without_decoding_oversized_drafts() {
+        for input in ["=", "=4+9", "=example.invalid", "=日"] {
+            assert!(calculator_claims_units(&input.encode_utf16().collect::<Vec<_>>()));
+        }
+        for input in ["", " =4+9", "＝4+9", "example.invalid"] {
+            assert!(!calculator_claims_units(&input.encode_utf16().collect::<Vec<_>>()));
+        }
+        let mut large = vec![u16::from(b'=')];
+        large.extend(std::iter::repeat_n(u16::from(b'1'), MAX_INPUT_BYTES));
+        let captured = CalculatorDraft::capture(&large).unwrap();
+        assert!(matches!(&captured, CalculatorDraft::Oversized));
+        assert!(matches!(captured.calculate(), Calculation::Invalid));
+        for input in ["=example.invalid", "  =example.invalid", "=1+2"] {
+            assert!(input_destination(input).is_none());
+        }
+    }
 
     #[test]
     fn address_alt_enter_never_falls_through_for_rejected_variants() {

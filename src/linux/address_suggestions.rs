@@ -3,7 +3,7 @@
 //! it never loads, switches tabs or rewrites the typed address text.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -12,6 +12,7 @@ use symul_chrome::{
     TabId,
     address_suggestions::{AddressSuggestions, Enter, Escape, MAX_ROWS, OpenTab, Step},
 };
+use symul_portable::calculator::Calculation;
 use url::Url;
 
 use super::{appearance::ChromeAppearance, tabs::Tabs};
@@ -100,6 +101,8 @@ pub(super) struct SuggestionList {
     appearance: ChromeAppearance,
     panel: Panel,
     rows: Vec<LabelButton>,
+    calculator_row: LabelButton,
+    calculator_dismissed: Cell<bool>,
     state: RefCell<AddressSuggestions>,
 }
 
@@ -135,11 +138,21 @@ impl SuggestionList {
             panel.add_child_view(Some(&mut View::from(&button)));
             rows.push(button);
         }
+        let mut delegate = CalculatorRow::new(appearance);
+        let calculator_row =
+            label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+        calculator_row.set_focusable(0);
+        calculator_row.set_enabled(0);
+        calculator_row.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        calculator_row.set_visible(0);
+        panel.add_child_view(Some(&mut View::from(&calculator_row)));
         panel.set_visible(0);
         Some(Rc::new(Self {
             appearance,
             panel,
             rows,
+            calculator_row,
+            calculator_dismissed: Cell::default(),
             state: RefCell::default(),
         }))
     }
@@ -151,12 +164,14 @@ impl SuggestionList {
 
     /// Adopt the field's text when focus arrives; that is not typing.
     pub(super) fn focused(&self, window: &Window, text: &str) {
+        self.reset_calculator();
         self.state.borrow_mut().rebase(text);
         self.render(window);
     }
 
     /// Hide for focus loss, a tab switch or a replaced address.
     pub(super) fn dismiss(&self, window: &Window, text: Option<&str>) {
+        self.reset_calculator();
         {
             let mut state = self.state.borrow_mut();
             match text {
@@ -174,13 +189,76 @@ impl SuggestionList {
         active: Option<TabId>,
         tabs: &[OpenTab<'_>],
     ) {
+        let calculator_hidden = self.reset_calculator();
         let changed = self.state.borrow_mut().observe_input(text, active, tabs);
-        if changed {
+        if changed || calculator_hidden {
             self.render(window);
         }
     }
 
+    pub(super) fn show_calculation(&self, window: &Window, result: Calculation) {
+        if !self.belongs_to_window(window) {
+            return;
+        }
+        let caption = match result {
+            Calculation::NotCalculator => return,
+            Calculation::Invalid => "Result unavailable".to_owned(),
+            Calculation::Result(number) => format!("Result: {number}"),
+        };
+        // Never share a candidate slot or TabId with the disabled value row.
+        // Rebase clears the old highlight and revokes stale mouse choices.
+        self.state.borrow_mut().rebase("");
+        self.calculator_dismissed.set(false);
+        let caption = CefString::from(caption.as_str());
+        self.calculator_row.set_text(Some(&caption));
+        self.calculator_row.set_accessible_name(Some(&caption));
+        self.calculator_row.set_visible(1);
+        self.render(window);
+    }
+
+    fn belongs_to_window(&self, window: &Window) -> bool {
+        let mut exact = View::from(window);
+        self.panel
+            .window()
+            .is_some_and(|owned| owned.is_same(Some(&mut exact)) != 0)
+    }
+
+    pub(super) fn calculator_draft_is_current(&self, window: &Window) -> bool {
+        self.belongs_to_window(window)
+            && (self.calculator_dismissed.get() || self.calculator_row.is_visible() != 0)
+    }
+
+    pub(super) fn dismiss_calculator(&self, window: &Window) {
+        if self.belongs_to_window(window) && self.reset_calculator() {
+            self.render(window);
+        }
+    }
+
+    fn reset_calculator(&self) -> bool {
+        self.calculator_dismissed.set(false);
+        if self.calculator_row.is_visible() == 0 {
+            return false;
+        }
+        self.calculator_row.set_visible(0);
+        let empty = CefString::from("");
+        self.calculator_row.set_text(Some(&empty));
+        self.calculator_row.set_accessible_name(Some(&empty));
+        true
+    }
+
     pub(super) fn key(&self, window: &Window, key: Key) -> Outcome {
+        if self.calculator_row.is_visible() != 0 {
+            return match key {
+                Key::Escape => {
+                    self.reset_calculator();
+                    self.calculator_dismissed.set(true);
+                    self.render(window);
+                    Outcome::Consumed
+                }
+                Key::Enter => Outcome::Consumed,
+                Key::Down | Key::Up => Outcome::Continue,
+            };
+        }
         let (outcome, changed) = {
             let mut state = self.state.borrow_mut();
             let was_visible = state.is_visible();
@@ -205,6 +283,11 @@ impl SuggestionList {
     }
 
     pub(super) fn choose(&self, window: &Window, index: usize) -> Option<TabId> {
+        if self.calculator_row.is_visible() != 0
+            || super::navigation::calculator_address_claimed(window)
+        {
+            return None;
+        }
         let chosen = self.state.borrow_mut().choose(index);
         if chosen.is_some() {
             self.render(window);
@@ -226,7 +309,11 @@ impl SuggestionList {
                 button.set_visible(0);
             }
         }
-        let visible = !rows.is_empty();
+        let calculator_visible = self.calculator_row.is_visible() != 0;
+        if calculator_visible {
+            paint_calculator_row(self.appearance, &self.calculator_row);
+        }
+        let visible = calculator_visible || !rows.is_empty();
         let changed = (self.panel.is_visible() != 0) != visible;
         if visible {
             self.appearance.apply_suggestion_list(&self.panel);
@@ -253,6 +340,44 @@ wrap_panel_delegate! {
         }
     }
     impl PanelDelegate {}
+}
+
+fn paint_calculator_row(appearance: ChromeAppearance, row: &LabelButton) {
+    appearance.apply_suggestion_row(row, false);
+    // Disabled Views controls have a separate text color. The light/dark row
+    // backgrounds are well apart; keep the inert value readable in either.
+    let rgb = row.background_color();
+    let intensity = 299 * ((rgb >> 16) & 255) + 587 * ((rgb >> 8) & 255) + 114 * (rgb & 255);
+    let color = if intensity >= 128_000 {
+        0xff00_0000
+    } else {
+        0xffff_ffff
+    };
+    row.set_text_color(ButtonState::DISABLED, color);
+}
+
+wrap_button_delegate! {
+    struct CalculatorRow {
+        appearance: ChromeAppearance,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 240, height: ROW_HEIGHT }
+        }
+
+        fn minimum_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 0, height: ROW_HEIGHT }
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(row) = view.and_then(|view| view.as_label_button()) {
+                paint_calculator_row(self.appearance, &row);
+            }
+        }
+    }
+
+    impl ButtonDelegate {}
 }
 
 wrap_button_delegate! {
