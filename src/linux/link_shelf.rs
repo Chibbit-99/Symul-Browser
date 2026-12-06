@@ -351,17 +351,14 @@ impl SessionLinks {
         }
         let name = raw.trim_matches(' ');
         if raw.len() > NAME_BYTES
-            || !raw.bytes().all(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_')
-            })
+            || !raw
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b' ' | b'-' | b'_'))
             || (!name.is_empty() && !name.bytes().any(|byte| byte.is_ascii_alphanumeric()))
         {
             return Some(Status::InvalidName);
         }
-        let row = self
-            .records
-            .iter_mut()
-            .find(|row| row.id == edit.record)?;
+        let row = self.records.iter_mut().find(|row| row.id == edit.record)?;
         row.name = (!name.is_empty()).then(|| name.to_owned());
         Some(if row.name.is_some() {
             Status::LinkNamed
@@ -761,14 +758,7 @@ impl LinkShelf {
 
         let (actions, _) = row()?;
         actions.set_id(LINK_ACTIONS);
-        let open = control(
-            &driver,
-            appearance,
-            Action::Open,
-            OPEN,
-            "Open tab",
-            94,
-        )?;
+        let open = control(&driver, appearance, Action::Open, OPEN, "Open tab", 94)?;
         let open_name = CefString::from("Open in new tab");
         open.set_accessible_name(Some(&open_name));
         open.set_tooltip_text(Some(&open_name));
