@@ -53,7 +53,12 @@ if [[ ${1:-} != --private-fixture ]]; then
   IFS= read -r result <"$work/result.log" || result=''
   case "$result:$status" in
     OWNER_AX_OBSERVED_NO_CLICK:0) printf '%s\n' "$result"; exit 0 ;;
-    NO_GO_PRIVATE_AX_BRIDGE:2|NO_GO_PRIVATE_DISPLAY:2|NO_GO_EXACT_WM:2|NO_GO_LOCAL_FIXTURE:2|NO_GO_OWNED_WINDOWS:2|\
+    NO_GO_PRIVATE_AX_BRIDGE:2|NO_GO_PRIVATE_DISPLAY:2|NO_GO_EXACT_WM:2|NO_GO_LOCAL_FIXTURE:2|\
+    NO_GO_PRIMARY_PROCESS_EXITED:2|NO_GO_PRIMARY_TITLE:2|NO_GO_PRIMARY_FOREGROUND:2|\
+    NO_GO_START_LEDGER_EMPTY:2|NO_GO_START_LEDGER_UNEXPECTED:2|NO_GO_START_LEDGER_SEQUENCE:2|\
+    NO_GO_CTRL_N_DISPATCH:2|NO_GO_SIBLING_TITLE:2|NO_GO_SIBLING_PAIR:2|NO_GO_PRIMARY_TITLE_AFTER_SIBLING:2|\
+    NO_GO_SIBLING_FOREGROUND:2|NO_GO_SIBLING_SIZE:2|NO_GO_SIBLING_MOVE:2|\
+    NO_GO_PRIMARY_REFOCUS:2|NO_GO_PRIMARY_SIZE:2|NO_GO_PRIMARY_MOVE:2|\
     NO_GO_FIELD_HIT:2|NO_GO_TRUSTED_EDIT:2|NO_GO_ADDRESS_PREPARE:2|NO_GO_EXACT_NATIVE_ADDRESS:2|\
     NO_GO_BASELINE_OR_PROTOCOL:2|NO_GO_EXACT_NATIVE_OWNER_OR_CONTROLS:2|NO_GO_TARGET_REQUESTED:2|NO_GO_LEDGER_CHANGED:2|\
     NO_GO_RETURN_DISPATCH:2|NO_GO_OWNED_SCOPE_CHANGED:2)
@@ -202,16 +207,35 @@ pair() {
 }
 clean="SYMUL-CLEAN-$nonce"
 armed="SYMUL-UNLOAD-$nonce"
-wait_for 15 find "$clean" || fail NO_GO_OWNED_WINDOWS
+classify_start_ledger() {
+  if [[ ! -s $work/ledger ]]; then fail NO_GO_START_LEDGER_EMPTY; fi
+  if grep -qx unexpected "$work/ledger"; then fail NO_GO_START_LEDGER_UNEXPECTED; fi
+  fail NO_GO_START_LEDGER_SEQUENCE
+}
+if ! wait_for 15 find "$clean"; then
+  jobs -pr | grep -Fxq -- "$browser" || fail NO_GO_PRIMARY_PROCESS_EXITED
+  if ! ledger_clean; then classify_start_ledger; fi
+  fail NO_GO_PRIMARY_TITLE
+fi
 primary=$found
-wait_for 5 at "$primary" && ledger_clean && key "$primary" ctrl+n || fail NO_GO_OWNED_WINDOWS
-wait_for 8 find Start || fail NO_GO_OWNED_WINDOWS
+wait_for 5 at "$primary" || fail NO_GO_PRIMARY_FOREGROUND
+ledger_clean || classify_start_ledger
+key "$primary" ctrl+n || fail NO_GO_CTRL_N_DISPATCH
+if ! wait_for 8 find Start; then
+  jobs -pr | grep -Fxq -- "$browser" || fail NO_GO_PRIMARY_PROCESS_EXITED
+  if ! ledger_clean; then classify_start_ledger; fi
+  fail NO_GO_SIBLING_TITLE
+fi
 sibling=$found
-[[ $primary != "$sibling" ]] && pair && title "$primary" "$clean" && ledger_clean || fail NO_GO_OWNED_WINDOWS
-(( input_open )) && front "$sibling" && xdo windowsize "$sibling" 600 580 &&
-  at "$sibling" && xdo windowmove "$sibling" 875 90 &&
-  front "$primary" && xdo windowsize "$primary" 720 620 && at "$primary" &&
-  xdo windowmove "$primary" 45 90 && at "$primary" || fail NO_GO_OWNED_WINDOWS
+[[ $primary != "$sibling" ]] && pair || fail NO_GO_SIBLING_PAIR
+title "$primary" "$clean" || fail NO_GO_PRIMARY_TITLE_AFTER_SIBLING
+ledger_clean || classify_start_ledger
+(( input_open )) && front "$sibling" || fail NO_GO_SIBLING_FOREGROUND
+xdo windowsize "$sibling" 600 580 || fail NO_GO_SIBLING_SIZE
+at "$sibling" && xdo windowmove "$sibling" 875 90 || fail NO_GO_SIBLING_MOVE
+front "$primary" || fail NO_GO_PRIMARY_REFOCUS
+xdo windowsize "$primary" 720 620 || fail NO_GO_PRIMARY_SIZE
+at "$primary" && xdo windowmove "$primary" 45 90 && at "$primary" || fail NO_GO_PRIMARY_MOVE
 wait_for 4 title "$primary" "$clean" && pair && ledger_clean || fail NO_GO_OWNED_SCOPE_CHANGED
 
 # Pre-activation pointer is checked against visible root pixels from the synthetic edit field.
