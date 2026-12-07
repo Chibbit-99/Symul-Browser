@@ -298,7 +298,7 @@ def badge_bounds(rows):
     return lx, rx, ty, by
 
 
-def badge_digit(rows, expected, *, report_minimum=False):
+def badge_digit(rows, expected):
     lx, rx, ty, by = badge_bounds(rows)
     # Keep antialias coverage instead of thresholding the tiny digit.
     red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
@@ -314,55 +314,66 @@ def badge_digit(rows, expected, *, report_minimum=False):
         ["tesseract", "stdin", "stdout", "--psm", "10", "-c", "tessedit_char_whitelist=123456"],
         input=data, capture_output=True, timeout=2, check=True,
     )
-    recognized = response.stdout.decode().strip()
-    if recognized != expected:
-        if report_minimum:
-            diagnose_minimum_badge(rows, (lx, rx, ty, by), red, max_red, expected, recognized)
+    if response.stdout.decode().strip() != expected:
         raise SystemExit("native tab count glyph did not match the exact expected digit")
 
 
-def diagnose_minimum_badge(rows, bounds, red, peak, expected, recognized):
-    # The native 18×18 badge is already independently qualified. Export
-    # no raster or arbitrary recognition text; classify this synthetic
-    # single digit only. The padded read cannot change the failure.
-    def digit(value):
-        return value if value in "123456" and len(value) == 1 else ("empty" if not value else "other")
+def minimum_badge_digit(rows, expected):
+    lx, rx, ty, by = badge_bounds(rows)
+    badge = [row[lx:rx] for row in rows[ty:by]]
+    neutral = sum(px == 0xDEE1E6 for row in badge for px in row)
+    red = [[(px >> 16) & 255 for px in row] for row in badge]
+    peak = max(map(max, red))
+    if neutral or peak < 225:
+        raise SystemExit(f"minimum badge not isolated: crop=18x18 neutral={neutral} peak={peak}")
+    # Native 10px text can peak near 225 rather than white. Use a fixed
+    # relative bin only to find the glyph bounds; keep all antialias detail
+    # in the padded recognition input.
+    cut = 26 + (peak - 26) * 2 // 3
+    core = [(xx, yy) for yy, row in enumerate(red)
+            for xx, val in enumerate(row) if val >= cut]
+    left, right = min(xx for xx, _ in core), max(xx for xx, _ in core) + 1
+    top, bottom = min(yy for _, yy in core), max(yy for _, yy in core) + 1
+    if (not (2 <= left < right <= 16 and 2 <= top < bottom <= 16
+             and 3 <= right-left <= 12 and 5 <= bottom-top <= 13)
+            or not 5 <= len(core) <= 100):
+        raise SystemExit(f"minimum badge glyph outside isolated interior: peak={peak} "
+                         f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)}")
 
-    lx, rx, ty, by = bounds
-    neutral = sum(rows[yy][xx] == 0xDEE1E6
-                  for yy in range(ty, by) for xx in range(lx, rx))
-    core = [(xx, yy) for yy, row in enumerate(red) for xx, r in enumerate(row) if r >= 232]
-    bbox, padded = "unavailable", "not-read"
-    if core:
-        left, right = min(xx for xx, _ in core), max(xx for xx, _ in core) + 1
-        top, bottom = min(yy for _, yy in core), max(yy for _, yy in core) + 1
-        bbox = f"{left},{top}:{right},{bottom}"
-        if (2 <= left < right <= 16 and 2 <= top < bottom <= 16
-                and 3 <= right-left <= 12 and 5 <= bottom-top <= 13):
-            scale, pad = 6, 24
-            left, right, top, bottom = left-2, right+2, top-2, bottom+2
-            w, h = (right-left)*scale+2*pad, (bottom-top)*scale+2*pad
-            white = b"\xff"
-            band = bytearray(white*w*pad)
-            for row in red[top:bottom]:
-                glyph = b"".join(bytes([255-max(0, r-26)*255//(peak-26)])*scale
-                                 for r in row[left:right])
-                band.extend((white*pad + glyph + white*pad)*scale)
-            band.extend(white*w*pad)
-            pgm = f"P5\n{w} {h}\n255\n".encode("ascii")
-            try:
-                extra = subprocess.run(
-                    ["tesseract", "stdin", "stdout", "--psm", "10",
-                     "-c", "tessedit_char_whitelist=123456"], input=pgm+band,
-                    capture_output=True, timeout=2, check=True,
-                )
-                padded = digit(extra.stdout.decode(errors="replace").strip())
-            except (OSError, subprocess.SubprocessError):
-                padded = "unavailable"
-    print(f"RAIL_MINIMUM_BADGE expected={expected} recognized={digit(recognized)} "
-          f"crop=18x18 neutral={neutral} core={bbox} core_pixels={len(core)} "
-          f"padded_diagnostic={padded}", file=sys.stderr)
+    ink = [[max(0, val-26) / (peak-26) for val in row[left-2:right+2]]
+           for row in red[top-2:bottom+2]]
+    scale, pad = 8, 24
+    source_w, source_h = len(ink[0]), len(ink)
+    w, h = source_w*scale+2*pad, source_h*scale+2*pad
 
+    def sampling(count):
+        for pixel in range(count*scale):
+            source = min(count-1, max(0, (pixel+.5)/scale-.5))
+            lo = int(source)
+            yield lo, min(lo+1, count-1), source-lo
+
+    white = b"\xff"
+    raster = bytearray(white*w*pad)
+    x_samples = tuple(sampling(source_w))
+    for y0, y1, wy in sampling(source_h):
+        glyph = bytearray()
+        for x0, x1, wx in x_samples:
+            near = ink[y0][x0]*(1-wx) + ink[y0][x1]*wx
+            far = ink[y1][x0]*(1-wx) + ink[y1][x1]*wx
+            glyph.append(255-round(255*(near*(1-wy) + far*wy)))
+        raster.extend(white*pad + glyph + white*pad)
+    raster.extend(white*w*pad)
+    header = f"P5\n{w} {h}\n255\n".encode("ascii")
+    response = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "10", "--dpi", "300",
+         "-c", "tessedit_char_whitelist=123456"],
+        input=header+raster, capture_output=True, timeout=2, check=True,
+    )
+    recognized = response.stdout.decode().strip()
+    if recognized != expected:
+        digit = recognized if recognized in tuple("123456") else ("empty" if not recognized else "other")
+        raise SystemExit(f"minimum badge expected={expected} observed={digit} peak={peak} "
+                         f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)}")
 
 try:
     root, dx, dy = wid(), ii(), ii()
@@ -432,11 +443,13 @@ try:
                 if not all(all(c == 0x0B57D0 for row in pixels(*band) for c in row)
                            for band in bands):
                     raise SystemExit("the exact native title card focus ring did not return")
-        if mode in ("count", "minimum-count"):
+        if mode == "count":
+            badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
+        if mode == "minimum-count":
             count = sys.argv[4]
-            if minimum and count not in ("5", "6"):
+            if count not in ("5", "6"):
                 raise SystemExit("invalid minimum tab count")
-            badge_digit(pixels(225, 5, 39, 26), count, report_minimum=minimum)
+            minimum_badge_digit(pixels(225, 5, 39, 26), count)
         if mode == "minimum-row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
             if (ordinal, label) not in enumerate(
