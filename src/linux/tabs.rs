@@ -38,6 +38,7 @@ use super::{
     navigation,
     page_status::{self, PageStatus},
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
+    tab_audio::{self, AudioKey},
     tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
     vertical_tab_rail::Rail,
@@ -86,6 +87,22 @@ pub(super) struct OpenPageTarget {
     ticket: BrowserTicket,
     document: u64,
     generation: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SearchAudioStamp {
+    tab: TabId,
+    ticket: BrowserTicket,
+    browser_id: i32,
+    document: u64,
+    muted: bool,
+}
+
+struct SearchAudioPage {
+    stamp: SearchAudioStamp,
+    receipt: SiteReceipt,
+    browser: Browser,
+    host: BrowserHost,
 }
 
 /// One proposed gesture for the actual current tab in a fresh live picker.
@@ -2022,6 +2039,170 @@ impl Tabs {
         if changed {
             self.render_switcher(window);
         }
+    }
+
+    /// Reserve this exact key only in the owned normal Search field. A
+    /// rejected row or changed page can never fall through to active mute.
+    pub(super) fn live_search_audio_key(
+        &self,
+        window: &Window,
+        field: &Textfield,
+        action: AudioKey,
+    ) -> bool {
+        let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) else {
+            return false;
+        };
+        if !picker.owns_live_search_input(window, field) {
+            return false;
+        }
+        if action == AudioKey::Toggle {
+            let _ = self.toggle_highlighted_audio(window, field, &picker);
+        }
+        true
+    }
+
+    fn toggle_highlighted_audio(
+        &self,
+        window: &Window,
+        field: &Textfield,
+        picker: &Picker,
+    ) -> Option<()> {
+        let (owner, source_id) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        let selection = || {
+            let model = self.model.try_borrow().ok()?;
+            let active = model.view(u32::MAX).active?;
+            let live = model.switcher_view()?;
+            let target = live.selection?;
+            (target != active && live.results.iter().any(|tab| tab.id() == target))
+                .then_some((active, target))
+        };
+        let (active, target) = selection()?;
+        if !picker.owns_live_search(window, field)
+            || !picker.highlighted_audio_row_is_drawn(window, target)
+        {
+            return None;
+        }
+        let generation = self.link_generation.get();
+        if generation == 0 || generation == u64::MAX {
+            return None;
+        }
+
+        let mut source = self.search_audio_page(window, owner, active, true)?;
+        let mut selected = self.search_audio_page(window, owner, target, false)?;
+        let current_source = self.search_audio_page(window, owner, active, true)?;
+        let current_target = self.search_audio_page(window, owner, target, false)?;
+        if current_source.stamp != source.stamp
+            || current_source.stamp.browser_id != source_id
+            || current_target.stamp != selected.stamp
+            || current_source.browser.is_same(Some(&mut source.browser)) == 0
+            || current_target.browser.is_same(Some(&mut selected.browser)) == 0
+            || self.link_generation.get() != generation
+            || self.normal_window_request_source(window)?.1 != source_id
+            || !picker.owns_live_search(window, field)
+            || !picker.highlighted_audio_row_is_drawn(window, target)
+            || selection() != Some((active, target))
+            || self.link_generation.get() != generation
+        {
+            return None;
+        }
+        // After the native geometry calls, compare the exact still-registered
+        // receipts (without taking new addresses or consulting a different tab).
+        {
+            let views = self.views.try_borrow().ok()?;
+            let browsers = self.browsers.try_borrow().ok()?;
+            if !self.tab_closes.try_borrow().ok()?.is_empty()
+                || [&current_source, &current_target].into_iter().any(|page| {
+                    !browsers.contains(&page.stamp.tab)
+                        || !views.iter().any(|live| {
+                            live.id == page.stamp.tab
+                                && live.ticket == Some(page.stamp.ticket)
+                                && live.site_receipt.same_bookmark_stamp(&page.receipt)
+                        })
+                })
+            {
+                return None;
+            }
+        }
+        if tab_audio::toggle_reviewed_host(&current_target.host, current_target.stamp.muted) {
+            self.refresh_tab_audio(window);
+        }
+        Some(())
+    }
+
+    fn search_audio_page(
+        &self,
+        window: &Window,
+        owner: &WindowOwner,
+        tab: TabId,
+        active: bool,
+    ) -> Option<SearchAudioPage> {
+        if !self.browsers.try_borrow().ok()?.contains(&tab)
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+        {
+            return None;
+        }
+        let (view, ticket, receipt) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == tab)?;
+            (live.view.clone(), live.ticket?, live.site_receipt.clone())
+        };
+
+        let mut owner_view = View::from(window);
+        let mut deck = window.view_for_id(CONTENT_DECK)?;
+        if view.is_valid() == 0
+            || view.is_attached() == 0
+            || view.window()?.is_same(Some(&mut owner_view)) == 0
+            || view.parent_view()?.is_same(Some(&mut deck)) == 0
+            || (view.is_visible() != 0) != active
+        {
+            return None;
+        }
+        let mut browser = view.browser()?;
+        let browser_id = browser.identifier();
+        let mut actual_view = View::from(&view);
+        if browser.is_valid() == 0
+            || !owner.has_browser(ticket, browser_id)
+            || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut actual_view))
+                == 0
+        {
+            return None;
+        }
+        let matched_active = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .is_same(Some(&mut actual_view))
+            != 0;
+        if matched_active != active {
+            return None;
+        }
+        let host = browser.host()?;
+        let mut host_browser = host.browser()?;
+        if host_browser.is_valid() == 0 || browser.is_same(Some(&mut host_browser)) == 0 {
+            return None;
+        }
+        // Reuse the existing exact successful main-frame/visible-entry lease
+        // on this particular browser. No address or host name escapes it.
+        let document = receipt.with_bulk_address(&browser, |revision, _| Some(revision))?;
+        let muted = host.is_audio_muted() != 0;
+        let views = self.views.try_borrow().ok()?;
+        let live = views.iter().find(|live| live.id == tab)?;
+        if live.ticket != Some(ticket) || !live.site_receipt.same_bookmark_stamp(&receipt) {
+            return None;
+        }
+        Some(SearchAudioPage {
+            stamp: SearchAudioStamp {
+                tab,
+                ticket,
+                browser_id,
+                document,
+                muted,
+            },
+            receipt,
+            browser,
+            host,
+        })
     }
 
     pub(super) fn jump_live_search_endpoint(
