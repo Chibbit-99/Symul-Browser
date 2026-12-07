@@ -328,6 +328,70 @@ impl WindowOwner {
         Some(self.process.make_owner(id, OwnerKind::FixtureSecondary))
     }
 
+    #[cfg(test)]
+    pub(super) fn fixture_context_reservation(
+        self: &Rc<Self>,
+        window: &Window,
+        browser: &Browser,
+    ) -> Option<Rc<Self>> {
+        let browser_id = browser.identifier();
+        if self.kind != OwnerKind::Primary || !self.can_request_normal_window(window, browser_id) {
+            return None;
+        }
+        let id = self
+            .process
+            .state
+            .borrow_mut()
+            .reserve_normal_window(self.id, browser_id)?;
+        Some(self.process.make_owner(id, OwnerKind::FixtureSecondary))
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_context_is_reserved(&self) -> bool {
+        self.kind == OwnerKind::FixtureSecondary
+            && self.process.state.borrow().is_reserved_for_context_fixture(self.id)
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_context_route(&self, reserved: &Self, browser: &Browser) -> bool {
+        self.kind == OwnerKind::Primary
+            && self.id != reserved.id
+            && Rc::ptr_eq(&self.process, &reserved.process)
+            && !self.destroying.get()
+            && reserved.fixture_context_is_reserved()
+            && self.process.pinned_tabs(reserved.id).is_none()
+            && self.fixture_context_source(browser).is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn fixture_context_cancelled(
+        &self,
+        reservation: WindowId,
+        browser: &Browser,
+    ) -> Option<Window> {
+        if self.id == reservation
+            || self.process.state.borrow().retains_window(reservation)
+            || self.process.pinned_tabs(reservation).is_some()
+        {
+            return None;
+        }
+        let window = self.fixture_context_source(browser)?;
+        self.can_request_normal_window(&window, browser.identifier())
+            .then_some(window)
+    }
+
+    #[cfg(test)]
+    fn fixture_context_source(&self, browser: &Browser) -> Option<Window> {
+        let tabs = self.process.pinned_tabs(self.id)?;
+        let (window, id) = tabs.normal_window_source()?;
+        let mut mounted = tabs.owned_page_audio_browser(&window)?;
+        (browser.is_valid() != 0
+            && id == browser.identifier()
+            && browser.is_same(Some(&mut mounted)) != 0
+            && self.owns(&window))
+            .then_some(window)
+    }
+
     pub(super) fn created(&self, window: &Window) {
         if currently_on(ThreadId::UI) == 0
             || window.is_valid() == 0

@@ -113,6 +113,13 @@ impl WindowLifetime {
             })
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_reserved_for_context_fixture(&self, id: WindowId) -> bool {
+        self.windows
+            .get(&id)
+            .is_some_and(|window| window.phase == WindowPhase::Reserved && window.browsers.is_empty())
+    }
+
     /// A pending or draining native slot counts against the product cap until
     /// genuine collection, even if it has never become a visible window.
     pub(crate) fn reserve_normal_window(
