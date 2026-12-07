@@ -1351,7 +1351,8 @@ impl Tabs {
     }
 
     pub(super) fn work_picker_context(&self, window: &Window) -> Option<tab_switcher::WorkContext> {
-        if currently_on(ThreadId::UI) == 0 || window.is_valid() == 0
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
             || window.client_area_bounds_in_screen().width < tab_switcher::WORK_MIN_WIDTH
             || !self.tab_closes.try_borrow().ok()?.is_empty()
         {
@@ -1411,9 +1412,11 @@ impl Tabs {
             }
             let mut browser = view.browser()?;
             let browser_id = browser.identifier();
-            if browser.is_valid() == 0 || browser_id <= 0
+            if browser.is_valid() == 0
+                || browser_id <= 0
                 || browser_view_get_for_browser(Some(&mut browser))?
-                    .is_same(Some(&mut View::from(&view))) == 0
+                    .is_same(Some(&mut View::from(&view)))
+                    == 0
                 || (id == active && browser_id != active_browser)
                 || observed.iter().any(|(_, prior)| *prior == browser_id)
             {
@@ -1436,9 +1439,14 @@ impl Tabs {
     pub(super) fn work_picker_titles(&self) -> Vec<(TabId, String)> {
         self.model.try_borrow().map_or_else(
             |_| Vec::new(),
-            |model| model.view(u32::MAX).visible_tabs.iter()
-                .map(|tab| (tab.id(), tab.title().to_owned()))
-                .collect(),
+            |model| {
+                model
+                    .view(u32::MAX)
+                    .visible_tabs
+                    .iter()
+                    .map(|tab| (tab.id(), tab.title().to_owned()))
+                    .collect()
+            },
         )
     }
 
@@ -1452,7 +1460,8 @@ impl Tabs {
         outcome: tab_switcher::WorkOutcome,
     ) {
         if !matches!(outcome, tab_switcher::WorkOutcome::NoChange)
-            && !self.normal_window_request_source(window)
+            && !self
+                .normal_window_request_source(window)
                 .is_some_and(|(owner, _)| owner.is_normal() && owner.owns(window))
         {
             return;
@@ -1474,7 +1483,11 @@ impl Tabs {
     }
 
     pub(super) fn dismiss_work_picker(&self, window: &Window) {
-        if !self.window_owner.get().is_some_and(|owner| owner.is_normal() && owner.owns(window)) {
+        if !self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.is_normal() && owner.owns(window))
+        {
             return;
         }
         if self.work_picker().is_some_and(|work| work.revoke()) {

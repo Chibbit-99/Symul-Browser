@@ -135,17 +135,29 @@ impl WorkPicker {
     }
 
     pub fn sync(&self, context: Option<&Context>, appearance: ChromeAppearance) {
-        let Some(_changing) = self.begin_mutation() else { return };
+        let Some(_changing) = self.begin_mutation() else {
+            return;
+        };
         // Native actions only post work. A previous control is never rebound
         // to a new TabId or presentation, including while a press is held.
-        if self.open.borrow().as_ref().is_some_and(|item| Some(&item.source) != context) {
+        if self
+            .open
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| Some(&item.source) != context)
+        {
             self.retire_presentation();
         }
-        let visible = self.open.borrow().as_ref().map(|item| (
-            item.panel.clone(),
-            item.labels.clone(),
-            item.commands.iter().map(|row| row.button.clone()).collect::<Vec<_>>(),
-        ));
+        let visible = self.open.borrow().as_ref().map(|item| {
+            (
+                item.panel.clone(),
+                item.labels.clone(),
+                item.commands
+                    .iter()
+                    .map(|row| row.button.clone())
+                    .collect::<Vec<_>>(),
+            )
+        });
         if let Some((panel, labels, commands)) = visible {
             appearance.apply_tab_strip(&panel);
             for label in &labels {
@@ -160,11 +172,20 @@ impl WorkPicker {
             return;
         }
 
-        if self.trigger.borrow().as_ref().is_some_and(|item| Some(&item.source) != context) {
+        if self
+            .trigger
+            .borrow()
+            .as_ref()
+            .is_some_and(|item| Some(&item.source) != context)
+        {
             self.retire_trigger();
         }
         let Some(context) = context else { return };
-        let trigger = self.trigger.borrow().as_ref().map(|item| item.command.button.clone());
+        let trigger = self
+            .trigger
+            .borrow()
+            .as_ref()
+            .map(|item| item.command.button.clone());
         if let Some(trigger) = trigger {
             appearance.apply_tab(&trigger, false);
             if self.invalidated.get() {
@@ -178,11 +199,16 @@ impl WorkPicker {
         };
         let previous = self.retired_trigger.borrow_mut().take();
         if let Some(button) = previous {
-            self.header.remove_child_view(Some(&mut View::from(&button)));
+            self.header
+                .remove_child_view(Some(&mut View::from(&button)));
         }
         appearance.apply_tab(&command.button, false);
-        self.header.add_child_view(Some(&mut View::from(&command.button)));
-        self.trigger.replace(Some(Trigger { command, source: context.clone() }));
+        self.header
+            .add_child_view(Some(&mut View::from(&command.button)));
+        self.trigger.replace(Some(Trigger {
+            command,
+            source: context.clone(),
+        }));
         if self.invalidated.get() {
             self.retire_trigger();
         }
@@ -231,7 +257,9 @@ impl WorkPicker {
 
     pub fn focus_back(&self) {
         let back = self.open.borrow().as_ref().and_then(|item| {
-            item.commands.iter().find(|button| button.intent.action == Action::Back)
+            item.commands
+                .iter()
+                .find(|button| button.intent.action == Action::Back)
                 .map(|button| button.button.clone())
         });
         if let Some(back) = back.filter(|button| button.is_drawn() != 0) {
@@ -267,9 +295,8 @@ impl WorkPicker {
         let live = context.live(serial, &ids)?;
         let snapshot = {
             let mut owner_model = self.model.borrow_mut();
-            let (owner, model) = owner_model.get_or_insert_with(|| {
-                (context.owner, WorkTabs::new(context.owner))
-            });
+            let (owner, model) =
+                owner_model.get_or_insert_with(|| (context.owner, WorkTabs::new(context.owner)));
             if *owner != context.owner {
                 return None;
             }
@@ -299,7 +326,11 @@ impl WorkPicker {
         commands.push(self.command(
             serial,
             Action::Mark(add),
-            if add { "Add current tab" } else { "Remove current tab" },
+            if add {
+                "Add current tab"
+            } else {
+                "Remove current tab"
+            },
             120,
         )?);
         for &id in snapshot.rows() {
@@ -323,7 +354,8 @@ impl WorkPicker {
         }
         let previous = self.retired_panel.borrow_mut().take();
         if let Some(previous) = previous {
-            self.host.remove_child_view(Some(&mut View::from(&previous)));
+            self.host
+                .remove_child_view(Some(&mut View::from(&previous)));
         }
         self.retire_trigger();
         self.host.add_child_view(Some(&mut View::from(&panel)));
@@ -352,35 +384,49 @@ impl WorkPicker {
             || control.is_valid() == 0
             || control.is_enabled() == 0
             || control.is_drawn() == 0
-            || !control.window().is_some_and(|actual| same(&View::from(&actual), &View::from(window)))
+            || !control
+                .window()
+                .is_some_and(|actual| same(&View::from(&actual), &View::from(window)))
         {
             return false;
         }
         let bounds = control.bounds_in_screen();
         let client = window.client_area_bounds_in_screen();
-        if bounds.width <= 0 || bounds.height <= 0
-            || bounds.x < client.x || bounds.y < client.y
+        if bounds.width <= 0
+            || bounds.height <= 0
+            || bounds.x < client.x
+            || bounds.y < client.y
             || bounds.x.saturating_add(bounds.width) > client.x.saturating_add(client.width)
             || bounds.y.saturating_add(bounds.height) > client.y.saturating_add(client.height)
         {
             return false;
         }
         let projected = if intent.action == Action::Open {
-            self.trigger.borrow().as_ref()
+            self.trigger
+                .borrow()
+                .as_ref()
                 .filter(|item| &item.source == context && item.command.intent == intent)
                 .map(|item| (item.command.button.clone(), self.header.clone()))
         } else {
-            self.open.borrow().as_ref()
+            self.open
+                .borrow()
+                .as_ref()
                 .filter(|item| &item.source == context && item.serial == intent.serial)
                 .and_then(|item| {
-                    item.commands.iter().find(|command| command.intent == intent)
+                    item.commands
+                        .iter()
+                        .find(|command| command.intent == intent)
                         .map(|command| (command.button.clone(), item.panel.clone()))
                 })
         };
         projected.is_some_and(|(expected, parent)| {
             same(&View::from(&expected), &View::from(control))
-                && control.parent_view().is_some_and(|actual| same(&actual, &View::from(&parent)))
-                && parent.parent_view().is_some_and(|actual| same(&actual, &View::from(&self.host)))
+                && control
+                    .parent_view()
+                    .is_some_and(|actual| same(&actual, &View::from(&parent)))
+                && parent
+                    .parent_view()
+                    .is_some_and(|actual| same(&actual, &View::from(&self.host)))
         })
     }
 
@@ -391,7 +437,12 @@ impl WorkPicker {
         let ticket = Rc::new(());
         self.pending.replace(Some(ticket.clone()));
         let mut task = CommitWorkCommand::new(
-            self.tabs.clone(), window.clone(), control.clone(), intent, context, ticket.clone(),
+            self.tabs.clone(),
+            window.clone(),
+            control.clone(),
+            intent,
+            context,
+            ticket.clone(),
         );
         if post_task(ThreadId::UI, Some(&mut task)) == 0 {
             self.take(&ticket);
@@ -400,7 +451,10 @@ impl WorkPicker {
 
     fn take(&self, ticket: &Rc<()>) -> bool {
         let mut pending = self.pending.borrow_mut();
-        if !pending.as_ref().is_some_and(|current| Rc::ptr_eq(current, ticket)) {
+        if !pending
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, ticket))
+        {
             return false;
         }
         pending.take();
@@ -421,32 +475,45 @@ impl WorkPicker {
         }
         if intent.action == Action::Open {
             return if self.mount(current, labels, appearance).is_some() {
-                Outcome::Refresh { focus_stock_search: false }
+                Outcome::Refresh {
+                    focus_stock_search: false,
+                }
             } else {
                 Outcome::NoChange
             };
         }
         let result = {
             let open = self.open.borrow();
-            let Some(shown) = open.as_ref() else { return Outcome::NoChange };
+            let Some(shown) = open.as_ref() else {
+                return Outcome::NoChange;
+            };
             let ids = current.ids();
-            let Some(live) = current.live(intent.serial, &ids) else { return Outcome::NoChange };
+            let Some(live) = current.live(intent.serial, &ids) else {
+                return Outcome::NoChange;
+            };
             let mut owner_model = self.model.borrow_mut();
-            let Some((owner, model)) = owner_model.as_mut() else { return Outcome::NoChange };
+            let Some((owner, model)) = owner_model.as_mut() else {
+                return Outcome::NoChange;
+            };
             if *owner != current.owner {
                 return Outcome::NoChange;
             }
             match intent.action {
                 Action::Open => Outcome::NoChange,
-                Action::Back => Outcome::Refresh { focus_stock_search: true },
+                Action::Back => Outcome::Refresh {
+                    focus_stock_search: true,
+                },
                 Action::Mark(value) => {
                     if model.set_active_member(&shown.snapshot, live, value) {
-                        Outcome::Refresh { focus_stock_search: true }
+                        Outcome::Refresh {
+                            focus_stock_search: true,
+                        }
                     } else {
                         Outcome::NoChange
                     }
                 }
-                Action::Select(id) => model.chosen_member(&shown.snapshot, live, id)
+                Action::Select(id) => model
+                    .chosen_member(&shown.snapshot, live, id)
                     .map_or(Outcome::NoChange, Outcome::Activate),
             }
         };
@@ -488,7 +555,11 @@ fn label(caption: &str) -> Option<LabelButton> {
 fn paint_label(appearance: ChromeAppearance, label: &LabelButton) {
     appearance.apply_tab(label, false);
     let canvas = label.background_color();
-    let text = if ((canvas >> 16) & 0xff) >= 128 { 0xff252138 } else { 0xfff3effe };
+    let text = if ((canvas >> 16) & 0xff) >= 128 {
+        0xff252138
+    } else {
+        0xfff3effe
+    };
     label.set_text_color(ButtonState::DISABLED, text);
 }
 

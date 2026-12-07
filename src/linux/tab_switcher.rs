@@ -12,7 +12,9 @@ use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tab_audio, 
 
 #[path = "work_tab_picker.rs"]
 mod work_tab_picker;
-pub(super) use work_tab_picker::{Context as WorkContext, MIN_WIDTH as WORK_MIN_WIDTH, Outcome as WorkOutcome, WorkPicker};
+pub(super) use work_tab_picker::{
+    Context as WorkContext, MIN_WIDTH as WORK_MIN_WIDTH, Outcome as WorkOutcome, WorkPicker,
+};
 
 pub(super) const TOGGLE: i32 = 115;
 pub(super) const ESCAPE_PICKER: i32 = 117;
@@ -335,7 +337,10 @@ impl Picker {
         appearance.apply_tab_strip(&self.panel);
         appearance.apply_tab_strip(&self.header);
 
-        self.work.sync(work_context.filter(|_| view.expanded && !is_recent), appearance);
+        self.work.sync(
+            work_context.filter(|_| view.expanded && !is_recent),
+            appearance,
+        );
         let work_shown = self.work.shown();
         if (self.header.is_visible() != 0) == work_shown {
             self.header.set_visible(i32::from(!work_shown));
