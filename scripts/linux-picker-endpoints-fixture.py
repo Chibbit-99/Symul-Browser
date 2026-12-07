@@ -16,12 +16,13 @@ HERE = Path(__file__).resolve().parent
 H = runpy.run_path(str(HERE / "linux-omnibox-surface-fixture.py"))
 frame_type, wait, xdo = H["NativeFrame"], H["wait"], H["xdo"]
 owned, focused, deliver = H["owned"], H["focused"], H["deliver"]
-GREEN, HIGHLIGHT = 0x17AC79, 0xE7DEF4
+GREEN, HIGHLIGHT, FOCUS = 0x17AC79, 0xE7DEF4, 0x0B57D0
 LABELS = {
     "/a": "Amber Signal", "/b": "Boreal", "/c": "Cedar Signal",
     "/d": "Dahlia", "/e": "Elm Signal", "/f": "Fawn",
 }
 PHASE = "authenticate isolated fixture"
+DETAIL = "not started"
 
 
 class Source(BaseHTTPRequestHandler):
@@ -72,7 +73,22 @@ def text_tokens(rows, psm):
     return re.findall("[a-z]+", output.lower())
 
 
-def painted_selection(frame, xid, width, height):
+def green_edge(frame, xid, width):
+    if frame.bounds(xid) != (width, 620, 24):
+        return None
+    starts = []
+    for x in (172 if width == 900 else 4, width - 12):
+        stripe = frame.capture(xid, width, x, 40, 8, 360)
+        solid = [all(px == GREEN for px in row) for row in stripe]
+        y = next((40 + j for j in range(351) if all(solid[j:j + 10])), None)
+        if y is None or not all(px == GREEN for row in
+                                frame.capture(xid, width, x, 608, 8, 8) for px in row):
+            return None
+        starts.append(y)
+    return starts[0] if starts[0] == starts[1] else None
+
+
+def selected_bands(frame, xid, width, height):
     if frame.bounds(xid) != (width, height, 24):
         return None
     col = frame.capture(xid, width, width - 22, 75, 1, height - 75)
@@ -86,15 +102,21 @@ def painted_selection(frame, xid, width, height):
             if 24 <= y - first <= 34:
                 runs.append((first, y))
             first = None
-    if len(runs) != 1:
-        return None
-    top, bottom = runs[0]
-    words = text_tokens(frame.capture(xid, width, 9, top, 235, bottom - top), 7)
-    return "".join(words), top, bottom
+    return runs
+
+
+def stays(predicate):
+    # A negative must still be true after the physical event can repaint.
+    deadline = time.monotonic() + 0.30
+    while True:
+        assert predicate()
+        if time.monotonic() >= deadline:
+            return
+        time.sleep(0.06)
 
 
 def exercise(binary, lib, scratch, frame, server, width, check_clip):
-    global PHASE
+    global PHASE, DETAIL
     PHASE = f"ordinary owned launch at {width}px"
     home = scratch / str(width)
     home.mkdir(mode=0o700)
@@ -113,8 +135,11 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
     expected = []
 
     def traffic():
+        global DETAIL
         with server.guard:
-            assert server.ledger[initial:] == expected
+            if server.ledger[initial:] != expected:
+                DETAIL = "loopback request ledger differs from the expected requests"
+                raise AssertionError
 
     def start():
         try:
@@ -156,67 +181,176 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             expected.append(route)
             traffic()
 
-        def highlighted(label, caption, w=width, height=620):
+        def phase(name):
+            global PHASE, DETAIL
+            PHASE, DETAIL = f"{name} at {width}px", "waiting for native witness"
+
+        def same_source(caption):
+            global DETAIL
+            if not focused(xid, proc.pid):
+                DETAIL = "owned client not focused"
+                return False
+            if not title(caption):
+                DETAIL = "active browser title does not match source"
+                return False
+            return True
+
+        def exact_edge(caption, expected_edge):
+            global DETAIL
+            if not same_source(caption):
+                return False
+            actual = green_edge(frame, xid, width)
+            if not expected_edge(actual):
+                DETAIL = "page boundary unavailable" if actual is None else f"page boundary {actual}"
+                return False
+            traffic()
+            return actual
+
+        def highlighted(label, caption, w=width, height=620, row_top=None, unchanged=False):
             expected_label = re.sub("[^a-z]", "", label.lower())
 
             def exact():
-                if not focused(xid, proc.pid) or not title(caption):
+                global DETAIL
+                if not same_source(caption):
                     return None
-                row = painted_selection(frame, xid, w, height)
-                return row if row and row[0] == expected_label else None
+                bands = selected_bands(frame, xid, w, height)
+                if bands is None:
+                    DETAIL = "client size or depth changed"
+                    return None
+                if len(bands) != 1:
+                    DETAIL = f"highlight band count {len(bands)}"
+                    return None
+                if row_top is not None and bands != [(row_top, row_top + 28)]:
+                    DETAIL = f"single highlight at {bands[0]}, expected row y={row_top}"
+                    return None
+                top, bottom = bands[0]
+                words = text_tokens(frame.capture(xid, w, 9, top, 235, bottom - top), 7)
+                if "".join(words) != expected_label:
+                    DETAIL = "exact highlight band; caption not recognized"
+                    return None
+                return expected_label, top, bottom
 
             hit = wait(exact)
+            if unchanged:
+                stays(exact)
             traffic()
             return hit
 
+        def search_text(caption, base, expected_text):
+            # Compact has no Pin; at 900 the 136px Pin precedes the Search field.
+            def exact():
+                global DETAIL
+                if not same_source(caption) or frame.bounds(xid) != (width, 620, 24):
+                    return False
+                x = 8 if width == 320 else 150
+                panel = frame.capture(xid, width, x, base + 2, 96, 38)
+                top = any(all(px == FOCUS for px in row[10:88]) for row in panel[1:4])
+                bottom = any(all(px == FOCUS for px in row[10:88]) for row in panel[34:37])
+                words = text_tokens([row[4:90] for row in panel[6:31]], 7)
+                if not top or not bottom:
+                    DETAIL = ("exact query; stock Search rails not witnessed" if
+                              "".join(words) == expected_text else
+                              "neither exact query nor stock Search rails witnessed")
+                    return False
+                if "".join(words) != expected_text:
+                    DETAIL = "exact Search rails; query not recognized"
+                    return False
+                return True
+
+            wait(exact)
+            traffic()
+
         def query(caption, edit_from_middle=False):
+            phase("closed live page boundary")
+            base = wait(lambda: exact_edge(caption, lambda y: y is not None and
+                        (85 <= y <= 88 if width == 320 else y == 83)))
+            phase("Ctrl+Shift+A keeps owner and paints exactly six live rows")
             keys("ctrl+shift+a")
-            highlighted(caption, caption)
+            wait(lambda: exact_edge(caption, lambda y: y == base + 44 + 32 * 6))
+            phase("initial active tab highlighted in the six-row picker")
+            highlighted(caption, caption, row_top=base + 42 + 32 * (5 if caption == "Fawn" else 0))
             if edit_from_middle:
+                phase("trusted typing reaches focused native Search")
                 write("igna")
+                search_text(caption, base, "igna")
+                phase("Home caret edit keeps exact focused Search text")
                 keys("Home")
                 write("S")
+                search_text(caption, base, "signa")
+                phase("End caret edit keeps exact focused Search text")
                 keys("End")
                 write("l")
             else:
+                phase("trusted complete query reaches Search")
                 write("Signal")
-            highlighted("Amber Signal", caption)
-            # Isolate the mounted Search header from all matching result rows.
-            h = 82 if width >= 720 else 86
-            wait(lambda: focused(xid, proc.pid)
-                 and "signal" in text_tokens(frame.capture(xid, width, 8, h + 2, width - 16, 35), 11))
+            search_text(caption, base, "signal")
+            phase("exactly three of six live rows remain after filtering")
+            wait(lambda: exact_edge(caption, lambda y: y == base + 44 + 32 * 3))
+            phase("first filtered caption and one highlight painted")
+            highlighted("Amber Signal", caption, row_top=base + 42)
+            return base
 
-        PHASE = f"filtered exact endpoints and ordinary caret editing at {width}px"
-        keys("Page_Down")  # outside Search cannot change the active tab
-        assert title("Fawn")
-        query("Fawn", edit_from_middle=True)
+        phase("Page Down outside Search does not switch tab")
         keys("Page_Down")
-        highlighted("Elm Signal", "Fawn")
-        keys("ctrl+Page_Up")  # modified input is not an endpoint command
-        highlighted("Elm Signal", "Fawn")
+        stays(lambda: same_source("Fawn"))
+        traffic()
+        base = query("Fawn", edit_from_middle=True)
+        phase("physical Page Down highlights last match without switching")
+        keys("Page_Down")
+        highlighted("Elm Signal", "Fawn", row_top=base + 42 + 2 * 32)
+        phase("modified Page Up keeps the last match and source")
+        keys("ctrl+Page_Up")
+        highlighted("Elm Signal", "Fawn", row_top=base + 42 + 2 * 32, unchanged=True)
+        phase("physical Page Up highlights first match without switching")
         keys("Page_Up")
-        highlighted("Amber Signal", "Fawn")
+        highlighted("Amber Signal", "Fawn", row_top=base + 42)
+        phase("after endpoint jumps, native End and typing preserve Search focus")
         keys("End")
-        write("z")  # focus retained; native End edits Signal → Signalz
-        time.sleep(0.15)
-        assert focused(xid, proc.pid) and title("Fawn")
-        assert painted_selection(frame, xid, width, 620) is None
-        keys("Page_Down")  # empty results cannot change the source
-        assert title("Fawn")
-        keys("BackSpace")
-        highlighted("Amber Signal", "Fawn")
-        keys("Return")
-        wait(lambda: title("Amber Signal"))
-        traffic()
-        query("Amber Signal")
+        write("z")
+        search_text("Fawn", base, "signalz")
+
+        def empty_search():
+            global DETAIL
+            if not same_source("Fawn"):
+                return False
+            edge = green_edge(frame, xid, width)
+            if edge is None or not base + 48 < edge < base + 44 + 32 * 3:
+                DETAIL = "no positive empty-result panel boundary"
+                return False
+            if selected_bands(frame, xid, width, 620) != []:
+                DETAIL = "empty-result panel still has highlight or invalid client"
+                return False
+            words = text_tokens(frame.capture(xid, width, 9, base + 42, 235,
+                                               edge - 6 - (base + 42)), 7)
+            if words != ["no", "matching", "tabs"]:
+                DETAIL = "empty panel boundary painted; exact no-results caption not recognized"
+                return False
+            return True
+
+        phase("exact empty Search result, before any endpoint input")
+        wait(empty_search)
+        phase("Page Down with exact empty results leaves source and panel unchanged")
         keys("Page_Down")
-        highlighted("Elm Signal", "Amber Signal")
-        keys("Return")
-        wait(lambda: title("Elm Signal"))
+        stays(empty_search)
         traffic()
+        phase("Backspace restores exact three matching rows and first highlight")
+        keys("BackSpace")
+        search_text("Fawn", base, "signal")
+        wait(lambda: exact_edge("Fawn", lambda y: y == base + 44 + 32 * 3))
+        highlighted("Amber Signal", "Fawn", row_top=base + 42)
+        phase("explicit Enter activates first match without another request")
+        keys("Return")
+        wait(lambda: exact_edge("Amber Signal", lambda y: y == base))
+        base = query("Amber Signal")
+        phase("second physical Page Down highlights last match without switching")
+        keys("Page_Down")
+        highlighted("Elm Signal", "Amber Signal", row_top=base + 42 + 2 * 32)
+        phase("explicit Enter activates last match without another request")
+        keys("Return")
+        wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
 
         if check_clip:
-            PHASE = "exact physically clipped sixth row at 720x300"
+            PHASE, DETAIL = "exact physically clipped sixth row at 720x300", "waiting for native witness"
             resize(720, 300)
             keys("ctrl+shift+a")
             _, top, bottom = highlighted("Elm Signal", "Elm Signal", 720, 300)
@@ -225,11 +359,11 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             # equally-sized row could fit; otherwise no clipped proof.
             assert bottom + 4 + (bottom - top) > 300
             keys("Page_Down")
-            highlighted("Elm Signal", "Elm Signal", 720, 300)
+            highlighted("Elm Signal", "Elm Signal", 720, 300, unchanged=True)
             keys("Escape")
             resize(width)
 
-        PHASE = f"ordinary second owner isolation at {width}px"
+        phase("ordinary second owner isolation")
         deliver(xid, proc.pid, "mousemove", "--window", xid, width // 2, 450)
         deliver(xid, proc.pid, "click", "1")
         keys("b")
@@ -241,7 +375,7 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
         assert other != xid and owned(other, proc.pid)
         xdo("windowactivate", "--sync", other)
         keys("Page_Down", target=other)  # ordinary secondary is not a focused Search
-        assert title("Start", other) and title("Elm Signal")
+        stays(lambda: focused(other, proc.pid) and title("Start", other) and title("Elm Signal"))
         traffic()
         keys("alt+F4", target=other)
         wait(lambda: focused(xid, proc.pid))
@@ -296,4 +430,4 @@ if __name__ == "__main__":
         main(sys.argv[1:])
     except (AssertionError, KeyError, OSError, ValueError, RuntimeError,
             subprocess.SubprocessError):
-        sys.exit(f"Picker endpoint fixture did not prove: {PHASE}.")
+        sys.exit(f"Picker endpoint fixture did not prove: {PHASE}; {DETAIL}.")
