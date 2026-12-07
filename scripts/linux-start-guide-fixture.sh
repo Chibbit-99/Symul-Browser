@@ -124,37 +124,76 @@ def summary_centers(lines, x_offset=0, y_offset=0):
             yield xx, yy
 
 
-width_scaled, height_scaled = expected_width * scale, tall * scale
-lines = list(recognize(raster, width_scaled, height_scaled, 11))
-visible = [" ".join(word for word, _ in words) for words in lines]
+def blank_lines(ink):
+    if not ink:
+        return []
+    lines = []
+    previous = None
+    for xx, yy in ink:  # The X11 raster scan emits these in row-major order.
+        if previous is None or yy > previous + 1:
+            lines.append([xx, yy, xx + 1, yy + 1])
+        else:
+            left, top, right, _ = lines[-1]
+            lines[-1] = [min(left, xx), top, max(right, xx + 1), yy + 1]
+        previous = yy
+    return lines
 
+
+def exact_blank_line(bounds, expected):
+    # Read the exact observed ink band, from the same raster used for geometry.
+    # Padding is synthetic white, never taken from other chrome or page rows.
+    left, top, right, bottom = (coordinate * scale for coordinate in bounds)
+    repeat = 2 // scale
+    pad = 18
+    image_width = (right - left) * repeat + 2 * pad
+    image_height = (bottom - top) * repeat + 2 * pad
+    white = bytes((255,))
+    image = bytearray(white * image_width * pad)
+    for yy in range(top, bottom):
+        row = raster[yy * width_scaled + left:yy * width_scaled + right]
+        if repeat > 1:
+            row = b"".join(bytes((pixel,)) * repeat for pixel in row)
+        image.extend((white * pad + row + white * pad) * repeat)
+    image.extend(white * image_width * pad)
+    rows = list(recognize(image, image_width, image_height, 7))
+    if len(rows) != 1 or " ".join(word for word, _ in rows[0]) != expected:
+        return False
+    ox, oy, ex, ey = box([row for _, row in rows[0]])
+    return (
+        ox <= pad + 20 and image_width - pad - ex <= 20
+        and oy <= pad + 16 and image_height - pad - ey <= 16
+    )
+
+
+width_scaled, height_scaled = expected_width * scale, tall * scale
 if phase == "blank":
-    title = list(with_phrase(lines, "new tab"))
-    hint = list(with_phrase(lines, "type a web address in the bar above"))
-    if len(title) != 1 or len(hint) != 1:
-        raise SystemExit("The exact offline heading and address hint did not paint together.")
-    h_left, h_top, h_right, h_bottom = box(title[0])
-    p_left, p_top, p_right, p_bottom = box(hint[0])
-    # The measured standalone mock's CSS box starts at the page edge;
-    # visible glyphs begin within its first few rows, not at viewport center.
-    if (h_top > 11 * scale or p_bottom > 54 * scale
-            or not 14 * scale <= h_bottom - h_top <= 24 * scale
-            or not 10 * scale <= p_bottom - p_top <= 20 * scale
-            or h_bottom >= p_top or p_top - h_bottom > 18 * scale
-            or any(abs((l + r) / (2 * scale) - expected_width / 2) > 11
+    bands = blank_lines(blank_ink)
+    if len(bands) != 2:
+        raise SystemExit(
+            f"Expected exactly two Start ink bands; found {len(bands)} at edge {crop_top}."
+        )
+    (h_left, h_top, h_right, h_bottom), (p_left, p_top, p_right, p_bottom) = bands
+    # Check the compact top-centered reference geometry independently of OCR,
+    # using all measured ink rather than just the recognized word boxes.
+    if (h_top > 11 or p_bottom > 54
+            or not 14 <= h_bottom - h_top <= 24
+            or not 10 <= p_bottom - p_top <= 20
+            or h_bottom >= p_top or p_top - h_bottom > 18
+            or any(abs((l + r) / 2 - expected_width / 2) > 11
                    for l, r in ((h_left, h_right), (p_left, p_right)))):
-        raise SystemExit("The Start words did not occupy the compact top-centered reference band.")
-    # This native screenshot witness checks all interior ink, not OCR absence
-    # alone. The pixel-measured chrome edge and scrollbar gutter are excluded.
-    if not blank_ink or any(
-        not (min(h_left, p_left) / scale - 10 <= xx <= max(h_right, p_right) / scale + 10
-             and h_top / scale - 8 <= yy <= p_bottom / scale + 8)
-        for xx, yy in blank_ink
-    ):
-        raise SystemExit("Unexplained paint appeared outside the first-viewport heading and hint.")
+        raise SystemExit(f"Start ink did not occupy the reference band: edge {crop_top}; bands {bands}.")
+    title_ok = exact_blank_line(bands[0], "new tab")
+    hint_ok = exact_blank_line(bands[1], "type a web address in the bar above")
+    if not (title_ok and hint_ok):
+        raise SystemExit(
+            f"Exact Start reading failed: heading {title_ok}, hint {hint_ok}; "
+            f"edge {crop_top}; bands {bands}."
+        )
     print(expected_width, canvas, crop_top)
     raise SystemExit(0)
 
+lines = list(recognize(raster, width_scaled, height_scaled, 11))
+visible = [" ".join(word for word, _ in words) for words in lines]
 summary = list(summary_centers(lines))
 narrow_status = "not needed"
 if not summary:
