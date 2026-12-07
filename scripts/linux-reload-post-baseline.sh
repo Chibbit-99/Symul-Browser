@@ -132,6 +132,9 @@ page = """<!doctype html><html><meta charset=utf-8>
 <style>
 html{background:#1d7358}
 main{position:fixed;inset:0}
+/* Keep focus visible without painting over the exact rail/deck seam or
+   the two 8px viewport sample strips near each edge. */
+main:focus{outline:2px solid #fff;outline-offset:-24px}
 button,a{position:fixed;left:32px;top:32px;width:245px;height:44px;
   box-sizing:border-box;border:0;color:white;padding:0 0 0 60px;text-align:left;
   font:16px/44px sans-serif}
