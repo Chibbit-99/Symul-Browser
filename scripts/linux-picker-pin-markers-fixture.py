@@ -23,6 +23,7 @@ ROUTES = {"/harbor": ("127.0.0.1", SAME, "Harbor Body"),
           "/ridge": ("127.0.0.1", "Ridge Beta", "Ridge Body"),
           "/side": ("127.0.0.1", "Side Window", "Side Body")}
 PHASE = "authenticate private display and isolated browser"
+DETAIL = "awaiting owned native witness"
 
 
 class Source(BaseHTTPRequestHandler):
@@ -56,7 +57,12 @@ class Source(BaseHTTPRequestHandler):
 
 
 def exercise(browser, lib, home, frame, server):
-    global PHASE
+    global PHASE, DETAIL
+
+    def stage(value):
+        global DETAIL
+        DETAIL = value
+
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
            "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
            "LD_LIBRARY_PATH": str(lib.parent), "LD_PRELOAD": str(lib),
@@ -72,7 +78,9 @@ def exercise(browser, lib, home, frame, server):
 
     def traffic():
         with server.guard:
-            assert server.ledger == expected
+            if server.ledger != expected:
+                stage("exact loopback navigation ledger changed")
+                raise AssertionError
 
     def title(win, caption):
         return owned(win, proc.pid) and xdo("getwindowname", win) == f"Symul | {caption}"
@@ -91,8 +99,10 @@ def exercise(browser, lib, home, frame, server):
         return None
 
     def activate(win):
+        stage("activate exact browser-process XID")
         assert owned(win, proc.pid)
         xdo("windowactivate", "--sync", win)
+        stage("await exact foreground and keyboard focus")
         wait(lambda: focused(win, proc.pid))
 
     def keys(win, *seq):
@@ -106,8 +116,15 @@ def exercise(browser, lib, home, frame, server):
         deliver(win, proc.pid, "click", "1")
 
     def resize(win, width):
+        stage(f"physical resize of exact owner to {width}x620")
         deliver(win, proc.pid, "windowsize", win, width, 620)
-        wait(lambda: frame.bounds(win) == (width, 620, 24))
+
+        def measured():
+            bounds = frame.bounds(win)
+            stage(f"await native client geometry {width}x620x24; observed {bounds}")
+            return bounds == (width, 620, 24)
+
+        wait(measured)
 
     def load(win, route):
         host, caption, _ = ROUTES[route]
@@ -127,13 +144,28 @@ def exercise(browser, lib, home, frame, server):
         wait(lambda: same(win, caption))
 
     def edge(win, width, caption):
-        return P["green_edge"](frame, win, width) if same(win, caption) else None
+        if not same(win, caption):
+            stage("exact owned foreground and synthetic source title not jointly witnessed")
+            return None
+        value = P["green_edge"](frame, win, width)
+        stage(f"exact page palette dual-stripe deck boundary {value}")
+        return value
 
     def open_picker(win, width, caption, rows):
         base = wait(lambda: edge(win, width, caption))
+        stage(f"closed native boundary at y={base}; validate exact width-specific geometry")
         assert (base == 83) if width == 900 else (85 <= base <= 88)
+        stage("physical Ctrl+Shift+A from exact owner")
         keys(win, "ctrl+shift+a")
-        wait(lambda: edge(win, width, caption) == base+44+32*rows)
+        expected_edge = base+44+32*rows
+
+        def opened():
+            actual = edge(win, width, caption)
+            if actual is not None:
+                stage(f"live picker {rows} rows: expected deck y={expected_edge}; observed y={actual}")
+            return actual == expected_edge
+
+        wait(opened)
         traffic()
         return base
 
@@ -143,19 +175,43 @@ def exercise(browser, lib, home, frame, server):
         traffic()
 
     def row(win, width, caption, base, index, selected, legend, exact=False):
+        def normalize(observed):
+            return re.sub(r"\b127 *0 *0 *1\b", "127001", observed)
+
+        def known_caption(observed):
+            expected = legend.split()
+            got = observed.split()
+            prefix = next((i for i, (a, b) in enumerate(zip(expected, got)) if a != b),
+                          min(len(expected), len(got)))
+            return f"prefix {prefix}/{len(expected)}, expected-token flags {[t in got for t in expected]}"
+
         def witnessed():
             if not same(win, caption) or frame.bounds(win) != (width, 620, 24):
+                stage(f"row {index+1}: exact owned foreground, source or client lost")
                 return False
             top = base+42+32*index
+            stage(f"row {index+1}: exact ownership; capture native 28px palette")
             stripe = frame.capture(win, width, width-22, top, 1, 28)
-            if not all(line[0] == (0xE7DEF4 if selected else 0xF3F2F8) for line in stripe):
+            color = 0xE7DEF4 if selected else 0xF3F2F8
+            count = sum(line[0] == color for line in stripe)
+            if count != 28:
+                stage(f"row {index+1}: expected {'selected' if selected else 'plain'} paint "
+                      f"y={top}..{top+27}, exact pixels {count}/28")
                 return False
+            stage(f"row {index+1}: exact palette; capture original title crop and OCR")
             sample = frame.capture(win, width, 8, top+3, 304, 22)
-            observed = OPTICAL(sample, {**os.environ, "OMP_THREAD_LIMIT": "1"})
-            observed = re.sub(r"\b127 *0 *0 *1\b", "127001", observed)
-            return observed == legend if exact else (
-                observed == legend or observed.startswith(legend+" ")
-            )
+            observed = normalize(OPTICAL(sample, {**os.environ, "OMP_THREAD_LIMIT": "1"}))
+            if observed == legend or not exact and observed.startswith(legend+" "):
+                return True
+            # Independent OCR and bounds only describe failure; the original
+            # native crop/classifier above still exclusively decides success.
+            alternate = normalize(" ".join(P["text_tokens"](sample, 7, "[a-z0-9]+")))
+            ink = [x for pixels in sample for x, p in enumerate(pixels)
+                   if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 156]
+            bounds = f"{min(ink)}..{max(ink)}/304" if ink else "none"
+            stage(f"row {index+1}: exact palette; stock OCR {known_caption(observed)}; "
+                  f"alternate {known_caption(alternate)}; exact crop dark ink x={bounds}")
+            return False
         wait(witnessed)
         traffic()
 
@@ -286,5 +342,5 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (AssertionError, OSError, ValueError, RuntimeError, subprocess.SubprocessError):
-        sys.exit(f"Native pinned marker fixture did not prove: {PHASE}")
+    except (AssertionError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"Native pinned marker fixture did not prove: {PHASE}; {DETAIL}; {type(error).__name__}")
