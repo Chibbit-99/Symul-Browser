@@ -356,7 +356,10 @@ def caption(left, top, wide, high, want):
     x1,y1 = max(b[0]+b[2] for b in boxes),max(b[1]+b[3] for b in boxes)
     if not (pad+scale <= x0 < x1 <= pad+(wide-1)*scale
             and pad+scale <= y0 < y1 <= pad+(high-1)*scale):
-        raise SystemExit("known caption touched its independently bounded native crop")
+        raise SystemExit("known caption touched its independently bounded native crop: "
+                         f"crop={left},{top},{wide},{high} "
+                         f"insets4x={x0-pad},{y0-pad},{pad+wide*scale-x1},{pad+high*scale-y1} "
+                         f"required-each={scale}")
     return left+((x0+x1)//2-pad)//scale, top+((y0+y1)//2-pad)//scale
  
 
@@ -516,16 +519,42 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
-phase='physical pointer pin while picker filters away the actual current tab'
-front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 &&
-  at "$primary" && xdo type --clearmodifiers Fourth &&
-  wait_for 8 stable_hit "$primary" 900 edited pin "$base" 1 'pin current tab' &&
-  at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
-  paint "$primary" 900 edited pointer "$hit_x" "$hit_y" && requests_exact &&
-  xdo click 1 && wait_for 8 focus_restored && check_draft 1 ||
-  fail 'Real pointer Pin, current draft or summary focus did not survive.'
+phase='pin/open original six-row live picker'
+front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 ||
+  fail 'The exact owned original draft picker did not open with six rows.'
+echo 'PIN_WITNESS open-six'
+phase='pin/filter physical Fourth to one real row'
+at "$primary" && xdo type --clearmodifiers Fourth &&
+  wait_for 8 paint "$primary" 900 edited open "$base" 1 && title "$primary" "$draft_title" &&
+  requests_exact || fail 'Physical filtering did not leave one row over the exact original page and ledger.'
+echo 'PIN_WITNESS filtered-one'
+phase='pin/exact caption inside unchanged 900px Pin target crop'
+wait_for 8 stable_hit "$primary" 900 edited pin "$base" 1 'pin current tab' ||
+  fail 'The exact Pin current tab caption did not meet its original two-frame crop guard; no press sent.'
+echo 'PIN_WITNESS exact-pin-caption'
+phase='pin/physical pointer guard and single click'
+at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
+  paint "$primary" 900 edited pointer "$hit_x" "$hit_y" && requests_exact ||
+  fail 'The owned hit-point or original ledger changed; no press sent.'
+echo 'PIN_WITNESS exact-pointer'
+xdo click 1 || fail 'Could not send the one physical Pin press.'
+echo 'PIN_WITNESS one-click-sent'
+phase='pin/post-click closed picker and original current source'
+wait_for 8 closed "$primary" 900 edited &&
+  wait_for 8 title "$primary" "$draft_title" && requests_exact ||
+  fail 'The picker did not close over the original current page and exact six-request ledger.'
+echo 'PIN_WITNESS closed-original-and-ledger'
+phase='pin/post-click genuine native title-summary focus'
+wait_for 8 focus_restored ||
+  fail 'Native Summary focus did not return; no form-witness input sent.'
+echo 'PIN_WITNESS summary-focus'
+phase='pin/post-click same live draft and original ledger'
+check_draft 1 || fail 'The physically read live form, original viewport or six-request ledger changed.'
+echo 'PIN_WITNESS live-draft-and-ledger'
+phase='pin/authenticate actual new ordinals and six-tab cap'
 order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited ||
   fail 'Pinned order changed the wrong tab, another relation, the cap, or the ledger.'
+echo 'PIN_WITNESS exact-order-cap-and-current'
 
 phase='at each actual compact width, focused Search occupies the absent Pin control band'
 front "$primary" && title "$primary" "$draft_title" || fail 'Primary lost the original pinned page.'
@@ -537,13 +566,26 @@ for width in 719 320; do
     requests_exact || fail 'Compact picker changed the focused Search geometry or committed source.'
 done
 
-phase='exact physical keyboard Unpin control receives Space only after two focus witnesses'
+phase='unpin/fresh opposite caption on the next ordinary wide picker open'
 resize "$primary" 900 && open_picker "$primary" 900 edited 6 &&
-  key "$primary" shift+Tab &&
+  wait_for 8 stable_hit "$primary" 900 edited pin "$base" 6 'unpin current tab' &&
+  title "$primary" "$draft_title" && requests_exact ||
+  fail 'Fresh Unpin caption, original source or ledger was not independently observed; no Unpin input sent.'
+echo 'PIN_WITNESS fresh-unpin-caption-and-current'
+phase='unpin/independent keyboard focus before a single Space'
+key "$primary" shift+Tab &&
   wait_for 8 stable_hit "$primary" 900 edited focus "$base" 6 'unpin current tab' &&
-  title "$primary" "$draft_title" && requests_exact &&
-  key "$primary" space && wait_for 8 focus_restored && check_draft 2 ||
-  fail 'Real keyboard Unpin, restored summary focus or the same form did not survive.'
+  title "$primary" "$draft_title" && requests_exact ||
+  fail 'Exact native Unpin focus or original source/ledger failed; no Space sent.'
+echo 'PIN_WITNESS exact-unpin-focus'
+key "$primary" space || fail 'Could not send the one physical Unpin Space.'
+phase='unpin/post-key closed original picker and genuine summary focus'
+wait_for 8 closed "$primary" 900 edited && wait_for 8 focus_restored ||
+  fail 'Native Unpin did not return to the original page and summary focus; no form-witness input sent.'
+echo 'PIN_WITNESS unpin-summary-focus'
+phase='unpin/post-key live form and exact six-request ledger'
+check_draft 2 || fail 'Original physically read live form and exact ledger did not survive Unpin.'
+echo 'PIN_WITNESS unpin-live-draft-and-ledger'
 # Unpin inserts first in the remaining band; here no other tab was pinned.
 order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited &&
   open_picker "$primary" 900 edited 6 &&
