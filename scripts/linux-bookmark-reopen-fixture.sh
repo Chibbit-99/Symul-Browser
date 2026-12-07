@@ -330,16 +330,31 @@ for width in 320 720; do
   no_navigation "$primary" 'Bookmark Source' "$prior" ||
     fail 'Default Cancel changed the source, request ledger, grant, or owner.'
 
-  phase="Escape and source-tab switch at ${width}px"
-  review "$primary" "$width" && key "$primary" Escape &&
-    wait_for 8 check_closed "$primary" "$width" &&
-    no_navigation "$primary" 'Bookmark Source' "$prior" &&
-    preview "$primary" "$width" && review "$primary" "$width" &&
-    key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
-    key "$primary" ctrl+1 && wait_for 10 title "$primary" 'Bookmark Source' &&
-    preview "$primary" "$width" && definite_absent "$primary" "$width" open &&
-    no_navigation "$primary" 'Bookmark Source' "$prior" && key "$primary" Escape ||
-    fail 'An old review survived Escape or active-tab round trip.'
+  phase="Fresh review before Escape at ${width}px"
+  review "$primary" "$width" || fail 'Could not establish the new native review before Escape.'
+  phase="Escape closes the native review without navigation at ${width}px"
+  key "$primary" Escape && wait_for 8 check_closed "$primary" "$width" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'Escape did not restore the same source and unchanged store/request ledger.'
+
+  phase="Fresh review before stock New tab at ${width}px"
+  preview "$primary" "$width" && review "$primary" "$width" ||
+    fail 'Could not establish a fresh review before the native tab switch.'
+  phase="Stock New tab from the owned review at ${width}px"
+  key "$primary" ctrl+t && wait_for 10 title "$primary" Start ||
+    fail 'The stock Ctrl+T action did not enter the new offline Start tab.'
+  phase="Global previous tab returns to the exact original source at ${width}px"
+  # New tabs intentionally focus the address editor; Ctrl+1 is a PageInput
+  # shortcut. The Window-level previous-tab accelerator works at that focus.
+  key "$primary" ctrl+shift+Tab && wait_for 10 title "$primary" 'Bookmark Source' ||
+    fail 'The stock previous-tab accelerator did not return to the original source.'
+
+  phase="No stale Open after the source-tab round trip at ${width}px"
+  preview "$primary" "$width" && definite_absent "$primary" "$width" open ||
+    fail 'The owned preview did not return without the previous Open control.'
+  phase="Original source and store unchanged after the tab round trip at ${width}px"
+  no_navigation "$primary" 'Bookmark Source' "$prior" && key "$primary" Escape ||
+    fail 'The tab round trip changed the source, request ledger, grant, or owner.'
 
   phase="secondary owner and stale pressed Open at ${width}px"
   wait_for 8 check_closed "$primary" "$width" && point "$primary" "$((width / 2))" 585 &&
