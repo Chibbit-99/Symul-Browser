@@ -1506,7 +1506,10 @@ mod tests {
         assert_eq!(page_shortcut(&event, false), Some(Shortcut::StepFind(true)));
         assert_eq!(page_shortcut(&event, true), None);
         event.modifiers = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
-        assert_eq!(page_shortcut(&event, false), Some(Shortcut::StepFind(false)));
+        assert_eq!(
+            page_shortcut(&event, false),
+            Some(Shortcut::StepFind(false))
+        );
         assert_eq!(page_shortcut(&event, true), None);
     }
 

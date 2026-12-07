@@ -46,10 +46,7 @@ pub(super) fn live_step_key(
         | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
     // Reject releases, repeats, and other chords. DOM events do not enter
     // the native BrowserView or Views textfield key delegates.
-    (kind == KeyEventType::RAWKEYDOWN
-        && key == KEY_F3
-        && system == 0
-        && modifiers & !ALLOWED == 0)
+    (kind == KeyEventType::RAWKEYDOWN && key == KEY_F3 && system == 0 && modifiers & !ALLOWED == 0)
         .then_some(modifiers & SHIFT == 0)
 }
 
@@ -978,7 +975,11 @@ mod tests {
         ] {
             assert_eq!(live_step_key(raw, KEY_F3, flag.0 | shift, 0), None);
         }
-        for event in [KeyEventType::CHAR, KeyEventType::KEYUP, KeyEventType::KEYDOWN] {
+        for event in [
+            KeyEventType::CHAR,
+            KeyEventType::KEYUP,
+            KeyEventType::KEYDOWN,
+        ] {
             assert_eq!(live_step_key(event, KEY_F3, 0, 0), None);
         }
         assert_eq!(live_step_key(raw, KEY_F3, 0, 1), None);
