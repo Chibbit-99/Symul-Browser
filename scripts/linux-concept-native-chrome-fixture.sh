@@ -615,9 +615,15 @@ if [[ "$fixture_mode" == minimum-six ]]; then
     visit "$primary" "/${minimum_routes[n]}" "${minimum_titles[n]}" ||
       fail 'A distinct loopback page did not commit exactly once.'
   done
-  xdo mousemove --window "$primary" 500 200 && at "$primary" && minimum_geometry &&
-    wait_for 8 probe "$primary" 720 minimum-count 6 >/dev/null ||
-    diagnostic_failure 'The real six-tab badge or minimum viewport did not paint.'
+  xdo mousemove --window "$primary" 500 200 && at "$primary" && minimum_geometry ||
+    diagnostic_failure 'The exact native client was lost before inspection.'
+  six_badge=0
+  if wait_for 4 probe "$primary" 720 minimum-count 6 >/dev/null; then
+    six_badge=1
+  else
+    printf 'Minimum rail: six badge not established; inspect row behavior independently.\n'
+    [[ ! -s $scratch/paint-class.log ]] || cat -- "$scratch/paint-class.log"
+  fi
   for n in "${!minimum_labels[@]}"; do
     wait_for 8 minimum_row "$n" "${minimum_labels[n]}" ||
       diagnostic_failure "Native rail caption $((n+1)) was not complete in its measured row."
@@ -642,9 +648,15 @@ if [[ "$fixture_mode" == minimum-six ]]; then
 
   phase='physical keyboard close on exact active sixth rail control'
   minimum_tab_until_focus close 'Fox Page' &&
-    key "$primary" space && wait_for 8 minimum_title 'Echo Page' && requests_exact &&
-    wait_for 8 probe "$primary" 720 minimum-count 5 >/dev/null ||
+    key "$primary" space && wait_for 8 minimum_title 'Echo Page' && requests_exact ||
     diagnostic_failure 'The exact sixth tab was not removable via the guarded keyboard control.'
+  five_badge=0
+  if wait_for 4 probe "$primary" 720 minimum-count 5 >/dev/null; then
+    five_badge=1
+  else
+    printf 'Minimum rail: five badge not established; inspect surviving rows independently.\n'
+    [[ ! -s $scratch/paint-class.log ]] || cat -- "$scratch/paint-class.log"
+  fi
   for n in 0 1 2 3 4; do
     wait_for 8 minimum_row "$n" "${minimum_labels[n]}" ||
       diagnostic_failure "A surviving native rail caption $((n+1)) unexpectedly changed."
@@ -656,6 +668,9 @@ if [[ "$fixture_mode" == minimum-six ]]; then
   browser=''
   requests_exact || fail 'Minimum rail interactions changed the exact six requests.'
   printf '%s\n' 'Native 720×300: six painted tab captions; sixth selected by real pointer/keyboard and closed by keyboard, with no extra loopback requests.'
+  if [[ $six_badge != 1 || $five_badge != 1 ]]; then
+    fail 'Minimum rail behavior passed independently; painted badge digits did not both verify.'
+  fi
   exit 0
 fi
 front "$primary" && xdo windowsize "$primary" 900 620 ||
