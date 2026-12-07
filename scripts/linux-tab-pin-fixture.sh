@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 phase='owned fixture startup'
 fail() { printf 'Tab pin (%s): %s\n' "$phase" "$*" >&2; exit 1; }
-(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+fixture_mode=positive
+if (( $# == 3 )) && [[ $3 == --stale-resize || $3 == --stale-sibling ]]; then
+  fixture_mode=${3#--}
+elif (( $# != 2 )); then
+  fail 'Pass the ordinary Symul executable, exact libcef.so and optional --stale-resize or --stale-sibling.'
+fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
 [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
@@ -73,7 +78,8 @@ grep -Eq '^[[:space:]]*Width:[[:space:]]+2304$' <<<"$root_geometry" &&
   fail 'Use the exact 2304x900 private Xvfb for this diagnostic.'
 
 scratch=$(mktemp -d /tmp/symul-native-tab-pin-XXXXXXXX)
-browser='' server='' wm=''
+browser='' server='' wm='' secondary=''
+first_title='First Page'
 cleanup() {
   local rc=$? pid
   trap - EXIT
@@ -152,10 +158,31 @@ find_start() {
   found=$id
 }
 one_owner() { [[ $(single_client) == "$primary" ]]; }
+sibling_from_managed_pair() {
+  local listing a b candidate
+  local re='^_NET_CLIENT_LIST\(WINDOW\): window id # (0x[[:xdigit:]]{1,8}),[[:space:]]*(0x[[:xdigit:]]{1,8})$'
+  listing=$(LC_ALL=C timeout -k 1s 2s xprop -root _NET_CLIENT_LIST 2>/dev/null) &&
+    [[ $listing =~ $re ]] || return 1
+  a=$((BASH_REMATCH[1]))
+  b=$((BASH_REMATCH[2]))
+  (( a > 0 && b > 0 && a != b )) && owned "$a" && owned "$b" || return 1
+  if [[ $a == "$primary" ]]; then candidate=$b
+  elif [[ $b == "$primary" ]]; then candidate=$a
+  else return 1
+  fi
+  printf '%s\n' "$candidate"
+}
+expected_owners() {
+  if [[ -n $secondary ]]; then
+    [[ $(sibling_from_managed_pair) == "$secondary" ]]
+  else
+    one_owner
+  fi
+}
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
-python3 -I -B - "$scratch" >"$scratch/server.log" 2>&1 <<'SERVER' &
+python3 -I -B - "$scratch" "$fixture_mode" >"$scratch/server.log" 2>&1 <<'SERVER' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -173,6 +200,20 @@ routes = {
     "/fifth": ("fifth", "Fifth Page", "#415c38"),
     "/sixth": ("sixth", "Sixth Page", "#6f4962"),
 }
+sibling_mode = sys.argv[2] == "stale-sibling"
+if sibling_mode:
+    routes["/side"] = ("side", "Side Window", "#85473e")
+first_body = """
+<script>
+addEventListener("keydown", event => {
+  if (!event.isTrusted || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey
+      || event.target !== document.body || document.activeElement !== document.body
+      || !document.hasFocus()) return;
+  if (event.key === "v" && document.title === "First Page") document.title = "First Body Focus";
+  if (event.key === "b" && document.title === "First Body Focus") document.title = "First Body Ready";
+});
+</script>
+"""
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -212,7 +253,7 @@ addEventListener("keydown", event => {
   }
 });
 </script>
-""" if path == "draft" else ""
+""" if path == "draft" else first_body if sibling_mode and path == "first" else ""
         content = f"""<!doctype html><meta charset=utf-8><title>{title}</title>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <meta http-equiv=Content-Security-Policy content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
@@ -252,7 +293,7 @@ browser=$!
 
 declare -a wanted_requests=()
 ledger_exact() { printf '%s\n' "${wanted_requests[@]}" | cmp -s - "$scratch/requests"; }
-requests_exact() { ledger_exact && one_owner; }
+requests_exact() { ledger_exact && expected_owners; }
 visit() {
   local window=$1 route=$2 caption=$3 token=$4 wide=$5
   key "$window" ctrl+l && key "$window" ctrl+a &&
@@ -284,7 +325,7 @@ import sys
 raw_xid, raw_width, role, mode, *args = sys.argv[1:]
 xid, width = int(raw_xid), int(raw_width)
 expected = {"first":0x1D7358,"second":0x29689D,"draft":0x5A365C,"edited":0x38566A,
-            "fourth":0x875038,"fifth":0x415C38,"sixth":0x6F4962}[role]
+            "fourth":0x875038,"fifth":0x415C38,"sixth":0x6F4962,"side":0x85473E}[role]
 if width not in (320, 719, 900) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated native probe")
 x = c.CDLL("libX11.so.6")
@@ -321,19 +362,26 @@ def sample(left, top, wide, height):
 def solid(rgb):
     return all(pixel == expected for line in rgb for pixel in line)
 
+def luminance(pixel):
+    return (77*(pixel >> 16)+150*((pixel >> 8)&255)+29*(pixel&255)) >> 8
+
 def caption(left, top, wide, high, want):
-    rgb = sample(left, top, wide, high)
-    scale, pad = 4, 16
-    gray = [[(77*(p >> 16)+150*((p >> 8)&255)+29*(p&255)) >> 8 for p in line] for line in rgb]
-    levels = sorted(v for row in gray for v in row)
+    gray = [[luminance(pixel) for pixel in line] for line in sample(left,top,wide,high)]
+    levels = sorted(value for row in gray for value in row)
     lo, hi = levels[len(levels)//200], levels[len(levels)*3//4]
     if hi-lo < 24:
         raise SystemExit("captured caption had no exact dark/light contrast")
+    normalized = [[max(0,min(255,(v-lo)*255//(hi-lo))) for v in line] for line in gray]
+    return exact_caption_raster(left,top,normalized,want)
+
+def exact_caption_raster(left, top, gray, want):
+    high, wide = len(gray), len(gray[0])
+    scale, pad = 4, 16
     out_width = wide*scale+2*pad
     white = b"\xff"*out_width
     rows = [white]*pad
     for line in gray:
-        row = b"".join(bytes([max(0,min(255,(v-lo)*255//(hi-lo)))])*scale for v in line)
+        row = b"".join(bytes([v])*scale for v in line)
         rows.extend([b"\xff"*pad+row+b"\xff"*pad]*scale)
     rows.extend([white]*pad)
     reply = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","--dpi","300","tsv"],
@@ -363,6 +411,85 @@ def caption(left, top, wide, high, want):
     return left+((x0+x1)//2-pad)//scale, top+((y0+y1)//2-pad)//scale
  
 
+
+def verified_revoked_search(base):
+    # Distinctly positive geometry for the same focused native input: its
+    # exact-blue horizontal rails cross the old Pin position into Search's
+    # flex area; Search's left rail sits well left of any old Pin legend.
+    frame = sample(4,base,288,41)
+    blue = 0x0B57D0
+    if not (any(all(pixel==blue for pixel in frame[y][16:277]) for y in (3,4))
+            and any(all(pixel==blue for pixel in frame[y][16:277]) for y in (37,38))
+            and any(sum(frame[y][x]==blue for y in range(9,32)) >= 19 for x in (3,4))):
+        raise SystemExit("focused Search rails did not independently replace the old Pin geometry")
+
+    content = sample(12,base+9,80,25)
+
+    def rgb(pixel):
+        return (pixel >> 16,(pixel >> 8)&255,pixel&255)
+
+    def tinted(pixel):
+        r,g,b = rgb(pixel)
+        return b >= r+16 and g >= r+8
+
+    tint = [(x,y,value) for y,row in enumerate(content) for x,value in enumerate(row)
+            if tinted(value)]
+    if not tint:
+        # Separate ordinary-text topology: dark ink limited to the native
+        # query's measured left area and enough 2-D stroke structure.
+        dark = [(x,y) for y,row in enumerate(content) for x,value in enumerate(row)
+                if max(rgb(value)) < 176]
+        if not (12 <= len(dark) <= 350 and len({x for x,_ in dark}) >= 14
+                and len({y for _,y in dark}) >= 6
+                and all(14 <= x+12 <= 69 and 10 <= y+9 <= 32 for x,y in dark)):
+            raise SystemExit("ordinary Search has no bounded dark query glyph")
+        hit_x, hit_y = caption(8,base+8,136,26,"fourth")
+        if not (24 <= hit_x <= 57 and base+14 <= hit_y <= base+30):
+            raise SystemExit("ordinary Fourth did not occupy the exact Search glyph band")
+        return "ordinary"
+
+    left,right = min(x for x,_,_ in tint),max(x for x,_,_ in tint)+1
+    upper,lower = min(y for _,y,_ in tint),max(y for _,y,_ in tint)+1
+    if not (17 <= left+12 <= 19 and 12 <= upper+9 <= 14
+            and 41 <= right-left <= 43 and 16 <= lower-upper <= 18):
+        raise SystemExit("selected Search does not match the bounded native tint rectangle")
+    backing = content[upper][left]
+    r0,g0,b0 = rgb(backing)
+    floor = luminance(backing)
+    if not tinted(backing) or floor > 205:
+        raise SystemExit("selected Search native fill did not have known light-on-tint polarity")
+    selection = [row[left:right] for row in content[upper:lower]]
+    if not (all(pixel==backing for pixel in selection[0]+selection[-1])
+            and all(row[0]==backing and row[-1]==backing for row in selection)
+            and sum(pixel==backing for row in selection for pixel in row)
+                >= (right-left)*(lower-upper)//2):
+        raise SystemExit("selected Search rectangle lacks an exact uniform native fill boundary")
+
+    normalized = []
+    ink = []
+    for y,row in enumerate(selection):
+        normalized_row = []
+        for x,pixel in enumerate(row):
+            channels = rgb(pixel)
+            coverage = (luminance(pixel)-floor)/(255-floor)
+            # A pixel can only move from backing toward the known light
+            # foreground. Permit antialias variation but not foreign paint.
+            if coverage < -0.02 or any(
+                    got < start-3 or abs(got-(start+coverage*(255-start))) > 42
+                    for got,start in zip(channels,(r0,g0,b0))):
+                raise SystemExit("selected Search contains unexpected pixel polarity")
+            value = 255-round(255*max(0,min(1,coverage)))
+            normalized_row.append(value)
+            if value <= 127:
+                ink.append((x,y))
+        normalized.append(normalized_row)
+    if not (12 <= len(ink) <= 190 and len({x for x,_ in ink}) >= 14
+            and len({y for _,y in ink}) >= 6):
+        raise SystemExit("selected Search did not contain bounded bright glyph strokes")
+    exact_caption_raster(left+12,base+9+upper,normalized,"fourth")
+    return "selected"
+
+
 try:
     root, gx, gy, w, h, border, depth = wid(), ii(), ii(), uu(), uu(), uu(), uu()
     focus, revert = wid(), ii()
@@ -371,12 +498,15 @@ try:
             or not x.XGetInputFocus(d,c.byref(focus),c.byref(revert)) or focus.value != xid):
         raise SystemExit("owned native client geometry or focus changed")
     if mode == "pointer":
-        qx,qy = map(int,args)
+        if len(args) not in (2,3) or (len(args)==3 and args[2] not in ("0","1")):
+            raise SystemExit("invalid physical pointer mask witness")
+        qx,qy = map(int,args[:2])
+        button1 = 0x100 if args[2:] == ["1"] else 0
         actual_root, child = wid(), wid()
         rx,ry,lx,ly,mask = ii(),ii(),ii(),ii(),uu()
         if (not x.XQueryPointer(d,xid,*(c.byref(v) for v in (actual_root,child,rx,ry,lx,ly,mask)))
-                or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,0)):
-            raise SystemExit("physical pointer is not at the owned native hit point")
+                or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,button1)):
+            raise SystemExit("physical pointer or Button1 changed at the owned native point")
         ancestor = xid
         for _ in range(6):
             tree_root, parent, children, count = wid(), wid(), ptr(), uu()
@@ -438,6 +568,11 @@ try:
         if width not in (320,719) or count != 1:
             raise SystemExit("not the tested compact picker")
         caption(8,base+8,136,26,"fourth")
+    elif mode == "revoked-search":
+        if width not in (719,900) or count != 1:
+            raise SystemExit("not the exact held one-row picker")
+        caption(11,base+44,230,24,"fourth page")
+        print(f"PIN_REVOKED_QUERY exact-fourth mode={verified_revoked_search(base)}")
     elif mode != "open":
         raise SystemExit("invalid native Pin probe")
 finally:
@@ -481,7 +616,7 @@ select_slot() {
 order_is() {
   local index=1 tab
   local -a colors=(first second edited fourth fifth sixth)
-  local -a names=('First Page' 'Second Page' "$draft_title" 'Fourth Page' 'Fifth Page' 'Sixth Page')
+  local -a names=("$first_title" 'Second Page' "$draft_title" 'Fourth Page' 'Fifth Page' 'Sixth Page')
   for tab in "$@"; do
     select_slot "$index" "${names[tab]}" "${colors[tab]}" || return 1
     ((index+=1))
@@ -501,11 +636,119 @@ cap_stays() {
     wait_for 8 closed "$primary" 900 sixth && requests_exact
 }
 
+revoked_compact_search() {
+  local observed
+  observed=$(paint "$primary" 719 edited edge) &&
+    [[ $observed =~ ^(161|162|163|164)$ ]] &&
+    paint "$primary" 719 edited revoked-search "$((observed-76))" 1
+}
+
+run_stale_resize() {
+  local old_x old_y
+  phase='held/start: prove exact ordinary Pin target over the filtered current draft'
+  front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 &&
+    at "$primary" && xdo type --clearmodifiers Fourth &&
+    wait_for 8 stable_hit "$primary" 900 edited pin "$base" 1 'pin current tab' &&
+    at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
+    paint "$primary" 900 edited pointer "$hit_x" "$hit_y" && requests_exact ||
+    fail 'No unambiguous owned live Pin target; no press sent.'
+  old_x=$hit_x old_y=$hit_y
+
+  phase='held/down: one authentic Button1 press on that old Pin target'
+  # On failure while held there is no mouseup fallback: cleanup stops the
+  # fixture application and xvfb-run tears down its dedicated X server.
+  xdo mousedown 1 && paint "$primary" 900 edited pointer "$old_x" "$old_y" 1 ||
+    fail 'Could not independently witness physical Button1 down on the old target.'
+  echo 'PIN_HELD_WITNESS original-down'
+
+  phase='held/revoke: same typed Search repaints the old Pin band at 719'
+  resize "$primary" 719 && wait_for 8 revoked_compact_search &&
+    paint "$primary" 719 edited pointer "$old_x" "$old_y" 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'The held compact Search/owner did not prove old Pin revocation; no release sent.'
+  echo 'PIN_HELD_WITNESS compact-search-replaces-pin'
+
+  phase='held/regrow: old Pin stays revoked without reopening the same 900px picker'
+  resize "$primary" 900 &&
+    wait_for 8 paint "$primary" 900 edited revoked-search 83 1 &&
+    paint "$primary" 900 edited pointer "$old_x" "$old_y" 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'Regrown Search or exact held old point was not independently verified; no release sent.'
+  echo 'PIN_HELD_WITNESS regrown-search-replaces-pin'
+
+  phase='held/release: once at the original point after proved absence'
+  xdo mouseup 1 &&
+    paint "$primary" 900 edited pointer "$old_x" "$old_y" 0 &&
+    wait_for 8 paint "$primary" 900 edited revoked-search 83 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'Physical release did not leave the exact revoked picker/owner/draft and ledger.'
+  echo 'PIN_HELD_WITNESS release-ignored'
+  phase='held/outcome: original order/cap and fresh unpinned caption'
+  close_picker "$primary" 900 edited && check_draft 1 &&
+    order_is 0 1 2 3 4 5 && cap_stays && select_slot 3 "$draft_title" edited &&
+    open_picker "$primary" 900 edited 6 &&
+    wait_for 8 stable_hit "$primary" 900 edited pin "$base" 6 'pin current tab' &&
+    close_picker "$primary" 900 edited && requests_exact ||
+    fail 'Held release changed the exact original order, pin state, draft, cap or ledger.'
+  echo 'PIN_HELD_WITNESS original-unpinned-order-and-draft'
+}
+
+find_sibling_start() {
+  local candidate
+  candidate=$(sibling_from_managed_pair) && title "$candidate" Start || return 1
+  found_sibling=$candidate
+}
+owned_client_x() {
+  local raw
+  owned "$1" && raw=$(LC_ALL=C timeout -k 1s 2s xwininfo -id "$1" 2>/dev/null) &&
+    grep -Eq '^[[:space:]]*Map State:[[:space:]]+IsViewable$' <<<"$raw" &&
+    grep -Eq '^[[:space:]]*Width:[[:space:]]+900$' <<<"$raw" &&
+    grep -Eq '^[[:space:]]*Height:[[:space:]]+620$' <<<"$raw" &&
+    sed -n 's/^[[:space:]]*Absolute upper-left X:[[:space:]]*\([0-9]\+\)$/\1/p' <<<"$raw"
+}
+disjoint_pair() {
+  local ax bx
+  expected_owners && ax=$(owned_client_x "$primary") && bx=$(owned_client_x "$secondary") &&
+    [[ $ax =~ ^[0-9]{1,4}$ && $bx =~ ^[0-9]{1,4}$ ]] &&
+    (( ax + 900 <= bx && bx + 900 <= 2304 ))
+}
+observe_unpinned_sibling() {
+  local restore=$1
+  front "$secondary" && disjoint_pair && title "$secondary" 'Side Window' &&
+    open_picker "$secondary" 900 side 1 &&
+    wait_for 8 stable_hit "$secondary" 900 side pin "$base" 1 'pin current tab' &&
+    close_picker "$secondary" 900 side && title "$secondary" 'Side Window' && requests_exact &&
+    front "$primary" && title "$primary" "$restore" && disjoint_pair
+}
+start_early_sibling() {
+  phase='sibling/start: exact first ordinary noneditable Body before any other tab or edited page'
+  at "$primary" && title "$primary" 'First Page' && wait_for 8 closed "$primary" 900 first &&
+    xdo mousemove --window "$primary" 500 510 &&
+    paint "$primary" 900 first pointer 500 510 && requests_exact && xdo click 1 &&
+    key "$primary" v && wait_for 8 title "$primary" 'First Body Focus' &&
+    key "$primary" b && wait_for 8 title "$primary" 'First Body Ready' &&
+    paint "$primary" 900 first pointer 500 510 && requests_exact ||
+    fail 'No exact trusted first ordinary Body witness; no secondary request sent.'
+  first_title='First Body Ready'
+  phase='sibling/start: one native Ctrl+N from that exact first ordinary Body'
+  key "$primary" ctrl+n || fail 'Could not send the one stock page Ctrl+N.'
+  wait_for 12 find_sibling_start || fail 'No unique owned managed sibling Start after the one early chord.'
+  secondary=$found_sibling
+  [[ "$secondary" != "$primary" ]] && expected_owners && title "$primary" "$first_title" &&
+    requests_exact && front "$secondary" && title "$secondary" Start &&
+    xdo windowmove "$secondary" 1110 55 && resize "$secondary" 900 && wait_for 8 disjoint_pair &&
+    visit "$secondary" side 'Side Window' side 900 &&
+    observe_unpinned_sibling "$first_title" ||
+    fail 'The sibling did not settle as a disjoint same-PID, independently unpinned native client.'
+  echo 'PIN_SIBLING_WITNESS exact-disjoint-initial-unpinned'
+}
+
 phase='six distinct committed tabs and a non-last current live draft'
 wait_for 24 find_start || fail 'Ordinary primary Start client not found.'
 primary=$found
 front "$primary" && xdo windowmove "$primary" 12 55 && resize "$primary" 900 &&
   visit "$primary" first 'First Page' first 900 || fail 'Native first tab did not load exactly once.'
+if [[ $fixture_mode == stale-sibling ]]; then start_early_sibling; fi
 routes=(second draft fourth fifth sixth)
 names=('Second Page' 'Draft Page' 'Fourth Page' 'Fifth Page' 'Sixth Page')
 for i in "${!routes[@]}"; do
@@ -522,6 +765,15 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
+if [[ $fixture_mode != positive ]]; then
+  run_stale_resize
+  if [[ $fixture_mode == stale-sibling ]]; then
+    phase='sibling/outcome: disjoint exact untouched native source and unpinned state after stale release'
+    observe_unpinned_sibling "$draft_title" ||
+      fail 'Sibling isolation, independently painted untouched pin state, or original primary did not hold.'
+    echo 'PIN_SIBLING_WITNESS exact-disjoint-untouched-unpinned'
+  fi
+else
 phase='pin/open original six-row live picker'
 front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 ||
   fail 'The exact owned original draft picker did not open with six rows.'
@@ -596,6 +848,8 @@ order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited &&
   close_picker "$primary" 900 edited ||
   fail 'Unpin did not clear actual pin state while keeping the exact strip and cap.'
 
+fi
+
 phase='real native Back to previously painted same-document section, no cache or refetch'
 page_key "$primary" alt+Left &&
   wait_for 10 title "$primary" 'Draft Back Retained' &&
@@ -603,12 +857,32 @@ page_key "$primary" alt+Left &&
   requests_exact ||
   fail 'Real Back, draft, previous paint, sole owner, or exact request ledger was lost.'
 
+if [[ $fixture_mode == stale-sibling ]]; then
+  phase='sibling/normal close of only the exact second native owner first'
+  front "$secondary" && disjoint_pair && title "$secondary" 'Side Window' &&
+    key "$secondary" alt+F4 && wait_for 12 gone "$secondary" ||
+    fail 'The real exact sibling did not close normally.'
+  secondary=''
+  wait_for 8 one_owner && title "$primary" 'Draft Back Retained' && requests_exact ||
+    fail 'Sibling close changed the exact original native owner, current source or ledger.'
+fi
+
 phase='normal close of the sole exact owned window'
 front "$primary" && one_owner && title "$primary" 'Draft Back Retained' &&
   key "$primary" alt+F4 && wait_for 16 browser_gone && owns_wm && gone "$primary" ||
   fail 'The single exact ordinary client did not close normally.'
 wait "$browser" || fail 'Exact ordinary browser process failed to exit cleanly.'
 browser=''
-ledger_exact || fail 'The exact six requests changed through normal close.'
-echo 'Single-window native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, retained form and same-document Back, stock 719/320 Search, and no extra GETs.'
-echo 'Separate acceptance pending: second-window isolation and stale held-button release.'
+expected_requests=6
+if [[ $fixture_mode == stale-sibling ]]; then expected_requests=7; fi
+(( ${#wanted_requests[@]} == expected_requests )) && ledger_exact ||
+  fail 'The exact synthetic request ledger changed through normal close.'
+if [[ $fixture_mode == stale-sibling ]]; then
+  echo 'Tab Pin stale resize with sibling: authentic release ignored at same primary point after revocation; separate owned sibling retained its independent unpinned state, both normal closes and exact seven GETs.'
+elif [[ $fixture_mode == stale-resize ]]; then
+  echo 'Tab Pin stale resize: an authentic held release was ignored at its old native point after 719 and regrown 900 revocation; exact original order, form, Back and six requests preserved.'
+  echo 'Separate acceptance pending: second-window isolation.'
+else
+  echo 'Single-window native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, retained form and same-document Back, stock 719/320 Search, and no extra GETs.'
+  echo 'Separate acceptance pending: second-window isolation and stale held-button release.'
+fi
