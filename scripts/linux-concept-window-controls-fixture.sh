@@ -132,6 +132,13 @@ body { margin:0; background:#164f53; }
 <script>
 let armed = false;
 const guard = event => { event.preventDefault(); event.returnValue = true; };
+// A native noneditable-page key is a separate witness from X window focus.
+addEventListener('keydown', event => {
+  if (!armed && event.isTrusted && event.key === 'v' && !event.repeat
+      && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    document.title = 'Caption page focused';
+  }
+});
 document.querySelector('button').addEventListener('click', () => {
   armed = !armed;
   if (armed) addEventListener('beforeunload', guard);
@@ -171,9 +178,13 @@ at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus -
 front() { wm_ready && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
 owned_title() { owned "$1" && [[ $(xdo getwindowname "$1") == "Symul | $2" ]]; }
 find_title() {
+  local listed
   local -a ids
-  mapfile -t ids < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" || true)
-  [[ ${#ids[@]} == 1 && ${ids[0]} =~ ^[1-9][0-9]*$ ]] && owned "${ids[0]}" || return 1
+  # A failed X tree scan has no completeness guarantee; retry on churn.
+  listed=$(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" 2>/dev/null) ||
+    return 1
+  mapfile -t ids <<<"$listed"
+  [[ ${#ids[@]} == 1 && ${ids[0]} =~ ^[1-9][0-9]*$ ]] && owned_title "${ids[0]}" "$1" || return 1
   found=${ids[0]}
 }
 bounds() {
@@ -380,9 +391,23 @@ for mode in decorated frameless; do
     xdo windowmove --sync "$primary" 70 96 &&
     wait_for 8 size_is "$primary" 320 440 && wait_for 8 frame_is "$primary" ||
     fail 'Wrong effective frame or unusable 320px client.'
-  stroke "$primary" ctrl+n && wait_for 8 find_title Start || fail 'No independent ordinary window.'
+  phase="$mode physical page-focus witness"
+  # The primary can initially focus the native address bar even though the
+  # exact document title is visible. Click outside the synthetic drag area
+  # and arm button, then require the real page to receive an unmodified key.
+  wait_for 8 at "$primary" && click "$primary" 16 250 ||
+    fail 'Could not focus inert content of the exact primary XID.'
+  stroke "$primary" v && wait_for 8 owned_title "$primary" 'Caption page focused' ||
+    fail 'The exact primary page did not receive the trusted focus key.'
+  phase="$mode ordinary Ctrl+N dispatch"
+  stroke "$primary" ctrl+n || fail 'Could not send Ctrl+N to the focused primary.'
+  phase="$mode locate independent Start"
+  wait_for 8 find_title Start ||
+    fail 'No unique visible Start XID owned by the unchanged browser PID.'
   secondary=$found
-  [[ "$secondary" != "$primary" ]] && front "$secondary" &&
+  [[ "$secondary" != "$primary" ]] || fail 'Ctrl+N did not create an independent XID.'
+  phase="$mode verify and place independent Start"
+  front "$secondary" &&
     xdo windowsize --sync "$secondary" 320 440 && xdo windowmove --sync "$secondary" 620 112 &&
     wait_for 8 frame_is "$secondary" && front "$primary" ||
     fail 'Wrong sibling frame or native focus.'
