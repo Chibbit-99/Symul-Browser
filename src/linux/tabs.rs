@@ -23,6 +23,7 @@ use super::{
     content_deck,
     find_bar::{self, FindBar},
     focus_owner::CycleFocus,
+    focus_timer::{self, FocusPanel},
     history_panel::{self, HistoryPanel},
     link_menu::LinkMenu,
     link_shelf::{
@@ -34,7 +35,7 @@ use super::{
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
     tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
-    window_lifetime::BrowserTicket,
+    window_lifetime::{BrowserTicket, WindowId},
     window_lifetime_host::{self, WindowOwner},
 };
 
@@ -208,6 +209,7 @@ pub(super) struct Tabs {
     picker: RefCell<Option<Picker>>,
     address_suggestions: RefCell<Option<Rc<SuggestionList>>>,
     app_menu: RefCell<Option<AppMenu>>,
+    focus_timer: RefCell<Option<Rc<FocusPanel>>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
     history: RefCell<Option<HistoryPanel>>,
     link_menu: LinkMenu,
@@ -324,6 +326,7 @@ impl Tabs {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
                 }
+                self.dismiss_focus_timer(window);
                 if let Some(menu) = self.menu() {
                     menu.close(window, true);
                 }
@@ -609,6 +612,76 @@ impl Tabs {
             && self.browsers.borrow().len() < MAX_TABS
     }
 
+    pub(super) fn focus_timer_owner(&self, window: &Window) -> Option<WindowId> {
+        if self.destroyed.get() {
+            return None;
+        }
+        self.window_owner.get()?.focus_timer_key(window)
+    }
+
+    pub(super) fn focus_timer_panel(&self) -> Option<Rc<FocusPanel>> {
+        self.focus_timer.try_borrow().ok()?.clone()
+    }
+
+    pub(super) fn dismiss_focus_timer(&self, window: &Window) {
+        if let Some(timer) = self.focus_timer_panel() {
+            timer.hide(window);
+        }
+    }
+
+    pub(super) fn focus_timer_done(&self, window: &Window) {
+        if self.focus_timer_owner(window).is_some()
+            && let Some(menu) = self.menu()
+        {
+            menu.focus_trigger();
+        }
+    }
+
+    pub(super) fn open_focus_timer(self: &Rc<Self>, window: &Window, source: &Button) {
+        let Some(owner) = self.focus_timer_owner(window) else {
+            return;
+        };
+        let Some(menu) = self.menu() else {
+            return;
+        };
+        if !menu.accepts_focus_timer(window, source) || !menu.close(window, false) {
+            return;
+        }
+        if self.focus_timer_owner(window) != Some(owner) || !focus_timer::fits(window) {
+            return;
+        }
+        let timer = self.focus_timer_panel().or_else(|| {
+            let timer = Rc::new(FocusPanel::build(
+                Rc::downgrade(self),
+                owner,
+                self.appearance.get(),
+            )?);
+            if !timer.attach_before(window, &window.view_for_id(CONTENT_DECK)?)
+                || self.focus_timer_owner(window) != Some(owner)
+                || !focus_timer::fits(window)
+            {
+                timer.remove_if_attached(window);
+                return None;
+            }
+            {
+                let Ok(mut slot) = self.focus_timer.try_borrow_mut() else {
+                    timer.remove_if_attached(window);
+                    return None;
+                };
+                if slot.is_some() {
+                    drop(slot);
+                    timer.remove_if_attached(window);
+                    return None;
+                }
+                *slot = Some(timer.clone());
+            }
+            Some(timer)
+        });
+        if !timer.is_some_and(|timer| timer.show(self, window)) {
+            self.focus_timer_done(window);
+        }
+    }
+
     pub(super) fn app_menu_action(self: &Rc<Self>, window: &Window, action: MenuAction) {
         if self.destroyed.get() {
             return;
@@ -617,6 +690,7 @@ impl Tabs {
             return;
         };
         if action == MenuAction::Toggle {
+            self.dismiss_focus_timer(window);
             self.dismiss_history(false);
             if !menu.close(window, true) {
                 self.dismiss_shelf(window);
@@ -1250,6 +1324,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_focus_timer(window);
         self.dismiss_history(false);
         self.dismiss_menu(window);
         self.dismiss_shelf(window);
@@ -2132,6 +2207,8 @@ impl Tabs {
         drop(shelf);
         let menu = self.app_menu.borrow_mut().take();
         drop(menu); // the destroyed CEF window has already revoked its accelerators
+        let timer = self.focus_timer.borrow_mut().take();
+        drop(timer); // delayed tickets never own this controller
         let picker = self.picker.borrow_mut().take();
         drop(picker);
         let suggestions = self.address_suggestions.borrow_mut().take();
@@ -2206,7 +2283,16 @@ impl Tabs {
             return;
         }
         navigation::window_resized(window);
+        if !focus_timer::fits(window)
+            && let Some(timer) = self.focus_timer_panel()
+        {
+            let restore = timer.has_command_focus();
+            if timer.hide(window) && restore {
+                self.focus_timer_done(window);
+            }
+        }
         if let Some(menu) = self.menu() {
+            menu.sync_focus_timer(window);
             // The disposable preview's visible row cap also depends on height.
             menu.sync_bookmark_preview(window);
         }

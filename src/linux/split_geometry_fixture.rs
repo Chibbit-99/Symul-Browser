@@ -73,6 +73,7 @@ enum Verdict {
 struct Primary {
     port: u16,
     pointer: bool,
+    pointer_recovery: bool,
     attached: bool,
     closed: bool,
     verdict: Verdict,
@@ -163,14 +164,16 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
         if port == 0 || port.to_string() != raw {
             return Err(input_error());
         }
-        let pointer = match env::var_os("SYMUL_TEST_SPLIT_POINTER") {
-            None => false,
-            Some(value) if value == "1" => true,
+        let (pointer, pointer_recovery) = match env::var_os("SYMUL_TEST_SPLIT_POINTER") {
+            None => (false, false),
+            Some(value) if value == "1" => (true, false),
+            Some(value) if value == "recover-bounds" => (true, true),
             _ => return Err(input_error()),
         };
         phase.set(Phase::Primary(Primary {
             port,
             pointer,
+            pointer_recovery,
             attached: false,
             closed: false,
             verdict: Verdict::Ready,
@@ -280,27 +283,38 @@ fn find_child(window: &Window, view: &View) -> Option<i32> {
         .find(|&index| child_is(window.child_view_at(index), view))
 }
 
-fn committed_fixture(browser: &Browser, expected: &str) -> bool {
+fn committed_fixture(browser: &Browser, expected: &str) -> Option<(Frame, i64)> {
     if browser.is_valid() == 0 || browser.is_loading() != 0 {
-        return false;
+        return None;
     }
-    let Some(frame) = browser.main_frame() else {
-        return false;
-    };
-    let Some(entry) = browser
-        .host()
-        .and_then(|host| host.visible_navigation_entry())
-    else {
-        return false;
-    };
-    frame.is_valid() != 0
-        && frame.is_main() != 0
-        && entry.is_valid() != 0
-        && entry.http_status_code() == 200
-        && entry.completion_time().val > 0
-        && entry.has_post_data() == 0
-        && exact_url(&frame.url(), expected)
-        && exact_url(&entry.url(), expected)
+    let frame = browser.main_frame()?;
+    let entry = browser.host()?.visible_navigation_entry()?;
+    if frame.is_valid() == 0
+        || frame.is_main() == 0
+        || entry.is_valid() == 0
+        || entry.http_status_code() != 200
+        || entry.has_post_data() != 0
+        || !exact_url(&frame.url(), expected)
+        || !exact_url(&entry.url(), expected)
+    {
+        return None;
+    }
+    let completion = entry.completion_time().val;
+    (completion > 0).then_some((frame, completion))
+}
+
+pub(super) fn recovery_document_identity(
+    browser: &Browser,
+    port: u16,
+    right: bool,
+) -> Option<(String, i64)> {
+    let path = if right { TRAILING_PATH } else { LEADING_PATH };
+    let expected = format!("http://127.0.0.1:{port}{path}");
+    let (frame, completion) = committed_fixture(browser, &expected)?;
+    let identifier = frame.identifier();
+    let data: Option<&sys::_cef_string_utf16_t> = (&identifier).into();
+    let units = data?.length;
+    (0 < units && units <= 128).then(|| (CefString::from(&identifier).to_string(), completion))
 }
 
 fn exact_url(raw: &CefStringUserfree, expected: &str) -> bool {
@@ -335,8 +349,8 @@ fn identities(window: &Window, members: &DeckMembers, port: u16) -> Option<[(Tab
     let second = trailing.browser()?;
     let leading_address = format!("http://127.0.0.1:{port}{LEADING_PATH}");
     let trailing_address = format!("http://127.0.0.1:{port}{TRAILING_PATH}");
-    if !committed_fixture(&first, &leading_address)
-        || !committed_fixture(&second, &trailing_address)
+    if committed_fixture(&first, &leading_address).is_none()
+        || committed_fixture(&second, &trailing_address).is_none()
         || first.identifier() <= 0
         || second.identifier() <= 0
         || first.identifier() == second.identifier()
@@ -668,6 +682,7 @@ fn start_pointer_phase(tabs: &Rc<Tabs>, button: &Button) -> bool {
                 button,
                 Rc::downgrade(tabs),
                 Tabs::split_fixture_project_pointer_owner,
+                primary.pointer_recovery.then_some(primary.port),
             ))
         .then_some(())
     })()

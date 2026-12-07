@@ -92,6 +92,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}" pointer
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-pointer-revocation-fixture.sh "$split_test" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-split-pointer-recovery-fixture.sh "$split_test" "${libraries[0]}"
           offline_json="$(cargo +stable test --locked --features desktop --test linux-offline-save-fixture --no-run --message-format=json)"
           offline_test="$(printf '%s\n' "$offline_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-offline-save-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-offline-save-fixture.sh "$offline_test" "${libraries[0]}" "$PWD/target/debug/symul"
@@ -131,3 +132,4 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-replace-query-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-calculator-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"

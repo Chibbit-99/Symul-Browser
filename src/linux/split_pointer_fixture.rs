@@ -35,6 +35,7 @@ struct Receipt {
     time: i64,
     screen: [f32; 2],
     right_focused_at_down: bool,
+    recovery_generation: Option<u64>,
 }
 
 impl Receipt {
@@ -57,6 +58,10 @@ enum Phase {
     Ready,
     Down(Receipt),
     Up,
+    AwaitRevokedUp(Receipt),
+    Drained { release_time: i64, generation: u64 },
+    Rearmed { release_time: i64, generation: u64 },
+    RecoveryUp(Receipt),
     Right,
     Verified,
     Failed,
@@ -75,6 +80,12 @@ struct Fixture {
     deck: Panel,
     members: [Member; 2],
     project: Project,
+    recovery: Option<RecoveryDocuments>,
+}
+
+struct RecoveryDocuments {
+    port: u16,
+    identities: [(String, i64); 2],
 }
 
 struct Run {
@@ -82,6 +93,7 @@ struct Run {
     phase: Phase,
     between: bool,
     address_focused: bool,
+    layout_generation: u64,
 }
 
 thread_local! {
@@ -205,6 +217,20 @@ impl Fixture {
         (field.is_drawn() != 0 && !navigation.is_empty() && navigation == address).then_some(())
     }
 
+    fn recovery_documents_match(&self) -> bool {
+        self.recovery.as_ref().is_some_and(|recovery| {
+            self.members.iter().enumerate().all(|(index, member)| {
+                super::split_geometry_fixture::recovery_document_identity(
+                    &member.browser,
+                    recovery.port,
+                    index != 0,
+                )
+                .as_ref()
+                    == Some(&recovery.identities[index])
+            })
+        })
+    }
+
     fn right_position(&self, event: &MouseInputEvent) -> Option<[f32; 2]> {
         let bounds = self.members[1].view.bounds_in_screen();
         let [x, y, sx, sy] = [event.x, event.y, event.screen_x, event.screen_y];
@@ -239,6 +265,14 @@ fn state() -> Option<(Rc<Fixture>, Phase, bool)> {
     })
 }
 
+fn layout_generation(fixture: &Rc<Fixture>) -> Option<u64> {
+    RUN.with(|run| {
+        let run = run.try_borrow().ok()?;
+        let run = run.as_ref()?;
+        Rc::ptr_eq(fixture, &run.fixture).then_some(run.layout_generation)
+    })
+}
+
 fn advance(fixture: &Rc<Fixture>, from: Phase, to: Phase) -> bool {
     RUN.with(|run| {
         let Ok(mut guard) = run.try_borrow_mut() else {
@@ -251,6 +285,9 @@ fn advance(fixture: &Rc<Fixture>, from: Phase, to: Phase) -> bool {
             return false;
         }
         run.phase = to;
+        if matches!(to, Phase::Down(_)) {
+            run.between = false;
+        }
         true
     })
 }
@@ -266,7 +303,13 @@ fn fail(reason: &'static str) {
 
 /// Called by the dedicated geometry runner after all original paint gates and
 /// only for this separate experiment. Existing ordinary chrome stays drawn.
-pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, project: Project) -> bool {
+pub(super) fn start(
+    window: &Window,
+    button: &Button,
+    tabs: Weak<Tabs>,
+    project: Project,
+    recovery_port: Option<u16>,
+) -> bool {
     let start = (|| {
         if state().is_some() || !active(window) || button.id() != APPLY_ID {
             return None;
@@ -277,6 +320,24 @@ pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, project:
         if a == b || members[0].browser.identifier() == members[1].browser.identifier() {
             return None;
         }
+        let recovery = match recovery_port {
+            Some(port) => Some(RecoveryDocuments {
+                port,
+                identities: [
+                    super::split_geometry_fixture::recovery_document_identity(
+                        &members[0].browser,
+                        port,
+                        false,
+                    )?,
+                    super::split_geometry_fixture::recovery_document_identity(
+                        &members[1].browser,
+                        port,
+                        true,
+                    )?,
+                ],
+            }),
+            None => None,
+        };
         let fixture = Rc::new(Fixture {
             tabs,
             window: window.clone(),
@@ -284,6 +345,7 @@ pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, project:
             deck: set.deck,
             members,
             project,
+            recovery,
         });
         if !fixture.exact_button(button) {
             return None;
@@ -299,11 +361,12 @@ pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, project:
                 phase: Phase::LatePending,
                 between: false,
                 address_focused: false,
+                layout_generation: 0,
             });
         });
         // A real posted Views request; not a simulated callback or pointer.
         fixture.members[1].view.request_focus();
-        let mut verify = WitnessTask::new(false);
+        let mut verify = WitnessTask::new(Witness::Late);
         (post_task(ThreadId::UI, Some(&mut verify)) != 0).then_some(())
     })();
     if start.is_none() {
@@ -315,8 +378,21 @@ pub(super) fn start(window: &Window, button: &Button, tabs: Weak<Tabs>, project:
 /// Only another exact physical Apply returns to the trusted starting owner.
 pub(super) fn restore(window: &Window, button: &Button) -> bool {
     let restore = (|| {
-        let (fixture, phase @ Phase::LateObserved, _) = state()? else {
-            return None;
+        let (fixture, phase, _) = state()?;
+        let next = match phase {
+            Phase::LateObserved => Phase::Ready,
+            Phase::Drained {
+                release_time,
+                generation,
+            } if fixture.recovery_documents_match()
+                && layout_generation(&fixture) == Some(generation) =>
+            {
+                Phase::Rearmed {
+                    release_time,
+                    generation,
+                }
+            }
+            _ => return None,
         };
         if !same(&View::from(&fixture.window), &View::from(window)) || !fixture.exact_button(button)
         {
@@ -324,9 +400,18 @@ pub(super) fn restore(window: &Window, button: &Button) -> bool {
         }
         fixture.projection(Side::Left)?;
         fixture.members[0].browser.host()?.set_focus(1);
-        (fixture.focused(Side::Left) && advance(&fixture, phase, Phase::Ready)).then_some(())
+        (fixture.focused(Side::Left)
+            && (!matches!(next, Phase::Rearmed { .. })
+                || (fixture.recovery_documents_match()
+                    && fixture.projection(Side::Left).is_some()))
+            && advance(&fixture, phase, next))
+        .then_some(next)
     })();
-    if restore.is_some() {
+    if matches!(restore, Some(Phase::Rearmed { .. })) {
+        println!(
+            "Split pointer recovery: physical Apply rearmed the settled layout and restored left focus."
+        );
+    } else if restore.is_some() {
         println!("Split pointer: left native owner restored for physical click.");
     } else {
         fail("left owner could not be restored");
@@ -366,7 +451,15 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
     let Some((fixture, phase, between)) = state() else {
         return;
     };
-    if !matches!(phase, Phase::Ready | Phase::Down(_) | Phase::Up) {
+    if !matches!(
+        phase,
+        Phase::Ready
+            | Phase::Rearmed { .. }
+            | Phase::Down(_)
+            | Phase::AwaitRevokedUp(_)
+            | Phase::Up
+            | Phase::RecoveryUp(_)
+    ) {
         return;
     }
     let side = fixture.source(id, browser);
@@ -378,7 +471,30 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
         }
     };
     match (phase, event.type_) {
-        (Phase::Ready, MouseInputEventType::DOWN) => {
+        (Phase::Ready | Phase::Rearmed { .. }, MouseInputEventType::DOWN) => {
+            let recovery_generation = if let Phase::Rearmed {
+                release_time,
+                generation,
+            } = phase
+            {
+                if !fresh_down(
+                    release_time,
+                    generation,
+                    event.timestamp,
+                    layout_generation(&fixture),
+                ) || !fixture.recovery_documents_match()
+                {
+                    fail("fresh recovery down did not match the settled generation");
+                    return;
+                }
+                Some(generation)
+            } else {
+                if fixture.recovery.is_some() && !fixture.recovery_documents_match() {
+                    fail("recovery source documents were not current at original down");
+                    return;
+                }
+                None
+            };
             let Some(screen) = right() else {
                 fail("down was not in the exact right root widget");
                 return;
@@ -405,9 +521,16 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                 time: event.timestamp,
                 screen,
                 right_focused_at_down: right_focused,
+                recovery_generation,
             };
             if advance(&fixture, phase, Phase::Down(receipt)) {
-                println!("Split pointer: down witnessed while toolbar still belongs to the left.");
+                if recovery_generation.is_some() {
+                    println!("Split pointer recovery: newer down kept the toolbar on the left.");
+                } else {
+                    println!(
+                        "Split pointer: down witnessed while toolbar still belongs to the left."
+                    );
+                }
             }
         }
         (Phase::Down(receipt), MouseInputEventType::MOVE) => {
@@ -415,30 +538,66 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
                 fail("motion fell outside the stationary-click experiment");
             }
         }
+        (Phase::AwaitRevokedUp(receipt), MouseInputEventType::UP) => {
+            let Some(generation) = layout_generation(&fixture).filter(|generation| *generation > 0)
+            else {
+                fail("revoked release had no newer layout generation");
+                return;
+            };
+            if !exact_release(receipt, event, right())
+                || fixture.projection(Side::Left).is_none()
+                || !fixture.recovery_documents_match()
+            {
+                fail("revoked release did not match the exact settled fixture");
+                return;
+            }
+            if advance(
+                &fixture,
+                phase,
+                Phase::Drained {
+                    release_time: event.timestamp,
+                    generation,
+                },
+            ) {
+                println!(
+                    "Split pointer recovery: revoked release drained without a toolbar action."
+                );
+            }
+        }
+        (
+            Phase::AwaitRevokedUp(_),
+            MouseInputEventType::DOWN | MouseInputEventType::CONTEXT_MENU,
+        )
+        | (Phase::Rearmed { .. }, MouseInputEventType::UP) => {
+            fail("crossed recovery gesture lacked a new press");
+        }
         (Phase::Down(receipt), MouseInputEventType::UP) => {
-            if event.button != MouseButtonType::LEFT
-                || event.pointer_type != PointerType::MOUSE
-                || event.is_raw_movement_event != 0
-                || event.modifiers & (MODIFIERS | OTHER_BUTTONS | OTHER_POINTER | LEFT_BUTTON) != 0
-                || !right().is_some_and(|screen| {
-                    receipt.matches(event.pointer_id, event.timestamp, screen)
-                })
+            if !exact_release(receipt, event, right())
                 || fixture.projection(Side::Left).is_none()
                 || !fixture.focused(Side::Right)
+                || (fixture.recovery.is_some()
+                    && (receipt.recovery_generation.is_none()
+                        || receipt.recovery_generation != layout_generation(&fixture)
+                        || !fixture.recovery_documents_match()))
             {
                 fail(
                     "release failed exact receipt, left toolbar, or right native focus verification",
                 );
                 return;
             }
-            if !advance(&fixture, phase, Phase::Up) {
+            let up = if receipt.recovery_generation.is_some() {
+                Phase::RecoveryUp(receipt)
+            } else {
+                Phase::Up
+            };
+            if !advance(&fixture, phase, up) {
                 return;
             }
             eprintln!(
                 "Split pointer: right focus at down={}; exact focus notice between down/up={between}.",
                 receipt.right_focused_at_down
             );
-            let mut publish = WitnessTask::new(true);
+            let mut publish = WitnessTask::new(Witness::Release(up));
             if post_task(ThreadId::UI, Some(&mut publish)) == 0 {
                 fail("release projection could not be posted");
             }
@@ -449,17 +608,46 @@ fn observe_mouse(id: TabId, browser: &Browser, event: &MouseInputEvent) {
             | MouseInputEventType::DOWN
             | MouseInputEventType::CONTEXT_MENU,
         )
-        | (Phase::Up, MouseInputEventType::DOWN | MouseInputEventType::UP) => {
+        | (Phase::Up | Phase::RecoveryUp(_), MouseInputEventType::DOWN | MouseInputEventType::UP) =>
+        {
             fail("a second or ambiguous gesture invalidated the candidate");
         }
         _ => {}
     }
 }
 
-fn verify_release() {
-    let Some((fixture, phase @ Phase::Up, _)) = state() else {
+fn fresh_down(prior_release: i64, generation: u64, down: i64, current: Option<u64>) -> bool {
+    prior_release > 0 && down > prior_release && generation > 0 && current == Some(generation)
+}
+
+fn exact_release(receipt: Receipt, event: &MouseInputEvent, screen: Option<[f32; 2]>) -> bool {
+    event.button == MouseButtonType::LEFT
+        && event.pointer_type == PointerType::MOUSE
+        && event.is_raw_movement_event == 0
+        && event.modifiers & (MODIFIERS | OTHER_BUTTONS | OTHER_POINTER | LEFT_BUTTON) == 0
+        && screen.is_some_and(|screen| receipt.matches(event.pointer_id, event.timestamp, screen))
+}
+
+fn verify_release(expected: Phase) {
+    let Some((fixture, phase, _)) = state() else {
         return;
     };
+    if phase != expected {
+        return;
+    }
+    let fresh = match phase {
+        Phase::RecoveryUp(receipt) => {
+            receipt.recovery_generation.is_some()
+                && receipt.recovery_generation == layout_generation(&fixture)
+                && fixture.recovery_documents_match()
+        }
+        Phase::Up => fixture.recovery.is_none(),
+        _ => false,
+    };
+    if !fresh {
+        fail("posted release did not authenticate the same live attempt");
+        return;
+    }
     let owner = fixture.members[0].id;
     let target = fixture.members[1].id;
     if fixture.projection(Side::Left).is_none()
@@ -470,10 +658,16 @@ fn verify_release() {
             .is_some_and(|tabs| (fixture.project)(&tabs, &fixture.window, owner, target))
         || fixture.projection(Side::Right).is_none()
         || !fixture.focused(Side::Right)
+        || (fixture.recovery.is_some() && !fixture.recovery_documents_match())
         || !advance(&fixture, phase, Phase::Right)
     {
         fail("the current release could not project the exact right owner");
         return;
+    }
+    if fixture.recovery.is_some() {
+        println!(
+            "Split pointer recovery: newer matched release projected the right native toolbar."
+        );
     }
     println!("Split pointer: matched release projected the right native toolbar.");
 }
@@ -529,6 +723,7 @@ fn allow_key(
         || fixture.source(id, browser) != Some(Side::Right)
         || fixture.projection(Side::Right).is_none()
         || !fixture.focused(Side::Right)
+        || (fixture.recovery.is_some() && !fixture.recovery_documents_match())
         || context.focus_on_editable_field != 0
         || event.modifiers & (MODIFIERS | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0) != 0
     {
@@ -552,10 +747,6 @@ fn allow_key(
     }
 }
 
-pub(super) fn exclusive(window: &Window) -> bool {
-    state().is_some_and(|(fixture, _, _)| same(&View::from(window), &View::from(&fixture.window)))
-}
-
 /// Leave the real chrome visible, but fence its global accelerator dispatch
 /// until the one exact release has been projected.
 pub(super) fn blocks_accelerator(window: &Window, command: i32) -> bool {
@@ -568,6 +759,7 @@ pub(super) fn blocks_accelerator(window: &Window, command: i32) -> bool {
     if command == FOCUS_ADDRESS
         && phase == Phase::Right
         && fixture.projection(Side::Right).is_some()
+        && (fixture.recovery.is_none() || fixture.recovery_documents_match())
     {
         return false;
     }
@@ -594,6 +786,7 @@ pub(super) fn note_address_focus(window: &Window) {
     if !same(&View::from(window), &View::from(&fixture.window))
         || fixture.projection(Side::Right).is_none()
         || exact_address().is_none()
+        || (fixture.recovery.is_some() && !fixture.recovery_documents_match())
     {
         fail("the ordinary address action did not focus the right owner's native editor");
         return;
@@ -616,12 +809,70 @@ pub(super) fn note_address_focus(window: &Window) {
     }
 }
 
-/// This one stationary-click experiment does not carry a gesture across
-/// layout/window changes. Dedicated host hooks can revoke it immediately.
+/// Bounds are recoverable only in the separately armed test mode, and only
+/// after discarding an original press. Close/deactivation use another path.
+pub(super) fn note_bounds_changed(window: &Window) {
+    let Some((fixture, phase, _)) = state() else {
+        return;
+    };
+    if !same(&View::from(window), &View::from(&fixture.window)) {
+        return;
+    }
+    if fixture.recovery.is_none() {
+        invalidate_pending(window);
+        return;
+    }
+    let verdict = match phase {
+        Phase::Down(receipt) if receipt.recovery_generation.is_none() => Some(Some(receipt)),
+        Phase::AwaitRevokedUp(_) => Some(None),
+        Phase::Ready
+        | Phase::Drained { .. }
+        | Phase::Rearmed { .. }
+        | Phase::Down(_)
+        | Phase::RecoveryUp(_)
+        | Phase::Up
+        | Phase::Right => {
+            fail("unexpected native layout change outside the original revoked press");
+            return;
+        }
+        _ => None,
+    };
+    let Some(revoke) = verdict else {
+        return;
+    };
+    let advanced = RUN.with(|run| {
+        let Ok(mut run) = run.try_borrow_mut() else {
+            return false;
+        };
+        let Some(run) = run.as_mut() else {
+            return false;
+        };
+        if !Rc::ptr_eq(&run.fixture, &fixture) || run.phase != phase {
+            return false;
+        }
+        let Some(next) = run.layout_generation.checked_add(1) else {
+            return false;
+        };
+        run.layout_generation = next;
+        if let Some(receipt) = revoke {
+            run.phase = Phase::AwaitRevokedUp(receipt);
+        }
+        true
+    });
+    if !advanced {
+        fail("could not advance the native recovery layout generation");
+    } else if revoke.is_some() {
+        println!("Split pointer recovery: native bounds revoked the original press.");
+    }
+}
+
 pub(super) fn invalidate_pending(window: &Window) {
-    if exclusive(window)
-        && state()
-            .is_some_and(|(_, phase, _)| matches!(phase, Phase::Ready | Phase::Down(_) | Phase::Up))
+    let Some((fixture, phase, _)) = state() else {
+        return;
+    };
+    if same(&View::from(window), &View::from(&fixture.window))
+        && (matches!(phase, Phase::Ready | Phase::Down(_) | Phase::Up)
+            || (fixture.recovery.is_some() && !matches!(phase, Phase::Verified | Phase::Failed)))
     {
         fail("native window/layout changed during the pending receipt");
     }
@@ -644,17 +895,22 @@ pub(super) fn retire() -> bool {
         .is_some_and(|run| run.phase == Phase::Verified)
 }
 
+#[derive(Clone, Copy)]
+enum Witness {
+    Late,
+    Release(Phase),
+}
+
 wrap_task! {
     struct WitnessTask {
-        release: bool,
+        witness: Witness,
     }
 
     impl Task {
         fn execute(&self) {
-            if self.release {
-                verify_release();
-            } else {
-                verify_late();
+            match self.witness {
+                Witness::Late => verify_late(),
+                Witness::Release(phase) => verify_release(phase),
             }
         }
     }
@@ -712,12 +968,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn recovery_down_requires_end_of_old_gesture_and_exact_new_layout() {
+        assert!(fresh_down(120, 2, 121, Some(2)));
+        assert!(!fresh_down(120, 2, 120, Some(2)));
+        assert!(!fresh_down(120, 2, 119, Some(2)));
+        assert!(!fresh_down(120, 2, 121, Some(1)));
+        assert!(!fresh_down(120, 2, 121, Some(3)));
+        assert!(!fresh_down(120, 0, 121, Some(0)));
+        assert!(!fresh_down(120, 2, 121, None));
+    }
+
+    #[test]
     fn pointer_receipt_requires_order_identity_and_stationary_release() {
         let receipt = Receipt {
             pointer: 12,
             time: 100,
             screen: [772.0, 231.0],
             right_focused_at_down: false,
+            recovery_generation: None,
         };
         assert!(receipt.matches(12, 110, [773.0, 231.0]));
         assert!(!receipt.matches(13, 110, [773.0, 231.0]));
