@@ -14,12 +14,34 @@ use super::{appearance::ConceptColors, tabs::Tabs};
 pub(super) const WIDTH: i32 = 168;
 const ROW_HEIGHT: i32 = 32;
 
+#[derive(Clone, Copy)]
+struct RowPaint {
+    colors: ConceptColors,
+    selected: bool,
+}
+
+impl RowPaint {
+    fn background(self, state: ButtonState, close: bool) -> u32 {
+        let hot = matches!(state, ButtonState::HOVERED | ButtonState::PRESSED);
+        if close && self.selected && hot {
+            self.colors.border
+        } else if self.selected {
+            self.colors.toolbar
+        } else if !close && hot {
+            self.colors.hover
+        } else {
+            self.colors.titlebar
+        }
+    }
+}
+
 #[derive(Clone)]
 struct Row {
     id: TabId,
     panel: Panel,
     select: LabelButton,
     close: LabelButton,
+    paint: Rc<Cell<Option<RowPaint>>>,
 }
 
 pub(super) struct Rail {
@@ -78,7 +100,8 @@ impl Rail {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
-        let mut choose_delegate = RailButton::new(self.tabs.clone(), id, false);
+        let paint = Rc::new(Cell::new(None));
+        let mut choose_delegate = RailButton::new(self.tabs.clone(), id, false, paint.clone());
         let select = label_button_create(Some(&mut choose_delegate), Some(&CefString::from("")))?;
         select.set_focusable(1);
         select.set_horizontal_alignment(HorizontalAlignment::LEFT);
@@ -86,7 +109,7 @@ impl Rail {
         panel.add_child_view(Some(&mut select_view));
         layout.set_flex_for_view(Some(&mut select_view), 1);
 
-        let mut close_delegate = RailButton::new(self.tabs.clone(), id, true);
+        let mut close_delegate = RailButton::new(self.tabs.clone(), id, true, paint.clone());
         let close = label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))?;
         close.set_focusable(1);
         close.set_visible(0);
@@ -100,6 +123,7 @@ impl Rail {
             panel,
             select,
             close,
+            paint,
         })
     }
 
@@ -165,20 +189,20 @@ impl Rail {
             } else {
                 format!("Switch to tab: {caption}")
             };
-            let color = if selected {
-                colors.toolbar
-            } else {
-                colors.titlebar
-            };
-            row.panel.set_background_color(color);
+            let paint = RowPaint { colors, selected };
+            row.paint.set(Some(paint));
+            row.panel
+                .set_background_color(paint.background(ButtonState::NORMAL, false));
             row.select
                 .set_text(Some(&CefString::from(caption.as_str())));
             row.select
                 .set_accessible_name(Some(&CefString::from(name.as_str())));
-            row.select.set_background_color(color);
+            row.select
+                .set_background_color(paint.background(row.select.state(), false));
             row.select.set_enabled_text_colors(colors.text);
             row.select.set_enabled(i32::from(attached));
-            row.close.set_background_color(color);
+            row.close
+                .set_background_color(paint.background(row.close.state(), true));
             row.close.set_enabled_text_colors(colors.text);
             row.close.set_enabled(i32::from(selected));
             row.close.set_visible(i32::from(selected));
@@ -273,15 +297,36 @@ wrap_button_delegate! {
         tabs: Weak<Tabs>,
         id: TabId,
         close: bool,
+        paint: Rc<Cell<Option<RowPaint>>>,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: if self.close { 26 } else { 64 }, height: ROW_HEIGHT }
         }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view
+                && let Some(button) = view.as_button()
+                && let Some(paint) = self.paint.get()
+            {
+                button.set_background_color(paint.background(button.state(), self.close));
+                if let Some(label) = button.as_label_button() {
+                    label.set_enabled_text_colors(paint.colors.text);
+                }
+            }
+        }
     }
 
     impl ButtonDelegate {
+        fn on_button_state_changed(&self, button: Option<&mut Button>) {
+            if let (Some(button), Some(paint)) = (button, self.paint.get()) {
+                // Tint only this existing native control; tab identity, hit
+                // ownership, and keyboard focus do not change with paint.
+                button.set_background_color(paint.background(button.state(), self.close));
+            }
+        }
+
         fn on_button_pressed(&self, button: Option<&mut Button>) {
             if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
                 && let Some(window) = button.window()
@@ -294,7 +339,35 @@ wrap_button_delegate! {
 
 #[cfg(test)]
 mod tests {
-    use super::caption;
+    use super::*;
+
+    #[test]
+    fn hover_and_press_dont_erase_selection_or_tint_disabled_controls() {
+        let appearance = super::super::appearance::ChromeAppearance::default();
+        for colors in [appearance.concept(), appearance.toggled().concept()] {
+            let ordinary = RowPaint {
+                colors,
+                selected: false,
+            };
+            let selected = RowPaint {
+                colors,
+                selected: true,
+            };
+
+            for state in [ButtonState::HOVERED, ButtonState::PRESSED] {
+                assert_eq!(ordinary.background(state, false), colors.hover);
+                assert_eq!(ordinary.background(state, true), colors.titlebar);
+                assert_eq!(selected.background(state, false), colors.toolbar);
+                assert_eq!(selected.background(state, true), colors.border);
+            }
+            for state in [ButtonState::NORMAL, ButtonState::DISABLED] {
+                for close in [false, true] {
+                    assert_eq!(ordinary.background(state, close), colors.titlebar);
+                    assert_eq!(selected.background(state, close), colors.toolbar);
+                }
+            }
+        }
+    }
 
     #[test]
     fn rail_labels_reject_unsupplied_control_sequences() {

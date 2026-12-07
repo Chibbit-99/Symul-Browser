@@ -1392,11 +1392,14 @@ mod tests {
                 let disabled = glyph.raster(rgba, ToolbarGlyph::OPACITY_DISABLED, scale);
                 assert_eq!(enabled.len(), edge * edge * 4);
                 assert_eq!(disabled.len(), enabled.len());
-                assert!(enabled.chunks_exact(4).any(|p| p[3] == u8::MAX));
-                assert!(enabled.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
+                let (enabled_pixels, enabled_tail) = enabled.as_chunks::<4>();
+                let (disabled_pixels, disabled_tail) = disabled.as_chunks::<4>();
+                assert!(enabled_tail.is_empty() && disabled_tail.is_empty());
+                assert!(enabled_pixels.iter().any(|p| p[3] == u8::MAX));
+                assert!(enabled_pixels.iter().any(|p| (1..255).contains(&p[3])));
                 assert!(
-                    disabled
-                        .chunks_exact(4)
+                    disabled_pixels
+                        .iter()
                         .all(|p| p[3] <= ToolbarGlyph::OPACITY_DISABLED)
                 );
                 for step in 0..edge {
