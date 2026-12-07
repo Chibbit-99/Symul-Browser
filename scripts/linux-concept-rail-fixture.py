@@ -42,9 +42,7 @@ def _concept_face(rows, outside, inside):
                     + [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]]))
 
 
-def _concept_mark(frame, xid, top, background):
-    # Separate the neutral image from the native label area.
-    rows = frame.capture(xid, WIDTH, 16, top + 7, 16, 18)
+def _mark_ink(rows, background):
     ink = []
     canvas = ((background >> 16) & 255, (background >> 8) & 255, background & 255)
     for row in rows:
@@ -53,13 +51,26 @@ def _concept_mark(frame, xid, top, background):
             if max(abs(a - b) for a, b in zip(
                 ((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255), canvas)) >= 40
         ])
-    # Positive witness: two edges with a hollow center across 3 adjacent rows.
-    hollow = {i for i, x in enumerate(ink) if x and min(x) >= 1 and max(x) <= 14
-              and len(x) <= 6 and max(x) - min(x) >= 6 and not {7, 8} & set(x)}
+    return ink
+
+
+def _hollow_rows(ink):
+    return {i for i, x in enumerate(ink) if x and min(x) >= 1 and max(x) <= 14
+            and len(x) <= 6 and max(x) - min(x) >= 6 and not {7, 8} & set(x)}
+
+
+def _three_rows(hollow):
     return any({i, i + 1, i + 2} <= hollow for i in hollow)
 
 
-def _concept_title(frame, xid, top, wanted, theme):
+def _concept_mark(frame, xid, top, background):
+    # Separate the neutral image from the native label area.
+    rows = frame.capture(xid, WIDTH, 16, top + 7, 16, 18)
+    # Positive witness: two edges with a hollow center across 3 adjacent rows.
+    return _three_rows(_hollow_rows(_mark_ink(rows, background)))
+
+
+def _concept_tokens(frame, xid, top, theme):
     rows = frame.capture(xid, WIDTH, 34, top + 5, 98, 22)
     scale = bytearray()
     for row in rows:
@@ -74,7 +85,78 @@ def _concept_title(frame, xid, top, wanted, theme):
         input=b"P5\n294 66\n255\n" + scale, capture_output=True, check=True, timeout=5,
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     ).stdout.decode("utf-8")
-    return tuple(re.findall("[a-z]+", ocr.lower())) == wanted
+    return tuple(re.findall("[a-z]+", ocr.lower()))
+
+
+def _concept_title(frame, xid, top, wanted, theme):
+    return _concept_tokens(frame, xid, top, theme) == wanted
+
+
+def _report_face(frame, xid, canvas, selected):
+    rows = frame.capture(xid, WIDTH, 8, 127, 152, 32)
+    spans = (rows[0][:5], rows[0][-5:], rows[31][:5], rows[31][-5:],
+             rows[0][7:145], rows[31][7:145],
+             [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]])
+    # Counts for each expected exterior corner and fill span; no image data.
+    return tuple(sum(p == c for p in span) for span, c in zip(
+        spans, (canvas,) * 4 + (selected,) * 3))
+
+
+def _report_mark(frame, xid, top, background):
+    rows = frame.capture(xid, WIDTH, 12, top + 7, 28, 18)
+    ink = _mark_ink([row[4:20] for row in rows], background)
+    hollow = _hollow_rows(ink)
+    points = [(x, y) for y, line in enumerate(ink) for x in line]
+    box = (min(x for x, _ in points), min(y for _, y in points),
+           max(x for x, _ in points), max(y for _, y in points)) if points else ()
+    # Alternative origins for diagnosis only; none replace the exact-origin gate.
+    nearby = tuple(12 + j for j in range(13) if _three_rows(_hollow_rows(
+        _mark_ink([row[j:j + 16] for row in rows], background))))
+    return (len(points), box, len(hollow), nearby)
+
+
+def _title_class(tokens, wanted):
+    if tokens == wanted:
+        label = "EXACT"
+    elif not tokens:
+        label = "EMPTY"
+    elif tokens in (("alpha", "page"), ("beta", "page")):
+        label = "OTHER_FIXTURE_TITLE"
+    elif all(word in tokens for word in wanted):
+        label = "BOTH_WITH_NOISE_OR_ORDER"
+    elif wanted[0] in tokens:
+        label = "TITLE_ONLY"
+    elif "page" in tokens:
+        label = "PAGE_ONLY"
+    else:
+        label = "OTHER"
+    return label, min(len(tokens), 99)
+
+
+def _probe(call):
+    try:
+        return call()
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+        return "ERROR"
+
+
+def _report_visual_failure(frame, xid, theme, authorized, canvas, selected):
+    # Require an unchanged exact synthetic owner; never print raw OCR or pixels.
+    if _probe(authorized) is not True:
+        print("Rail visual diagnostics withheld: exact owned synthetic frame unavailable.",
+              file=sys.stderr)
+        return
+    def title_report(top, wanted):
+        return _title_class(_concept_tokens(frame, xid, top, theme), wanted)
+
+    print("Rail visual diagnostics (corner/face counts; mark count, box, hollow rows,"
+          " matching x origins; title class, word count): "
+          f"face={_probe(lambda: _report_face(frame, xid, canvas, selected))} "
+          f"alpha_mark={_probe(lambda: _report_mark(frame, xid, 91, canvas))} "
+          f"beta_mark={_probe(lambda: _report_mark(frame, xid, 127, selected))} "
+          f"alpha_title={_probe(lambda: title_report(91, ('alpha', 'page')))} "
+          f"beta_title={_probe(lambda: title_report(127, ('beta', 'page')))}",
+          file=sys.stderr)
 
 
 '''
@@ -91,8 +173,21 @@ IDLE = r'''
                     and _concept_title(frame, xid, 91, ("alpha", "page"), theme)
                     and _concept_title(frame, xid, 127, ("beta", "page"), theme))
 
+        def prove_readable():
+            try:
+                wait(readable)
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+                _report_visual_failure(
+                    frame, xid, theme,
+                    lambda: (title("Beta Page")
+                             and frame.bounds(xid) == (WIDTH, HEIGHT, 24)
+                             and frame.chrome(xid, WIDTH, theme)),
+                    canvas, selected,
+                )
+                raise
+
         PHASE = f"{theme}: selected face, local glyph and legible exact titles"
-        wait(readable)
+        prove_readable()
         traffic()
 '''
 
@@ -108,7 +203,7 @@ RESIZE = r'''
             deliver(xid, proc.pid, "windowsize", xid, width, HEIGHT)
             wait(lambda: title("Beta Page") and frame.chrome(xid, width, theme))
             traffic()
-        wait(readable)
+        prove_readable()
 '''
 
 CLOSE = r'''
