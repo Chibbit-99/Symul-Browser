@@ -56,10 +56,11 @@ if [[ ${1:-} != --private-fixture ]]; then
     NO_GO_PRIVATE_AX_BRIDGE:2|NO_GO_PRIVATE_DISPLAY:2|NO_GO_EXACT_WM:2|NO_GO_LOCAL_FIXTURE:2|\
     NO_GO_PRIMARY_PROCESS_EXITED:2|NO_GO_PRIMARY_TITLE:2|NO_GO_PRIMARY_FOREGROUND:2|\
     NO_GO_START_LEDGER_EMPTY:2|NO_GO_START_LEDGER_UNEXPECTED:2|NO_GO_START_LEDGER_SEQUENCE:2|\
+    NO_GO_BODY_GEOMETRY:2|NO_GO_BODY_HIT:2|NO_GO_TRUSTED_BODY_FOCUS:2|\
     NO_GO_CTRL_N_DISPATCH:2|NO_GO_SIBLING_TITLE:2|NO_GO_SIBLING_PAIR:2|NO_GO_PRIMARY_TITLE_AFTER_SIBLING:2|\
     NO_GO_SIBLING_FOREGROUND:2|NO_GO_SIBLING_SIZE:2|NO_GO_SIBLING_MOVE:2|\
     NO_GO_PRIMARY_REFOCUS:2|NO_GO_PRIMARY_SIZE:2|NO_GO_PRIMARY_MOVE:2|\
-    NO_GO_FIELD_HIT:2|NO_GO_TRUSTED_EDIT:2|NO_GO_ADDRESS_PREPARE:2|NO_GO_EXACT_NATIVE_ADDRESS:2|\
+    NO_GO_FIELD_HIT:2|NO_GO_TRUSTED_EDIT:2|NO_GO_ADDRESS_PREPARE:2|NO_GO_NATIVE_ADDRESS_FOCUS:2|NO_GO_EXACT_NATIVE_ADDRESS:2|\
     NO_GO_BASELINE_OR_PROTOCOL:2|NO_GO_EXACT_NATIVE_OWNER_OR_CONTROLS:2|NO_GO_TARGET_REQUESTED:2|NO_GO_LEDGER_CHANGED:2|\
     NO_GO_RETURN_DISPATCH:2|NO_GO_OWNED_SCOPE_CHANGED:2)
       fail "$result" ;;
@@ -119,15 +120,30 @@ icon = '<link rel="icon" href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w
 body = ("""<!doctype html><meta charset=utf-8><title>SYMUL-CLEAN-NONCE</title>""" + icon + """
 <style>
 html,body{margin:0;height:100%;background:#171a1d;color:#fff;font:20px sans-serif}
+body::after{content:"";position:absolute;inset:auto 10% 0;height:175px;background:#215a86;pointer-events:none}
 main{position:absolute;top:calc(50% - 100px);left:10%;width:80%}
 label,input{display:block;width:100%;box-sizing:border-box}
 input{height:160px;background:#2b806b;border:1px solid #6ef7da;color:#fff;font:22px monospace}
 </style>
+<body tabindex="0">
 <main><label for=fixture>Disposable synthetic edit · NONCE</label><input id=fixture type=text maxlength=20 autocomplete=off spellcheck=false></main>
 <script>
+let trustedBodyPointer = false;
+document.addEventListener('pointerdown', event => {
+  trustedBodyPointer = event.isTrusted && event.isPrimary && event.button === 0 &&
+    event.target === document.body;
+});
+document.addEventListener('keydown', event => {
+  if (document.title === 'SYMUL-CLEAN-NONCE' && trustedBodyPointer && event.isTrusted &&
+      event.key === 'v' && !event.repeat && !event.ctrlKey && !event.altKey && !event.metaKey &&
+      !event.shiftKey && event.target === document.body && document.activeElement === document.body) {
+    trustedBodyPointer = false;
+    document.title = 'SYMUL-BODY-NONCE';
+  }
+});
 document.getElementById('fixture').addEventListener('input', function (event) {
   if (!event.isTrusted || !navigator.userActivation.hasBeenActive || this.value !== 'symul-safe-edit') return;
-  if (document.title !== 'SYMUL-CLEAN-NONCE') return;
+  if (document.title !== 'SYMUL-BODY-NONCE') return;
   window.addEventListener('beforeunload', e => {
     e.preventDefault();
     e.returnValue = true;
@@ -206,6 +222,7 @@ pair() {
     ( ${got[1]} == "$primary" && ${got[0]} == "$sibling" ) ]] && owned "$primary" && title "$sibling" Start
 }
 clean="SYMUL-CLEAN-$nonce"
+body_focused="SYMUL-BODY-$nonce"
 armed="SYMUL-UNLOAD-$nonce"
 classify_start_ledger() {
   if [[ ! -s $work/ledger ]]; then fail NO_GO_START_LEDGER_EMPTY; fi
@@ -220,6 +237,17 @@ fi
 primary=$found
 wait_for 5 at "$primary" || fail NO_GO_PRIMARY_FOREGROUND
 ledger_clean || classify_start_ledger
+at "$primary" && (( input_open )) && xdo windowsize "$primary" 720 620 &&
+  at "$primary" && xdo windowmove "$primary" 45 90 && at "$primary" ||
+  fail NO_GO_BODY_GEOMETRY
+# Like the stock New Window fixture, require actual focused noneditable page
+# content, not just the top-level foreground XID, before its one Ctrl+N.
+at "$primary" && (( input_open )) && xdo mousemove --window "$primary" 360 530 &&
+  [[ $(timeout -k 1s 6s /usr/bin/python3 -I -B "$observe" "$work" "$browser" "$primary" "$nonce" body) == BODY_ROOT_PIXEL_AND_OWNER ]] &&
+  at "$primary" && title "$primary" "$clean" && ledger_clean && xdo click 1 &&
+  key "$primary" v || fail NO_GO_BODY_HIT
+wait_for 6 title "$primary" "$body_focused" && at "$primary" && ledger_clean ||
+  fail NO_GO_TRUSTED_BODY_FOCUS
 key "$primary" ctrl+n || fail NO_GO_CTRL_N_DISPATCH
 if ! wait_for 8 find Start; then
   jobs -pr | grep -Fxq -- "$browser" || fail NO_GO_PRIMARY_PROCESS_EXITED
@@ -228,7 +256,7 @@ if ! wait_for 8 find Start; then
 fi
 sibling=$found
 [[ $primary != "$sibling" ]] && pair || fail NO_GO_SIBLING_PAIR
-title "$primary" "$clean" || fail NO_GO_PRIMARY_TITLE_AFTER_SIBLING
+title "$primary" "$body_focused" || fail NO_GO_PRIMARY_TITLE_AFTER_SIBLING
 ledger_clean || classify_start_ledger
 (( input_open )) && front "$sibling" || fail NO_GO_SIBLING_FOREGROUND
 xdo windowsize "$sibling" 600 580 || fail NO_GO_SIBLING_SIZE
@@ -236,14 +264,26 @@ at "$sibling" && xdo windowmove "$sibling" 875 90 || fail NO_GO_SIBLING_MOVE
 front "$primary" || fail NO_GO_PRIMARY_REFOCUS
 xdo windowsize "$primary" 720 620 || fail NO_GO_PRIMARY_SIZE
 at "$primary" && xdo windowmove "$primary" 45 90 && at "$primary" || fail NO_GO_PRIMARY_MOVE
-wait_for 4 title "$primary" "$clean" && pair && ledger_clean || fail NO_GO_OWNED_SCOPE_CHANGED
+wait_for 4 title "$primary" "$body_focused" && pair && ledger_clean || fail NO_GO_OWNED_SCOPE_CHANGED
 
 # Pre-activation pointer is checked against visible root pixels from the synthetic edit field.
 at "$primary" && (( input_open )) && xdo mousemove --window "$primary" 360 350 &&
-  [[ $(timeout -k 1s 6s /usr/bin/python3 -I -B "$observe" "$work" "$browser" "$primary" "$sibling" "$nonce" field) == FIELD_ROOT_PIXEL_AND_OWNER ]] && at "$primary" && title "$primary" "$clean" &&
+  [[ $(timeout -k 1s 6s /usr/bin/python3 -I -B "$observe" "$work" "$browser" "$primary" "$sibling" "$nonce" field) == FIELD_ROOT_PIXEL_AND_OWNER ]] && at "$primary" && title "$primary" "$body_focused" &&
   ledger_clean && xdo click 1 && text "$primary" symul-safe-edit || fail NO_GO_FIELD_HIT
 wait_for 6 title "$primary" "$armed" && at "$primary" && pair && ledger_clean || fail NO_GO_TRUSTED_EDIT
-key "$primary" F6 && at "$primary" && text "$primary" "$target" && ledger_clean || fail NO_GO_ADDRESS_PREPARE
+# Ctrl+L is a native Window accelerator. F6 is a page shortcut and rejects
+# this deliberately focused editable DOM field. Do not type into a guessed field.
+key "$primary" ctrl+l || fail NO_GO_ADDRESS_PREPARE
+if ! address_status=$(timeout -k 1s 7s /usr/bin/python3 -I -B "$observe" "$work" "$browser" "$primary" "$sibling" "$nonce" address "$source_port"); then
+  case "$address_status" in
+    NO_GO_PRIVATE_AX_BRIDGE|NO_GO_BASELINE_OR_PROTOCOL) fail "$address_status" ;;
+    *) fail NO_GO_NATIVE_ADDRESS_FOCUS ;;
+  esac
+fi
+[[ $address_status == EXACT_NATIVE_ADDRESS_FOCUSED ]] &&
+  at "$primary" && pair && title "$primary" "$armed" && ledger_clean ||
+  fail NO_GO_NATIVE_ADDRESS_FOCUS
+text "$primary" "$target" && ledger_clean || fail NO_GO_ADDRESS_PREPARE
 
 timeout -k 1s 18s /usr/bin/python3 -I -B "$observe" "$work" "$browser" "$primary" "$sibling" "$nonce" "$target_port" \
   >"$work/observer.status" 2>&1 &

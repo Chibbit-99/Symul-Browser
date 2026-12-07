@@ -18,7 +18,9 @@ PROPS = "org.freedesktop.DBus.Properties"
 
 def finish(code):
     print(code, flush=True)
-    raise SystemExit(0 if code.endswith("SEMANTICS_ONLY_NO_CLICK") or code in ("FIELD_ROOT_PIXEL_AND_OWNER", "PRIVATE_DISPLAY_PROVED") else 2)
+    raise SystemExit(0 if code.endswith("SEMANTICS_ONLY_NO_CLICK") or code in (
+        "BODY_ROOT_PIXEL_AND_OWNER", "FIELD_ROOT_PIXEL_AND_OWNER", "EXACT_NATIVE_ADDRESS_FOCUSED",
+        "PRIVATE_DISPLAY_PROVED") else 2)
 
 def checked(condition):
     if not condition:
@@ -111,7 +113,7 @@ def apart(a, b):
     u, v, ww, hh = b
     return x + w <= u or u + ww <= x or y + h <= v or v + hh <= y
 
-def observed(session_address, pid, owner, sibling, token, target_port):
+def observed(session_address, pid, owner, sibling, token, port, address_only=False):
     import gi
     from gi.repository import Gio, GLib
 
@@ -186,7 +188,8 @@ def observed(session_address, pid, owner, sibling, token, target_port):
                 return False
         return False
 
-    target = f"http://127.0.0.1:{target_port}/probe-only"
+    route = "armed-source" if address_only else "probe-only"
+    expected_text = f"http://127.0.0.1:{port}/{route}"
 
     def focused_address():
         # Chromium's actual native field is named Address by src/linux/navigation.rs.
@@ -208,7 +211,7 @@ def observed(session_address, pid, owner, sibling, token, target_port):
             return None
         text, = get(field, "GetText", "org.a11y.atspi.Text", "(ii)", (0, -1))
         field_rect = rect(field)
-        if text != target or not inside(field_rect, bounds):
+        if text != expected_text or not inside(field_rect, bounds):
             return None
         if xrect(owner, pid) != bounds or xrect(sibling, pid) != sibling_bounds:
             return None
@@ -218,6 +221,8 @@ def observed(session_address, pid, owner, sibling, token, target_port):
     time.sleep(0.10)
     if first is None or focused_address() != first:
         finish("NO_GO_EXACT_NATIVE_ADDRESS")
+    if address_only:
+        finish("EXACT_NATIVE_ADDRESS_FOCUSED")
     print("BASELINE_EXACT_AX_ADDRESS_NO_CLICK", flush=True)
 
     def read_candidate():
@@ -271,8 +276,9 @@ def observed(session_address, pid, owner, sibling, token, target_port):
         time.sleep(0.15)
     finish("NO_GO_EXACT_NATIVE_OWNER_OR_CONTROLS")
 
-def field_guard(pid, owner, sibling):
-    # Initial source is still clean; this is the one known synthetic field.
+def paint_guard(pid, owner, sibling=None):
+    # The lower synthetic body patch is inert; field input needs the exact sibling too.
+    body = sibling is None
     import ctypes as c
     xlib = c.CDLL("libX11.so.6")
     p, w, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
@@ -287,14 +293,19 @@ def field_guard(pid, owner, sibling):
     for name, (t, r) in sigs.items():
         fn = getattr(xlib, name)
         fn.argtypes, fn.restype = t, r
-    a, b = xrect(owner, pid), xrect(sibling, pid)
-    checked(owner != sibling and apart(a, b) and rootids("_NET_ACTIVE_WINDOW") == (owner,))
+    a = xrect(owner, pid)
+    if body:
+        checked(a[2:] == (720, 620) and rootids("_NET_CLIENT_LIST_STACKING") == (owner,))
+    else:
+        b = xrect(sibling, pid)
+        checked(owner != sibling and apart(a, b))
+    checked(rootids("_NET_ACTIVE_WINDOW") == (owner,))
     display = xlib.XOpenDisplay(None)
     checked(display)
     try:
         root = xlib.XDefaultRootWindow(display)
         xid = root
-        want = (a[0] + a[2] // 2, a[1] + 350)
+        want = (a[0] + a[2] // 2, a[1] + (530 if body else 350))
         found = False
         for _ in range(12):
             reply, child, rx, ry, wx, wy, mask = w(), w(), i(), i(), i(), i(), u()
@@ -311,12 +322,17 @@ def field_guard(pid, owner, sibling):
         image = xlib.XGetImage(display, root, want[0] - 2, want[1] - 2, 5, 5, ~0, 2)
         checked(image)
         try:
-            checked(all(xlib.XGetPixel(image, col, row) == 0x2B806B for col in range(5) for row in range(5)))
+            color = 0x215A86 if body else 0x2B806B
+            checked(all(xlib.XGetPixel(image, col, row) == color for col in range(5) for row in range(5)))
         finally:
             xlib.XDestroyImage(image)
     finally:
         xlib.XCloseDisplay(display)
-    checked(rootids("_NET_ACTIVE_WINDOW") == (owner,) and xrect(owner, pid) == a and xrect(sibling, pid) == b)
+    checked(rootids("_NET_ACTIVE_WINDOW") == (owner,) and xrect(owner, pid) == a)
+    if body:
+        checked(rootids("_NET_CLIENT_LIST_STACKING") == (owner,))
+        finish("BODY_ROOT_PIXEL_AND_OWNER")
+    checked(xrect(sibling, pid) == b)
     finish("FIELD_ROOT_PIXEL_AND_OWNER")
 
 
@@ -325,23 +341,37 @@ if __name__ == "__main__":
         if len(sys.argv) == 3 and sys.argv[1] == "display-only":
             private(Path(sys.argv[2]).resolve(strict=True), None)
             finish("PRIVATE_DISPLAY_PROVED")
-        checked(len(sys.argv) == 7)
+        checked(len(sys.argv) in (6, 7, 8))
         work = Path(sys.argv[1]).resolve(strict=True)
         checked(sys.argv[2].isascii() and sys.argv[2].isdigit())
         pid = int(sys.argv[2])
-        owner, sibling = [int(x, 0) for x in sys.argv[3:5]]
-        token = sys.argv[5]
-        checked(0 < owner <= 0xffffffff and 0 < sibling <= 0xffffffff)
-        checked(re.fullmatch(r"[a-f0-9]{12}", token))
+        owner = int(sys.argv[3], 0)
+        checked(0 < owner <= 0xffffffff)
         address = private(work, pid)
-        mode = sys.argv[6]
-        if mode != "field":
-            checked(mode.isascii() and mode.isdigit() and 0 < int(mode) <= 65535)
+        if len(sys.argv) == 6:
+            checked(sys.argv[5] == "body" and re.fullmatch(r"[a-f0-9]{12}", sys.argv[4]))
+            mode = "body"
+        else:
+            sibling = int(sys.argv[4], 0)
+            token = sys.argv[5]
+            checked(0 < sibling <= 0xffffffff and re.fullmatch(r"[a-f0-9]{12}", token))
+            mode = sys.argv[6]
+            if len(sys.argv) == 8:
+                checked(mode == "address")
+                port = sys.argv[7]
+            else:
+                checked(mode not in ("body", "address"))
+                port = mode
+            if mode != "field":
+                checked(port.isascii() and port.isdigit() and 0 < int(port) <= 65535)
     except Exception:
         finish("NO_GO_PRIVATE_FIXTURE")
     try:
-        if mode == "field":
-            field_guard(pid, owner, sibling)
-        observed(address, pid, owner, sibling, token, int(mode))
+        if mode == "body":
+            paint_guard(pid, owner)
+        elif mode == "field":
+            paint_guard(pid, owner, sibling)
+        else:
+            observed(address, pid, owner, sibling, token, int(port), address_only=mode == "address")
     except Exception:
         finish("NO_GO_BASELINE_OR_PROTOCOL")
