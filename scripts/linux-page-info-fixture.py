@@ -17,6 +17,7 @@ H = runpy.run_path(str(HERE / "linux-omnibox-surface-fixture.py"))
 P = runpy.run_path(str(HERE / "linux-picker-endpoints-fixture.py"))
 GREEN, BLUE = 0x17AC79, 0x0B57D0
 PHASE = "authenticate private display"
+DETAIL = "waiting for isolated native witness"
 
 
 class Source(BaseHTTPRequestHandler):
@@ -54,7 +55,7 @@ class Source(BaseHTTPRequestHandler):
 
 
 def run(binary, lib, version, home, frame, width, amber, boreal):
-    global PHASE
+    global PHASE, DETAIL
     PHASE = f"ordinary browser launch at {width}px"
     h = home / str(width)
     h.mkdir(mode=0o700)
@@ -75,8 +76,11 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
 
     try:
         def traffic():
+            global DETAIL
             with amber.guard:
-                assert amber.ledger[baseline:] == expected
+                if amber.ledger[baseline:] != expected:
+                    DETAIL = "loopback request ledger changed"
+                    raise AssertionError
 
         def exact_title(win, title):
             return owned(win, proc.pid) and xdo("getwindowname", win) == f"Symul | {title}"
@@ -97,14 +101,27 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         def keys(win, *args):
             use(win, "key", "--clearmodifiers", *args)
 
+        def stage(name):
+            global DETAIL
+            DETAIL = name
+
         def activate(win):
+            stage("window activation: exact process ownership")
             assert owned(win, proc.pid)
+            stage("window activation: exact active XID and X input focus")
             xdo("windowactivate", "--sync", win)
             wait(lambda: focused(win, proc.pid))
 
         def resize(win):
+            stage("owned native client resize input")
             use(win, "windowsize", win, width, 620)
-            wait(lambda: frame.bounds(win) == (width, 620, 24))
+
+            def resized():
+                actual = frame.bounds(win)
+                stage(f"owned client geometry: {actual}, expected {width}x620 depth 24")
+                return actual == (width, 620, 24) and focused(win, proc.pid)
+
+            wait(resized)
 
         def address(win, port, route, title):
             keys(win, "ctrl+l", "ctrl+a")
@@ -114,41 +131,67 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             traffic()
 
         def edge(win, title):
-            if not (focused(win, proc.pid) and exact_title(win, title)):
+            if not focused(win, proc.pid):
+                stage("exact owned foreground/focused client not witnessed")
+                return None
+            if not exact_title(win, title):
+                stage("exact synthetic browser title not witnessed")
                 return None
             if title != "Start":
-                return P["green_edge"](frame, win, width)
+                value = P["green_edge"](frame, win, width)
+                stage(f"HTTP client dual-stripe boundary {value}")
+                return value
             # Existing offline Start canvas; use two margin stripes, never
             # derive its geometry from the other window or the HTTP color.
             if frame.bounds(win) != (width, 620, 24):
+                stage("offline Start client native geometry changed")
                 return None
             positions = (172 if width >= 720 else 4, width - 21)
             color = frame.pixel(win, width, positions[0], 608)
             if color not in (0xFFFFFF, 0x202124):
+                stage("offline Start baseline is neither known light nor known dark canvas")
                 return None
-            result = []
+            result, floors = [], []
             for x in positions:
                 rows = frame.capture(win, width, x, 71, 4, 260)
                 flat = [all(p == color for p in row) for row in rows]
-                y = next((71+i for i in range(251) if all(flat[i:i+10])), None)
-                if y is None or not all(p == color for r in
-                                        frame.capture(win, width, x, 608, 4, 8) for p in r):
-                    return None
-                result.append(y)
-            return result[0] if result[0] == result[1] else None
+                result.append(next((71+i for i in range(251) if all(flat[i:i+10])), None))
+                floors.append(all(p == color for r in
+                                  frame.capture(win, width, x, 608, 4, 8) for p in r))
+            stage(f"offline Start dual-stripe boundaries {result}; lower margins {floors}")
+            return result[0] if all(floors) and result[0] == result[1] else None
 
         def words(win, x, y, w, h):
             return P["text_tokens"](frame.capture(win, width, x, y, w, h), 7, "[a-z0-9]+")
 
-        def open_menu(win, title):
-            base = wait(lambda: edge(win, title))
+        def open_menu(win, title, base=None):
+            if base is None:
+                base = wait(lambda: edge(win, title))
+            assert focused(win, proc.pid) and exact_title(win, title)
+            stage("physical Alt+F to exact owned client")
             keys(win, "alt+f")
-            menu = wait(lambda: (y if (y := edge(win, title)) is not None
-                                and 98 <= y-base <= 106 else None))
-            wait(lambda: words(win, 131, base+7, 102, 22) == ["page", "app", "info"])
+
+            def stock_boundary():
+                value = edge(win, title)
+                if value is not None:
+                    stage(f"stock menu offset {value-base}; expected 98-106px")
+                return value if value is not None and 98 <= value-base <= 106 else None
+
+            menu = wait(stock_boundary)
+
+            def exact_slot():
+                if not (focused(win, proc.pid) and exact_title(win, title)):
+                    stage("stock menu existed; exact owner/title lost before slot paint")
+                    return False
+                actual = words(win, 131, base+7, 102, 22)
+                stage(f"stock menu exists; native info caption probe returned {len(actual)} tokens")
+                return actual == ["page", "app", "info"]
+
+            wait(exact_slot)
             return base, menu
 
         def click_info(win, base):
+            stage("pointer press in verified 112px native Page & app info slot")
             use(win, "mousemove", "--window", win, 182, base+17)
             use(win, "click", "1")
 
@@ -172,11 +215,24 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             def exact():
                 y = edge(win, title)
                 if y != menu + height:
+                    if y is not None:
+                        extra = ""
+                        if port is None and y - menu == height + 28:
+                            row = words(win, 8, menu+29, 304, 28)
+                            extra = ("; extra row has protocol-address shape" if
+                                     row[:2] in (["http", "address"], ["https", "address"])
+                                     else f"; extra row has {len(row)} recognized tokens")
+                        stage(f"disclosure offset {y-menu}; expected exact {height}px{extra}")
                     return False
                 v = re.findall("[a-z0-9]+", f"Symul {version} Linux developer preview".lower())
-                if words(win, 8, menu+1, 304, 28) != v:
+                actual = words(win, 8, menu+1, 304, 28)
+                if actual != v:
+                    stage(f"exact disclosure height; native app caption probe returned {len(actual)} tokens")
                     return False
-                return port is None or words(win, 8, menu+29, 304, 28) == [
+                if port is None:
+                    return True
+                stage("exact disclosed app version; exact known HTTP authority caption not witnessed")
+                return words(win, 8, menu+29, 304, 28) == [
                     "http", "address", "127", "0", "0", "1", str(port)]
             wait(exact)
             traffic()
@@ -193,18 +249,31 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         wait(lambda: exact_title(main, "Amber Body"))
         keys(main, "v")
         wait(lambda: exact_title(main, "Amber"))
+        PHASE = f"distinct ordinary second XID from trusted primary Body at {width}px"
+        stage("physical Ctrl+N to primary with authenticated Body focus")
         keys(main, "ctrl+n")
+        stage("unique visible exact Start title and browser PID")
         other = wait(start)
-        assert other != main
+        stage("secondary XID differs from primary; both still owned")
+        assert other != main and owned(other, proc.pid) and exact_title(main, "Amber")
+        traffic()
 
-        PHASE = f"other owner offline Start only shows app information at {width}px"
+        PHASE = f"activate and size exact second owned offline Start at {width}px"
         activate(other)
         resize(other)
-        base, menu = open_menu(other, "Start")
+        traffic()
+        PHASE = f"closed offline Start deck paint before opening menu at {width}px"
+        base = wait(lambda: edge(other, "Start"))
+        PHASE = f"offline Start exact stock menu and native info trigger at {width}px"
+        base, menu = open_menu(other, "Start", base)
+        traffic()
+        PHASE = f"offline Start actual pointer disclosure is positively app-only at {width}px"
         click_info(other, base)
         info(other, "Start", menu)
+        PHASE = f"offline Start Escape restores native deck and no IO at {width}px"
         keys(other, "Escape")
         wait(lambda: edge(other, "Start") == base)
+        traffic()
 
         PHASE = f"primary exact disclosed port and no path/query/fragment at {width}px"
         activate(main)
@@ -293,4 +362,4 @@ if __name__ == "__main__":
     try:
         main(sys.argv[1:])
     except (AssertionError, OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
-        sys.exit(f"Page & app info fixture did not prove: {PHASE}")
+        sys.exit(f"Page & app info fixture did not prove: {PHASE}; {DETAIL}")
