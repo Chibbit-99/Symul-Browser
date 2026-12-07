@@ -4,6 +4,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod read_snapshot;
+
 const MAGIC: &[u8; 8] = b"SYMHST\x01\0";
 const HEADER_BYTES: usize = 8 + 16 + 8 + 2;
 pub const MAX_VISITS: usize = 64;

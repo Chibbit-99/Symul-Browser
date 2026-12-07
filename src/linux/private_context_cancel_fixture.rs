@@ -71,7 +71,9 @@ pub(super) fn prepare_primary() -> std::io::Result<Option<String>> {
         })
         .ok_or_else(|| std::io::Error::other("missing synthetic context fixture port"))?;
     PHASE.with(|state| state.set(Phase::Waiting));
-    Ok(Some(format!("http://127.0.0.1:{port}/context-cancel-source")))
+    Ok(Some(format!(
+        "http://127.0.0.1:{port}/context-cancel-source"
+    )))
 }
 
 fn reject(reason: &'static str) {
@@ -172,7 +174,11 @@ fn issue(owner: &Rc<WindowOwner>, window: &Window, browser: Browser, cancel: boo
             context,
         }));
     });
-    let next = if cancel { Phase::Cancelled } else { Phase::Pending };
+    let next = if cancel {
+        Phase::Cancelled
+    } else {
+        Phase::Pending
+    };
     PHASE.with(|state| state.set(next));
     if cancel {
         println!("Symul context cancel fixture: reservation cancelled");
@@ -216,16 +222,16 @@ fn receive(id: WindowId, context: Option<&mut RequestContext>) {
     // One predicate for both callbacks; test its decision against the real
     // normal-owner/slot ledger, not the fixture's expectation alone.
     let source = receipt.source.upgrade();
-    let admitted = source.as_ref().is_some_and(|owner| {
-        owner.fixture_context_route(&receipt.reserved, &receipt.browser)
-    });
+    let admitted = source
+        .as_ref()
+        .is_some_and(|owner| owner.fixture_context_route(&receipt.reserved, &receipt.browser));
     let was_pending = phase == Phase::Pending;
     if was_pending && receipt.reserved.fixture_context_is_reserved() {
         receipt.reserved.create_aborted();
     }
-    let receipt_intact = source.as_ref().and_then(|owner| {
-        owner.fixture_context_cancelled(id, &receipt.browser)
-    });
+    let receipt_intact = source
+        .as_ref()
+        .and_then(|owner| owner.fixture_context_cancelled(id, &receipt.browser));
     let browser = receipt.browser.clone();
     drop(receipt);
     let Some((source, window)) = source.zip(receipt_intact) else {

@@ -349,7 +349,11 @@ impl WindowOwner {
     #[cfg(test)]
     pub(super) fn fixture_context_is_reserved(&self) -> bool {
         self.kind == OwnerKind::FixtureSecondary
-            && self.process.state.borrow().is_reserved_for_context_fixture(self.id)
+            && self
+                .process
+                .state
+                .borrow()
+                .is_reserved_for_context_fixture(self.id)
     }
 
     #[cfg(test)]
@@ -389,7 +393,7 @@ impl WindowOwner {
             && id == browser.identifier()
             && browser.is_same(Some(&mut mounted)) != 0
             && self.owns(&window))
-            .then_some(window)
+        .then_some(window)
     }
 
     pub(super) fn created(&self, window: &Window) {
