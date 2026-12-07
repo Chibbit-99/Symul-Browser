@@ -272,7 +272,10 @@ def word_box(rows, left, top, label):
     lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
     rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
     if not (2*scale <= lx < rx <= (width-2)*scale and scale <= ty < by <= (height-1)*scale):
-        raise SystemExit("expected complete native control text")
+        raise SystemExit(
+            f"native label {label!r} did not fit: crop={left},{top},{width},{height} "
+            f"glyphs4x={lx},{ty},{rx},{by}"
+        )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
 def badge_bounds(rows):
@@ -357,10 +360,10 @@ try:
             top = edge+8+36*ordinal
             print(*word_box(pixels(10, top+2, 122, 28), 10, top+2, label))
         if mode == "menu" and not 178 <= edge <= 196:
-            raise SystemExit("right toolbar action did not open the actual native Menu")
+            raise SystemExit(f"right toolbar Menu did not reach its painted bound: edge={edge}")
         if mode == "picker":
             if not 151 <= edge <= 235:
-                raise SystemExit("the title card did not open the native picker")
+                raise SystemExit(f"title card picker did not reach its painted bound: edge={edge}")
             right = expected_width-126
             word_box(pixels(right, 88, 116, 32), right, 88, "recentlyclosed")
         if mode not in ("menu", "picker") and not 78 <= edge <= 96:
@@ -461,15 +464,30 @@ wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_
   key "$primary" ctrl+l Tab Tab space && wait_for 8 title "$primary" 'Alpha Page' &&
   requests_exact || fail 'Native vertical row keyboard/pointer selection changed the request ledger or owner.'
 
-phase='real right-side browser Menu and in-window companion picker'
-wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
-  point "$primary" 876 59 && wait_for 8 probe "$primary" 900 menu >/dev/null &&
-  key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
-  point "$primary" 190 18 && wait_for 8 probe "$primary" 900 picker >/dev/null &&
-  key "$primary" Escape &&
-  wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
+phase='wide Alpha paint before physical Menu press'
+wait_for 8 probe "$primary" 900 wide alphapage >/dev/null ||
+  diagnostic_failure 'The full active card did not settle before the Menu gesture.'
+phase='physical press of the measured right-side Menu control'
+# Exact owned 900px raster: Menu at x860–891/y44–73, title card at x141–261/y4–31.
+point "$primary" 876 59 || diagnostic_failure 'The physical Menu click lost the owned foreground client.'
+phase='native Menu is open after the physical right-side press'
+wait_for 8 probe "$primary" 900 menu >/dev/null &&
   title "$primary" 'Alpha Page' && requests_exact ||
-  fail 'The real toolbar Menu or accessible companion changed the selected page.'
+  diagnostic_failure 'The Menu did not paint or changed the selected page/request ledger.'
+phase='Escape closes the physical Menu and restores full Alpha paint'
+key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
+  title "$primary" 'Alpha Page' && requests_exact ||
+  diagnostic_failure 'The physical Menu did not close cleanly or altered the selected page.'
+phase='physical press of the measured title card'
+point "$primary" 190 18 || diagnostic_failure 'The physical title card click lost the owned foreground client.'
+phase='actual in-window picker after the physical title card press'
+wait_for 8 probe "$primary" 900 picker >/dev/null &&
+  title "$primary" 'Alpha Page' && requests_exact ||
+  diagnostic_failure 'The picker did not paint its actual Recently closed control or changed the page.'
+phase='Escape closes the in-window picker and restores full Alpha paint'
+key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
+  title "$primary" 'Alpha Page' && requests_exact ||
+  diagnostic_failure 'The physical picker did not close cleanly or altered the selected page.'
 
 phase='actual selected rail close never navigates or closes a different source'
 wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_y" &&
