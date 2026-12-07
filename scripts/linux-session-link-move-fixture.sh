@@ -426,14 +426,45 @@ move_point "$first" "$base" && xdo click 1 &&
   slot "$first" 140 "$base" 3 &&
   wait_for 8 words "$first" "$base" 3 'trip notes 127001' || fail
 
-phase=explicit_keyboard_unfiles_exact_live_row
-slot "$first" 208 "$base" 0 && wait_for 8 edge "$first" "$((base+118))" &&
-  wait_for 8 move_word "$first" "$base" unfilelink &&
-  focus_move_by_keyboard "$first" "$base" && key "$first" space &&
-  wait_for 8 words "$first" "$base" 1 'moved to unfiled' && requests_are "$baseline" &&
-  slot "$first" 140 "$base" 3 && wait_for 8 words "$first" "$base" 3 'no session links' &&
-  slot "$first" 208 "$base" 0 && slot "$first" 50 "$base" 3 &&
-  wait_for 8 words "$first" "$base" 3 'trip notes 127001' || fail
+phase=keyboard_owned_folder_scope_before_reentry
+at "$first" && title "$first" 'Choice Source' && edge "$first" "$((base+146))" &&
+  wait_for 8 words "$first" "$base" 0 'foldered links' &&
+  wait_for 8 observe_scope && [[ "$scope_result" == named ]] && requests_are "$baseline" || fail
+
+phase=keyboard_explicit_folders_reentry
+scope_point 208 0 && wait_for 8 edge "$first" "$((base+118))" || fail
+phase=keyboard_unfile_visible_and_armed
+at "$first" && title "$first" 'Choice Source' &&
+  wait_for 8 move_word "$first" "$base" unfilelink || fail
+
+phase=keyboard_exact_unfile_focus_contour
+# Use the same narrow native focus cue without pointer focus, caption guesses
+# or a blind Space. The latest active client must remain the original source.
+focus_move_by_keyboard "$first" "$base" || fail
+
+phase=keyboard_space_exact_owned_focused_unfile
+at "$first" && title "$first" 'Choice Source' && edge "$first" "$((base+118))" &&
+  move_focus "$first" "$base" && requests_are "$baseline" &&
+  key "$first" space || fail
+
+phase=keyboard_moved_to_unfiled_status
+at "$first" && title "$first" 'Choice Source' &&
+  wait_for 8 words "$first" "$base" 1 'moved to unfiled' || fail
+phase=keyboard_no_requests_after_space
+requests_are "$baseline" || fail
+
+phase=keyboard_folder_scope_positively_empty
+scope_point 140 3 && wait_for 8 edge "$first" "$((base+146))" &&
+  wait_for 8 words "$first" "$base" 0 'foldered links' &&
+  wait_for 8 observe_scope && [[ "$scope_result" == empty ]] &&
+  requests_are "$baseline" || fail
+phase=keyboard_unfiled_scope_positively_named
+scope_point 208 0 && wait_for 8 edge "$first" "$((base+118))" &&
+  scope_point 50 3 && wait_for 8 edge "$first" "$((base+146))" &&
+  wait_for 8 words "$first" "$base" 0 'session links' &&
+  wait_for 8 observe_scope && [[ "$scope_result" == named ]] &&
+  requests_are "$baseline" || fail
+printf 'SESSION_LINK_MOVE_KEYBOARD_SCOPE_CONFIRMED\n'
 
 phase=independent_window_remains_unmodified
 front "$other" && links "$other" "$second_base" &&
