@@ -18,42 +18,47 @@ const WELCOME_HTML: &str = r#"<!doctype html>
   <title>Start</title>
   <style>
     :root {
-      color-scheme: light dark;
-      --canvas: #f8f7fc;
-      --text: #252138;
-      --muted: #5d566f;
-      --accent: #4c3898;
-      --key: #ece9f6;
-      --line: #d8d2e7;
+      color-scheme: light;
+      --canvas: #ffffff;
+      --text: #202124;
+      --muted: #5f6368;
+      --accent: #1a73e8;
+      --key: #f1f3f4;
+      --line: #dadce0;
     }
     @media (prefers-color-scheme: dark) {
       :root {
-        --canvas: #1a1825;
-        --text: #f3effe;
-        --muted: #c1b9d5;
-        --accent: #c8b7ff;
-        --key: #302a43;
-        --line: #50485f;
+        color-scheme: dark;
+        --canvas: #202124;
+        --text: #e8eaed;
+        --muted: #9aa0a6;
+        --accent: #8ab4f8;
+        --key: #35363a;
+        --line: #3c4043;
       }
     }
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      min-height: 100vh;
-      display: grid;
       background: var(--canvas);
       color: var(--text);
-      font: 1rem/1.55 system-ui, sans-serif;
+      font: 16px "Segoe UI", Roboto, Arial, sans-serif;
     }
-    main {
+    .blank-page {
+      min-block-size: 100vh;
+      display: grid;
+      align-content: start;
+      text-align: center;
+      padding-inline: 1rem;
+    }
+    .blank-page h1 { margin: 0 0 6px; font-size: 22px; font-weight: 400; }
+    .blank-page p { margin: 0; color: var(--muted); }
+    .help {
       width: min(100%, 34rem);
-      margin: auto;
+      margin-inline: auto;
       padding: clamp(1rem, 5vw, 2.5rem);
+      line-height: 1.55;
     }
-    header { text-align: center; }
-    .eyebrow { margin: 0; color: var(--accent); font-weight: 600; }
-    h1 { margin: 0; font-size: clamp(2.25rem, 9vw, 3.5rem); line-height: 1.2; }
-    header p:last-child { margin: .65rem 0 0; color: var(--muted); }
     details { margin-block-start: 1rem; }
     summary { color: var(--accent); cursor: pointer; }
     details ol { padding-inline-start: 1.5rem; }
@@ -86,34 +91,37 @@ const WELCOME_HTML: &str = r#"<!doctype html>
 </head>
 <body>
   <main>
-    <header>
-      <p class="eyebrow">Start</p>
-      <h1>Symul</h1>
-      <p>Enter a web address in the address bar above.</p>
+    <header class="blank-page">
+      <div>
+        <h1>New Tab</h1>
+        <p>Type a web address in the bar above</p>
+      </div>
     </header>
-    <details>
-      <summary>Quick start</summary>
-      <ol>
-        <li><strong>Find an open tab.</strong> Open another tab with <kbd>Ctrl + T</kbd>,
-            then press <kbd>Ctrl + Shift + A</kbd> and choose a tab from the list.</li>
-        <li><strong>Find a phrase.</strong> Press <kbd>Ctrl + F</kbd> and look for
-            “Browser shortcuts” on this page. Press <kbd>Esc</kbd> to close Find.</li>
-      </ol>
-    </details>
-    <section aria-labelledby="shortcuts">
-      <h2 id="shortcuts">Browser shortcuts</h2>
-      <dl>
-        <div><dt>Focus the address bar</dt><dd><kbd>Ctrl + L</kbd></dd></div>
-        <div><dt>Open the browser menu</dt><dd><kbd>Alt + F</kbd></dd></div>
-        <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
-        <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
-        <div><dt>Choose a tab by position while the page has focus</dt><dd><kbd>Ctrl + 1–6</kbd></dd></div>
-        <div><dt>Move this tab earlier or later while the page has focus</dt><dd><kbd>Ctrl + Shift + Page Up / Page Down</kbd></dd></div>
-        <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
-        <div><dt>Find matching case</dt><dd><kbd>Ctrl + Shift + F</kbd></dd></div>
-        <div><dt>Mute this page until you navigate</dt><dd><kbd>Ctrl + Shift + M</kbd></dd></div>
-      </dl>
-    </section>
+    <div class="help">
+      <details>
+        <summary>Quick start</summary>
+        <ol>
+          <li><strong>Find an open tab.</strong> Open another tab with <kbd>Ctrl + T</kbd>,
+              then press <kbd>Ctrl + Shift + A</kbd> and choose a tab from the list.</li>
+          <li><strong>Find a phrase.</strong> Press <kbd>Ctrl + F</kbd> and look for
+              “Browser shortcuts” on this page. Press <kbd>Esc</kbd> to close Find.</li>
+        </ol>
+      </details>
+      <section aria-labelledby="shortcuts">
+        <h2 id="shortcuts">Browser shortcuts</h2>
+        <dl>
+          <div><dt>Focus the address bar</dt><dd><kbd>Ctrl + L</kbd></dd></div>
+          <div><dt>Open the browser menu</dt><dd><kbd>Alt + F</kbd></dd></div>
+          <div><dt>Open a new tab</dt><dd><kbd>Ctrl + T</kbd></dd></div>
+          <div><dt>Find a tab</dt><dd><kbd>Ctrl + Shift + A</kbd></dd></div>
+          <div><dt>Choose a tab by position while the page has focus</dt><dd><kbd>Ctrl + 1–6</kbd></dd></div>
+          <div><dt>Move this tab earlier or later while the page has focus</dt><dd><kbd>Ctrl + Shift + Page Up / Page Down</kbd></dd></div>
+          <div><dt>Find in this page</dt><dd><kbd>Ctrl + F</kbd></dd></div>
+          <div><dt>Find matching case</dt><dd><kbd>Ctrl + Shift + F</kbd></dd></div>
+          <div><dt>Mute this page until you navigate</dt><dd><kbd>Ctrl + Shift + M</kbd></dd></div>
+        </dl>
+      </section>
+    </div>
   </main>
 </body>
 </html>"#;
@@ -404,7 +412,12 @@ mod tests {
     fn quick_start_is_a_closed_disclosure_with_local_tasks() {
         let (intro, guide) = WELCOME_HTML.split_once("<details>").unwrap();
         let (guide, shortcuts) = guide.split_once("</details>").unwrap();
-        assert!(intro.contains("Enter a web address in the address bar above."));
+        let (resting, help) = intro.split_once("<div class=\"help\">").unwrap();
+        assert!(resting.contains("<h1>New Tab</h1>"));
+        assert!(resting.contains("Type a web address in the bar above"));
+        assert!(resting.contains("min-block-size: 100vh"));
+        assert!(resting.contains("align-content: start"));
+        assert!(help.trim().is_empty());
         assert!(
             guide
                 .trim_start()
@@ -413,6 +426,7 @@ mod tests {
         assert!(guide.contains("Find an open tab."));
         assert!(guide.contains("Find a phrase."));
         assert!(!guide.contains("<details"));
+        assert!(!WELCOME_HTML.contains("Type a search or"));
         assert!(shortcuts.contains("<h2 id=\"shortcuts\">Browser shortcuts</h2>"));
     }
 
