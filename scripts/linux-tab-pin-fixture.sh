@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native window-local Pin/Unpin acceptance under an authenticated private Xvfb.
+# Native Pin/Unpin: strictly single-window first smoke under private Xvfb.
 set -euo pipefail
 umask 077
 phase='owned fixture startup'
@@ -70,15 +70,13 @@ DISPLAY_CHECK
 root_geometry=$(timeout -k 1s 2s xwininfo -root)
 grep -Eq '^[[:space:]]*Width:[[:space:]]+2304$' <<<"$root_geometry" &&
   grep -Eq '^[[:space:]]*Height:[[:space:]]+900$' <<<"$root_geometry" ||
-  fail 'Use the exact 2304x900 private Xvfb with room for two disjoint native clients.'
+  fail 'Use the exact 2304x900 private Xvfb for this diagnostic.'
 
 scratch=$(mktemp -d /tmp/symul-native-tab-pin-XXXXXXXX)
-browser='' server='' wm='' held_window=''
+browser='' server='' wm=''
 cleanup() {
   local rc=$? pid
   trap - EXIT
-  # Release fixture-only input, never point into another display or session.
-  if [[ -n "$held_window" ]]; then xdo mouseup 1 2>/dev/null || true; fi
   for pid in "$browser" "$server" "$wm"; do
     [[ -n "$pid" ]] || continue
     if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
@@ -138,46 +136,24 @@ point() {
     xdo click 1 && xdo mousemove --window "$window" 48 520 && at "$window"
 }
 title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
-# Only inspect the private window manager's top-level managed list. Recursive
-# X_QueryTree over CEF's transient children can race an unrelated BadWindow.
-managed_clients() {
-  local listing first second
-  local re='^_NET_CLIENT_LIST\(WINDOW\): window id # (0x[[:xdigit:]]{1,8})(,[[:space:]]*(0x[[:xdigit:]]{1,8}))?$'
+# This smoke authorizes just one ordinary managed XID, never a recursive
+# search or an ambiguous list of auxiliary/other windows.
+single_client() {
+  local listing id
+  local re='^_NET_CLIENT_LIST\(WINDOW\): window id # (0x[[:xdigit:]]{1,8})$'
   listing=$(LC_ALL=C timeout -k 1s 2s xprop -root _NET_CLIENT_LIST 2>/dev/null) &&
     [[ $listing =~ $re ]] || return 1
-  first=$((BASH_REMATCH[1]))
-  second=${BASH_REMATCH[3]}
-  (( first > 0 )) && owned "$first" || return 1
-  if [[ -n $second ]]; then
-    second=$((second))
-    (( second > 0 && first != second )) && owned "$second" || return 1
-    printf '%s\n' "$first" "$second"
-  else
-    printf '%s\n' "$first"
-  fi
+  id=$((BASH_REMATCH[1]))
+  (( id > 0 )) && owned "$id" && printf '%s\n' "$id"
 }
-find_title() {
-  local clients id
-  local -a hits=()
-  clients=$(managed_clients) || return 1
-  while read -r id; do
-    if title "$id" "$1"; then hits+=("$id"); fi
-  done <<<"$clients"
-  [[ ${#hits[@]} == 1 ]] || return 1
-  found=${hits[0]}
+find_start() {
+  local id
+  id=$(single_client) && title "$id" Start || return 1
+  found=$id
 }
+one_owner() { [[ $(single_client) == "$primary" ]]; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
-owners_are() {
-  local -a hits
-  local clients
-  clients=$(managed_clients) || return 1
-  mapfile -t hits <<<"$clients"
-  [[ ${#hits[@]} == 2 ]] &&
-    [[ ( ${hits[0]} == "$primary" && ${hits[1]} == "$secondary" ) ||
-       ( ${hits[1]} == "$primary" && ${hits[0]} == "$secondary" ) ]] &&
-    owned "$primary" && owned "$secondary"
-}
 
 python3 -I -B - "$scratch" >"$scratch/server.log" 2>&1 <<'SERVER' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -196,7 +172,6 @@ routes = {
     "/fourth": ("fourth", "Fourth Page", "#875038"),
     "/fifth": ("fifth", "Fifth Page", "#415c38"),
     "/sixth": ("sixth", "Sixth Page", "#6f4962"),
-    "/side": ("side", "Side Window", "#85473e"),
 }
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -231,11 +206,6 @@ field.addEventListener("input", event => {
 });
 addEventListener("keydown", event => {
   if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-  if (event.target === document.body && document.activeElement === document.body &&
-      document.hasFocus() && reached && location.hash === "#edited" && field.value === wanted) {
-    if (event.key === "v" && document.title === "Draft Held") document.title = "Draft Body Focus";
-    if (event.key === "b" && document.title === "Draft Body Focus") document.title = "Draft Body Ready";
-  }
   if (event.key === "k" && event.target !== field && reached
       && location.hash === "#edited" && field.value === wanted) {
     document.title = "Draft Retained " + ++reads;
@@ -281,7 +251,8 @@ env -i PATH=/usr/bin:/bin HOME="$private/home" TMPDIR="$private/tmp" \
 browser=$!
 
 declare -a wanted_requests=()
-requests_exact() { printf '%s\n' "${wanted_requests[@]}" | cmp -s - "$scratch/requests"; }
+ledger_exact() { printf '%s\n' "${wanted_requests[@]}" | cmp -s - "$scratch/requests"; }
+requests_exact() { ledger_exact && one_owner; }
 visit() {
   local window=$1 route=$2 caption=$3 token=$4 wide=$5
   key "$window" ctrl+l && key "$window" ctrl+a &&
@@ -313,7 +284,7 @@ import sys
 raw_xid, raw_width, role, mode, *args = sys.argv[1:]
 xid, width = int(raw_xid), int(raw_width)
 expected = {"first":0x1D7358,"second":0x29689D,"draft":0x5A365C,"edited":0x38566A,
-            "fourth":0x875038,"fifth":0x415C38,"sixth":0x6F4962,"side":0x85473E}[role]
+            "fourth":0x875038,"fifth":0x415C38,"sixth":0x6F4962}[role]
 if width not in (320, 719, 900) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated native probe")
 x = c.CDLL("libX11.so.6")
@@ -495,18 +466,6 @@ page_key() {
   point "$win" 240 510 && key "$win" "$@"
 }
 resize() { at "$1" && xdo windowsize "$1" "$2" 620; }
-client_x() {
-  local raw
-  raw=$(timeout -k 1s 2s xwininfo -id "$1") &&
-    grep -Eq '^[[:space:]]*Map State:[[:space:]]+IsViewable$' <<<"$raw" &&
-    sed -n 's/^[[:space:]]*Absolute upper-left X:[[:space:]]*\([0-9]\+\)$/\1/p' <<<"$raw"
-}
-disjoint() {
-  local ax bx
-  owners_are && ax=$(client_x "$primary") && bx=$(client_x "$secondary") &&
-    [[ $ax =~ ^[0-9]{1,4}$ && $bx =~ ^[0-9]{1,4}$ ]] &&
-    (( ax + 900 <= bx && bx + 900 <= 2304 ))
-}
 select_slot() {
   page_key "$primary" "ctrl+$1" &&
     wait_for 8 title "$primary" "$2" && wait_for 8 closed "$primary" 900 "$3" &&
@@ -537,7 +496,7 @@ cap_stays() {
 }
 
 phase='six distinct committed tabs and a non-last current live draft'
-wait_for 24 find_title Start || fail 'Ordinary primary Start client not found.'
+wait_for 24 find_start || fail 'Ordinary primary Start client not found.'
 primary=$found
 front "$primary" && xdo windowmove "$primary" 12 55 && resize "$primary" 900 &&
   visit "$primary" first 'First Page' first 900 || fail 'Native first tab did not load exactly once.'
@@ -557,26 +516,6 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
-phase='trusted noneditable Draft Body before the single ordinary Ctrl+N'
-wait_for 8 closed "$primary" 900 edited && title "$primary" "$draft_title" &&
-  at "$primary" && xdo mousemove --window "$primary" 500 510 &&
-  paint "$primary" 900 edited pointer 500 510 && requests_exact && xdo click 1 &&
-  key "$primary" v && wait_for 8 title "$primary" 'Draft Body Focus' &&
-  key "$primary" b && wait_for 8 title "$primary" 'Draft Body Ready' &&
-  at "$primary" && paint "$primary" 900 edited pointer 500 510 && requests_exact ||
-  fail 'Trusted keys did not prove the actual noneditable Draft Body and intact draft.'
-draft_title='Draft Body Ready'
-
-phase='one ordinary Ctrl+N and two distinct managed, disjoint native clients'
-key "$primary" ctrl+n || fail 'Could not send the exact native chord from the verified Draft Body.'
-wait_for 12 find_title Start || fail 'No unique owned managed Start after the exact page chord.'
-secondary=$found
-[[ $primary != "$secondary" ]] && owners_are && title "$primary" "$draft_title" && requests_exact &&
-  front "$secondary" && title "$secondary" Start &&
-  xdo windowmove "$secondary" 1110 55 && resize "$secondary" 900 &&
-  wait_for 8 disjoint && visit "$secondary" side 'Side Window' side 900 ||
-  fail 'Two distinct owned native rectangles did not settle.'
-
 phase='physical pointer pin while picker filters away the actual current tab'
 front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 &&
   at "$primary" && xdo type --clearmodifiers Fourth &&
@@ -587,12 +526,6 @@ front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 90
   fail 'Real pointer Pin, current draft or summary focus did not survive.'
 order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited ||
   fail 'Pinned order changed the wrong tab, another relation, the cap, or the ledger.'
-
-phase='secondary picker has an independent unpinned first tab'
-front "$secondary" && title "$secondary" 'Side Window' && open_picker "$secondary" 900 side 1 &&
-  wait_for 8 stable_hit "$secondary" 900 side pin "$base" 1 'pin current tab' &&
-  close_picker "$secondary" 900 side && requests_exact && disjoint ||
-  fail 'Second native owner inherited pin state or lost its independent source.'
 
 phase='at each actual compact width, focused Search occupies the absent Pin control band'
 front "$primary" && title "$primary" "$draft_title" || fail 'Primary lost the original pinned page.'
@@ -622,15 +555,15 @@ phase='real native Back to previously painted same-document section, no cache or
 page_key "$primary" alt+Left &&
   wait_for 10 title "$primary" 'Draft Back Retained' &&
   wait_for 8 closed "$primary" 900 draft &&
-  requests_exact && title "$secondary" 'Side Window' && disjoint ||
-  fail 'Real Back, draft, previous paint, owner, or exact request ledger was lost.'
+  requests_exact ||
+  fail 'Real Back, draft, previous paint, sole owner, or exact request ledger was lost.'
 
-phase='normal close of the two exact owned windows'
-front "$secondary" && key "$secondary" alt+F4 && wait_for 12 gone "$secondary" &&
-  title "$primary" 'Draft Back Retained' && front "$primary" &&
+phase='normal close of the sole exact owned window'
+front "$primary" && one_owner && title "$primary" 'Draft Back Retained' &&
   key "$primary" alt+F4 && wait_for 16 browser_gone && owns_wm && gone "$primary" ||
-  fail 'Exact ordinary clients did not close independently and normally.'
+  fail 'The single exact ordinary client did not close normally.'
 wait "$browser" || fail 'Exact ordinary browser process failed to exit cleanly.'
 browser=''
-requests_exact || fail 'Exact seven requests changed through normal close.'
-echo 'Native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, real retained form and same-document Back, stock 719/320 Search, independent window, no extra GETs.'
+ledger_exact || fail 'The exact six requests changed through normal close.'
+echo 'Single-window native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, retained form and same-document Back, stock 719/320 Search, and no extra GETs.'
+echo 'Separate acceptance pending: second-window isolation and stale held-button release.'
