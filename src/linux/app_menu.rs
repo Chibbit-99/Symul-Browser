@@ -28,6 +28,7 @@ pub(super) const MENU_WIDTH: i32 = 70;
 const TRIGGER_ID: i32 = 143;
 const PANEL_ID: i32 = 144;
 const CONCEPT_TRIGGER_ID: i32 = 924;
+const CONCEPT_TRIGGER_NAME: &str = "Browser menu (Alt+F)";
 const NEW_TAB_ID: i32 = 145;
 const FIND_ID: i32 = 146;
 const SWITCHER_ID: i32 = 147;
@@ -111,6 +112,7 @@ pub(super) struct AppMenu {
     trigger: LabelButton,
     concept_trigger: LabelButton,
     concept_colors: Rc<Cell<Option<ConceptColors>>>,
+    concept_trigger_paint: Rc<ConceptTriggerPaint>,
     panel: Panel,
     rows: [Panel; 3],
     items: [LabelButton; 4],
@@ -144,14 +146,19 @@ impl AppMenu {
             "Browser menu (Alt+F)",
             MENU_WIDTH,
         )?;
-        let concept_trigger = button(
-            &tabs,
+        let concept_trigger_paint = Rc::new(ConceptTriggerPaint::default());
+        let mut concept_delegate = MenuButton::new(
+            tabs.clone(),
             Action::Toggle,
-            CONCEPT_TRIGGER_ID,
-            "⋮",
-            "Browser menu (Alt+F)",
             32,
-        )?;
+            Some(Rc::clone(&concept_trigger_paint)),
+        );
+        let concept_trigger =
+            label_button_create(Some(&mut concept_delegate), Some(&CefString::from("⋮")))?;
+        concept_trigger.set_id(CONCEPT_TRIGGER_ID);
+        concept_trigger.set_accessible_name(Some(&CefString::from(CONCEPT_TRIGGER_NAME)));
+        concept_trigger.set_focusable(1);
+        concept_trigger.set_horizontal_alignment(HorizontalAlignment::CENTER);
         concept_trigger.set_visible(0);
         let panel = panel_create(None)?;
         panel.set_id(PANEL_ID);
@@ -339,6 +346,7 @@ impl AppMenu {
             trigger,
             concept_trigger,
             concept_colors: Rc::new(Cell::new(None)),
+            concept_trigger_paint,
             panel,
             rows: [window_row, action_row, appearance_row],
             items,
@@ -900,14 +908,12 @@ impl AppMenu {
             let color = if light { 0xff6a6374 } else { 0xffaea4bf };
             button.set_text_color(ButtonState::DISABLED, color);
         }
-        if let Some(colors) = self.concept_colors.get() {
-            self.concept_trigger
-                .set_background_color(if self.is_open() {
-                    colors.hover
-                } else {
-                    colors.toolbar
-                });
-            self.concept_trigger.set_enabled_text_colors(colors.text);
+        let concept = self.concept_colors.get();
+        self.concept_trigger_paint
+            .palette
+            .set(concept.map(|colors| (colors, self.is_open())));
+        self.concept_trigger_paint.paint(&self.concept_trigger);
+        if let Some(colors) = concept {
             self.panel.set_background_color(colors.toolbar);
             for row in &self.rows {
                 row.set_background_color(colors.toolbar);
@@ -1076,7 +1082,7 @@ fn button(
     accessible_name: &str,
     width: i32,
 ) -> Option<LabelButton> {
-    let mut delegate = MenuButton::new(tabs.clone(), action, width);
+    let mut delegate = MenuButton::new(tabs.clone(), action, width, None);
     let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
     button.set_id(id);
     button.set_accessible_name(Some(&CefString::from(accessible_name)));
@@ -1084,20 +1090,131 @@ fn button(
     Some(button)
 }
 
+#[derive(Default)]
+struct ConceptTriggerPaint {
+    palette: Cell<Option<(ConceptColors, bool)>>,
+    image_color: Cell<Option<u32>>,
+}
+
+impl ConceptTriggerPaint {
+    fn background(&self, state: ButtonState) -> Option<u32> {
+        let (colors, open) = self.palette.get()?;
+        Some(match state {
+            ButtonState::PRESSED => colors.border,
+            // The light concept toolbar uses its softer field-hover tint,
+            // while an open Menu keeps its existing selected tint.
+            ButtonState::HOVERED if !open && colors.toolbar == 0xffff_ffff => 0xffe8_eaed,
+            ButtonState::HOVERED => colors.hover,
+            _ if open => colors.hover,
+            _ => colors.toolbar,
+        })
+    }
+
+    fn paint(&self, label: &LabelButton) {
+        let Some((colors, _)) = self.palette.get() else {
+            return;
+        };
+        if let Some(background) = self.background(label.state()) {
+            label.set_background_color(background);
+        }
+        label.set_enabled_text_colors(colors.text);
+        if self.image_color.get() != Some(colors.text) || label.image(ButtonState::NORMAL).is_none()
+        {
+            if let Some(mut image) = concept_dots_image(colors.text) {
+                label.set_image(ButtonState::NORMAL, Some(&mut image));
+                label.set_text(Some(&CefString::from("")));
+                self.image_color.set(Some(colors.text));
+            } else {
+                label.set_image(ButtonState::NORMAL, None);
+                label.set_text(Some(&CefString::from("⋮")));
+                self.image_color.set(None);
+            }
+            label.set_accessible_name(Some(&CefString::from(CONCEPT_TRIGGER_NAME)));
+        }
+    }
+}
+
+// Three independently drawn antialiased dots in the existing 32×30 button.
+// Preserve its native focus ring, hit bounds, keyboard action and tooltip path.
+fn concept_dots_bitmap(color: u32, scale: usize) -> Vec<u8> {
+    let size = 16 * scale;
+    let [_, red, green, blue] = color.to_be_bytes();
+    let mut pixels = Vec::with_capacity(size * size * 4);
+    for y in 0..size {
+        for x in 0..size {
+            let mut samples = 0_u16;
+            for row in [0.125, 0.375, 0.625, 0.875] {
+                for column in [0.125, 0.375, 0.625, 0.875] {
+                    let px = (x as f32 + column) / scale as f32 - 8.0;
+                    let py = (y as f32 + row) / scale as f32;
+                    if [3.8, 8.0, 12.2].iter().any(|center| {
+                        let dy = py - center;
+                        px * px + dy * dy <= 1.4 * 1.4
+                    }) {
+                        samples += 1;
+                    }
+                }
+            }
+            pixels.extend_from_slice(&[red, green, blue, ((samples * 255 + 8) / 16) as u8]);
+        }
+    }
+    pixels
+}
+
+fn concept_dots_image(color: u32) -> Option<Image> {
+    let image = image_create()?;
+    for scale in [1, 2] {
+        let size = (16 * scale) as i32;
+        if image.add_bitmap(
+            scale as f32,
+            size,
+            size,
+            ColorType::RGBA_8888,
+            AlphaType::POSTMULTIPLIED,
+            Some(&concept_dots_bitmap(color, scale)),
+        ) == 0
+        {
+            return None;
+        }
+    }
+    Some(image)
+}
+
 wrap_button_delegate! {
     struct MenuButton {
         tabs: Weak<Tabs>,
         action: Action,
         width: i32,
+        concept_paint: Option<Rc<ConceptTriggerPaint>>,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: self.width, height: BUTTON_HEIGHT }
         }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            // CEF clears a View's previous fill before calling its delegate.
+            // Restore only the attached wide Menu button's painted palette.
+            if let Some(paint) = self.concept_paint.as_ref()
+                && let Some(label) = view
+                    .and_then(|view| view.as_button())
+                    .and_then(|button| button.as_label_button())
+            {
+                paint.paint(&label);
+            }
+        }
     }
 
     impl ButtonDelegate {
+        fn on_button_state_changed(&self, button: Option<&mut Button>) {
+            if let (Some(paint), Some(button)) = (self.concept_paint.as_ref(), button)
+                && let Some(background) = paint.background(button.state())
+            {
+                button.set_background_color(background);
+            }
+        }
+
         fn on_button_pressed(&self, button: Option<&mut Button>) {
             if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
                 && button.is_enabled() != 0
@@ -1209,6 +1326,55 @@ wrap_button_delegate! {
             {
                 tabs.open_history_from_button(&window, button);
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod concept_trigger_tests {
+    use super::*;
+
+    #[test]
+    fn concept_trigger_fill_preserves_open_and_native_pointer_states() {
+        let style = ConceptTriggerPaint::default();
+        assert_eq!(style.background(ButtonState::NORMAL), None);
+        let appearance = ChromeAppearance::default();
+        for colors in [appearance.concept(), appearance.toggled().concept()] {
+            style.palette.set(Some((colors, false)));
+            assert_eq!(style.background(ButtonState::NORMAL), Some(colors.toolbar));
+            assert_eq!(style.background(ButtonState::PRESSED), Some(colors.border));
+            let hover = if colors.toolbar == 0xffff_ffff {
+                0xffe8_eaed
+            } else {
+                colors.hover
+            };
+            assert_eq!(style.background(ButtonState::HOVERED), Some(hover));
+            style.palette.set(Some((colors, true)));
+            assert_eq!(style.background(ButtonState::NORMAL), Some(colors.hover));
+            assert_eq!(style.background(ButtonState::HOVERED), Some(colors.hover));
+        }
+    }
+
+    #[test]
+    fn concept_dots_are_centered_and_keep_three_separate_marks() {
+        for scale in [1, 2] {
+            let size = 16 * scale;
+            let bitmap = concept_dots_bitmap(0xff20_2124, scale);
+            assert_eq!(bitmap.len(), size * size * 4);
+            let alpha = |x, y| bitmap[(y * size + x) * 4 + 3];
+            let mut runs = 0;
+            let mut prior = false;
+            for y in 0..size {
+                let filled = alpha(size / 2, y) >= 128;
+                if filled && !prior {
+                    runs += 1;
+                }
+                prior = filled;
+                assert_eq!(alpha(0, y), 0);
+                assert_eq!(alpha(size - 1, y), 0);
+                assert_eq!(alpha(size / 2, y), alpha(size / 2 - 1, y));
+            }
+            assert_eq!(runs, 3);
         }
     }
 }
