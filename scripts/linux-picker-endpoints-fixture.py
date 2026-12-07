@@ -105,22 +105,6 @@ def selected_bands(frame, xid, width, height):
     return runs
 
 
-def caption_ink(rows):
-    return [(x, y) for y, row in enumerate(rows) for x, p in enumerate(row)
-            if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 156]
-
-
-def partial_caption(tall, short):
-    # Same stock x-range and paint at the same y, not a negative inferred
-    # from a missing highlight. Require ink both inside and beyond the edge.
-    if not 8 <= len(short) <= 20 or len(tall) != 28 or short != tall[:len(short)]:
-        return False
-    visible, hidden = caption_ink(short), caption_ink(tall[len(short):])
-    return (len(visible) >= 12 and len({y for _, y in visible}) >= 2
-            and len({x for x, _ in visible}) >= 5 and len(hidden) >= 8
-            and len({y for _, y in hidden}) >= 2)
-
-
 def stays(predicate):
     # A negative must still be true after the physical event can repaint.
     deadline = time.monotonic() + 0.30
@@ -197,9 +181,9 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             expected.append(route)
             traffic()
 
-        def phase(name):
+        def phase(name, viewport=f"{width}px"):
             global PHASE, DETAIL
-            PHASE, DETAIL = f"{name} at {width}px", "waiting for native witness"
+            PHASE, DETAIL = f"{name} at {viewport}", "waiting for native witness"
 
         def same_source(caption):
             global DETAIL
@@ -262,7 +246,7 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
                 panel = frame.capture(xid, w, x, base + 2, 96, 38)
                 top = any(all(px == FOCUS for px in row[10:88]) for row in panel[1:4])
                 bottom = any(all(px == FOCUS for px in row[10:88]) for row in panel[34:37])
-                pattern = "[0-9]+" if expected_text == "127" else "[a-z]+"
+                pattern = "[0-9]+" if expected_text in ("12", "127") else "[a-z]+"
                 words = text_tokens([row[4:90] for row in panel[6:31]], 7, pattern)
                 if not top or not bottom:
                     DETAIL = ("exact query; stock Search rails not witnessed" if
@@ -407,62 +391,42 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             wait(lambda: exact_720_edge(lambda y: y == base_720 + 44 + 32 * 6))
             keys("Up", "Up")
             highlighted("Cedar Signal", "Elm Signal", 720, row_top=first + 2 * 32)
-            last_top = first + 5 * 32
-
-            def sixth_tall():
-                global DETAIL
-                if not exact_720_edge(lambda y: y == base_720 + 44 + 32 * 6):
-                    return None
-                row = frame.capture(xid, 720, 9, last_top, 235, 28)
-                if text_tokens(row, 7) != ["fawn"]:
-                    DETAIL = "six rows painted but the full sixth native caption was not recognized"
-                    return None
-                return row
-
-            phase("full sixth stock caption before shrinking same picker")
-            tall_last = wait(sixth_tall)
-
-            def exact_short_last():
-                global DETAIL
-                if not same_source("Elm Signal") or frame.bounds(xid) != (720, 300, 24):
-                    DETAIL = "short owner, source or native client rectangle changed"
-                    return False
-                visible = 300 - last_top
-                if not 8 <= visible <= 20 or last_top + 28 <= 300:
-                    DETAIL = f"calibrated sixth y={last_top} cannot witness split caption at y=300"
-                    return False
-                sliver = frame.capture(xid, 720, 9, last_top, 235, visible)
-                if not partial_caption(tall_last, sliver):
-                    matches = sum(a == b for a, b in zip(tall_last, sliver))
-                    DETAIL = (f"sixth y={last_top}..{last_top + 28}, short edge=300: "
-                              f"{matches}/{visible} exact raster scanlines, "
-                              f"{len(caption_ink(sliver))} short ink pixels")
-                    return False
-                return True
-
-            phase("720x300 same focused Search and early highlight after shrinking")
+            short = "720x300 client"
+            phase("same focused Search and early highlight after shrinking", short)
             resize(720, 300)
             highlighted("Cedar Signal", "Elm Signal", 720, 300, row_top=first + 2 * 32)
             # Resizing revokes the tall Pin receipt; Search now begins at x=8.
             search_text("Elm Signal", base_720, "127", 720, 300, start=8)
-            phase("positive native sixth caption cut at the short client edge")
-            wait(exact_short_last)
-            traffic()
-            phase("short physical Page Up works for a genuinely visible endpoint")
-            keys("Page_Up")
-            highlighted("Amber Signal", "Elm Signal", 720, 300, row_top=first)
+
+            phase("ordinary Down changes visible match without switching", short)
+            keys("Down")
+            row = first + 3 * 32
+            highlighted("Dahlia", "Elm Signal", 720, 300, row_top=row)
             search_text("Elm Signal", base_720, "127", 720, 300, start=8)
-            wait(exact_short_last)
-            phase("short Page Down cannot move focus/selection to the clipped endpoint")
+
+            phase("short Page Down does not move the interior highlight", short)
             keys("Page_Down")
-            highlighted("Amber Signal", "Elm Signal", 720, 300, row_top=first, unchanged=True)
+            highlighted("Dahlia", "Elm Signal", 720, 300, row_top=row, unchanged=True)
             search_text("Elm Signal", base_720, "127", 720, 300, start=8)
-            stays(exact_short_last)
+
+            phase("short Page Up does not move the interior highlight", short)
+            keys("Page_Up")
+            highlighted("Dahlia", "Elm Signal", 720, 300, row_top=row, unchanged=True)
+            search_text("Elm Signal", base_720, "127", 720, 300, start=8)
+
+            phase("short Search keeps native End, Backspace and typing", short)
+            keys("End", "BackSpace")
+            search_text("Elm Signal", base_720, "12", 720, 300, start=8)
+            write("7")
+            search_text("Elm Signal", base_720, "127", 720, 300, start=8)
+            highlighted("Dahlia", "Elm Signal", 720, 300, row_top=row)
+
+            phase("short explicit Enter still activates the highlighted match", short)
+            keys("Return")
+            wait(lambda: same_source("Dahlia"))
             traffic()
-            phase("Escape restores same live source after the short check")
-            keys("Escape")
             resize(width)
-            wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
+            wait(lambda: exact_edge("Dahlia", lambda y: y == base))
 
         keys("alt+F4")
         assert proc.wait(timeout=12) == 0
@@ -507,7 +471,7 @@ def main(args):
                 frame.close()
         finally:
             H["close_child"](wm)
-    print("Native live Search endpoints: 320/900, caret, clipped target, independent window, no extra requests.")
+    print("Native live Search endpoints: 320/900, caret, inert Page keys at 720x300, independent windows, no extra requests.")
 
 
 if __name__ == "__main__":

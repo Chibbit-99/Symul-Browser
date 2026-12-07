@@ -30,6 +30,10 @@ const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
+// Conservative viewport budget, not a row geometry estimate: observed stock
+// chrome up to 88px + 44px picker header/insets + 6 * 32px row slots,
+// with one 28px row of clearance. Still require actual drawn bounds below.
+const LIVE_ENDPOINT_MIN_CLIENT_HEIGHT: i32 = 352;
 const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
@@ -60,6 +64,10 @@ fn live_search_endpoint_key(event: &KeyEvent) -> Option<SwitcherKey> {
         KEY_PAGE_DOWN => Some(SwitcherKey::Last),
         _ => None,
     }
+}
+
+fn endpoint_search_fits(client: &Rect, search: &Rect) -> bool {
+    client.height >= LIVE_ENDPOINT_MIN_CLIENT_HEIGHT && contains_drawn_rect(client, search)
 }
 
 fn contains_drawn_rect(outer: &Rect, inner: &Rect) -> bool {
@@ -430,7 +438,7 @@ impl Picker {
             && self.panel.is_same(Some(&mut panel)) != 0
             && self.header.is_same(Some(&mut header)) != 0
             && self.search.is_same(Some(&mut View::from(field))) != 0
-            && contains_drawn_rect(
+            && endpoint_search_fits(
                 &window.client_area_bounds_in_screen(),
                 &field.bounds_in_screen(),
             )
@@ -1039,6 +1047,36 @@ mod tests {
         assert!(!model.switcher_key(SwitcherKey::First));
         assert_eq!(model.view(u32::MAX).active, Some(current));
         assert_eq!(model.switcher_view().unwrap().query, "No match");
+    }
+
+    #[test]
+    fn endpoint_search_needs_height_even_when_the_field_fully_fits() {
+        let client = Rect {
+            x: -12,
+            y: 20,
+            width: 720,
+            height: 352,
+        };
+        let search = Rect {
+            x: 8,
+            y: 105,
+            width: 200,
+            height: 34,
+        };
+        for height in [300, 351] {
+            let short = Rect { height, ..client };
+            assert!(contains_drawn_rect(&short, &search));
+            assert!(!endpoint_search_fits(&short, &search));
+        }
+        assert!(endpoint_search_fits(&client, &search));
+        assert!(endpoint_search_fits(
+            &Rect {
+                height: 620,
+                ..client
+            },
+            &search
+        ));
+        assert!(!endpoint_search_fits(&client, &Rect { y: 350, ..search }));
     }
 
     #[test]
