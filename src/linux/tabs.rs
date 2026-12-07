@@ -200,6 +200,7 @@ fn reopen_address(browser: &Browser) -> Option<String> {
 
 const TAB_STRIP: i32 = 110;
 const CONTENT_DECK: i32 = 111;
+const CONTENT_BODY: i32 = 926;
 const NEW_TAB: i32 = 112;
 const CYCLE_TAB: i32 = 113;
 const CLOSE_TAB: i32 = 114;
@@ -334,6 +335,7 @@ impl Tabs {
         page_status::attach(window)?;
         blocked_attachment::attach(window)?;
         let body = panel_create(None)?;
+        body.set_id(CONTENT_BODY);
         let body_layout = body.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             cross_axis_alignment: AxisAlignment::STRETCH,
@@ -814,8 +816,9 @@ impl Tabs {
                     menu.focus_trigger();
                 }
             })?;
-            let deck = window.view_for_id(CONTENT_DECK)?;
-            if !panel.attach_before(window, &deck) {
+            // The full-width body is direct; the browsing deck is nested beside the rail.
+            let body = window.view_for_id(CONTENT_BODY)?;
+            if !panel.attach_before(window, &body) {
                 return None;
             }
             *self.history.borrow_mut() = Some(panel.clone());
@@ -886,7 +889,7 @@ impl Tabs {
                 owner,
                 self.appearance.get(),
             )?);
-            if !timer.attach_before(window, &window.view_for_id(CONTENT_DECK)?)
+            if !timer.attach_before(window, &window.view_for_id(CONTENT_BODY)?)
                 || self.focus_timer_owner(window) != Some(owner)
                 || !focus_timer::fits(window)
             {
@@ -2440,6 +2443,13 @@ impl Tabs {
             return None;
         }
         window.view_for_id(CONTENT_DECK)?.as_panel()
+    }
+
+    #[cfg(test)]
+    pub(super) fn split_fixture_body_anchor(&self, window: &Window) -> Option<View> {
+        let body = window.view_for_id(CONTENT_BODY)?;
+        let mut parent = self.split_fixture_deck(window)?.parent_view()?;
+        (body.is_same(Some(&mut parent)) != 0).then_some(body)
     }
 
     #[cfg(test)]

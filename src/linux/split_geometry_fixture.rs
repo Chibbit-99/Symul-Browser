@@ -220,10 +220,10 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
     {
         return false;
     }
-    let Some(deck) = tabs.split_fixture_deck(window) else {
+    let Some(body) = tabs.split_fixture_body_anchor(window) else {
         return false;
     };
-    let Some(index) = find_child(window, &View::from(&deck)) else {
+    let Some(index) = find_child(window, &body) else {
         return false;
     };
     let mut delegate = ApplyButton::new(Rc::downgrade(tabs));
@@ -237,7 +237,7 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
     let mut view = View::from(&button);
     window.add_child_view_at(Some(&mut view), index);
     if !child_is(window.child_view_at(index), &view)
-        || !child_is(window.child_view_at(index + 1), &View::from(&deck))
+        || !child_is(window.child_view_at(index + 1), &body)
     {
         return false;
     }
