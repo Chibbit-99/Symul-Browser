@@ -133,6 +133,20 @@ absent() { probe "$1" "$2" absent "$3"; }
 definite_absent() {
   absent "$1" "$2" "$3" && sleep 0.15 && absent "$1" "$2" "$3"
 }
+review_diagnostics() {
+  local label
+  for label in review cancel open; do
+    if hit "$1" "$2" "$label"; then
+      printf 'BOOKMARK_REVIEW_OPTICAL %s=present\n' "$label" >&2
+    elif definite_absent "$1" "$2" "$label"; then
+      printf 'BOOKMARK_REVIEW_OPTICAL %s=stock-without-label\n' "$label" >&2
+    else
+      printf 'BOOKMARK_REVIEW_OPTICAL %s=unclassified\n' "$label" >&2
+    fi
+  done
+  grep -Ex 'SYMUL_BOOKMARK_REVIEW_TRACE (native-review-not-focused|native-review-focused|initial-proof-or-busy|source-admitted|source-rejected|origin-does-not-fit|native-control-creation-failed|pre-attach-proof-rejected|post-attach-proof-rejected|cancel-not-drawn|drawn-cancel-not-focused|drawn-cancel-focused|open-not-drawn|open-drawn|presentation-revoked)' "$trace_log" |
+    tail -n 24 >&2 || true
+}
 normal_menu() {
   wait_for 8 check_closed "$1" "$2" && key "$1" alt+f
 }
@@ -274,7 +288,9 @@ launch() {
   profile=$(mktemp -d "$scratch/profile-XXXXXXXX")
   mkdir -m 700 -- "$profile/home" "$profile/tmp" "$profile/cache" "$profile/config" \
     "$profile/data" "$profile/state" "$profile/run"
+  trace_log="$profile/browser.log"
   env -i PATH=/usr/bin:/bin HOME="$profile/home" TMPDIR="$profile/tmp" \
+    SYMUL_FIXTURE_BOOKMARK_REVIEW_TRACE=1 \
     XDG_CACHE_HOME="$profile/cache" XDG_CONFIG_HOME="$profile/config" \
     XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" \
     XDG_RUNTIME_DIR="$profile/run" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
@@ -312,7 +328,10 @@ for width in 320 720; do
   phase="Review pointer delivery at ${width}px"
   click "$primary" "$width" review || fail 'Could not deliver the verified native Review click.'
   phase="Review Cancel text at ${width}px"
-  notice "$primary" "$width" cancel || fail 'The exact Cancel control was never witnessed.'
+  if ! notice "$primary" "$width" cancel; then
+    review_diagnostics "$primary" "$width"
+    fail 'The exact Cancel control was never witnessed.'
+  fi
   phase="Review Open text at ${width}px"
   notice "$primary" "$width" open || fail 'The exact Open control was never witnessed.'
   phase="Review stays inert at ${width}px"

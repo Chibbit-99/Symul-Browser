@@ -393,6 +393,24 @@ struct ReopenControls {
     palette: Cell<Option<ChromeAppearance>>,
 }
 
+// Temporary native fixture trace. Never print a URL, title, ID, path, or input.
+#[cfg(debug_assertions)]
+fn review_trace_enabled() -> bool {
+    std::env::var("SYMUL_FIXTURE_BOOKMARK_REVIEW_TRACE")
+        .ok()
+        .as_deref()
+        == Some("1")
+}
+
+fn review_trace(stage: &'static str) {
+    #[cfg(debug_assertions)]
+    if review_trace_enabled() {
+        eprintln!("SYMUL_BOOKMARK_REVIEW_TRACE {stage}");
+    }
+    #[cfg(not(debug_assertions))]
+    let _ = stage;
+}
+
 impl ReopenControls {
     fn button(self: &Rc<Self>, kind: Kind, generation: u64) -> Option<LabelButton> {
         let title = CefString::from(match kind {
@@ -519,15 +537,31 @@ impl ReopenControls {
     }
 
     fn activate(self: &Rc<Self>, window: &Window, action: BookmarkActivation) {
+        if action.kind == Kind::Review {
+            #[cfg(debug_assertions)]
+            if review_trace_enabled() {
+                review_trace(if action.view.has_focus() == 0 {
+                    "native-review-not-focused"
+                } else {
+                    "native-review-focused"
+                });
+            }
+        }
         if !action.is_live(window) || self.busy.replace(true) {
+            if action.kind == Kind::Review {
+                review_trace("initial-proof-or-busy");
+            }
             return;
         }
         match action.kind {
             Kind::Review => {
-                if let Some(review) = self.driver.begin(window, &action)
-                    && !self.present(window, &action, &review)
-                {
-                    self.driver.cancel(window, review.id);
+                if let Some(review) = self.driver.begin(window, &action) {
+                    review_trace("source-admitted");
+                    if !self.present(window, &action, &review) {
+                        self.driver.cancel(window, review.id);
+                    }
+                } else {
+                    review_trace("source-rejected");
                 }
             }
             Kind::Cancel => {
@@ -569,15 +603,18 @@ impl ReopenControls {
         let label = format!("{scheme}://{}:{}", review.host, review.port);
         let size = client_size(window);
         if !label_fits(&label, size.0) {
+            review_trace("origin-does-not-fit");
             return false;
         }
         let (Some(cancel), Some(open)) = (
             self.button(Kind::Cancel, next),
             self.button(Kind::Open, next),
         ) else {
+            review_trace("native-control-creation-failed");
             return false;
         };
         if client_size(window) != size || !action.is_live(window) {
+            review_trace("pre-attach-proof-rejected");
             return false;
         }
         // Remove old controls from a *separate* Review delegate, never from
@@ -591,6 +628,7 @@ impl ReopenControls {
         self.row.add_child_view(Some(&mut View::from(&cancel)));
         self.row.add_child_view(Some(&mut View::from(&open)));
         if client_size(window) != size || !action.is_live(window) {
+            review_trace("post-attach-proof-rejected");
             self.retired.replace(Some(ReviewViews {
                 id: review.id,
                 client_size: size,
@@ -623,8 +661,24 @@ impl ReopenControls {
             cancel.request_focus();
         }
         if self.generation.get() == next {
+            #[cfg(debug_assertions)]
+            if review_trace_enabled() {
+                review_trace(if cancel.is_drawn() == 0 {
+                    "cancel-not-drawn"
+                } else if cancel.has_focus() == 0 {
+                    "drawn-cancel-not-focused"
+                } else {
+                    "drawn-cancel-focused"
+                });
+                review_trace(if open.is_drawn() == 0 {
+                    "open-not-drawn"
+                } else {
+                    "open-drawn"
+                });
+            }
             true
         } else {
+            review_trace("presentation-revoked");
             // A reentrant dismissal may occur inside set_line or set_visible.
             // Clear only this retired presentation; busy guards newer ones.
             show_button(&open, false);
