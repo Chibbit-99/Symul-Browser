@@ -1153,8 +1153,8 @@ launch read --bookmarks-dir "$save_dir"
 visit readback 'Bookmark Readback' readback
 menu_open && wait_for 10 find_button read-button 0 'bookmark preview' &&
   point "$hit_x" "$hit_y" &&
-  wait_for 10 paint mode "$stock" read -1 'bookmark preview' 'bookmarks 1 shown 1' 'localhost' ||
-  fail 'Fresh read-only Menu did not show the saved host in its one-row preview.'
+  wait_for 10 paint mode "$stock" read -1 'bookmark preview' 'bookmarks 1 shown 1' 'localhost' 'review saved bookmark' ||
+  fail 'Fresh read-only Menu did not show the saved host and its explicit Review control.'
 store_file verify-created "$save_dir" "$root" && requests_exact ||
   fail 'Read-only preview changed file identity, bytes, mode or network activity.'
 menu_close

@@ -15,11 +15,12 @@ use symul_portable::calculator::Calculation;
 use super::{
     APP_NAME, PageClient, PageViewStyle,
     address_suggestions::{Key as SuggestionKey, Outcome as SuggestionOutcome, SuggestionList},
-    app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
+    app_menu::{self, Action as MenuAction, AppMenu, BookmarkActivation, TabOrderTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
     bookmark_create_intent::{Capture as BookmarkCapture, Source as BookmarkSource},
     bookmark_create_worker::SaveStatus,
+    bookmark_reopen_intent::{PresentedReview, ReviewId, Source as BookmarkOpenSource},
     bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
     bookmark_startup::BookmarkPreview,
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
@@ -92,6 +93,18 @@ struct RailCloseReceipt {
     browser_id: i32,
     rail_epoch: u64,
     document_generation: u64,
+}
+
+#[derive(Default)]
+struct BookmarkClientSize(Cell<Option<(i32, i32)>>);
+
+impl BookmarkClientSize {
+    fn changed(&self, width: i32, height: i32) -> bool {
+        let size = (width, height);
+        self.0
+            .replace(Some(size))
+            .is_some_and(|prior| prior != size)
+    }
 }
 
 #[derive(Default)]
@@ -247,6 +260,8 @@ pub(super) struct Tabs {
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
     window_close_from_page: PageWindowCloseQueue,
     open_page_pending: Cell<bool>,
+    bookmark_open_pending: PageWindowCloseQueue,
+    bookmark_client_size: BookmarkClientSize,
     closed_pages: RefCell<ClosedPages>,
     status_tab: Cell<Option<TabId>>,
     page_status: RefCell<PageStatus>,
@@ -782,6 +797,128 @@ impl Tabs {
         }
     }
 
+    pub(super) fn has_bookmark_reopen(&self, window: &Window) -> bool {
+        self.normal_window_request_source(window)
+            .and_then(|(owner, _)| owner.bookmark_reopen_for(window))
+            .is_some()
+    }
+
+    pub(super) fn revoke_bookmark_reopen_owner(&self, window: &Window, id: Option<ReviewId>) {
+        let Some(owner) = self.window_owner.get().filter(|owner| owner.owns(window)) else {
+            return;
+        };
+        if id.is_none() {
+            self.bookmark_open_pending.cancel();
+        }
+        owner.revoke_bookmark_reopen(window, id);
+    }
+
+    pub(super) fn revoke_bookmark_reopen(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.revoke_bookmark_reopen(window);
+        }
+    }
+
+    fn bookmark_open_source(
+        &self,
+        window: &Window,
+        qualifies_control: impl FnOnce() -> bool,
+    ) -> Option<(BookmarkOpenSource<WindowId, TabId, BrowserTicket>, Frame)> {
+        let (owner, _) = self.normal_window_request_source(window)?;
+        let (window_id, _) = owner.bookmark_reopen_for(window)?;
+        self.with_committed_menu_page(window, qualifies_control, |target, _, frame| {
+            Some((
+                BookmarkOpenSource {
+                    window: window_id,
+                    tab: target.tab,
+                    browser: target.browser_id,
+                    ticket: target.ticket,
+                    document: target.document,
+                    generation: target.generation,
+                },
+                frame,
+            ))
+        })
+    }
+
+    pub(super) fn bookmark_review_available(&self, window: &Window) -> bool {
+        self.bookmark_open_source(window, || true).is_some()
+    }
+
+    pub(super) fn review_bookmark(
+        &self,
+        window: &Window,
+        activation: &BookmarkActivation,
+    ) -> Option<PresentedReview> {
+        if !activation.is_review_live(window) {
+            return None;
+        }
+        let (owner, _) = self.normal_window_request_source(window)?;
+        let (_, flow) = owner.bookmark_reopen_for(window)?;
+        let (source, _) =
+            self.bookmark_open_source(window, || activation.is_review_live(window))?;
+        flow.review(source)
+    }
+
+    pub(super) fn queue_bookmark_open(
+        self: &Rc<Self>,
+        window: &Window,
+        activation: BookmarkActivation,
+        review: ReviewId,
+    ) {
+        if !activation.is_open_live(window) {
+            return;
+        }
+        let Some(ticket) = self.bookmark_open_pending.reserve() else {
+            return;
+        };
+        let mut task = OpenSavedBookmark::new(Rc::downgrade(self), activation, review, ticket);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.bookmark_open_pending.take(ticket);
+        }
+    }
+
+    fn finish_bookmark_open(
+        &self,
+        activation: &BookmarkActivation,
+        id: ReviewId,
+        ticket: u64,
+    ) -> Option<()> {
+        if !self.bookmark_open_pending.take(ticket) {
+            return None;
+        }
+        let (window, _) = self.normal_window_source()?;
+        let (owner, _) = self.normal_window_request_source(&window)?;
+        let (_, flow) = owner.bookmark_reopen_for(&window)?;
+        let final_frame = RefCell::new(None);
+        flow.open(
+            id,
+            || {
+                let (source, frame) =
+                    self.bookmark_open_source(&window, || activation.is_open_live(&window))?;
+                final_frame.replace(Some(frame));
+                Some(source)
+            },
+            |destination| {
+                // All native source checks are complete. As with the normal
+                // address bar, ask CEF to navigate the exact proved main
+                // frame; never close/force it or bypass beforeunload.
+                let frame = final_frame.take()?;
+                frame.load_url(Some(&CefString::from(destination.as_str())));
+                Some(())
+            },
+        )??;
+        // CEF may synchronously start navigation or a default dialog. Only
+        // dismiss our native menu after the request, without taking focus.
+        if owner.owns(&window)
+            && window.is_active() != 0
+            && let Some(menu) = self.menu()
+        {
+            menu.close(&window, false);
+        }
+        Some(())
+    }
+
     fn history(&self) -> Option<HistoryPanel> {
         self.history.borrow().clone()
     }
@@ -1030,12 +1167,32 @@ impl Tabs {
         accept: impl FnOnce(OpenPageTarget, &str) -> Option<T>,
     ) -> Option<T> {
         if currently_on(ThreadId::UI) == 0
-            || self.destroyed.get()
             || window.is_valid() == 0
-            || !self.tab_closes.try_borrow().ok()?.is_empty()
             || window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN
             || self.views.try_borrow().ok()?.len() >= MAX_TABS
             || self.browsers.try_borrow().ok()?.len() >= MAX_TABS
+        {
+            return None;
+        }
+        self.with_committed_menu_page(
+            window,
+            || true,
+            |target, address, _| accept(target, address),
+        )
+    }
+
+    // Source-side identity only. The callback must not use its page-controlled
+    // URL as a saved bookmark; only Open-page-copy consumes that parameter.
+    fn with_committed_menu_page<T>(
+        &self,
+        window: &Window,
+        qualifies_control: impl FnOnce() -> bool,
+        accept: impl FnOnce(OpenPageTarget, &str, Frame) -> Option<T>,
+    ) -> Option<T> {
+        if currently_on(ThreadId::UI) == 0
+            || self.destroyed.get()
+            || window.is_valid() == 0
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
             || self.history().is_some_and(|panel| panel.is_open())
             || self.find_bar().is_some_and(|bar| bar.is_open())
             || self.shelf().is_some_and(|shelf| shelf.is_open())
@@ -1075,16 +1232,23 @@ impl Tabs {
         {
             return None;
         }
-        receipt.with_plain_page_address(&browser, |document, address| {
+        receipt.with_plain_page_frame(&browser, |document, address, frame| {
+            if self.normal_window_request_source(window)?.1 != browser_id || !qualifies_control() {
+                return None;
+            }
+            // Recheck pure model stamps after all native getters; the bookmark
+            // callback can now proceed straight to the qualified Frame.
             let still_current = {
                 let views = self.views.try_borrow().ok()?;
                 let live = views.iter().find(|live| live.id == tab)?;
                 live.ticket == Some(ticket) && live.site_receipt.same_bookmark_stamp(&receipt)
             };
             if !still_current
+                || self.destroyed.get()
+                || !owner.has_browser(ticket, browser_id)
+                || !self.tab_closes.try_borrow().ok()?.is_empty()
                 || self.link_generation.get() != generation
                 || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(tab)
-                || self.normal_window_request_source(window)?.1 != browser_id
             {
                 return None;
             }
@@ -1097,6 +1261,7 @@ impl Tabs {
                     generation,
                 },
                 address,
+                frame,
             )
         })
     }
@@ -2694,6 +2859,7 @@ impl Tabs {
             self.clear_attachment_notice(window.as_ref());
             if let Some(window) = &window {
                 self.revoke_open_page_copy(window);
+                self.revoke_bookmark_reopen(window);
                 self.dismiss_bookmark_create_review(window);
                 self.dismiss_work_picker(window);
             }
@@ -2912,6 +3078,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.revoke_bookmark_reopen(window);
             self.clear_attachment_notice(Some(window));
             self.dismiss_history(false);
             self.advance_link_generation();
@@ -2965,7 +3132,20 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
-        if window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN {
+        let bounds = window.client_area_bounds_in_screen();
+        if self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.owns(window))
+            && self
+                .bookmark_client_size
+                .changed(bounds.width, bounds.height)
+        {
+            // Revoke the pending task, owner review and native View epoch
+            // before any resizing/reflow can reenter the existing controls.
+            self.revoke_bookmark_reopen(window);
+        }
+        if bounds.width < app_menu::OPEN_PAGE_CLIENT_MIN {
             self.revoke_open_page_copy(window);
         }
         self.dismiss_bookmark_create_review(window);
@@ -3126,6 +3306,23 @@ wrap_task! {
 }
 
 wrap_task! {
+    struct OpenSavedBookmark {
+        tabs: Weak<Tabs>,
+        activation: BookmarkActivation,
+        review: ReviewId,
+        ticket: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                let _ = tabs.finish_bookmark_open(&self.activation, self.review, self.ticket);
+            }
+        }
+    }
+}
+
+wrap_task! {
     struct OpenPageCopy {
         tabs: Weak<Tabs>,
         button: Button,
@@ -3192,6 +3389,19 @@ mod tests {
         assert!(!queue.take(second));
         queue.serial.set(u64::MAX);
         assert_eq!(queue.reserve(), None);
+    }
+
+    #[test]
+    fn bookmark_client_resize_distinguishes_redundant_callbacks_from_round_trips() {
+        let size = BookmarkClientSize::default();
+        assert!(!size.changed(720, 640)); // First observed size, not a resize.
+        assert!(!size.changed(720, 640)); // Duplicate or position-only callback.
+        assert!(size.changed(721, 640)); // Same eligible width band.
+        assert!(!size.changed(721, 640));
+        assert!(size.changed(720, 640)); // Returning still invalidates old controls.
+        assert!(size.changed(720, 641)); // Height-only while still eligible.
+        assert!(size.changed(720, 640));
+        assert!(!size.changed(720, 640));
     }
 
     #[test]
