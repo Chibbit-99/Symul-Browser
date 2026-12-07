@@ -107,6 +107,10 @@ cleanup() {
       grep -E '^Reader fixture(:| failed:)' "$scratch/browser.log" |
         head -n 12 >&2 || true
     fi
+    if [[ -f "$scratch/reader-paint.log" ]]; then
+      grep -E '^paint (foreground-owner-unavailable|display-unavailable|client-(geometry-unavailable|geometry-outside-fixture width=[0-9]+ height=[0-9]+ depth=[0-9]+|image-unavailable)|contrast-not-article-shaped|recognizer-unavailable|readback heading=[01] paragraph=[01] literal=[01])$' \
+        "$scratch/reader-paint.log" | tail -n 1 >&2 || true
+    fi
     if [[ -f "$scratch/requests" ]]; then
       wc -l <"$scratch/requests" >&2 || true
     fi
@@ -198,6 +202,11 @@ article_ready() { [[ $(one_title 'Reader article fixture ready') == "$reader" ]]
 marker() { grep -Fxq -- "$1" "$scratch/browser.log"; }
 
 read_paint() {
+  # Reprove actual foreground and owned title on every captured sample.
+  foreground "$reader" && article_ready || {
+    printf 'paint foreground-owner-unavailable\n' >&2
+    return 1
+  }
   # Test-owned native window only. No image or OCR text is written or exported.
   env -u LD_PRELOAD -u LD_LIBRARY_PATH python3 - "$reader" <<'PAINT'
 import ctypes as c
@@ -205,37 +214,75 @@ import os
 import re
 import subprocess
 import sys
+
+
+def missing(reason):
+    print(f"paint {reason}", file=sys.stderr)
+    raise SystemExit(1)
+
+
 x11 = c.CDLL("libX11.so.6")
-p, u = c.c_void_p, c.c_ulong
+p, u, n = c.c_void_p, c.c_ulong, c.c_uint
 x11.XOpenDisplay.argtypes, x11.XOpenDisplay.restype = [c.c_char_p], p
-x11.XGetImage.argtypes = [p,u,c.c_int,c.c_int,c.c_uint,c.c_uint,u,c.c_int]
+x11.XGetGeometry.argtypes = [
+    p, u, c.POINTER(u), c.POINTER(c.c_int), c.POINTER(c.c_int), *([c.POINTER(n)] * 4)
+]
+x11.XGetImage.argtypes = [p, u, c.c_int, c.c_int, n, n, u, c.c_int]
 x11.XGetImage.restype = p
-x11.XGetPixel.argtypes, x11.XGetPixel.restype = [p,c.c_int,c.c_int],u
-x11.XDestroyImage.argtypes, x11.XCloseDisplay.argtypes = [p],[p]
+x11.XGetPixel.argtypes, x11.XGetPixel.restype = [p, c.c_int, c.c_int], u
+x11.XDestroyImage.argtypes, x11.XCloseDisplay.argtypes = [p], [p]
 display = x11.XOpenDisplay(None)
 if not display:
-    raise SystemExit(1)
+    missing("display-unavailable")
 try:
-    # Exact fixture requests a 540x500 client; use only stable body interior.
-    w, h = 390, 285
-    picture = x11.XGetImage(display, int(sys.argv[1]), 0, 0, w, h, u(-1), 2)
+    xid = int(sys.argv[1])
+    root, left, top = u(), c.c_int(), c.c_int()
+    width, height, border, depth = [n() for _ in range(4)]
+    if not x11.XGetGeometry(
+        display, xid, c.byref(root), c.byref(left), c.byref(top),
+        *(c.byref(v) for v in (width, height, border, depth))
+    ):
+        missing("client-geometry-unavailable")
+    if not 400 <= width.value <= 650 or not 300 <= height.value <= 620 or depth.value != 24:
+        missing(f"client-geometry-outside-fixture width={width.value} height={height.value} depth={depth.value}")
+    w, h = min(535, width.value), min(275, height.value)
+    picture = x11.XGetImage(display, xid, 0, 0, w, h, u(-1), 2)
     if not picture:
-        raise SystemExit(1)
+        missing("client-image-unavailable")
     try:
-        pixels = bytes(x11.XGetPixel(picture, a, b) & 255 for b in range(h) for a in range(w))
+        pixels, ink = bytearray(), 0
+        for b in range(h):
+            line = bytearray()
+            for a in range(w):
+                rgb = x11.XGetPixel(picture, a, b)
+                gray = (77 * ((rgb >> 16) & 255) + 150 * ((rgb >> 8) & 255)
+                        + 29 * (rgb & 255)) >> 8
+                ink += gray < 130
+                line.extend((gray, gray))
+            pixels.extend(line * 2)
     finally:
         x11.XDestroyImage(picture)
 finally:
     x11.XCloseDisplay(display)
-pgm = f"P5\n{w} {h}\n255\n".encode() + pixels
-out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11"], input=pgm,
-    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=4,
-    env=dict(os.environ, OMP_THREAD_LIMIT="1")).stdout.decode("utf-8")
+
+if not 80 <= ink <= w * h // 3:
+    missing("contrast-not-article-shaped")
+pgm = f"P5\n{w * 2} {h * 2}\n255\n".encode() + pixels
+try:
+    out = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6"], input=pgm,
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=4,
+        env=dict(os.environ, OMP_THREAD_LIMIT="1"),
+    ).stdout.decode("utf-8")
+except (subprocess.SubprocessError, UnicodeError):
+    missing("recognizer-unavailable")
 words = " ".join(re.findall(r"[a-z0-9]+", out.lower()))
-if not all(t in words for t in (
+witnesses = [t in words for t in (
     "reader fixture landmark", "neutral synthetic text", "fixture refusal"
-)):
-    raise SystemExit(1)
+)]
+if not all(witnesses):
+    heading, paragraph, literal = map(int, witnesses)
+    missing(f"readback heading={heading} paragraph={paragraph} literal={literal}")
 PAINT
 }
 
@@ -243,10 +290,16 @@ phase=overlap
 reader='' normal=''
 wait_for 25 both_ready && activate "$reader" && [[ ! -s "$scratch/requests" ]] ||
   fail 'Did not measure two exact native contexts before triggering Reader.'
-press "$reader" alt+f && wait_for 16 article_ready &&
-  marker 'Reader fixture: verified article load' &&
-  wait_for 12 read_paint && [[ ! -s "$scratch/requests" ]] ||
-  fail 'Owned native Reader did not paint safely with concurrent wrong-route probe.'
+press "$reader" alt+f || fail 'The native Reader gesture did not reach its scoped window.'
+phase=article-title
+wait_for 16 article_ready &&
+  marker 'Reader fixture: verified article load' ||
+  fail 'Native Article title and served-owner receipt did not agree.'
+phase=article-paint
+wait_for 12 read_paint 2>"$scratch/reader-paint.log" ||
+  fail 'Could not witness the exact three rendered text roles in the same native article.'
+phase=overlap-no-http
+[[ ! -s "$scratch/requests" ]] || fail 'Unexpected loopback connection during article mount.'
 
 phase=replay-and-foreign
 press "$reader" alt+r &&
@@ -254,7 +307,7 @@ press "$reader" alt+r &&
   activate "$normal" &&
   press "$normal" alt+F6 &&
   [[ $(one_title 'Reader normal fixture ready') == "$normal" ]] &&
-  activate "$reader" && wait_for 8 read_paint && [[ ! -s "$scratch/requests" ]] ||
+  activate "$reader" && wait_for 8 read_paint 2>"$scratch/reader-paint.log" && [[ ! -s "$scratch/requests" ]] ||
   fail 'Scoped replay/foreign/loopback attempts changed visual or network witness.'
 
 phase=close

@@ -179,7 +179,11 @@ mod fixture {
         }
 
         fn attach(&self, role: Role, supplied: &RequestContext, window: &Window) -> Option<()> {
-            let gate = if role == Role::Isolated { &self.isolated } else { &self.normal };
+            let gate = if role == Role::Isolated {
+                &self.isolated
+            } else {
+                &self.normal
+            };
             let mut client = FixtureClient::new(role, Arc::clone(gate));
             let mut view_delegate = FixturePage::new();
             let mut context = supplied.clone();
@@ -272,7 +276,10 @@ mod fixture {
                     }
                     let doc = ReaderDocument::from_text(
                         "Reader fixture landmark",
-                        &["Neutral synthetic text.", "<script>fixture refusal</script>"],
+                        &[
+                            "Neutral synthetic text.",
+                            "<script>fixture refusal</script>",
+                        ],
                         ReaderPreferences::default(),
                         WindowContrast::Light,
                     )
@@ -295,18 +302,27 @@ mod fixture {
                     )));
                     frame.load_url(Some(&CefString::from(target.as_str())));
                 }
-                (Role::Isolated, REPLAY) if self.painted.get() && !self.replay_attempted.replace(true) => {
+                (Role::Isolated, REPLAY)
+                    if self.painted.get() && !self.replay_attempted.replace(true) =>
+                {
                     let target = self.issued_route.borrow().clone()?;
                     frame.load_url(Some(&CefString::from(target.as_str())));
                 }
-                (Role::Normal, FOREIGN) if self.painted.get() && !self.foreign_attempted.replace(true) => {
+                (Role::Normal, FOREIGN)
+                    if self.painted.get() && !self.foreign_attempted.replace(true) =>
+                {
                     // The normal BrowserView may now see the token: it was
                     // already consumed, and never carried article text.
                     let target = self.issued_route.borrow().clone()?;
                     frame.load_url(Some(&CefString::from(target.as_str())));
                 }
-                (Role::Isolated, FOREIGN) if self.painted.get() && !self.network_attempted.replace(true) => {
-                    let target = format!("http://127.0.0.1:{}/reader-must-not-reach-network", self.port);
+                (Role::Isolated, FOREIGN)
+                    if self.painted.get() && !self.network_attempted.replace(true) =>
+                {
+                    let target = format!(
+                        "http://127.0.0.1:{}/reader-must-not-reach-network",
+                        self.port
+                    );
                     frame.load_url(Some(&CefString::from(target.as_str())));
                 }
                 _ => return None,
@@ -326,9 +342,8 @@ mod fixture {
                 return;
             };
             let window = mount.window.clone();
-            let matches = browser.is_some_and(|browser| {
-                browser.is_same(Some(&mut mount.browser.clone())) != 0
-            });
+            let matches = browser
+                .is_some_and(|browser| browser.is_same(Some(&mut mount.browser.clone())) != 0);
             drop(slot);
             if !matches || self.isolated.receipt().is_none_or(|(sent, _)| !sent) {
                 self.fail("title lacked its exact served native request");
@@ -389,10 +404,12 @@ mod fixture {
         }
 
         fn maybe_finish(&self) {
-            if !self.drained.get() && self.slots.iter().all(|slot| {
-                let slot = slot.borrow();
-                slot.destroyed && slot.before_close && slot.mount.is_none()
-            }) {
+            if !self.drained.get()
+                && self.slots.iter().all(|slot| {
+                    let slot = slot.borrow();
+                    slot.destroyed && slot.before_close && slot.mount.is_none()
+                })
+            {
                 self.drained.set(true);
                 self.isolated.close();
                 self.normal.close();
@@ -559,18 +576,29 @@ mod fixture {
             -1 => {}
             _ => return None,
         }
-        let port = env::var("SYMUL_READER_FIXTURE_PORT").ok()?.parse::<u16>().ok()?;
+        let port = env::var("SYMUL_READER_FIXTURE_PORT")
+            .ok()?
+            .parse::<u16>()
+            .ok()?;
         if port == 0 {
             return None;
         }
         let mut nonce = [0u8; 16];
         // Fixed native entropy device, never a user file or article source.
-        File::open("/dev/urandom").ok()?.read_exact(&mut nonce).ok()?;
+        File::open("/dev/urandom")
+            .ok()?
+            .read_exact(&mut nonce)
+            .ok()?;
         if nonce == [0; 16] {
             return None;
         }
-        let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?).canonicalize().ok()?;
-        let profile = tempfile::Builder::new().prefix("symul-reader-fixture-").tempdir().ok()?;
+        let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
+            .canonicalize()
+            .ok()?;
+        let profile = tempfile::Builder::new()
+            .prefix("symul-reader-fixture-")
+            .tempdir()
+            .ok()?;
         let fixture = Rc::new(Fixture {
             nonce,
             port,
@@ -596,7 +624,13 @@ mod fixture {
             locales_dir_path: path(&runtime.join("locales"))?,
             ..Settings::default()
         };
-        if initialize(Some(main_args), Some(&settings), Some(&mut app), ptr::null_mut()) == 0 {
+        if initialize(
+            Some(main_args),
+            Some(&settings),
+            Some(&mut app),
+            ptr::null_mut(),
+        ) == 0
+        {
             FIXTURE.with(|slot| drop(slot.take()));
             return None;
         }
@@ -617,10 +651,13 @@ mod fixture {
 fn main() -> ExitCode {
     fixture::run()
         .and_then(|code| u8::try_from(code).ok())
-        .map_or_else(|| {
-            eprintln!("{}", io::Error::other("Reader fixture did not verify"));
-            ExitCode::FAILURE
-        }, ExitCode::from)
+        .map_or_else(
+            || {
+                eprintln!("{}", io::Error::other("Reader fixture did not verify"));
+                ExitCode::FAILURE
+            },
+            ExitCode::from,
+        )
 }
 
 #[cfg(not(all(test, target_os = "linux", feature = "desktop")))]

@@ -98,7 +98,11 @@ struct GateState {
 
 impl GateState {
     fn expire(&mut self) {
-        if self.pending.as_ref().is_some_and(|pending| Instant::now() >= pending.expires) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| Instant::now() >= pending.expires)
+        {
             self.state = State::Closed;
             self.pending = None;
         }
@@ -165,7 +169,10 @@ impl ReaderGate {
 
     fn invalidate_pending(&self) {
         if let Ok(mut state) = self.0.lock()
-            && matches!(state.state, State::Issued | State::UiAccepted | State::Bound(_))
+            && matches!(
+                state.state,
+                State::Issued | State::UiAccepted | State::Bound(_)
+            )
         {
             state.state = State::Closed;
             state.pending = None;
@@ -196,18 +203,25 @@ impl ReaderGate {
             && browser.main
             && is_get(request)
             && state.pending.as_ref().is_some_and(|pending| {
-                pending.viewer.browser.get() == browser.id && url.as_deref() == Some(pending.exact_url.as_str())
+                pending.viewer.browser.get() == browser.id
+                    && url.as_deref() == Some(pending.exact_url.as_str())
             })
         {
             state.state = State::UiAccepted;
             return true;
         }
-        if url.as_deref().is_some_and(|url| url.starts_with(READER_ROUTE)) {
+        if url
+            .as_deref()
+            .is_some_and(|url| url.starts_with(READER_ROUTE))
+        {
             state.denials.reader = state.denials.reader.saturating_add(1);
         } else if url.as_deref().is_some_and(|url| url.starts_with("http://")) {
             state.denials.http = state.denials.http.saturating_add(1);
         }
-        if matches!(state.state, State::Issued | State::UiAccepted | State::Bound(_)) {
+        if matches!(
+            state.state,
+            State::Issued | State::UiAccepted | State::Bound(_)
+        ) {
             state.state = State::Closed;
             state.pending = None;
         }
