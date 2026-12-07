@@ -58,7 +58,7 @@ class Source(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
 
-def text_tokens(rows, psm):
+def text_tokens(rows, psm, pattern="[a-z]+"):
     w = len(rows[0]) * 2
     data = bytearray()
     for row in rows:
@@ -70,14 +70,14 @@ def text_tokens(rows, psm):
         capture_output=True, check=True, timeout=4,
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     ).stdout.decode("utf-8")
-    return re.findall("[a-z]+", output.lower())
+    return re.findall(pattern, output.lower())
 
 
 def green_edge(frame, xid, width):
     if frame.bounds(xid) != (width, 620, 24):
         return None
     starts = []
-    for x in (172 if width == 900 else 4, width - 12):
+    for x in (172 if width >= 720 else 4, width - 12):
         stripe = frame.capture(xid, width, x, 40, 8, 360)
         solid = [all(px == GREEN for px in row) for row in stripe]
         y = next((40 + j for j in range(351) if all(solid[j:j + 10])), None)
@@ -103,6 +103,22 @@ def selected_bands(frame, xid, width, height):
                 runs.append((first, y))
             first = None
     return runs
+
+
+def caption_ink(rows):
+    return [(x, y) for y, row in enumerate(rows) for x, p in enumerate(row)
+            if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 156]
+
+
+def partial_caption(tall, short):
+    # Same stock x-range and paint at the same y, not a negative inferred
+    # from a missing highlight. Require ink both inside and beyond the edge.
+    if not 8 <= len(short) <= 20 or len(tall) != 28 or short != tall[:len(short)]:
+        return False
+    visible, hidden = caption_ink(short), caption_ink(tall[len(short):])
+    return (len(visible) >= 12 and len({y for _, y in visible}) >= 2
+            and len({x for x, _ in visible}) >= 5 and len(hidden) >= 8
+            and len({y for _, y in hidden}) >= 2)
 
 
 def stays(predicate):
@@ -236,17 +252,18 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             traffic()
             return hit
 
-        def search_text(caption, base, expected_text):
+        def search_text(caption, base, expected_text, w=width, height=620, start=None):
             # Compact has no Pin; at 900 the 136px Pin precedes the Search field.
             def exact():
                 global DETAIL
-                if not same_source(caption) or frame.bounds(xid) != (width, 620, 24):
+                if not same_source(caption) or frame.bounds(xid) != (w, height, 24):
                     return False
-                x = 8 if width == 320 else 150
-                panel = frame.capture(xid, width, x, base + 2, 96, 38)
+                x = start if start is not None else (8 if w < 720 else 150)
+                panel = frame.capture(xid, w, x, base + 2, 96, 38)
                 top = any(all(px == FOCUS for px in row[10:88]) for row in panel[1:4])
                 bottom = any(all(px == FOCUS for px in row[10:88]) for row in panel[34:37])
-                words = text_tokens([row[4:90] for row in panel[6:31]], 7)
+                pattern = "[0-9]+" if expected_text == "127" else "[a-z]+"
+                words = text_tokens([row[4:90] for row in panel[6:31]], 7, pattern)
                 if not top or not bottom:
                     DETAIL = ("exact query; stock Search rails not witnessed" if
                               "".join(words) == expected_text else
@@ -349,20 +366,6 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
         keys("Return")
         wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
 
-        if check_clip:
-            PHASE, DETAIL = "exact physically clipped sixth row at 720x300", "waiting for native witness"
-            resize(720, 300)
-            keys("ctrl+shift+a")
-            _, top, bottom = highlighted("Elm Signal", "Elm Signal", 720, 300)
-            # Elm is the fifth row in the exact six-tab order. Its native
-            # paint and the existing 4px row gap prove whether a full next
-            # equally-sized row could fit; otherwise no clipped proof.
-            assert bottom + 4 + (bottom - top) > 300
-            keys("Page_Down")
-            highlighted("Elm Signal", "Elm Signal", 720, 300, unchanged=True)
-            keys("Escape")
-            resize(width)
-
         phase("ordinary second owner isolation")
         deliver(xid, proc.pid, "mousemove", "--window", xid, width // 2, 450)
         deliver(xid, proc.pid, "click", "1")
@@ -379,6 +382,88 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
         traffic()
         keys("alt+F4", target=other)
         wait(lambda: focused(xid, proc.pid))
+        if check_clip:
+            phase("calibrate same owned 720x620 picker with six live rows")
+            resize(720)
+
+            def exact_720_edge(accept):
+                global DETAIL
+                if not same_source("Elm Signal"):
+                    return None
+                y = green_edge(frame, xid, 720)
+                if not accept(y):
+                    DETAIL = "720px deck edge unavailable" if y is None else f"720px deck edge {y}"
+                    return None
+                return y
+
+            base_720 = wait(lambda: exact_720_edge(lambda y: y == 83))
+            keys("ctrl+shift+a")
+            wait(lambda: exact_720_edge(lambda y: y == base_720 + 44 + 32 * 6))
+            first = base_720 + 42
+            highlighted("Elm Signal", "Elm Signal", 720, row_top=first + 4 * 32)
+            phase("tall 720px Search common loopback host query keeps all six results")
+            write("127")
+            search_text("Elm Signal", base_720, "127", 720)
+            wait(lambda: exact_720_edge(lambda y: y == base_720 + 44 + 32 * 6))
+            keys("Up", "Up")
+            highlighted("Cedar Signal", "Elm Signal", 720, row_top=first + 2 * 32)
+            last_top = first + 5 * 32
+
+            def sixth_tall():
+                global DETAIL
+                if not exact_720_edge(lambda y: y == base_720 + 44 + 32 * 6):
+                    return None
+                row = frame.capture(xid, 720, 9, last_top, 235, 28)
+                if text_tokens(row, 7) != ["fawn"]:
+                    DETAIL = "six rows painted but the full sixth native caption was not recognized"
+                    return None
+                return row
+
+            phase("full sixth stock caption before shrinking same picker")
+            tall_last = wait(sixth_tall)
+
+            def exact_short_last():
+                global DETAIL
+                if not same_source("Elm Signal") or frame.bounds(xid) != (720, 300, 24):
+                    DETAIL = "short owner, source or native client rectangle changed"
+                    return False
+                visible = 300 - last_top
+                if not 8 <= visible <= 20 or last_top + 28 <= 300:
+                    DETAIL = f"calibrated sixth y={last_top} cannot witness split caption at y=300"
+                    return False
+                sliver = frame.capture(xid, 720, 9, last_top, 235, visible)
+                if not partial_caption(tall_last, sliver):
+                    matches = sum(a == b for a, b in zip(tall_last, sliver))
+                    DETAIL = (f"sixth y={last_top}..{last_top + 28}, short edge=300: "
+                              f"{matches}/{visible} exact raster scanlines, "
+                              f"{len(caption_ink(sliver))} short ink pixels")
+                    return False
+                return True
+
+            phase("720x300 same focused Search and early highlight after shrinking")
+            resize(720, 300)
+            highlighted("Cedar Signal", "Elm Signal", 720, 300, row_top=first + 2 * 32)
+            # Resizing revokes the tall Pin receipt; Search now begins at x=8.
+            search_text("Elm Signal", base_720, "127", 720, 300, start=8)
+            phase("positive native sixth caption cut at the short client edge")
+            wait(exact_short_last)
+            traffic()
+            phase("short physical Page Up works for a genuinely visible endpoint")
+            keys("Page_Up")
+            highlighted("Amber Signal", "Elm Signal", 720, 300, row_top=first)
+            search_text("Elm Signal", base_720, "127", 720, 300, start=8)
+            wait(exact_short_last)
+            phase("short Page Down cannot move focus/selection to the clipped endpoint")
+            keys("Page_Down")
+            highlighted("Amber Signal", "Elm Signal", 720, 300, row_top=first, unchanged=True)
+            search_text("Elm Signal", base_720, "127", 720, 300, start=8)
+            stays(exact_short_last)
+            traffic()
+            phase("Escape restores same live source after the short check")
+            keys("Escape")
+            resize(width)
+            wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
+
         keys("alt+F4")
         assert proc.wait(timeout=12) == 0
         traffic()
