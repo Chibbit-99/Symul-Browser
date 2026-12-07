@@ -146,8 +146,19 @@ owned_window() {
 key() { owned_window && xdo key --clearmodifiers "$@"; }
 point() { owned_window && xdo mousemove --window "$window" "$1" "$2" && owned_window; }
 title() { owned_window && [[ "$(xdo getwindowname "$window")" == "Symul | $1" ]]; }
+# Map the exact tested web-deck width to the owned client around it.
+split_rail=168
+split_client_width() {
+  case "$1" in
+    1000|920) printf '%s\n' "$(($1 + split_rail))" ;;
+    489|488|487|320) printf '%s\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
 width_is() {
-  owned_window && [[ "$(xdo getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}')" == "$1" ]]
+  local expected_client
+  expected_client="$(split_client_width "$1")" || return 1
+  owned_window && [[ "$(xdo getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}')" == "$expected_client" ]]
 }
 has_line() { grep -xFq -- "$1" "$case_root/browser.log"; }
 no_wrong_projection() {
@@ -184,6 +195,7 @@ if not 0 < xid < 2**32 or mode not in {"address-a", "address-b", "resized", "bas
 if mode in {"base", "released", "second", "key"} and not 42 <= edge <= 218:
     raise SystemExit(1)
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
+RAIL = 168
 x = c.CDLL("libX11.so.6")
 ptr, win, uint, num = c.c_void_p, c.c_ulong, c.c_uint, c.c_int
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -220,15 +232,20 @@ try:
     if not x.XGetGeometry(d, xid, *map(c.byref, parts)):
         raise SystemExit(1)
     _, _, _, width, height, _, depth = [part.value for part in parts]
-    if (width, height, depth) != ((920 if mode == "resized" else 1000), 650, 24):
+    deck_width = 920 if mode == "resized" else 1000
+    if (width, height, depth) != (deck_width + RAIL, 650, 24):
+        raise SystemExit(1)
+    rail_pixels = sample(RAIL - 4, 300, 4, 8)
+    if rail_pixels[0] not in (0xDEE1E6, 0x1F1F23) or rail_pixels != [rail_pixels[0]] * 32:
         raise SystemExit(1)
     if mode in {"address-a", "address-b"}:
         # Calibrate with each actual single active pane. The stock split
         # edge probe deliberately recognizes only green A, not blue B.
         background = GREEN if mode == "address-a" else BLUE
-        if sample(4, 300, 8, 8) != [background] * 64:
+        if sample(RAIL, 300, 8, 8) != [background] * 64:
             raise SystemExit(1)
-        pixels = sample(345, 10, 580, 24)
+        # Actual wide address editor, below the new titlebar (y=36).
+        pixels = sample(180, 47, 580, 24)
         # A solid/empty address crop cannot calibrate the native witness.
         if len(set(pixels)) < 8:
             raise SystemExit(1)
@@ -239,22 +256,22 @@ try:
     elif mode == "resized":
         # 920px keeps the held pointer inside the right pane. Require the
         # whole resized pair, not merely an X11 window size or left color.
-        stripe = sample(4, 42, 4, 188)
+        stripe = sample(RAIL + 4, 42, 4, 188)
         edge = next(
             (42 + dy for dy in range(179) if stripe[4 * dy:4 * dy + 40] == [GREEN] * 40),
             None,
         )
-        if edge is None:
+        if edge is None or sample(RAIL, edge, 4, 10) != [GREEN] * 40:
             raise SystemExit(1)
         expected = [GREEN] * 456 + [GUTTER] * 8 + [BLUE] * 456
         for row in (edge + 16, (edge + height) // 2, height - 12):
-            if sample(0, row, width, 1) != expected:
+            if sample(RAIL, row, deck_width, 1) != expected:
                 raise SystemExit(1)
     else:
         release = {"base": BLUE, "released": 0xF9D65C, "second": 0xA34AD3, "key": 0xA34AD3}[mode]
         key = 0xFA6E31 if mode == "key" else BLUE
-        if (sample(524, edge + 82, 12, 12) != [release] * 144
-                or sample(524, edge + 112, 12, 12) != [key] * 144):
+        if (sample(RAIL + 524, edge + 82, 12, 12) != [release] * 144
+                or sample(RAIL + 524, edge + 112, 12, 12) != [key] * 144):
             raise SystemExit(1)
 finally:
     x.XCloseDisplay(d)
@@ -307,10 +324,11 @@ stable_address() {
   return 1
 }
 apply_geometry() {
-  local width="$1" left="$2" right="$3" sample
-  owned_window && xdo windowsize "$window" "$width" 650 &&
+  local width="$1" left="$2" right="$3" sample client
+  client="$(split_client_width "$width")" || return 1
+  owned_window && xdo windowsize "$window" "$client" 650 &&
     wait_for 8 width_is "$width" && wait_for 8 edge_now &&
-    point "$((width / 2))" "$((edge - 15))" && xdo click 1 &&
+    point "$((client / 2))" "$((edge - 15))" && xdo click 1 &&
     wait_for 8 geometry "$width" "$left" "$right" || return 1
   # Require three successful settled paint samples (not one fleeting frame).
   for sample in 1 2; do
@@ -400,7 +418,7 @@ PY
   browser=$!
   wait_for 24 get_start_window
   xdo windowactivate --sync "$window"
-  owned_window && xdo windowsize "$window" 1000 650 && wait_for 8 width_is 1000 || return 1
+  owned_window && xdo windowsize "$window" "$(split_client_width 1000)" 650 && wait_for 8 width_is 1000 || return 1
   navigate a A
   key ctrl+t && wait_for 8 title Start || return 1
   navigate b B
@@ -422,25 +440,25 @@ PY
   wait_for 8 edge_now && wait_for 8 paint_sample base
 
   phase='existing late-focus fence, exact left owner and physical right down'
-  point 500 "$((edge - 15))" && xdo click 1 || return 1
+  point "$(((1000 + split_rail) / 2))" "$((edge - 15))" && xdo click 1 || return 1
   wait_for 8 has_line 'Split pointer: unrelated native peer focus left the toolbar on the left.'
   key ctrl+l
   wait_for 8 has_line 'Split pointer: native chrome action fenced while peer focus was unrelated.'
-  point 500 "$((edge - 15))" && xdo click 1 || return 1
+  point "$(((1000 + split_rail) / 2))" "$((edge - 15))" && xdo click 1 || return 1
   wait_for 8 has_line 'Split pointer: left native owner restored for physical click.'
   [[ "$(stable_address address-a)" == "$a_address" ]]
-  point 752 "$((edge + 130))" && xdo mousedown 1 || return 1
+  point "$((split_rail + 752))" "$((edge + 130))" && xdo mousedown 1 || return 1
   held=1
   wait_for 8 has_line 'Split pointer: down witnessed while toolbar still belongs to the left.'
 
   phase='resize revokes the held press; return to the original measured pair'
-  owned_window && xdo windowsize "$window" 920 650 || return 1
+  owned_window && xdo windowsize "$window" "$(split_client_width 920)" 650 || return 1
   wait_for 8 geometry 920 456 456
   wait_for 8 has_line 'Split pointer recovery: native bounds revoked the original press.'
-  owned_window && xdo windowsize "$window" 1000 650 || return 1
+  owned_window && xdo windowsize "$window" "$(split_client_width 1000)" 650 || return 1
   wait_for 8 geometry 1000 496 496
   wait_for 8 edge_now
-  point 752 "$((edge + 130))"
+  point "$((split_rail + 752))" "$((edge + 130))"
 
   phase='old native Up drained; first trusted renderer release and left toolbar'
   owned_window && xdo mouseup 1 || return 1
@@ -451,9 +469,9 @@ PY
   title 'Split Geometry A' && geometry 1000 496 496 && no_wrong_projection && only_two_gets || return 1
 
   phase='explicit owned Apply; fresh physical Down cannot project the right toolbar'
-  point 500 "$((edge - 15))" && xdo click 1 || return 1
+  point "$(((1000 + split_rail) / 2))" "$((edge - 15))" && xdo click 1 || return 1
   wait_for 8 has_line 'Split pointer recovery: physical Apply rearmed the settled layout and restored left focus.'
-  point 752 "$((edge + 130))" && xdo mousedown 1 || return 1
+  point "$((split_rail + 752))" "$((edge + 130))" && xdo mousedown 1 || return 1
   held=1
   wait_for 8 has_line 'Split pointer recovery: newer down kept the toolbar on the left.'
   [[ "$(stable_address address-a)" == "$a_address" ]]

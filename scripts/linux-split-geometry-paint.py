@@ -6,6 +6,8 @@ import os
 import sys
 
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
+RAIL = 168
+RAIL_COLORS = (0xDEE1E6, 0x1F1F23)
 
 
 def main():
@@ -46,13 +48,22 @@ def main():
                               c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
             raise SystemExit("could not measure split fixture geometry")
         wide, tall = width.value, height.value
-        if wide not in (1000, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
+        if wide not in (1168, 1088, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
             raise SystemExit("unexpected split fixture geometry")
-        stripe = sample(4, 42, 4, 188)
+        deck_left = RAIL if wide in (1168, 1088) else 0
+        deck_width = wide - deck_left
+        stripe = sample(deck_left + 4, 42, 4, 188)
         edge = next((index + 42 for index in range(len(stripe) - 9)
                      if all(pixel == GREEN for row in stripe[index:index + 10] for pixel in row)), None)
         if edge is None:
             raise SystemExit("first fixture page has not painted")
+        if deck_left:
+            rail_pixels = sample(deck_left - 4, edge, 4, 10)
+            rail_color = rail_pixels[0][0]
+            if (rail_color not in RAIL_COLORS
+                    or any(pixel != rail_color for row in rail_pixels for pixel in row)
+                    or any(pixel != GREEN for row in sample(deck_left, edge, 4, 10) for pixel in row)):
+                raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
         if len(sys.argv) == 3:
             if sys.argv[2] != "edge":
                 raise SystemExit("unexpected split edge operation")
@@ -61,10 +72,10 @@ def main():
         expected_width, left_span, right_span = map(int, sys.argv[2:])
         expected = ([GREEN] * left_span + [GUTTER] * 8 + [BLUE] * right_span
                     if right_span else [GREEN] * left_span)
-        if expected_width != wide or len(expected) != wide:
+        if expected_width != deck_width or len(expected) != deck_width:
             raise SystemExit("split fixture width does not match the expected partition")
         for row in (edge + 16, (edge + tall) // 2, tall - 12):
-            pixels = sample(0, row, wide, 1)[0]
+            pixels = sample(deck_left, row, deck_width, 1)[0]
             if pixels != expected:
                 groups = [(f"{color:06x}", sum(1 for _ in span))
                           for color, span in groupby(pixels)]
