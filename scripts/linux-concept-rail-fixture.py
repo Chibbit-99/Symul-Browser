@@ -24,6 +24,16 @@ def insert_once(source, anchor, code):
     return source.replace(anchor, code + anchor)
 
 
+# The card's middle band spans x8..159; at x16 the native image slot starts.
+# Keep all 48 pixels of each fill probe inside the inset blank strip. The
+# unchanged stock hover/Close pointer locations are deliberately independent.
+FILL_PROBES = (
+    ("ALPHA = (104, 102, 8, 8)", "ALPHA = (10, 102, 6, 8)"),
+    ("BETA = (104, 138, 8, 8)", "BETA = (10, 138, 6, 8)"),
+    ("((105, 106), (105, 142),", "((12, 106), (12, 142),"),
+)
+
+
 MEASURE = r'''
 def _concept_face(rows, outside, inside):
     return (all(p == outside for p in rows[0][:5] + rows[0][-5:]
@@ -119,6 +129,10 @@ CLOSE = r'''
 
 
 def harness(stock):
+    for before, after in FILL_PROBES:
+        if stock.count(before) != 1:
+            raise RuntimeError("missing exact native rail fill probe")
+        stock = stock.replace(before, after)
     for anchor, content in (
         ("def exercise(", MEASURE),
         ('        PHASE = f"{theme}: Alpha hover, Beta remains active"', IDLE),
