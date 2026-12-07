@@ -34,6 +34,8 @@ mod navigation;
 #[cfg(test)]
 pub(super) mod offline_save_fixture;
 mod page_status;
+#[cfg(test)]
+pub(super) mod private_context_cancel_fixture;
 mod site_receipt;
 #[cfg(test)]
 mod split_focus_fixture;
@@ -82,6 +84,8 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let destination = if let Some(initial) = window_fullscreen_fixture::prepare_primary()? {
         initial
     } else if let Some(initial) = window_lifetime_fixture::prepare_primary()? {
+        initial
+    } else if let Some(initial) = private_context_cancel_fixture::prepare_primary()? {
         initial
     } else if let Some(initial) = offline_save_fixture::prepare_primary()? {
         initial
@@ -305,6 +309,8 @@ wrap_window_delegate! {
                 inconsistent("native window creation omitted its window");
             };
             self.owner.created(window);
+            #[cfg(test)]
+            private_context_cancel_fixture::window_created();
             let installed = self.tabs.install(window, &self.destination);
             #[cfg(test)]
             let installed = installed.filter(|_| {
@@ -340,6 +346,10 @@ wrap_window_delegate! {
             if split_focus_fixture::exclusive(window)
                 || split_pointer_fixture::blocks_accelerator(window, command)
             {
+                return 1;
+            }
+            #[cfg(test)]
+            if private_context_cancel_fixture::accelerator(&self.owner, &self.tabs, window, command) {
                 return 1;
             }
             i32::from(if command == navigation::FOCUS_ADDRESS {
@@ -414,6 +424,7 @@ wrap_window_delegate! {
             }
             #[cfg(test)]
             {
+                private_context_cancel_fixture::window_destroyed();
                 history_fixture::note_window_destroyed();
                 offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();

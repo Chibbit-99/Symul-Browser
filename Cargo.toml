@@ -63,3 +63,10 @@ path = "src/linux_window_fullscreen_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-context-cancel-fixture"
+path = "src/linux_context_cancel_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
