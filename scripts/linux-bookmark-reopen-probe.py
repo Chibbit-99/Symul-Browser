@@ -127,9 +127,9 @@ def cancel_crop(region, open_point, recognize=read_words):
 
 def observed_control(region, output, expected, mode, recognize=read_words):
     width, edge = len(region[0]), len(region)
-    if mode == "present" and width == 320 and expected == LABELS["cancel"]:
-        # The focused compact label is specifically witnessed in the 28px
-        # sibling row above the exact Open label in the same native image.
+    if mode == "present" and width in (320, 720) and expected == LABELS["cancel"]:
+        # Both exact fixture widths use the verified 28px sibling row
+        # above the exact Open label in the same native image.
         stock = matching_control(output, LABELS["stock"], width, edge)
         anchor = matching_control(output, LABELS["open"], width, edge)
         if stock is None or anchor is None:

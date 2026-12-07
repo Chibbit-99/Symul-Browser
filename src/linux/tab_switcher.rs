@@ -29,6 +29,7 @@ const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
+const COUNT_BADGE_SIZE: i32 = 20;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
 const ROW_HOST_SEPARATOR: &str = " · ";
@@ -185,7 +186,9 @@ impl Picker {
         let concept_count =
             label_button_create(Some(&mut count_delegate), Some(&CefString::from("1")))?;
         concept_count.set_focusable(0);
-        concept_count.set_font_list(Some(&CefString::from("Arial, 10px")));
+        // Plain Chromium LabelButton starts with left-aligned content.
+        concept_count.set_horizontal_alignment(HorizontalAlignment::CENTER);
+        concept_count.set_font_list(Some(&CefString::from("Arial, Bold 11px")));
         let panel = panel_create(None)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -516,7 +519,10 @@ wrap_button_delegate! {
                     let width = (characters.min(42) as i32 * 6 + 34).clamp(88, 288);
                     Size { width, height: 26 }
                 }
-                SummaryKind::Count => Size { width: 18, height: 18 },
+                SummaryKind::Count => Size {
+                    width: COUNT_BADGE_SIZE,
+                    height: COUNT_BADGE_SIZE,
+                },
             }
         }
     }
