@@ -190,7 +190,15 @@ impl Titlebar {
             label_button_create(Some(&mut delegate), Some(&CefString::from("Symul Browser")))?;
         brand.set_focusable(0);
         brand.set_horizontal_alignment(HorizontalAlignment::LEFT);
-        brand.set_font_list(Some(&CefString::from("Arial, 12px")));
+        brand.set_font_list(Some(&CefString::from("Arial, Bold 12px")));
+        // Native button insets leave insufficient room beside the 20px icon.
+        // A zero border preserves the native content and hit bounds.
+        brand.set_insets(Some(&Insets::default()));
+        title.set_insets(Some(&Insets {
+            left: 4,
+            ..Insets::default()
+        }));
+        count.set_insets(Some(&Insets::default()));
         set_icon(&brand, true);
         panel.add_child_view(Some(&mut View::from(&brand)));
         let card = panel_create(None)?;
@@ -243,7 +251,7 @@ wrap_panel_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 0, height: TITLE_HEIGHT }
+            Size { width: 1, height: TITLE_HEIGHT }
         }
     }
     impl PanelDelegate {}

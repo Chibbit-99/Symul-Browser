@@ -275,6 +275,35 @@ def word_box(rows, left, top, label):
         raise SystemExit("expected complete native control text")
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
+def badge_digit(rows, expected):
+    # The old body passed before this point. Independently identify the
+    # exact native blue badge, excluding the app icon and adjacent title.
+    blue = [(x, y) for y, row in enumerate(rows) for x, px in enumerate(row)
+            if px == 0x1A73E8]
+    if len(blue) < 260:
+        raise SystemExit("native tab count badge did not paint")
+    lx, rx = min(x for x, _ in blue), max(x for x, _ in blue) + 1
+    ty, by = min(y for _, y in blue), max(y for _, y in blue) + 1
+    if rx - lx != 18 or by - ty != 18 or not (3 <= lx and rx <= len(rows[0]) - 3):
+        raise SystemExit("count is not an isolated complete native badge")
+    # Keep antialias coverage instead of thresholding the tiny digit.
+    red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
+    max_red = max(max(row) for row in red)
+    if max_red < 225:
+        raise SystemExit("native count contains no light glyph")
+    scale = 4
+    gray = b"".join(bytes(value for level in row for value in
+                         [255 - max(0, level - 26) * 255 // (max_red - 26)] * scale) * scale
+                    for row in red)
+    data = f"P5\n{18*scale} {18*scale}\n255\n".encode("ascii") + gray
+    response = subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", "10", "-c", "tessedit_char_whitelist=123456"],
+        input=data, capture_output=True, timeout=2, check=True,
+    )
+    if response.stdout.decode().strip() != expected:
+        raise SystemExit("native tab count glyph did not match the exact expected digit")
+
+
 try:
     root, dx, dy = wid(), ii(), ii()
     width, height, border, depth = uu(), uu(), uu(), uu()
@@ -307,7 +336,11 @@ try:
             title = sys.argv[4]
             if not re.fullmatch("[a-z]{1,24}", title):
                 raise SystemExit("invalid synthetic title")
-            word_box(pixels(153, 5, 88, 26), 153, 5, title)
+            # The 16px concept icon and the count are separate native
+            # paints. The middle crop must contain the complete title only.
+            word_box(pixels(169, 5, 62, 26), 169, 5, title)
+        if mode == "count":
+            badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
         if mode == "row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
             if not 0 <= ordinal < 3 or not re.fullmatch("[a-z]{1,24}", label):
@@ -403,8 +436,9 @@ key "$primary" ctrl+t && wait_for 10 title "$primary" Start ||
   diagnostic_failure 'Ctrl+T or new Start title failed after Beta.'
 phase='third loopback page and real paint'
 visit "$primary" /cedar 'Cedar Page' &&
-  wait_for 8 probe "$primary" 900 wide cedarpage >/dev/null ||
-  diagnostic_failure 'Third visit or actual branded card, toolbar and clipped content not observed.'
+  wait_for 8 probe "$primary" 900 wide cedarpage >/dev/null &&
+  wait_for 8 probe "$primary" 900 count 3 >/dev/null ||
+  diagnostic_failure 'Third visit or actual branded card, count, toolbar and clipped content not observed.'
 emit_before_exit
 for item in '0 alphapage' '1 betapage' '2 cedarpage'; do
   read -r slot label <<<"$item"
