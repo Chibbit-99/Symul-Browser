@@ -273,7 +273,11 @@ def word_box(rows, left, top, label):
     lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
     rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
     if not (2*scale <= lx < rx <= (width-2)*scale and scale <= ty < by <= (height-1)*scale):
-        raise SystemExit("expected complete native control text")
+        raise SystemExit(
+            f"incomplete native control text: mode={mode}, width={expected_width}, "
+            f"crop=({left},{top},{width},{height}), "
+            f"ocr_box_4x=({lx},{ty},{rx},{by})"
+        )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
 try:
@@ -308,8 +312,11 @@ try:
             if edge != base + 102:
                 raise SystemExit(f"wrong Menu height: {edge-base}")
             if mode in ("on", "off") and expected_width == 616:
-                print(*word_box(pixels(448, edge-62, 148, 23),
-                                448, edge-62, "tabsuggestions"+mode))
+                # Keep the entire 30px-tall last control in the action row.
+                # The preceding Recent ends at x438; this crop spans the
+                # setting and its untouched side gaps, not another caption.
+                print(*word_box(pixels(440, edge-66, 156, 30),
+                                440, edge-66, "tabsuggestions"+mode))
             elif mode == "cutoff" and expected_width == 615:
                 if any(p != 0xF3F2F8 for row in pixels(454, edge-62, 135, 22) for p in row):
                     raise SystemExit("the exact otherwise empty settings area is not blank")
@@ -326,11 +333,14 @@ try:
                      for pos in (4, expected_width-8)]
             if strip[0] is None or strip[0] != strip[1]:
                 raise SystemExit(f"the owned tab-strip edges disagree: {strip}")
-            top = strip[0] - 30
+            top = strip[0] - 34
             expected = sys.argv[5]
-            if not 40 <= top <= 64 or not re.fullmatch("[a-z0-9]{1,48}", expected):
+            if not 36 <= top <= 60 or not re.fullmatch("[a-z0-9]{1,48}", expected):
                 raise SystemExit("invalid native row band or synthetic expectation")
-            print(*word_box(pixels(10, top, expected_width-20, 24), 10, top, expected))
+            # Isolate the entire one-row panel: 2px top inset, 28px native
+            # row, 4px bottom inset. Left-aligned text cannot be assumed to
+            # start safely inside an already inset crop; keep both 8px gutters.
+            print(*word_box(pixels(0, top, expected_width, 34), 0, top, expected))
         else:
             raise SystemExit("invalid fixture mode")
 finally:
@@ -377,22 +387,28 @@ no_rows() {
 }
 pointer_state() { probe "$1" 616 "$base" pointer "$old_x" "$old_y" "$2"; }
 hold_real_row() {
-  wait_for 8 closed "$1" 616 || return 1
+  wait_for 8 closed "$1" 616 || fail 'Missing the exact closed 616px page before holding a row.'
   base=$observed
   prepare_query "$1" 'Alpha Page' && wait_for 8 row_hit "$1" 616 "$base" "$alpha_label" ||
-    return 1
+    fail 'The exact default suggestion row did not paint before pressing.'
   old_x=$row_x
   old_y=$row_y
   at "$1" && xdo mousemove --window "$1" "$old_x" "$old_y" && pointer_state "$1" 0 ||
-    return 1
+    fail 'The exact suggestion row did not own the pointer before pressing.'
   held_window=$1
-  xdo mousedown 1 && pointer_state "$1" 1
+  xdo mousedown 1 && pointer_state "$1" 1 ||
+    fail 'Button1 was not held on the measured original suggestion row.'
 }
 turn_off_while_held() {
-  at "$1" && xdo key alt+f && wait_for 8 menu_hit "$1" "$base" on &&
-    # New -> Find -> Tabs -> Links -> Recently closed -> Tab suggestions.
-    at "$1" && xdo key Tab Tab Tab Tab Tab Return &&
-    wait_for 8 menu_hit "$1" "$base" off && pointer_state "$1" 1
+  at "$1" && xdo key alt+f && wait_for 8 menu_hit "$1" "$base" on ||
+    fail 'The exact Menu On control did not paint after holding the old row.'
+  # New -> Find -> Tabs -> Links -> Recently closed -> Tab suggestions.
+  at "$1" && xdo key Tab Tab Tab Tab Tab Return ||
+    fail 'Could not deliver the physical Off keyboard sequence while held.'
+  wait_for 8 menu_hit "$1" "$base" off ||
+    fail 'The exact Menu Off control did not paint after the physical keyboard sequence.'
+  pointer_state "$1" 1 ||
+    fail 'The original Button1 press did not remain held after observing Off.'
 }
 
 phase='seed a normal wide window with one matching background page'
