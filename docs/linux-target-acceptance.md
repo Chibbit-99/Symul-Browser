@@ -172,6 +172,44 @@ VM with `sudo apt remove symul`; require package-owned executable, runtime
 and desktop entry to disappear with no unexpected writes to the ordinary
 user's home. Restore the snapshot before the next variant.
 
+### Installed runtime mapping witness
+
+Collect this evidence inside the installed fixture, before normal close and
+without an intervening package replacement. The layout above is proposed:
+both a separate launcher and a single installed application ELF with reviewed
+pre-main loading remain provisional. The process and mapping checks apply
+to either design; the portable launcher is unchanged.
+
+- Tie observations to the actual ordinary-user fixture launch. Record the
+  browser's PID and start time and the observed parent links and start times
+  of its zygote, renderer and service processes. Confirm identities before
+  and after sampling so a reused PID or a reparented process is not silently
+  attributed to the fixture. Use only the bounded launched tree, not other
+  user processes; record which roles and links were actually observed. A
+  zygote can fork a helper that inherits mappings without executing a new
+  binary. An executable path match alone does not identify its loaded CEF
+  library.
+- During the real local HTTP fixture, compare executable, file-backed
+  `libcef.so` mappings in each witnessed process with the independently
+  reviewed installed file. Use the device major/minor and inode from
+  [`/proc/<pid>/maps`](https://docs.kernel.org/filesystems/proc.html)
+  and the installed file's matching `stat` identity; verify the expected
+  installed pathname is not marked `(deleted)`. Bind that identity to the approved
+  installed file's SHA-256, measured for this fixture with the same file
+  identity before and after the observation. A matching name or
+  `/proc/<pid>/exe` is not a substitute. This is installed acceptance
+  evidence, not a requirement to hash the library at ordinary browser
+  startup.
+- A stable, readable required process with no matching executable CEF
+  mapping, a deleted mapping, an unexpected CEF file or conflicting map
+  identity fails this witness. If a role cannot be observed, the identity
+  changes during sampling or the default policy denies access, record
+  `unavailable` and why, not a pass or a proven mismatch. Leave affected
+  coverage unverified; do not elevate the fixture, change ptrace or kernel
+  policy, or relax the browser sandbox. Report the bounded evidence by observed role,
+  not raw maps or command lines; success is not evidence about all helpers
+  or all sandbox layers.
+
 Report real install, normal-user native launch and removal separately for
 each exact distro/version/asset digest. Until those are observed, mark
 `.deb` **not verified**. No apt repository, automatic install, publication
