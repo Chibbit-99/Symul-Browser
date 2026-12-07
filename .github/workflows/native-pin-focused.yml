@@ -1,14 +1,14 @@
-name: Verify focused native tab pin actions
+name: Verify focused native tab pin isolation
 
 on:
   push:
-    branches: [dot/native-pin-focused]
+    branches: [dot/native-pin-stale-sibling]
 
 permissions:
   contents: read
 
 concurrency:
-  group: symul-native-pin-focused-${{ github.ref }}
+  group: symul-native-pin-sibling-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -46,4 +46,4 @@ jobs:
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
           ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
-          xvfb-run -a -s '-screen 0 2304x900x24 -nolisten tcp -dpi 96' bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --stale-resize
+          xvfb-run -a -s '-screen 0 2304x900x24 -nolisten tcp -dpi 96' bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --stale-sibling
