@@ -1,4 +1,5 @@
 name: Verify focused native tab pin actions
+# The held Search classifier must prove both native widths before any release.
 
 on:
   push:
