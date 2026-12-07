@@ -4,6 +4,7 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::num::NonZeroU64;
+use std::sync::{Arc, Weak};
 
 pub mod address_completion;
 pub mod address_suggestions;
@@ -106,6 +107,32 @@ pub struct ActivePinPlan {
     inner: tab_pins::PinPlan,
 }
 
+/// A provisional identity in one Chrome model, not a live tab, native
+/// browser ticket, or permission to navigate. Dropping it releases the
+/// portable slot; the adapter must manage any native reservation separately.
+#[derive(Debug)]
+#[must_use = "keep the token until committing or aborting the inactive tab"]
+pub struct InactiveTabReservation {
+    id: TabId,
+    identity: Arc<()>,
+}
+
+impl InactiveTabReservation {
+    /// A non-reused ID for correlating a provisional tab with the adapter.
+    /// No selection or visible tab operation recognizes it until committed.
+    pub fn id(&self) -> TabId {
+        self.id
+    }
+}
+
+#[derive(Debug)]
+struct PendingInactiveTab {
+    identity: Weak<()>,
+    source: TabId,
+    strip_revision: u64,
+    capacity: usize,
+}
+
 /// A single window's tabs, in strip order.
 #[derive(Debug, Default)]
 pub struct Chrome {
@@ -115,19 +142,104 @@ pub struct Chrome {
     strip_revision: u64,
     switcher: Option<Switcher>,
     focus: Option<FocusRequest>,
+    inactive_tab: Option<PendingInactiveTab>,
 }
 
 impl Chrome {
-    /// Open a tab without reusing the identity of a previously closed tab.
-    pub fn open_tab(&mut self, title: &str) -> Option<TabId> {
+    /// Hold one slot at the caller's tab limit without changing the live
+    /// strip, selection or pending focus. Only a window with a selected tab
+    /// and no open switcher can stage an inactive tab.
+    pub fn reserve_inactive_tab(&mut self, capacity: usize) -> Option<InactiveTabReservation> {
+        let source = self.active?;
+        if self.switcher.is_some()
+            || self.live_reservation().is_some()
+            || self.tabs.len() >= capacity
+            || self.strip_revision == u64::MAX
+        {
+            return None;
+        }
+        let id = self.issue_tab_id()?;
+        let identity = Arc::new(());
+        self.inactive_tab = Some(PendingInactiveTab {
+            identity: Arc::downgrade(&identity),
+            source,
+            strip_revision: self.strip_revision,
+            capacity,
+        });
+        Some(InactiveTabReservation { id, identity })
+    }
+
+    /// Append an untitled inactive tab without changing the active tab,
+    /// existing order or focus. A stale source/strip never restores or evicts
+    /// anything. On failure the slot remains held until abort or token drop.
+    pub fn commit_inactive_tab(&mut self, reservation: &InactiveTabReservation) -> Option<TabId> {
+        let pending = self.exact_reservation(reservation)?;
+        if self.active != Some(pending.source)
+            || self.strip_revision != pending.strip_revision
+            || self.switcher.is_some()
+            || self.tabs.len() >= pending.capacity
+        {
+            return None;
+        }
+        self.inactive_tab = None;
+        self.append_tab(reservation.id, String::new());
+        self.advance_strip_revision();
+        Some(reservation.id)
+    }
+
+    /// Release only this exact provisional slot, even if the strip changed.
+    /// This does not close or select a live tab, and never recycles an ID.
+    pub fn abort_inactive_tab(&mut self, reservation: &InactiveTabReservation) -> bool {
+        if self.exact_reservation(reservation).is_none() {
+            return false;
+        }
+        self.inactive_tab = None;
+        true
+    }
+
+    fn live_reservation(&self) -> Option<&PendingInactiveTab> {
+        self.inactive_tab
+            .as_ref()
+            .filter(|pending| pending.identity.strong_count() != 0)
+    }
+
+    fn exact_reservation(
+        &self,
+        reservation: &InactiveTabReservation,
+    ) -> Option<&PendingInactiveTab> {
+        self.live_reservation().filter(|pending| {
+            std::ptr::eq(
+                pending.identity.as_ptr(),
+                Arc::as_ptr(&reservation.identity),
+            )
+        })
+    }
+
+    fn issue_tab_id(&mut self) -> Option<TabId> {
         let id = TabId(self.last_issued.checked_add(1)?);
         self.last_issued = id.0;
+        Some(id)
+    }
+
+    fn append_tab(&mut self, id: TabId, title: String) {
         self.tabs.push(Tab {
             id,
-            title: title.trim().to_owned(),
+            title,
             site_host: None,
             pinned: false,
         });
+    }
+
+    /// Open a tab without reusing the identity of a previously closed tab.
+    pub fn open_tab(&mut self, title: &str) -> Option<TabId> {
+        if self
+            .live_reservation()
+            .is_some_and(|pending| self.tabs.len().saturating_add(1) >= pending.capacity)
+        {
+            return None;
+        }
+        let id = self.issue_tab_id()?;
+        self.append_tab(id, title.trim().to_owned());
         self.active = Some(id);
         self.switcher = None;
         self.request_address_focus();
