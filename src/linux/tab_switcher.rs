@@ -8,7 +8,9 @@ use std::{
 use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
-use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tab_audio, tabs::Tabs};
+use super::{
+    appearance::ChromeAppearance, closed_pages::ReopenEntry, concept_titlebar, tab_audio, tabs::Tabs,
+};
 
 #[path = "work_tab_picker.rs"]
 mod work_tab_picker;
@@ -53,6 +55,8 @@ fn bidi_format(ch: char) -> bool {
 pub(super) struct Projection {
     caption: String,
     summary_name: String,
+    concept_title: String,
+    tab_count: usize,
     expanded: bool,
     muted: bool,
     rows: Vec<Row>,
@@ -123,6 +127,8 @@ pub(super) fn project(
     Projection {
         caption,
         summary_name,
+        concept_title: chrome.active_title.chars().take(42).collect(),
+        tab_count: chrome.tab_count,
         expanded,
         muted: sound_muted == Some(true),
         rows,
@@ -132,6 +138,8 @@ pub(super) fn project(
 #[derive(Clone)]
 pub(super) struct Picker {
     summary: LabelButton,
+    concept_summary: LabelButton,
+    concept_count: LabelButton,
     work: Rc<WorkPicker>,
     panel: Panel,
     header: Panel,
@@ -160,11 +168,25 @@ enum ResultTarget {
 
 impl Picker {
     pub(super) fn build(tabs: Weak<Tabs>, capacity: usize) -> Option<Self> {
-        let mut summary_delegate = SummaryButton::new(tabs.clone());
+        let mut summary_delegate = SummaryButton::new(tabs.clone(), SummaryKind::Compact);
         let summary = label_button_create(
             Some(&mut summary_delegate),
             Some(&CefString::from("Search tabs")),
         )?;
+        let mut title_delegate = SummaryButton::new(tabs.clone(), SummaryKind::Title);
+        let concept_summary = label_button_create(
+            Some(&mut title_delegate),
+            Some(&CefString::from("Start")),
+        )?;
+        concept_summary.set_focusable(1);
+        concept_summary.set_horizontal_alignment(HorizontalAlignment::LEFT);
+        concept_summary.set_font_list(Some(&CefString::from("Arial, 11px")));
+        concept_titlebar::set_icon(&concept_summary, false);
+        let mut count_delegate = SummaryButton::new(tabs.clone(), SummaryKind::Count);
+        let concept_count =
+            label_button_create(Some(&mut count_delegate), Some(&CefString::from("1")))?;
+        concept_count.set_focusable(0);
+        concept_count.set_font_list(Some(&CefString::from("Arial, 10px")));
         let panel = panel_create(None)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -249,6 +271,8 @@ impl Picker {
         let work = Rc::new(WorkPicker::new(tabs, &panel, &header, &new_tab));
         Some(Self {
             summary,
+            concept_summary,
+            concept_count,
             work,
             panel,
             header,
@@ -266,6 +290,10 @@ impl Picker {
         strip.add_child_view(Some(&mut View::from(&self.summary)));
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(TOGGLE, KEY_A, 1, 1, 0, 1);
+    }
+
+    pub(super) fn concept_titlebar(&self) -> Option<concept_titlebar::Titlebar> {
+        concept_titlebar::Titlebar::build(self.concept_summary.clone(), self.concept_count.clone())
     }
 
     pub(super) fn work(&self) -> Rc<WorkPicker> {
@@ -313,7 +341,11 @@ impl Picker {
     }
 
     pub(super) fn focus_summary(&self) {
-        self.summary.request_focus();
+        if self.concept_summary.is_drawn() != 0 {
+            self.concept_summary.request_focus();
+        } else {
+            self.summary.request_focus();
+        }
     }
 
     pub(super) fn render(
@@ -334,6 +366,14 @@ impl Picker {
         self.summary
             .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
         appearance.apply_tab(&self.summary, view.expanded || view.muted);
+        self.concept_summary
+            .set_text(Some(&CefString::from(view.concept_title.as_str())));
+        self.concept_summary
+            .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
+        self.concept_count
+            .set_text(Some(&CefString::from(view.tab_count.to_string().as_str())));
+        self.concept_count
+            .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
         appearance.apply_tab_strip(&self.panel);
         appearance.apply_tab_strip(&self.header);
 
@@ -452,21 +492,41 @@ impl Picker {
     }
 }
 
+#[derive(Clone, Copy)]
+enum SummaryKind {
+    Compact,
+    Title,
+    Count,
+}
+
 wrap_button_delegate! {
     struct SummaryButton {
         tabs: Weak<Tabs>,
+        kind: SummaryKind,
     }
 
     impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: SUMMARY_WIDTH, height: 30 }
+        fn preferred_size(&self, view: Option<&mut View>) -> Size {
+            match self.kind {
+                SummaryKind::Compact => Size { width: SUMMARY_WIDTH, height: 30 },
+                SummaryKind::Title => {
+                    let characters = view
+                        .and_then(|view| view.as_button())
+                        .and_then(|button| button.as_label_button())
+                        .map_or(0, |label| CefString::from(&label.text()).to_string().chars().count());
+                    let width = (characters.min(42) as i32 * 6 + 34).clamp(88, 288);
+                    Size { width, height: 26 }
+                }
+                SummaryKind::Count => Size { width: 18, height: 18 },
+            }
         }
     }
 
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            if let (Some(tabs), Some(window)) =
-                (self.tabs.upgrade(), button.and_then(|button| button.window()))
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && button.is_drawn() != 0
+                && let Some(window) = button.window()
             {
                 tabs.toggle_switcher(&window);
             }

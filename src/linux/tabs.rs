@@ -23,6 +23,7 @@ use super::{
     bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
     bookmark_startup::BookmarkPreview,
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
+    concept_titlebar::{self, Titlebar},
     content_deck,
     find_bar::{self, FindBar},
     focus_owner::CycleFocus,
@@ -38,6 +39,7 @@ use super::{
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
     tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
+    vertical_tab_rail::Rail,
     window_lifetime::{BrowserTicket, WindowId},
     window_lifetime_host::{self, WindowOwner},
 };
@@ -83,6 +85,13 @@ pub(super) struct OpenPageTarget {
     ticket: BrowserTicket,
     document: u64,
     generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RailCloseReceipt {
+    browser_id: i32,
+    rail_epoch: u64,
+    document_generation: u64,
 }
 
 #[derive(Default)]
@@ -220,6 +229,10 @@ pub(super) struct Tabs {
     appearance: Cell<ChromeAppearance>,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
+    concept_titlebar: RefCell<Option<Titlebar>>,
+    vertical_rail: RefCell<Option<Rc<Rail>>>,
+    rail_close_pending: Cell<bool>,
+    concept_painted: Cell<bool>,
     address_suggestions: RefCell<Option<Rc<SuggestionList>>>,
     app_menu: RefCell<Option<AppMenu>>,
     focus_timer: RefCell<Option<Rc<FocusPanel>>>,
@@ -249,7 +262,8 @@ impl Tabs {
     }
 
     pub(super) fn install(self: &Rc<Self>, window: &Window, initial_address: &str) -> Option<()> {
-        let navigation = navigation::toolbar(window, Rc::downgrade(self))?;
+        let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
+        let navigation = navigation::toolbar(window, Rc::downgrade(self), menu.concept_trigger())?;
         let suggestions = SuggestionList::build(Rc::downgrade(self))?;
         let strip = panel_create(None)?;
         strip.set_id(TAB_STRIP);
@@ -266,7 +280,8 @@ impl Tabs {
             ..BoxLayoutSettings::default()
         }))?;
         let picker = Picker::build(Rc::downgrade(self), MAX_TABS)?;
-        let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
+        let titlebar = picker.concept_titlebar()?;
+        let rail = Rail::build(Rc::downgrade(self))?;
         let owner = Rc::downgrade(self);
         let capture = Rc::downgrade(self);
         let capture_bulk = Rc::downgrade(self);
@@ -301,6 +316,9 @@ impl Tabs {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        titlebar.attach(window);
+        *self.concept_titlebar.borrow_mut() = Some(titlebar);
+        *self.vertical_rail.borrow_mut() = Some(Rc::clone(&rail));
         window.add_child_view(Some(&mut View::from(&navigation)));
         suggestions.attach(window);
         *self.address_suggestions.borrow_mut() = Some(suggestions);
@@ -315,9 +333,19 @@ impl Tabs {
         *self.find_bar.borrow_mut() = Some(find_bar);
         page_status::attach(window)?;
         blocked_attachment::attach(window)?;
+        let body = panel_create(None)?;
+        let body_layout = body.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        rail.attach(&body);
         let mut deck_view = View::from(&deck);
-        window.add_child_view(Some(&mut deck_view));
-        column.set_flex_for_view(Some(&mut deck_view), 1);
+        body.add_child_view(Some(&mut deck_view));
+        body_layout.set_flex_for_view(Some(&mut deck_view), 1);
+        let mut body_view = View::from(&body);
+        window.add_child_view(Some(&mut body_view));
+        column.set_flex_for_view(Some(&mut body_view), 1);
         window.set_accelerator(NEW_TAB, 84, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_TAB, 9, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_PREVIOUS, 9, 1, 1, 0, 1);
@@ -1504,6 +1532,101 @@ impl Tabs {
         }
         self.present(window, true);
         Some(())
+    }
+
+    fn rail_control_receipt(
+        &self,
+        window: &Window,
+        id: TabId,
+        hit: &Button,
+        close: bool,
+    ) -> Option<RailCloseReceipt> {
+        if currently_on(ThreadId::UI) == 0 || self.destroyed.get() || window.is_valid() == 0
+            || window.is_closed() != 0 || window.is_active() == 0 || !concept_titlebar::fits(window)
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return None;
+        }
+        let owner = self.window_owner.get().filter(|owner| owner.is_normal() && owner.owns(window))?;
+        let index = {
+            let model = self.model.try_borrow().ok()?;
+            if model.switcher_view().is_some() {
+                return None;
+            }
+            let model = model.view(u32::MAX);
+            if close && model.active != Some(id) {
+                return None;
+            }
+            model.visible_tabs.iter().position(|tab| tab.id() == id)?
+        };
+        // Preserve the stock retry-after-cancel close path for the same
+        // active tab, but never activate a tab whose close is unresolved.
+        let pending = self.tab_closes.try_borrow().ok()?.get(&id).copied();
+        if pending.is_some() && !(close && pending == Some(TabClose::Requested)) {
+            return None;
+        }
+        let (view, ticket) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == id)?;
+            (live.view.clone(), live.ticket?)
+        };
+        let mut deck = window.view_for_id(CONTENT_DECK)?;
+        let mut owner_view = View::from(window);
+        if !self.browsers.try_borrow().ok()?.contains(&id)
+            || view.is_valid() == 0
+            || view.is_attached() == 0
+            || view.window()?.is_same(Some(&mut owner_view)) == 0
+            || view.parent_view()?.is_same(Some(&mut deck)) == 0
+        {
+            return None;
+        }
+        let mut browser = view.browser()?;
+        let browser_id = browser.identifier();
+        let mut native = View::from(&view);
+        if browser.is_valid() == 0 || !owner.has_browser(ticket, browser_id)
+            || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut native)) == 0
+            || (close && (view.is_drawn() == 0
+                || window.view_for_id(navigation::ACTIVE_VIEW_ID)?.is_same(Some(&mut native)) == 0))
+        {
+            return None;
+        }
+        Some(RailCloseReceipt {
+            browser_id,
+            rail_epoch: self
+                .vertical_rail
+                .try_borrow()
+                .ok()?
+                .as_ref()?
+                .owned_hit(window, id, index, hit, close)?,
+            document_generation: self.link_generation.get(),
+        })
+    }
+
+    pub(super) fn activate_rail_control(
+        self: &Rc<Self>, window: &Window, id: TabId, hit: &Button, close: bool,
+    ) {
+        let Some(receipt) = self.rail_control_receipt(window, id, hit, close) else {
+            return;
+        };
+        if !close {
+            self.activate(window, id);
+        } else if receipt.document_generation != u64::MAX && !self.rail_close_pending.replace(true) {
+            // Removing this native row is never safe inside its own button callback.
+            let mut task = CloseRailTab::new(Rc::downgrade(self), id, hit.clone(), receipt);
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                self.rail_close_pending.set(false);
+            }
+        }
+    }
+
+    fn finish_rail_close(&self, id: TabId, hit: &Button, receipt: RailCloseReceipt) {
+        if self.rail_close_pending.replace(false)
+            && let Some(window) = hit.window()
+            && self.rail_control_receipt(&window, id, hit, true) == Some(receipt)
+        {
+            self.request_tab_close(&window);
+        }
     }
 
     pub(super) fn move_active_tab(
@@ -2736,6 +2859,10 @@ impl Tabs {
         drop(shelf);
         let menu = self.app_menu.borrow_mut().take();
         drop(menu); // the destroyed CEF window has already revoked its accelerators
+        let titlebar = self.concept_titlebar.borrow_mut().take();
+        drop(titlebar);
+        let rail = self.vertical_rail.borrow_mut().take();
+        drop(rail);
         let timer = self.focus_timer.borrow_mut().take();
         drop(timer); // delayed tickets never own this controller
         let picker = self.picker.borrow_mut().take();
@@ -2814,7 +2941,6 @@ impl Tabs {
         if window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN {
             self.revoke_open_page_copy(window);
         }
-        navigation::window_resized(window);
         self.dismiss_bookmark_create_review(window);
         if !focus_timer::fits(window)
             && let Some(timer) = self.focus_timer_panel()
@@ -2838,11 +2964,47 @@ impl Tabs {
             }
             self.update_labels(window);
         }
+        navigation::window_resized(window);
     }
 
     fn update_labels(&self, window: &Window) {
         let width = client_width(window);
         self.strip_width.set(width);
+        let concept = self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.is_normal() && owner.owns(window))
+            && concept_titlebar::fits(window);
+        let colors = self.appearance.get().concept();
+        let titlebar = self.concept_titlebar.borrow().clone();
+        if let Some(titlebar) = titlebar {
+            titlebar.present(concept, colors);
+        }
+        let rail = self.vertical_rail.borrow().clone();
+        if let Some(rail) = rail {
+            rail.show(concept, colors);
+            if concept {
+                let (active, rows) = {
+                    let model = self.model.borrow();
+                    let view = model.view(u32::MAX);
+                    let rows = view
+                        .visible_tabs
+                        .iter()
+                        .map(|tab| (tab.id(), tab.title().to_owned()))
+                        .collect::<Vec<_>>();
+                    (view.active, rows)
+                };
+                rail.present(&rows, active, colors);
+            }
+        }
+        if concept || self.concept_painted.get() {
+            let colors = concept.then_some(colors);
+            navigation::paint_concept(window, colors);
+            if let Some(menu) = self.menu() {
+                menu.set_concept(colors);
+            }
+            self.concept_painted.set(concept);
+        }
         let (active, caption, labels) = {
             let model = self.model.borrow();
             let strip = model.view(strip_model_width(width));
@@ -2871,6 +3033,9 @@ impl Tabs {
             .and_then(|view| view.as_panel());
         if let Some(tab_strip) = tab_strip {
             self.appearance.get().apply_tab_strip(&tab_strip);
+            if (tab_strip.is_visible() != 0) == concept {
+                tab_strip.set_visible(i32::from(!concept));
+            }
         }
         let buttons: Vec<_> = self
             .views
@@ -2911,6 +3076,23 @@ wrap_button_delegate! {
                 (self.tabs.upgrade(), button.and_then(|button| button.window()))
             {
                 tabs.activate(&window, self.id);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CloseRailTab {
+        tabs: Weak<Tabs>,
+        id: TabId,
+        hit: Button,
+        receipt: RailCloseReceipt,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_rail_close(self.id, &self.hit, self.receipt);
             }
         }
     }

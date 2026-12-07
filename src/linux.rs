@@ -14,6 +14,8 @@ use symul_chrome::TabId;
 mod address_suggestions;
 mod app_menu;
 mod appearance;
+mod concept_titlebar;
+mod vertical_tab_rail;
 mod blocked_attachment;
 mod bookmark_arguments;
 mod bookmark_create_intent;

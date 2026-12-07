@@ -5,6 +5,18 @@
 use cef::{ImplLabelButton, ImplView, LabelButton, Panel};
 use symul_chrome::appearance::{Rgb, Theme, ThemePreference};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct ConceptColors {
+    pub(super) titlebar: u32,
+    pub(super) toolbar: u32,
+    pub(super) hover: u32,
+    pub(super) field: u32,
+    pub(super) text: u32,
+    pub(super) border: u32,
+    pub(super) accent: u32,
+    pub(super) badge_text: u32,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub(super) struct ChromeAppearance {
     theme: Theme,
@@ -28,6 +40,32 @@ impl Default for ChromeAppearance {
 }
 
 impl ChromeAppearance {
+    pub(super) const fn concept(self) -> ConceptColors {
+        match self.theme {
+            Theme::Light => ConceptColors {
+                titlebar: 0xffde_e1e6,
+                toolbar: 0xffff_ffff,
+                hover: 0xffcf_d3da,
+                field: 0xfff1_f3f4,
+                text: 0xff20_2124,
+                border: 0xffda_dce0,
+                accent: 0xff1a_73e8,
+                badge_text: 0xffff_ffff,
+            },
+            Theme::Dark => ConceptColors {
+                titlebar: 0xff1f_1f23,
+                toolbar: 0xff35_363a,
+                hover: 0xff2b_2c30,
+                field: 0xff20_2124,
+                text: 0xffe8_eaed,
+                border: 0xff3c_4043,
+                accent: 0xff8a_b4f8,
+                // Retain readable text on the light blue dark-mode accent.
+                badge_text: 0xff20_2124,
+            },
+        }
+    }
+
     pub(super) const fn toggled(self) -> Self {
         Self {
             theme: match self.theme {

@@ -15,7 +15,8 @@ use url::Url;
 
 use super::{
     address_suggestions::Key as SuggestionKey,
-    tab_audio,
+    appearance::ConceptColors,
+    concept_titlebar, tab_audio,
     tabs::{Cycle, TabSelection, Tabs},
 };
 
@@ -26,6 +27,12 @@ const FORWARD: i32 = 104;
 const RELOAD: i32 = 105;
 pub(super) const FOCUS_ADDRESS: i32 = 106;
 const HOME: i32 = 107;
+const TOOLBAR: i32 = 920;
+const ADDRESS_SURROUND: i32 = 921;
+const CONCEPT_RULE: i32 = 922;
+const CONCEPT_NAV_OFFSET: i32 = 1_000;
+const CONCEPT_TRAILING: i32 = 923;
+const CONCEPT_TRAILING_WIDTH: i32 = 140;
 
 const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
@@ -47,6 +54,7 @@ const MAX_ADDRESS_BYTES: usize = 16 * 1024;
 const COMPACT_BELOW: i32 = 520;
 const WIDE_BUTTON_WIDTH: i32 = 76;
 const COMPACT_BUTTON_WIDTH: i32 = 38;
+const CONCEPT_BUTTON_WIDTH: i32 = 32;
 const CONTROL_HEIGHT: i32 = 34;
 const STATIC_BUTTONS: [(i32, &str, &str); 3] = [
     (BACK, "Back", "←"),
@@ -58,11 +66,14 @@ const STATIC_BUTTONS: [(i32, &str, &str); 3] = [
 enum Density {
     Wide,
     Compact,
+    Concept,
 }
 
 impl Density {
     fn for_width(width: i32) -> Self {
-        if (1..COMPACT_BELOW).contains(&width) {
+        if concept_titlebar::is_wide(width) {
+            Self::Concept
+        } else if (1..COMPACT_BELOW).contains(&width) {
             Self::Compact
         } else {
             Self::Wide
@@ -71,39 +82,107 @@ impl Density {
 
     fn for_window(window: &Window) -> Self {
         let width = window.client_area_bounds_in_screen().width;
-        Self::for_width(if width > 0 {
-            width
+        let density = Self::for_width(if width > 0 { width } else { window.size().width });
+        if density == Self::Concept && !concept_titlebar::is_presented(window) {
+            Self::Wide
         } else {
-            window.size().width
-        })
+            density
+        }
     }
 
     fn button_width(self) -> i32 {
         match self {
             Self::Wide => WIDE_BUTTON_WIDTH,
             Self::Compact => COMPACT_BUTTON_WIDTH,
+            Self::Concept => CONCEPT_BUTTON_WIDTH,
         }
     }
 
     fn label<'a>(self, wide: &'a str, compact: &'a str) -> &'a str {
         match self {
             Self::Wide => wide,
-            Self::Compact => compact,
+            Self::Compact | Self::Concept => compact,
         }
     }
 }
 
-pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
+pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> Option<Panel> {
+    let outer = panel_create(None)?;
+    outer.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 0,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
     let toolbar = panel_create(None)?;
+    toolbar.set_id(TOOLBAR);
     let mut address_delegate = AddressEditor::new(tabs.clone(), Cell::new(false), Rc::default());
     let address = textfield_create(Some(&mut address_delegate))?;
     address.set_id(ADDRESS);
     address.set_accessible_name(Some(&CefString::from("Address")));
     address.set_placeholder_text(Some(&CefString::from("Enter a web address")));
 
-    let row = toolbar.set_to_box_layout(Some(&BoxLayoutSettings {
+    let row = toolbar.set_to_box_layout(Some(&toolbar_layout(false)))?;
+
+    for (id, title) in [
+        (BACK, "Back"),
+        (FORWARD, "Forward"),
+        (RELOAD, LoadAction::Reload.label()),
+        (HOME, "Home"),
+    ] {
+        for concept in [false, true] {
+            let mut delegate = NavigationButton::new(tabs.clone(), id, concept);
+            let shown = if concept && id != RELOAD {
+                STATIC_BUTTONS
+                    .iter()
+                    .find(|&&(button_id, _, _)| button_id == id)?
+                    .2
+            } else {
+                title
+            };
+            let button = label_button_create(Some(&mut delegate), Some(&CefString::from(shown)))?;
+            button.set_id(if concept { id + CONCEPT_NAV_OFFSET } else { id });
+            set_button_name(&button, title);
+            button.set_enabled(0);
+            button.set_visible(i32::from(!concept));
+            toolbar.add_child_view(Some(&mut View::from(&button)));
+        }
+    }
+    let surround = panel_create(None)?;
+    surround.set_id(ADDRESS_SURROUND);
+    let surround_layout = surround.set_to_box_layout(Some(&surround_layout(false)))?;
+    let mut field = View::from(&address);
+    surround.add_child_view(Some(&mut field));
+    surround_layout.set_flex_for_view(Some(&mut field), 1);
+    let mut surround_view = View::from(&surround);
+    toolbar.add_child_view(Some(&mut surround_view));
+    row.set_flex_for_view(Some(&mut surround_view), 1);
+    let mut trailing_delegate = ConceptTrailing::new();
+    let trailing = panel_create(Some(&mut trailing_delegate))?;
+    trailing.set_id(CONCEPT_TRAILING);
+    trailing.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 6,
+        main_axis_alignment: AxisAlignment::END,
+        cross_axis_alignment: AxisAlignment::CENTER,
+        ..BoxLayoutSettings::default()
+    }))?;
+    trailing.add_child_view(Some(&mut View::from(menu)));
+    trailing.set_visible(0);
+    toolbar.add_child_view(Some(&mut View::from(&trailing)));
+    outer.add_child_view(Some(&mut View::from(&toolbar)));
+    let mut rule_delegate = ConceptRule::new();
+    let rule = panel_create(Some(&mut rule_delegate))?;
+    rule.set_id(CONCEPT_RULE);
+    rule.set_visible(0);
+    outer.add_child_view(Some(&mut View::from(&rule)));
+
+    window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
+    Some(outer)
+}
+
+fn toolbar_layout(concept: bool) -> BoxLayoutSettings {
+    BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: if concept { 4 } else { 6 },
         inside_border_insets: Insets {
             top: 6,
             left: 8,
@@ -112,27 +191,63 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>) -> Option<Panel> {
         },
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..BoxLayoutSettings::default()
-    }))?;
-
-    for (id, title) in [
-        (BACK, "Back"),
-        (FORWARD, "Forward"),
-        (RELOAD, LoadAction::Reload.label()),
-        (HOME, "Home"),
-    ] {
-        let mut delegate = NavigationButton::new(tabs.clone());
-        let button = label_button_create(Some(&mut delegate), Some(&CefString::from(title)))?;
-        button.set_id(id);
-        set_button_name(&button, title);
-        button.set_enabled(0);
-        toolbar.add_child_view(Some(&mut View::from(&button)));
     }
-    let mut field = View::from(&address);
-    toolbar.add_child_view(Some(&mut field));
-    row.set_flex_for_view(Some(&mut field), 1);
+}
 
-    window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
-    Some(toolbar)
+fn surround_layout(concept: bool) -> BoxLayoutSettings {
+    BoxLayoutSettings {
+        horizontal: 1,
+        inside_border_insets: Insets {
+            left: if concept { 12 } else { 0 },
+            right: if concept { 6 } else { 0 },
+            ..Insets::default()
+        },
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }
+}
+
+pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) {
+    let (toolbar, field, text, border) = appearance.map_or((0, 0, None, 0), |colors| {
+        (colors.toolbar, colors.field, Some(colors.text), colors.border)
+    });
+    for (id, color) in [(TOOLBAR, toolbar), (ADDRESS_SURROUND, field), (CONCEPT_RULE, border)] {
+        if let Some(view) = window.view_for_id(id) {
+            view.set_background_color(color);
+        }
+    }
+    for id in [BACK, FORWARD, RELOAD, HOME] {
+        if let Some(button) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
+            button.set_background_color(toolbar);
+            if let Some(text) = text {
+                button.set_enabled_text_colors(text);
+            }
+        }
+    }
+}
+
+wrap_panel_delegate! {
+    struct ConceptTrailing {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: CONCEPT_TRAILING_WIDTH, height: CONCEPT_BUTTON_WIDTH }
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
+wrap_panel_delegate! {
+    struct ConceptRule {}
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 0, height: 1 }
+        }
+    }
+
+    impl PanelDelegate {}
 }
 
 /// Reflow the existing controls without replacing the address field or
@@ -143,8 +258,41 @@ pub(super) fn window_resized(window: &Window) {
         return;
     };
     let expected_back = density.label(STATIC_BUTTONS[0].1, STATIC_BUTTONS[0].2);
-    if CefString::from(&back.text()).to_string() == expected_back {
+    let concept = density == Density::Concept;
+    let Some(rule) = window.view_for_id(CONCEPT_RULE) else {
         return;
+    };
+    let mode_changed = (rule.is_visible() != 0) != concept;
+    if !mode_changed && CefString::from(&back.text()).to_string() == expected_back {
+        return;
+    }
+    if mode_changed {
+        let (Some(toolbar), Some(surround), Some(mut editor), Some(trailing)) = (
+            window.view_for_id(TOOLBAR).and_then(|view| view.as_panel()),
+            window.view_for_id(ADDRESS_SURROUND).and_then(|view| view.as_panel()),
+            window.view_for_id(ADDRESS),
+            window.view_for_id(CONCEPT_TRAILING),
+        ) else {
+            return;
+        };
+        let (Some(row), Some(field)) = (
+            toolbar.set_to_box_layout(Some(&toolbar_layout(concept))),
+            surround.set_to_box_layout(Some(&surround_layout(concept))),
+        ) else {
+            return;
+        };
+        row.set_flex_for_view(Some(&mut View::from(&surround)), 1);
+        field.set_flex_for_view(Some(&mut editor), 1);
+        for id in [BACK, FORWARD, RELOAD, HOME] {
+            if let Some(legacy) = navigation_button(window, id) {
+                legacy.set_visible(i32::from(!concept));
+            }
+            if let Some(wide) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
+                wide.set_visible(i32::from(concept));
+            }
+        }
+        trailing.set_visible(i32::from(concept));
+        rule.set_visible(i32::from(concept));
     }
     for (id, wide, compact) in STATIC_BUTTONS {
         if let Some(button) = navigation_button(window, id) {
@@ -160,6 +308,11 @@ pub(super) fn window_resized(window: &Window) {
             present_load_button(&button, action, density);
         }
         button.invalidate_layout();
+    }
+    for id in [BACK, FORWARD, RELOAD, HOME] {
+        if let Some(wide) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
+            wide.invalidate_layout();
+        }
     }
     if let Some(toolbar) = back.parent_view() {
         toolbar.invalidate_layout();
@@ -494,14 +647,19 @@ fn sync_buttons(window: &Window, can_back: i32, can_forward: i32, loading: Optio
         (FORWARD, can_forward),
         (HOME, i32::from(loading.is_some())),
     ] {
-        if let Some(button) = window.view_for_id(id) {
-            button.set_enabled(enabled);
+        for offset in [0, CONCEPT_NAV_OFFSET] {
+            if let Some(button) = window.view_for_id(id + offset) {
+                button.set_enabled(enabled);
+            }
         }
     }
-    if let Some(button) = navigation_button(window, RELOAD) {
-        let action = LoadAction::for_loading(loading.unwrap_or(false));
-        present_load_button(&button, action, Density::for_window(window));
-        button.set_enabled(i32::from(loading.is_some()));
+    for offset in [0, CONCEPT_NAV_OFFSET] {
+        if let Some(button) = navigation_button(window, RELOAD + offset) {
+            let action = LoadAction::for_loading(loading.unwrap_or(false));
+            let density = if offset == 0 { Density::for_window(window) } else { Density::Concept };
+            present_load_button(&button, action, density);
+            button.set_enabled(i32::from(loading.is_some()));
+        }
     }
 }
 
@@ -868,14 +1026,19 @@ fn input_destination(input: &str) -> Option<Url> {
 wrap_button_delegate! {
     struct NavigationButton {
         tabs: Weak<Tabs>,
+        id: i32,
+        concept: bool,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, view: Option<&mut View>) -> Size {
-            let density = view
-                .and_then(|view| view.window())
-                .as_ref()
-                .map_or(Density::Wide, Density::for_window);
+            let density = if self.concept {
+                Density::Concept
+            } else {
+                view.and_then(|view| view.window())
+                    .as_ref()
+                    .map_or(Density::Wide, Density::for_window)
+            };
             Size { width: density.button_width(), height: CONTROL_HEIGHT }
         }
     }
@@ -883,12 +1046,15 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
             let Some(button) = button else { return };
             let Some(window) = button.window() else { return };
+            if button.is_drawn() == 0 || self.concept != concept_titlebar::is_presented(&window) {
+                return;
+            }
             let Some(webview) = content_view(&window) else { return };
             let Some(browser) = webview.browser() else { return };
             if browser.is_valid() == 0 {
                 return;
             }
-            let handled = match button.id() {
+            let handled = match self.id {
                 BACK => PageNavigation::Back.run(&browser),
                 FORWARD => PageNavigation::Forward.run(&browser),
                 RELOAD => press_load_button(button, &browser, Density::for_window(&window)),
@@ -1521,11 +1687,14 @@ mod tests {
     }
 
     #[test]
-    fn narrow_controls_budget_real_address_width_without_changing_wide_geometry() {
+    fn responsive_controls_keep_compact_editor_room_and_use_concept_icon_widths() {
         assert_eq!(Density::for_width(0), Density::Wide);
         assert_eq!(Density::for_width(519), Density::Compact);
         assert_eq!(Density::for_width(520), Density::Wide);
-        assert_eq!(Density::for_width(1000).button_width(), 76);
+        assert_eq!(Density::for_width(719).button_width(), 76);
+        assert_eq!(Density::for_width(720).button_width(), 32);
+        assert_eq!(Density::for_width(1000).button_width(), 32);
+        assert_eq!(8 + 4 * (CONCEPT_BUTTON_WIDTH + 4), 152);
         let four_buttons = 4 * Density::for_width(320).button_width();
         assert_eq!(320 - four_buttons - 4 * 6 - 2 * 8, 128);
     }
