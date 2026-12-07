@@ -183,12 +183,10 @@ impl Job {
 
 impl Pending {
     fn revoke_queued(&self) -> bool {
-        match self.attempt.compare_exchange(
-            QUEUED,
-            CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
+        match self
+            .attempt
+            .compare_exchange(QUEUED, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+        {
             Ok(_) | Err(CANCELLED) => true,
             Err(_) => false,
         }
@@ -359,7 +357,10 @@ mod tests {
                 Completed::CreatedDirectorySyncUnconfirmed,
                 SaveStatus::CreatedDirectorySyncUnconfirmed,
             ),
-            (Completed::RefusedBeforeCommit, SaveStatus::RefusedBeforeCommit),
+            (
+                Completed::RefusedBeforeCommit,
+                SaveStatus::RefusedBeforeCommit,
+            ),
         ] {
             let (pending, job) = mailbox();
             job.run(|| Some(result));

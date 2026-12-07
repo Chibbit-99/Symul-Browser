@@ -238,7 +238,9 @@ impl WindowOwner {
 
     /// Revocation needs no focused window but is limited to the same owner.
     pub(super) fn revoke_bookmark_create(&self, window: &Window) {
-        if self.owns(window) && let Some(flow) = &self.bookmark_create {
+        if self.owns(window)
+            && let Some(flow) = &self.bookmark_create
+        {
             flow.revoke();
         }
     }

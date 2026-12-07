@@ -422,15 +422,24 @@ mod tests {
                 BookmarksOptionError::CreateSyntax,
             ),
             (
-                &["--bookmark-create-dir=/tmp/a", "--bookmark-create-dir=/tmp/b"][..],
+                &[
+                    "--bookmark-create-dir=/tmp/a",
+                    "--bookmark-create-dir=/tmp/b",
+                ][..],
                 BookmarksOptionError::DuplicateCreate,
             ),
             (
-                &["--bookmarks-dir=/tmp/read", "--bookmark-create-dir=/tmp/write"][..],
+                &[
+                    "--bookmarks-dir=/tmp/read",
+                    "--bookmark-create-dir=/tmp/write",
+                ][..],
                 BookmarksOptionError::ConflictingModes,
             ),
             (
-                &["--bookmark-create-dir=/tmp/same", "--bookmarks-dir=/tmp/same"][..],
+                &[
+                    "--bookmark-create-dir=/tmp/same",
+                    "--bookmarks-dir=/tmp/same",
+                ][..],
                 BookmarksOptionError::ConflictingModes,
             ),
         ] {

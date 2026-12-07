@@ -580,7 +580,10 @@ impl Tabs {
         };
         // Reacquire the exact live control after CEF getters; no worker
         // result processing or external call runs under a native view borrow.
-        if menu.bookmark_create_control(window, button, action).is_none() {
+        if menu
+            .bookmark_create_control(window, button, action)
+            .is_none()
+        {
             return;
         }
         match action {
@@ -637,7 +640,11 @@ impl Tabs {
         let (view, ticket, stamp) = {
             let views = self.views.try_borrow().ok()?;
             let entry = views.iter().find(|entry| entry.id == tab)?;
-            (entry.view.clone(), entry.ticket?, entry.site_receipt.clone())
+            (
+                entry.view.clone(),
+                entry.ticket?,
+                entry.site_receipt.clone(),
+            )
         };
         let browser = view.browser()?;
         let mut actual = window

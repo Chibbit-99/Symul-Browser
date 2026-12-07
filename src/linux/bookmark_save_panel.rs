@@ -61,7 +61,9 @@ impl Flow {
         }
         drop(review);
         match self.worker.try_borrow_mut() {
-            Ok(mut worker) => worker.as_mut().map_or(SaveStatus::Unverified, SaveWorker::poll),
+            Ok(mut worker) => worker
+                .as_mut()
+                .map_or(SaveStatus::Unverified, SaveWorker::poll),
             Err(_) => SaveStatus::Pending,
         }
     }
@@ -87,7 +89,12 @@ impl Flow {
         if worker.poll() != SaveStatus::Idle {
             return None;
         }
-        let request = self.review.try_borrow_mut().ok()?.as_mut()?.confirm(id, current)?;
+        let request = self
+            .review
+            .try_borrow_mut()
+            .ok()?
+            .as_mut()?
+            .confirm(id, current)?;
         if !worker.submit(request) {
             return None;
         }
@@ -165,7 +172,13 @@ impl SavePanel {
         let host_line = passive()?;
         let transport_line = passive()?;
         let notice_line = passive()?;
-        for label in [&review_button, &status_line, &host_line, &transport_line, &notice_line] {
+        for label in [
+            &review_button,
+            &status_line,
+            &host_line,
+            &transport_line,
+            &notice_line,
+        ] {
             root.add_child_view(Some(&mut View::from(label)));
         }
         actions.add_child_view(Some(&mut View::from(&cancel_button)));
@@ -198,11 +211,22 @@ impl SavePanel {
         currently_on(ThreadId::UI) != 0
             && window.is_valid() != 0
             && self.root.is_valid() != 0
-            && self.root.parent_view().is_some_and(|parent| same(&parent, &View::from(menu)))
-            && menu.window().is_some_and(|own| same(&View::from(&own), &View::from(window)))
+            && self
+                .root
+                .parent_view()
+                .is_some_and(|parent| same(&parent, &View::from(menu)))
+            && menu
+                .window()
+                .is_some_and(|own| same(&View::from(&own), &View::from(window)))
     }
 
-    pub(super) fn accepts(&self, window: &Window, menu: &Panel, source: &Button, action: Action) -> bool {
+    pub(super) fn accepts(
+        &self,
+        window: &Window,
+        menu: &Panel,
+        source: &Button,
+        action: Action,
+    ) -> bool {
         let (control, parent) = match action {
             Action::Review => (self.review_button.clone(), &self.root),
             Action::Confirm(id) => {
@@ -222,7 +246,9 @@ impl SavePanel {
             && source.is_drawn() != 0
             && source.is_enabled() != 0
             && same(&View::from(&control), &View::from(source))
-            && source.parent_view().is_some_and(|actual| same(&actual, &View::from(parent)))
+            && source
+                .parent_view()
+                .is_some_and(|actual| same(&actual, &View::from(parent)))
             && (!matches!(action, Action::Confirm(_)) || self.review_drawn(window))
     }
 
@@ -231,7 +257,9 @@ impl SavePanel {
             return None;
         }
         let confirmation = self.confirm.try_borrow().ok()?;
-        let confirmation = confirmation.as_ref().filter(|confirmation| confirmation.id == id)?;
+        let confirmation = confirmation
+            .as_ref()
+            .filter(|confirmation| confirmation.id == id)?;
         Some(confirmation.button.clone())
     }
 
@@ -309,7 +337,8 @@ impl SavePanel {
             SaveStatus::Unverified => Some("Creation result unverified."),
         };
         self.clear_review();
-        self.review_button.set_enabled(i32::from(status == SaveStatus::Idle));
+        self.review_button
+            .set_enabled(i32::from(status == SaveStatus::Idle));
         set_line(&self.status_line, caption);
         self.root.set_visible(1);
     }
@@ -329,40 +358,50 @@ impl SavePanel {
         let retired = self.confirm.try_borrow_mut().ok()?.take();
         if let Some(retired) = retired {
             let mut old = View::from(&retired.button);
-            if old.parent_view().is_some_and(|parent| same(&parent, &View::from(&self.actions))) {
+            if old
+                .parent_view()
+                .is_some_and(|parent| same(&parent, &View::from(&self.actions)))
+            {
                 self.actions.remove_child_view(Some(&mut old));
-                if old.parent_view().is_some_and(|parent| same(&parent, &View::from(&self.actions))) {
+                if old
+                    .parent_view()
+                    .is_some_and(|parent| same(&parent, &View::from(&self.actions)))
+                {
                     *self.confirm.try_borrow_mut().ok()? = Some(retired);
                     return None;
                 }
             }
         }
         if self.actions.child_view_count() != 1
-            || !self.actions.child_view_at(0).is_some_and(|view| {
-                same(&view, &View::from(&self.cancel_button))
-            })
+            || !self
+                .actions
+                .child_view_at(0)
+                .is_some_and(|view| same(&view, &View::from(&self.cancel_button)))
         {
             return None;
         }
-        let mut delegate = ConfirmButton::new(
-            self.tabs.clone(),
-            id,
-            Rc::downgrade(&self.confirm_on_stack),
-        );
+        let mut delegate =
+            ConfirmButton::new(self.tabs.clone(), id, Rc::downgrade(&self.confirm_on_stack));
         let text = CefString::from("Create bookmark");
         let button = label_button_create(Some(&mut delegate), Some(&text))?;
         button.set_focusable(1);
         button.set_accessible_name(Some(&text));
         button.set_enabled(0);
-        *self.confirm.try_borrow_mut().ok()? = Some(BoundConfirm { id, button: button.clone() });
-        self.actions.add_child_view_at(Some(&mut View::from(&button)), 0);
+        *self.confirm.try_borrow_mut().ok()? = Some(BoundConfirm {
+            id,
+            button: button.clone(),
+        });
+        self.actions
+            .add_child_view_at(Some(&mut View::from(&button)), 0);
         (self.actions.child_view_count() == 2
-            && self.actions.child_view_at(0).is_some_and(|view| {
-                same(&view, &View::from(&button))
-            })
-            && self.actions.child_view_at(1).is_some_and(|view| {
-                same(&view, &View::from(&self.cancel_button))
-            }))
+            && self
+                .actions
+                .child_view_at(0)
+                .is_some_and(|view| same(&view, &View::from(&button)))
+            && self
+                .actions
+                .child_view_at(1)
+                .is_some_and(|view| same(&view, &View::from(&self.cancel_button))))
         .then_some(button)
     }
 
@@ -375,8 +414,14 @@ impl SavePanel {
         set_line(&self.status_line, None);
         set_line(&self.host_line, Some(&format!("Site: {}", view.host)));
         let transport = if view.secure { "HTTPS" } else { "HTTP" };
-        set_line(&self.transport_line, Some(&format!("{transport}, port {}", view.port)));
-        set_line(&self.notice_line, Some("Closing early can leave the result unknown."));
+        set_line(
+            &self.transport_line,
+            Some(&format!("{transport}, port {}", view.port)),
+        );
+        set_line(
+            &self.notice_line,
+            Some("Closing early can leave the result unknown."),
+        );
         self.actions.set_visible(1);
         let area = window.client_area_bounds_in_screen();
         let text_fits = [&self.host_line, &self.transport_line, &self.notice_line]
@@ -438,7 +483,12 @@ impl SavePanel {
         }
         let light = ((self.root.background_color() >> 16) & 0xff) >= 128;
         let text = if light { 0xff252138 } else { 0xfff3effe };
-        for caption in [&self.status_line, &self.host_line, &self.transport_line, &self.notice_line] {
+        for caption in [
+            &self.status_line,
+            &self.host_line,
+            &self.transport_line,
+            &self.notice_line,
+        ] {
             appearance.apply_tab(caption, false);
             caption.set_text_color(ButtonState::DISABLED, text);
         }
@@ -543,6 +593,9 @@ mod tests {
 
     #[test]
     fn invalid_empty_choice_is_unavailable_without_a_native_or_disk_operation() {
-        assert!(matches!(Selection::open(PathBuf::new()), Selection::Unavailable));
+        assert!(matches!(
+            Selection::open(PathBuf::new()),
+            Selection::Unavailable
+        ));
     }
 }
