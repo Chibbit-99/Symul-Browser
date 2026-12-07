@@ -342,7 +342,7 @@ impl Tabs {
                 }
             },
         )?);
-        let find_bar = FindBar::build()?;
+        let find_bar = FindBar::build(Rc::downgrade(self))?;
         let deck = content_deck::build(CONTENT_DECK)?;
 
         let column = window.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -1421,6 +1421,61 @@ impl Tabs {
 
     fn find_bar(&self) -> Option<FindBar> {
         self.find_bar.borrow().clone()
+    }
+
+    pub(super) fn step_live_find(
+        &self,
+        window: &Window,
+        source: find_bar::StepSource<'_>,
+        forward: bool,
+    ) -> bool {
+        let step = || -> Option<()> {
+            let bar = self.find_bar()?;
+            if !bar.is_open() {
+                return None;
+            }
+            let (owner, browser_id) = self.normal_window_request_source(window)?;
+            if !owner.is_normal()
+                || !owner.owns(window)
+                || self.menu().is_some_and(|menu| menu.is_open())
+                || self.history().is_some_and(|panel| panel.is_open())
+                || self.shelf().is_some_and(|shelf| shelf.is_open())
+                || self
+                    .focus_timer_panel()
+                    .is_some_and(|timer| timer.has_command_focus())
+            {
+                return None;
+            }
+            let tab = {
+                let model = self.model.try_borrow().ok()?;
+                if model.switcher_view().is_some() {
+                    return None;
+                }
+                model.view(u32::MAX).active?
+            };
+            if matches!(&source, find_bar::StepSource::Page { tab: reported, .. } if *reported != tab)
+            {
+                return None;
+            }
+            let (view, ticket, receipt) = {
+                let views = self.views.try_borrow().ok()?;
+                let live = views.iter().find(|live| live.id == tab)?;
+                (live.view.clone(), live.ticket?, live.site_receipt.clone())
+            };
+            let browser = view.browser()?;
+            if browser.identifier() != browser_id
+                || browser.has_document() == 0
+                || !owner.has_browser(ticket, browser_id)
+            {
+                return None;
+            }
+            // The existing completion witness rejects pending, failed or
+            // ambiguous documents. No address is passed on or saved.
+            receipt.with_bulk_address(&browser, |_, _| {
+                bar.step_from_shortcut(window, &view, &browser, source, forward)
+            })
+        };
+        step().is_some()
     }
 
     pub(super) fn dismiss_find(&self, window: &Window) {

@@ -105,7 +105,29 @@ icon = (
     '<link rel="icon" type="image/png" href="data:image/png;base64,'
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGMQX1MJAAIaAT1uGF9hAAAAAElFTkSuQmCC">'
 )
+def step_page(label, word):
+    return (
+        '<!doctype html><title>Find Step ' + label + '</title>' + icon +
+        '<style>html{background:#17ac79}'
+        'body{margin:0;font:32px/56px sans-serif;color:#101010}'
+        'p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}'
+        'input{margin:10px 0 0 24px;padding:5px;font-size:20px}</style>' +
+        ('<p>' + word + '</p>') * 3 + '<p>control</p>' +
+        '<input aria-label="Fixture draft" autocomplete=off>' +
+        '<script>const editor = document.querySelector("input"); let bodyPress = 0;'
+        'document.addEventListener("keydown", e => {'
+        'if (e.isTrusted && e.target === document.body && e.key === "j")'
+        'document.title = "Find Step ' + label + ' Body " + ++bodyPress;'
+        '});'
+        'editor.addEventListener("input", e => {'
+        'if (e.isTrusted && editor.value === "qr")'
+        'document.title = "Find Step ' + label + ' Draft";'
+        '});</script>'
+    )
+
 routes = {
+    "/step-primary": ("step-primary", step_page("Primary", "amber")),
+    "/step-other": ("step-other", step_page("Other", "cedar")),
     "/other": ("other", '<title>Separate Find Fixture</title>' + icon),
     "/query": (
         "query",
@@ -293,6 +315,154 @@ keys ctrl+2
 wait_title 'Find Replace Page Focus'
 wait_mask 0 closed
 cmp -s "$scratch/expected" "$scratch/ledger"
+phase='physical-find-step-setup'
+primary="$window"
+click_owned() { owned_focus && timeout 5 xdotool mousemove --window "$window" "$1" "$2" click 1; }
+activate_owned() {
+  verify_manager && [[ "$(xdotool getwindowpid "$window")" == "$browser_pid" ]] &&
+    timeout 5 xdotool windowactivate --sync "$window" && owned_focus
+}
+wide_client() {
+  owned_focus
+  timeout 5 xdotool windowsize "$window" 900 590
+  for _ in {1..40}; do
+    owned_focus
+    [[ "$(width_now)" == 900 ]] && return 0
+    sleep 0.10
+  done
+  fail 'The exact 900px owned Find fixture client did not settle.'
+}
+step_sample() {
+  local sample
+  sample="$(timeout 3 python3 "$here/linux-chrome-colors.py" "$window" find-metrics --concept-rail 2>"$scratch/probe.log")" ||
+    return 1
+  read -r top painted marker control details <<<"$sample"
+  [[ "$top" =~ ^[0-9]{2,3}$ && "$painted" =~ ^[0-3]$ && "$marker" =~ ^[0-3]$ &&
+     "$control" =~ ^[01]$ && -n "$details" ]]
+}
+step_ready() {
+  local want="$1" stable=0 previous="" current=""
+  for _ in {1..60}; do
+    owned_focus
+    if step_sample && (( painted == 3 && control == 0 && top >= base_top + 18 )) &&
+      { [[ "$want" == any ]] || [[ "$want" == "$marker" ]]; }; then
+      current="$top:$marker:$details"
+      if [[ "$current" == "$previous" ]]; then stable=$((stable + 1))
+      else stable=1; previous="$current"; fi
+      (( stable >= 4 )) && return 0
+    else
+      stable=0
+    fi
+    sleep 0.15
+  done
+  fail "The physical Find step did not produce the exact three rows and active marker ($want); last=$previous"
+}
+start_step() {
+  local word="$1" ready=''
+  for _ in {1..60}; do
+    owned_focus
+    if step_sample && (( painted == 0 && marker == 0 && control == 0 )); then
+      base_top="$top"
+      ready=yes
+      break
+    fi
+    sleep 0.15
+  done
+  [[ "$ready" == yes ]] || fail 'The owned unhighlighted three-row fixture did not settle.'
+  keys ctrl+f
+  owned_focus && timeout 5 xdotool type --clearmodifiers "$word"
+  step_ready any
+  # Use already-verified stock Enter to advance the selected row before F3.
+  local stock_next=$((marker % 3 + 1))
+  keys Return
+  step_ready "$stock_next"
+}
+wide_client
+navigate step-primary 'Find Step Primary'
+click_owned 565 377
+keys j
+wait_title 'Find Step Primary Body 1'
+keys ctrl+n
+
+phase='physical-find-step-second-owner'
+second=''
+for _ in {1..90}; do
+  mapfile -t candidates < <(xdotool search --all --onlyvisible --pid "$browser_pid" --name '^Symul \| Start$' 2>/dev/null || true)
+  if (( ${#candidates[@]} == 1 )) && [[ "${candidates[0]}" != "$primary" ]]; then
+    second="${candidates[0]}"
+    break
+  fi
+  (( ${#candidates[@]} <= 1 )) || fail 'Ambiguous second normal owner for Find.'
+  sleep 0.15
+done
+[[ "$second" =~ ^[1-9][0-9]*$ ]]
+window="$second"
+activate_owned
+wide_client
+navigate step-other 'Find Step Other'
+click_owned 565 377
+start_step cedar
+other_base="$base_top"
+other_marker="$marker"
+printf 'other\nquery\nstep-primary\nstep-other\n' >"$scratch/expected"
+cmp -s "$scratch/expected" "$scratch/ledger"
+
+phase='physical-f3-from-the-exact-find-field'
+window="$primary"
+activate_owned
+click_owned 565 377
+start_step amber
+primary_base="$base_top"
+first="$marker"
+next=$((first % 3 + 1))
+keys F3
+step_ready "$next"
+
+phase='physical-shift-f3-from-the-same-noneditable-document'
+click_owned 565 377
+keys j
+wait_title 'Find Step Primary Body 2'
+step_ready "$next"
+keys shift+F3
+step_ready "$first"
+keys ctrl+F3
+step_ready "$first"
+
+phase='physical-f3-is-inert-in-the-web-editor'
+# The inert click above is in the document margin. This targets the known
+# separate synthetic editor, below all four measured 56px rows.
+click_owned 278 "$((top + 250))"
+keys q F3 r
+wait_title 'Find Step Primary Draft'
+step_ready "$first"
+cmp -s "$scratch/expected" "$scratch/ledger"
+
+phase='physical-find-step-owner-independence'
+window="$second"
+activate_owned
+base_top="$other_base"
+step_ready "$other_marker"
+# Explicitly click the actual wide Find field inside the known open panel.
+# Its vertical midpoint is 17px above the green document; it starts at x8.
+click_owned 92 "$((top - 17))"
+keys F3
+step_ready "$((other_marker % 3 + 1))"
+window="$primary"
+activate_owned
+base_top="$primary_base"
+step_ready "$first"
+cmp -s "$scratch/expected" "$scratch/ledger"
+window="$second"
+activate_owned
+keys alt+F4
+for _ in {1..60}; do
+  ! xdotool getwindowpid "$second" >/dev/null 2>&1 && break
+  sleep 0.10
+done
+! xdotool getwindowpid "$second" >/dev/null 2>&1
+window="$primary"
+activate_owned
+
 phase='normal-close'
 verify_manager || fail 'Lost the owned Openbox manager before normal shutdown.'
 keys alt+F4
@@ -311,3 +481,4 @@ if kill -0 -- "-$browser_group" 2>/dev/null; then fail 'The isolated browser gro
 browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
+echo 'Physical F3/Shift+F3 stepped exact live Find matches with field/page ownership at 900 px.'

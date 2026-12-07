@@ -16,7 +16,7 @@ use url::Url;
 use super::{
     address_suggestions::Key as SuggestionKey,
     appearance::ConceptColors,
-    concept_titlebar, tab_audio,
+    concept_titlebar, find_bar, tab_audio,
     tabs::{Cycle, TabSelection, Tabs},
 };
 
@@ -940,6 +940,7 @@ enum Shortcut {
     NewNormalWindow,
     CloseNormalWindow,
     Reload,
+    StepFind(bool),
     ToggleAudio,
     MoveTab(TabMove),
     SelectTab(TabSelection),
@@ -947,6 +948,16 @@ enum Shortcut {
 }
 
 fn page_shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Shortcut> {
+    if !editable
+        && let Some(forward) = find_bar::live_step_key(
+            event.type_,
+            event.windows_key_code,
+            event.modifiers,
+            event.is_system_key,
+        )
+    {
+        return Some(Shortcut::StepFind(forward));
+    }
     if let Some(audio) = tab_audio::shortcut(event, editable) {
         return Some(match audio {
             tab_audio::AudioKey::Toggle => Shortcut::ToggleAudio,
@@ -1106,6 +1117,15 @@ wrap_input_handler! {
                     if active.is_loading() == 0 && active.has_document() != 0 {
                         active.reload();
                     }
+                }
+                Shortcut::StepFind(forward) => {
+                    return i32::from(self.tabs.upgrade().is_some_and(|tabs| {
+                        tabs.step_live_find(
+                            &window,
+                            find_bar::StepSource::Page { tab: self.id, browser },
+                            forward,
+                        )
+                    }));
                 }
                 Shortcut::ToggleAudio => {
                     let Some(tabs) = self.tabs.upgrade().filter(|tabs| tabs.is_active(self.id))
@@ -1476,6 +1496,18 @@ mod tests {
         assert_eq!(address_new_tab_key(&event), Some(false));
         event.modifiers = 0;
         assert_eq!(address_new_tab_key(&event), None);
+    }
+
+    #[test]
+    fn find_step_keys_are_not_claimed_from_editable_page_events() {
+        let mut event = shortcut_event(114);
+        event.modifiers = 0;
+        event.is_system_key = 0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::StepFind(true)));
+        assert_eq!(page_shortcut(&event, true), None);
+        event.modifiers = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        assert_eq!(page_shortcut(&event, false), Some(Shortcut::StepFind(false)));
+        assert_eq!(page_shortcut(&event, true), None);
     }
 
     fn shortcut_event(key: i32) -> KeyboardInputEvent {

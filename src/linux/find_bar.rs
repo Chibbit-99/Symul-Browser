@@ -8,10 +8,13 @@ use std::{
 
 use cef::*;
 
-use super::navigation::ACTIVE_VIEW_ID;
+use symul_chrome::TabId;
+
+use super::{navigation::ACTIVE_VIEW_ID, tabs::Tabs};
 
 pub(super) const OPEN_FIND: i32 = 131;
 const KEY_F: i32 = 70;
+const KEY_F3: i32 = 114;
 const FIELD_ID: i32 = 132;
 const STATUS_ID: i32 = 133;
 const NEXT_ID: i32 = 134;
@@ -23,6 +26,32 @@ const CASE_BUTTON_ID: i32 = 139;
 const CASE_WIDTH: i32 = 144;
 const CASE_HEIGHT: i32 = 24;
 const MAX_QUERY_CHARS: usize = 256;
+
+pub(super) enum StepSource<'a> {
+    Page { tab: TabId, browser: &'a Browser },
+    Field(&'a Textfield),
+}
+
+pub(super) fn live_step_key(
+    kind: KeyEventType,
+    key: i32,
+    modifiers: u32,
+    system: i32,
+) -> Option<bool> {
+    use sys::cef_event_flags_t as Flag;
+    const SHIFT: u32 = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const ALLOWED: u32 = SHIFT
+        | Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+    // Reject releases, repeats, and other chords. DOM events do not enter
+    // the native BrowserView or Views textfield key delegates.
+    (kind == KeyEventType::RAWKEYDOWN
+        && key == KEY_F3
+        && system == 0
+        && modifiers & !ALLOWED == 0)
+        .then_some(modifiers & SHIFT == 0)
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum Mode {
@@ -278,6 +307,18 @@ impl FindState {
         Some(Self::start(session, track, forward, true))
     }
 
+    fn step_visible(&mut self, browser: i32, displayed: &str, forward: bool) -> Option<Command> {
+        let session = self.session.as_ref()?;
+        if session.browser != browser
+            || session.desired != displayed
+            || session.pending.is_some()
+            || !matches!(session.badge, Badge::Matches { count, .. } if count > 0)
+        {
+            return None;
+        }
+        self.step(browser, forward)
+    }
+
     fn result(
         &mut self,
         browser: i32,
@@ -336,7 +377,7 @@ pub(super) struct FindBar {
 }
 
 impl FindBar {
-    pub(super) fn build() -> Option<Self> {
+    pub(super) fn build(tabs: Weak<Tabs>) -> Option<Self> {
         let state = Rc::new(RefCell::new(FindState::default()));
         let panel = panel_create(None)?;
         panel.set_id(PANEL_ID);
@@ -384,7 +425,7 @@ impl FindBar {
             ..BoxLayoutSettings::default()
         }))?;
 
-        let mut editor = FindEditor::new(Rc::downgrade(&state));
+        let mut editor = FindEditor::new(Rc::downgrade(&state), tabs);
         let input = textfield_create(Some(&mut editor))?;
         input.set_id(FIELD_ID);
         set_field_mode(&input, Mode::IgnoreCase);
@@ -507,6 +548,56 @@ impl FindBar {
         // hold the state borrow through this native operation.
         field.select_range(Some(&Range { from: 0, to: end }));
         true
+    }
+
+    pub(super) fn step_from_shortcut(
+        &self,
+        window: &Window,
+        view: &BrowserView,
+        browser: &Browser,
+        source: StepSource<'_>,
+        forward: bool,
+    ) -> Option<()> {
+        let mut panel = window.view_for_id(PANEL_ID)?;
+        let mut focused = window.focused_view()?;
+        let field = input(window)?;
+        let mut field_panel = field.parent_view()?.parent_view()?;
+        if self.panel.is_drawn() == 0
+            || self.panel.is_same(Some(&mut panel)) == 0
+            || self.panel.is_same(Some(&mut field_panel)) == 0
+            || field.is_valid() == 0
+            || field.is_drawn() == 0
+            || field.is_enabled() == 0
+        {
+            return None;
+        }
+        let focus_matches = match source {
+            StepSource::Page {
+                browser: emitter, ..
+            } => {
+                let mut emitter = emitter.clone();
+                view.has_focus() != 0
+                    && view.is_same(Some(&mut focused)) != 0
+                    && browser.is_same(Some(&mut emitter)) != 0
+            }
+            StepSource::Field(emitter) => {
+                field.has_focus() != 0
+                    && field.is_same(Some(&mut focused)) != 0
+                    && field.is_same(Some(&mut View::from(emitter))) != 0
+            }
+        };
+        if !focus_matches {
+            return None;
+        }
+        let displayed = CefString::from(&field.text()).to_string();
+        let change = self.state.try_borrow_mut().ok()?.step_visible(
+            browser.identifier(),
+            &displayed,
+            forward,
+        )?;
+        dispatch(browser, Some(change));
+        sync_controls(window, &self.state);
+        Some(())
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -683,6 +774,7 @@ fn bounded_query(raw: &str) -> String {
 wrap_textfield_delegate! {
     struct FindEditor {
         state: Weak<RefCell<FindState>>,
+        tabs: Weak<Tabs>,
     }
 
     impl ViewDelegate {}
@@ -708,6 +800,11 @@ wrap_textfield_delegate! {
                 return 0;
             }
             let Some(window) = field.window() else { return 0 };
+            if let Some(forward) = live_step_key(event.type_, event.windows_key_code, event.modifiers, event.is_system_key) {
+                return i32::from(self.tabs.upgrade().is_some_and(|tabs| {
+                    tabs.step_live_find(&window, StepSource::Field(field), forward)
+                }));
+            }
             use sys::cef_event_flags_t as Flag;
             let unsupported = Flag::EVENTFLAG_CONTROL_DOWN.0
                 | Flag::EVENTFLAG_ALT_DOWN.0
@@ -862,6 +959,57 @@ mod tests {
             forward,
             next,
         }
+    }
+
+    #[test]
+    fn live_step_key_accepts_only_one_bare_or_shift_f3() {
+        use sys::cef_event_flags_t as Flag;
+        let raw = KeyEventType::RAWKEYDOWN;
+        let shift = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        assert_eq!(live_step_key(raw, KEY_F3, 0, 0), Some(true));
+        assert_eq!(live_step_key(raw, KEY_F3, shift, 0), Some(false));
+        for flag in [
+            Flag::CEF_EVENTFLAG_CONTROL_DOWN,
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+            Flag::CEF_EVENTFLAG_IS_KEY_PAD,
+            Flag::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            assert_eq!(live_step_key(raw, KEY_F3, flag.0 | shift, 0), None);
+        }
+        for event in [KeyEventType::CHAR, KeyEventType::KEYUP, KeyEventType::KEYDOWN] {
+            assert_eq!(live_step_key(event, KEY_F3, 0, 0), None);
+        }
+        assert_eq!(live_step_key(raw, KEY_F3, 0, 1), None);
+        assert_eq!(live_step_key(raw, 13, 0, 0), None);
+    }
+
+    #[test]
+    fn live_step_only_uses_the_exact_visible_ready_query() {
+        let mut state = FindState::default();
+        assert_eq!(state.step_visible(7, "amber", true), None);
+        state.open(7, Mode::MatchCase).unwrap();
+        assert_eq!(state.step_visible(7, "", true), None);
+        assert!(state.edit(7, "amber".into()).is_some());
+        assert_eq!(state.step_visible(7, "amber", true), None);
+        assert_eq!(state.result(7, 10, 3, 2, true), None);
+        assert_eq!(state.step_visible(8, "amber", true), None);
+        assert_eq!(state.step_visible(7, "Amber", true), None);
+        assert_eq!(
+            state.step_visible(7, "amber", false),
+            Some(Command::Find {
+                text: "amber".into(),
+                mode: Mode::MatchCase,
+                forward: false,
+                next: true,
+            })
+        );
+        assert_eq!(state.step_visible(7, "amber", false), None);
+        assert_eq!(state.result(7, 11, 0, 0, true), None);
+        assert_eq!(state.step_visible(7, "amber", true), None);
+        assert_eq!(state.close(), Some(7));
+        assert_eq!(state.step_visible(7, "amber", true), None);
     }
 
     fn badge(state: &FindState) -> &Badge {
