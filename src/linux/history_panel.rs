@@ -18,6 +18,7 @@ const PREVIOUS: i32 = 824;
 const NEXT: i32 = 825;
 const STATUS: i32 = 826;
 const GROUP_MODE: i32 = 827;
+const CLEAR_FILTER: i32 = 828;
 const GROUP_ROWS: [i32; PAGE_ROWS] = [830, 831, 832];
 const KEY_ESCAPE: i32 = 27;
 const KEY_ENTER: i32 = 13;
@@ -41,7 +42,9 @@ struct Driver {
 
 struct Controls {
     panel: Panel,
+    filter_row: Panel,
     input: Textfield,
+    clear_filter: LabelButton,
     done: LabelButton,
     previous: LabelButton,
     next: LabelButton,
@@ -81,6 +84,21 @@ struct Session {
     query: Option<String>,
     page: usize,
     mode: Mode,
+}
+
+impl Session {
+    fn can_clear_filter(&self) -> bool {
+        self.snapshot.is_some() && self.query.as_deref() != Some("")
+    }
+
+    fn clear_filter(&mut self) -> bool {
+        if !self.can_clear_filter() {
+            return false;
+        }
+        self.query = Some(String::new());
+        self.page = 0;
+        true
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -234,7 +252,19 @@ impl HistoryPanel {
         input.set_id(FILTER);
         input.set_accessible_name(Some(&CefString::from("Filter this tab’s history")));
         input.set_placeholder_text(Some(&CefString::from("Filter titles or sites")));
-        panel.add_child_view(Some(&mut View::from(&input)));
+        let (filter_row, filter_layout) = container(true, 6, 0)?;
+        let clear_filter = button(
+            &weak,
+            Command::ClearFilter,
+            CLEAR_FILTER,
+            "Clear filter",
+            84,
+        )?;
+        clear_filter.set_enabled(0);
+        clear_filter.set_visible(0);
+        add_flex(&filter_row, &filter_layout, View::from(&input));
+        filter_row.add_child_view(Some(&mut View::from(&clear_filter)));
+        panel.add_child_view(Some(&mut View::from(&filter_row)));
 
         let rows = [
             button(&weak, Command::Display, 0, "", 40)?,
@@ -273,7 +303,9 @@ impl HistoryPanel {
             .controls
             .set(Controls {
                 panel,
+                filter_row,
                 input,
+                clear_filter,
                 done,
                 previous,
                 next,
@@ -449,7 +481,7 @@ fn set_label(label: &LabelButton, value: &str) {
 
 impl Driver {
     fn refresh(&self, ui: &Controls) -> bool {
-        let (projection, mode_label, has_sites) = {
+        let (projection, mode_label, has_sites, can_clear_filter) = {
             let Ok(mut state) = self.session.try_borrow_mut() else {
                 return false;
             };
@@ -465,14 +497,19 @@ impl Driver {
                 Projection::for_session(session),
                 session.mode.label(),
                 has_sites,
+                session.can_clear_filter(),
             )
         };
         set_label(&ui.group_mode, mode_label);
         ui.group_mode.set_visible(i32::from(has_sites));
         ui.group_mode.set_enabled(i32::from(has_sites));
         set_label(&ui.status, &projection.status);
+        ui.filter_row.set_visible(i32::from(projection.can_filter));
         ui.input.set_visible(i32::from(projection.can_filter));
         ui.input.set_enabled(i32::from(projection.can_filter));
+        let can_clear = i32::from(projection.can_filter && can_clear_filter);
+        ui.clear_filter.set_enabled(can_clear);
+        ui.clear_filter.set_visible(can_clear);
         for (label, value) in ui.rows.iter().zip(projection.rows) {
             set_label(label, value.as_deref().unwrap_or_default());
             label.set_visible(i32::from(value.is_some()));
@@ -637,6 +674,7 @@ impl Driver {
         let expected = match command {
             Command::Display => return,
             Command::Done => &ui.done,
+            Command::ClearFilter => &ui.clear_filter,
             Command::Previous => &ui.previous,
             Command::Next => &ui.next,
             Command::GroupMode => &ui.group_mode,
@@ -653,6 +691,10 @@ impl Driver {
         }
         if command == Command::Done {
             self.dismiss(true);
+            return;
+        }
+        if command == Command::ClearFilter {
+            self.clear_filter(ui, &window);
             return;
         }
         if matches!(command, Command::GroupMode | Command::GroupRow(_)) {
@@ -673,6 +715,28 @@ impl Driver {
             } else {
                 ui.input.request_focus();
             }
+        }
+    }
+
+    fn clear_filter(&self, ui: &Controls, window: &Window) {
+        if ui.input.is_drawn() == 0 || ui.input.is_enabled() == 0 {
+            return;
+        }
+        let cleared = self
+            .session
+            .try_borrow_mut()
+            .ok()
+            .and_then(|mut state| state.as_mut().map(Session::clear_filter));
+        if cleared != Some(true) {
+            return;
+        }
+        // Restore focus before hiding the button under the native callback.
+        ui.input.request_focus();
+        self.scrub_input(ui);
+        if self.refresh(ui) && ui.input.has_focus() != 0 {
+            window.layout();
+        } else {
+            self.dismiss(false);
         }
     }
 
@@ -792,6 +856,7 @@ impl Driver {
         self.deferred_blur.set(None);
         let inside = self.live_controls().is_some_and(|(ui, _)| {
             ui.input.has_focus() != 0
+                || ui.clear_filter.has_focus() != 0
                 || ui.done.has_focus() != 0
                 || ui.previous.has_focus() != 0
                 || ui.next.has_focus() != 0
@@ -818,6 +883,7 @@ fn bounded_text(field: &Textfield) -> Option<String> {
 enum Command {
     Display,
     Done,
+    ClearFilter,
     Previous,
     Next,
     GroupMode,
@@ -1085,6 +1151,28 @@ mod tests {
         event.type_ = KeyEventType::RAWKEYDOWN;
         event.windows_key_code = KEY_ENTER;
         assert!(filter_page_key(&event).is_none());
+    }
+
+    #[test]
+    fn clear_filter_returns_to_first_page_without_changing_site_scope_or_snapshot() {
+        let mut state = session(&["Trail One", "Trail Two", "Trail Three", "Trail Four"]);
+        state.query = Some("Trail".to_owned());
+        state.mode = Mode::Site("local.test".to_owned());
+        state.page = 1;
+        assert!(Projection::for_session(&mut state).can_previous);
+        assert!(state.clear_filter());
+        assert!(matches!(&state.mode, Mode::Site(site) if site == "local.test"));
+        let first = Projection::for_session(&mut state);
+        assert_eq!(first.status, "4 earlier pages · 1/2");
+        assert_eq!(first.rows[0].as_deref(), Some("local.test · Trail Four"));
+        assert!(!first.can_previous);
+        assert!(!state.clear_filter());
+
+        state.query = None;
+        assert!(state.clear_filter()); // Recover from an editor admission failure.
+        state.snapshot = None;
+        state.query = Some("Trail".to_owned());
+        assert!(!state.clear_filter());
     }
 
     #[test]

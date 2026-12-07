@@ -308,8 +308,9 @@ deck_ready() {
   local text stderr=/dev/null
   if [[ ${1:-} == observation ]]; then stderr="$scratch/deck-observation"; fi
   text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>"$stderr") || return 1
-  [[ "$text" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
+  [[ "$text" =~ ^([0-9]{2,3})\ ([0-9]{3})$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
+  page_height="${BASH_REMATCH[2]}"
   page_left=168  # Qualified by the actual adjacent rail/deck paint above.
 }
 press() { guarded_focus && xdo key --clearmodifiers "$1"; }
@@ -408,25 +409,67 @@ ready_reload=$(button_sample)
   wait_until 8 deck_ready && click_painted "$((page_left + 430))" "$((page_top + 120))" 126574 &&
   press j && wait_until 8 title Before && wait_until 8 stable_reload_button ||
   fail 'Could not prove a single committed POST and the ordinary Reload presentation.'
+committed_page_top=$page_top
+committed_page_height=$page_height
+
+# The original query must still identify the single, raw-focused X11 client.
+# No ownership, document, geometry or network fault may be retried as paint.
+guard_committed_frame() {
+  local expected_title=$1 geometry
+  guarded_focus
+  if ! exact_requests "$committed" || ! title "$expected_title"; then
+    post_guard_snapshot committed-frame
+    fail 'The action changed the committed document or exact request ledger.'
+  fi
+  geometry=$(xdo getwindowgeometry --shell "$window") ||
+    fail 'The original committed client geometry is unavailable.'
+  if ! grep -Fxq 'WIDTH=1000' <<<"$geometry" || ! grep -Fxq 'HEIGHT=620' <<<"$geometry"; then
+    post_guard_snapshot committed-geometry
+    fail 'The action changed the original committed client geometry.'
+  fi
+}
+
+settled_committed_deck() {
+  local previous_title=$1 deadline=$((SECONDS + 3)) adjacent=0
+  while (( SECONDS < deadline )); do
+    guard_committed_frame "$previous_title"
+    if deck_ready observation; then
+      guard_committed_frame "$previous_title"
+      if [[ "$page_top" != "$committed_page_top" || "$page_height" != "$committed_page_height" ]]; then
+        post_guard_snapshot deck-geometry
+        fail 'The painted committed viewport moved.'
+      fi
+      if (( adjacent == 1 )); then return 0; fi
+      adjacent=1
+    else
+      guard_committed_frame "$previous_title"
+      adjacent=0
+      # Only the exact x167/x168 seam read can settle. No crop, boundary,
+      # ownership, focus, gesture or request criteria are changed.
+      if [[ $(<"$scratch/deck-observation") != 'fixture paint does not meet the exact native rail boundary' ]]; then
+        return 1
+      fi
+    fi
+    sleep 0.12
+  done
+  return 1
+}
 
 # Fail closed if a dialog, foreign focus, untrusted command path, or any
 # possible repost is observed. Never send Enter or any confirmation input.
 witness_no_repost() {
-  local marker=$1 key=$2
-  guarded_focus
-  if ! exact_requests "$committed"; then
-    post_guard_snapshot early-ledger
-    fail 'Could not address the real committed content.'
-  fi
-  if ! deck_ready observation; then
+  local previous_title=$1 marker=$2 key=$3
+  if ! settled_committed_deck "$previous_title"; then
     post_deck_failure
     post_guard_snapshot deck
     fail 'Could not address the real committed content.'
   fi
+  guard_committed_frame "$previous_title"
   if ! click_painted "$((page_left + 430))" "$((page_top + 120))" 126574; then
     post_guard_snapshot physical-target
     fail 'Could not address the real committed content.'
   fi
+  guard_committed_frame "$previous_title"
   if ! press "$key"; then
     post_guard_snapshot physical-key
     fail 'Could not address the real committed content.'
@@ -447,11 +490,11 @@ witness_no_repost() {
 }
 
 phase='normal native toolbar Reload on committed POST'
-click 96 59 && witness_no_repost Toolbar k
+click 96 59 && witness_no_repost Before Toolbar k
 phase='physical Ctrl+R on exact committed page'
-press ctrl+r && witness_no_repost CtrlR l
+press ctrl+r && witness_no_repost Toolbar CtrlR l
 phase='physical F5 on exact committed page'
-press F5 && witness_no_repost F5 m
+press F5 && witness_no_repost CtrlR F5 m
 
 phase='explicit normal GET recovery, no dialog action'
 guarded_focus && title F5 && exact_requests "$committed" && deck_ready &&

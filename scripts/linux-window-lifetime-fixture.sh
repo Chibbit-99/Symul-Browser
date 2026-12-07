@@ -10,7 +10,7 @@ fail() { printf '%s\n' "$*" >&2; exit 1; }
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 wm_helper="$script_dir/linux-offline-x11-ready.py"
 [[ -r "$wm_helper" ]] || fail 'The owned Xvfb/Openbox readiness helper is missing.'
-for tool in python3 xdotool timeout openbox; do
+for tool in python3 xdotool xprop xwininfo timeout openbox; do
   command -v "$tool" >/dev/null || fail "Missing fixture dependency: $tool."
 done
 openbox_bin=$(type -P openbox)
@@ -98,6 +98,99 @@ read_windows() {
     visible_owned "$secondary_window" 'Multiwindow Secondary Ready'
 }
 
+
+# Openbox's managed-client list excludes CEF's other X11 windows. Require an
+# otherwise empty private display, two different clients, and the original PID
+# and native map state on both. Titles are *not* used to bless a candidate here.
+read_fixture_pair() {
+  local list a b rect_a rect_b
+  local pattern='^_NET_CLIENT_LIST\(WINDOW\): window id # (0x[[:xdigit:]]{1,8}),[[:space:]]*(0x[[:xdigit:]]{1,8})$'
+  kill -0 "$browser_pid" 2>/dev/null &&
+    list=$(LC_ALL=C timeout -k 1s 2s xprop -root _NET_CLIENT_LIST 2>/dev/null) &&
+    [[ "$list" =~ $pattern ]] || return 1
+  a=$((BASH_REMATCH[1]))
+  b=$((BASH_REMATCH[2]))
+  (( a > 0 && b > 0 && a != b )) || return 1
+  rect_a=$(mapped_fixture_rect "$a") && rect_b=$(mapped_fixture_rect "$b") || return 1
+  printf '%s %s %s %s\n' "$a" "$b" "$rect_a" "$rect_b"
+}
+
+mapped_fixture_rect() {
+  local wid="$1"
+  [[ $(xdo getwindowpid "$wid" 2>/dev/null) == "$browser_pid" ]] || return 1
+  LC_ALL=C timeout -k 1s 2s xwininfo -id "$wid" 2>/dev/null | awk '
+    /Absolute upper-left X:/ { x = $NF }
+    /Absolute upper-left Y:/ { y = $NF }
+    /^[[:space:]]*Width:/ { w = $NF }
+    /^[[:space:]]*Height:/ { h = $NF }
+    /Map State:/ { m = $NF }
+    END {
+      if (x !~ /^[0-9]+$/ || y !~ /^[0-9]+$/ || w !~ /^[0-9]+$/ || h !~ /^[0-9]+$/ ||
+          x > 32768 || y > 32768 || w <= 0 || w > 32768 || h <= 0 || h > 32768 ||
+          m != "IsViewable") exit 1
+      printf "%d %d %d %d\n", x, y, w, h
+    }'
+}
+
+capture_fixture_pair() { pair_candidate=$(read_fixture_pair); }
+
+rects_disjoint() {
+  (( $1 + $3 <= $5 || $5 + $7 <= $1 || $2 + $4 <= $6 || $6 + $8 <= $2 ))
+}
+
+rect_pair_on_screen() {
+  (( $1 + $3 <= $9 && $5 + $7 <= $9 && $2 + $4 <= ${10} && $6 + $8 <= ${10} ))
+}
+
+# placement_sample and previous_pair are local to the enclosing placement
+# operation. A re-map, size change, or unstable/overlapping sample never counts.
+observe_stable_placement() {
+  local sample a b ax ay aw ah bx by bw bh
+  if ! sample=$(read_fixture_pair); then
+    previous_pair=
+    return 1
+  fi
+  read -r a b ax ay aw ah bx by bw bh <<<"$sample"
+  if [[ "$a $b $aw $ah $bw $bh" != "$expected_clients" ]] ||
+    ! rect_pair_on_screen "$ax" "$ay" "$aw" "$ah" "$bx" "$by" "$bw" "$bh" "$screen_w" "$screen_h" ||
+    ! rects_disjoint "$ax" "$ay" "$aw" "$ah" "$bx" "$by" "$bw" "$bh"; then
+    previous_pair=
+    return 1
+  fi
+  if [[ "$sample" != "$previous_pair" ]]; then
+    previous_pair=$sample
+    return 1
+  fi
+  placement_sample=$sample
+}
+
+place_fixture_pair() {
+  local pair_candidate previous_pair= placement_sample display screen_w screen_h
+  local a b ax ay aw ah bx by bw bh actual expected_clients dest moved=no
+  wait_until 10 capture_fixture_pair || return 1
+  read -r a b ax ay aw ah bx by bw bh <<<"$pair_candidate"
+  expected_clients="$a $b $aw $ah $bw $bh"
+  display=$(xdo getdisplaygeometry 2>/dev/null) &&
+    [[ "$display" =~ ^([1-9][0-9]{0,4})\ ([1-9][0-9]{0,4})$ ]] || return 1
+  screen_w=${BASH_REMATCH[1]} screen_h=${BASH_REMATCH[2]}
+  rect_pair_on_screen "$ax" "$ay" "$aw" "$ah" "$bx" "$by" "$bw" "$bh" "$screen_w" "$screen_h" || return 1
+  if ! rects_disjoint "$ax" "$ay" "$aw" "$ah" "$bx" "$by" "$bw" "$bh"; then
+    dest=$((ax + aw + 64))
+    if (( dest + bw + 32 > screen_w )); then dest=$((ax - bw - 64)); fi
+    (( dest >= 32 && dest + bw + 32 <= screen_w )) || return 1
+    # Recheck WM ownership, native identities, and the exact ledger before the
+    # sole configure request. No activation, title change, or input is sent.
+    verify_window_manager && requests_are $'primary\nsecondary' &&
+      actual=$(read_fixture_pair) && [[ "$actual" == "$pair_candidate" ]] &&
+      xdo windowmove "$b" "$dest" "$by" || return 1
+    moved=yes
+  fi
+  wait_until 10 observe_stable_placement || return 1
+  placed_pair=$placement_sample
+  placed_first=$a placed_second=$b
+  printf 'MULTIWINDOW_LAYOUT settled=disjoint moved=%s\n' "$moved"
+}
+
 # Snapshot only owned candidates, without activating them or accepting any
 # different title. IsViewable is map state, not lack of overlap.
 report_startup_discovery() {
@@ -105,9 +198,39 @@ report_startup_discovery() {
   local -a candidates=() left=() top=() width=() height=()
   active=$(xdo getactivewindow 2>/dev/null) || active=
   focused=$(xdo getwindowfocus -f 2>/dev/null) || focused=
-  mapfile -t candidates < <(
-    xdo search --all --pid "$browser_pid" --name '.*' --limit 5 2>/dev/null || true
-  )
+  # Search options must precede the pattern. Shell output explicitly reports
+  # an empty search with success. Parse its format, never evaluate it.
+  local result payload rc
+  if result=$(xdo search --all --pid "$browser_pid" --limit 5 --shell --name '.*' \
+      2>"$scratch/discovery-search.err"); then
+    if [[ -s "$scratch/discovery-search.err" || "$result" != 'WINDOWS=('*')' ]]; then
+      printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+      return 0
+    fi
+  else
+    rc=$?
+    printf 'MULTIWINDOW_DISCOVERY search=failed status=%d\n' "$rc" >&2
+    return 0
+  fi
+  payload=${result#'WINDOWS=('}
+  payload=${payload%')'}
+  payload=${payload//$'\n'/ }
+  IFS=$' \t' read -r -a candidates <<<"$payload"
+  for wid in "${candidates[@]}"; do
+    if [[ ! "$wid" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+      return 0
+    fi
+  done
+  if (( ${#candidates[@]} > 5 )); then
+    printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+    return 0
+  fi
+  if (( ${#candidates[@]} == 0 )); then
+    printf 'MULTIWINDOW_DISCOVERY search=empty\n' >&2
+  else
+    printf 'MULTIWINDOW_DISCOVERY search=ok\n' >&2
+  fi
   printf 'MULTIWINDOW_DISCOVERY candidates_capped=%d\n' "${#candidates[@]}" >&2
   for wid in "${candidates[@]:0:4}"; do
     [[ "$wid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
@@ -312,10 +435,20 @@ PY
     LD_PRELOAD="$runtime_lib" "$fixture_bin" >"$case_dir/browser.log" 2>&1 &
   browser_pid=$!
   wait_until 25 marker 'Symul multiwindow fixture: both installed' || fail 'Both native host receipts were not observed.'
+  phase='settle two owned managed clients without overlapping'
+  if ! wait_until 10 requests_are $'primary\nsecondary' || ! place_fixture_pair; then
+    report_startup_discovery
+    fail 'The original two owned CEF clients could not be placed and verified disjoint.'
+  fi
+  phase='read exact Ready titles on the original clients'
   if ! wait_until 25 read_windows; then
     report_startup_discovery
     fail 'Two distinct visible, owned CEF windows did not settle.'
   fi
+  [[ ( "$primary_window" == "$placed_first" && "$secondary_window" == "$placed_second" ) ||
+     ( "$secondary_window" == "$placed_first" && "$primary_window" == "$placed_second" ) ]] &&
+    [[ $(read_fixture_pair) == "$placed_pair" ]] ||
+    fail 'Ready titles did not appear on the same settled pair of original clients.'
   owned_visible_count 2 || fail 'The browser did not expose exactly two fixture hosts.'
   requests_are $'primary\nsecondary' || fail 'Expected only the exact two initial document GETs.'
 
