@@ -653,7 +653,10 @@ fn reveal_focus_pair(window: &Window, tabs: &Tabs) -> bool {
         (same(&tabs.split_fixture_body_anchor(window)?, &body_view)
             && body.is_enabled() != 0
             && members.deck.is_enabled() != 0
-            && members.members.iter().all(|(_, view)| view.is_enabled() != 0))
+            && members
+                .members
+                .iter()
+                .all(|(_, view)| view.is_enabled() != 0))
         .then_some(())
     })();
     result.is_some()
