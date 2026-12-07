@@ -1,0 +1,60 @@
+name: Verify native rail title tooltips
+
+on:
+  push:
+    branches: [dot/native-rail-tooltip-check]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-native-rail-tooltip-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Synthetic native rail tooltips
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Validate Rust formatting before compilation
+        run: cargo +stable fmt --all -- --check
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 imagemagick openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the native executable
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Run the real browser under Xvfb
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          if [[ "${#libraries[@]}" != 1 ]]; then
+            printf 'Expected one CEF runtime, found %s.\n' "${#libraries[@]}" >&2
+            exit 1
+          fi
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
+          ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
+          native_test_json="$(cargo +stable test --locked --features desktop --bin symul --no-run --message-format=json)"
+          native_test="$(printf '%s\n' "$native_test_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("profile",{}).get("test") and o.get("target",{}).get("name")=="symul"]; assert len(paths)==1, paths; print(paths[0])')"
+          listed="$(env LD_PRELOAD="${libraries[0]}" "$native_test" --list linux::vertical_tab_rail::tests::)"
+          [[ "$(grep -c '^linux::vertical_tab_rail::tests::.*: test
+            echo "Native rail tooltip fixture: $theme"
+            xvfb-run -a -s '-screen 0 1400x900x24 -nolisten tcp -dpi 96' bash scripts/linux-rail-title-tooltip-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" "$theme"
+          done <<<"$listed")" == 4 ]]
+          env LD_PRELOAD="${libraries[0]}" "$native_test" linux::vertical_tab_rail::tests::
+          for theme in light dark; do
+            echo "Native rail tooltip fixture: $theme"
+            xvfb-run -a -s '-screen 0 1400x900x24 -nolisten tcp -dpi 96' bash scripts/linux-rail-title-tooltip-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" "$theme"
+          done
