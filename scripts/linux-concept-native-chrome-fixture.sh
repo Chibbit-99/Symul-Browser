@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 phase='owned fixture startup'
 fail() { printf 'Concept chrome (%s): %s\n' "$phase" "$*" >&2; exit 1; }
-(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+fixture_mode=wide
+if (( $# == 3 )) && [[ $3 == --minimum-six-behavior ]]; then
+  fixture_mode=minimum-six-behavior
+elif (( $# != 2 )); then
+  fail 'Pass the ordinary Symul executable, exact pinned libcef.so, and optional --minimum-six-behavior.'
+fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
 [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
@@ -151,7 +156,7 @@ owners_are() {
     owned "$primary" && owned "$secondary"
 }
 
-python3 -I -B - "$scratch" >"$scratch/server.log" 2>&1 <<'SERVER' &
+python3 -I -B - "$scratch" "$fixture_mode" >"$scratch/server.log" 2>&1 <<'SERVER' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Lock
@@ -162,6 +167,8 @@ log = root / "requests"
 log.touch(exist_ok=False)
 lock = Lock()
 routes = {"/alpha": "Alpha Page", "/beta": "Beta Page", "/cedar": "Cedar Page"}
+if sys.argv[2] == "minimum-six-behavior":
+    routes.update({"/delta": "Delta Page", "/echo": "Echo Page", "/fox": "Fox Page"})
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -311,28 +318,112 @@ def badge_digit(rows, expected):
         raise SystemExit("native tab count glyph did not match the exact expected digit")
 
 
+def minimum_focus_readout(rows, edge, action):
+    # The previous horizontal-only check accepted row five's bottom stroke
+    # (observed y269) as row six's top. Require a top stroke PLUS both side
+    # strokes wholly inside the same row. Do not inspect its clipped bottom.
+    ink = 0x0B57D0
+    def roof(top, left, right):
+        return any(
+            all(p == ink for p in rows[y][left:right])
+            and all(p == ink for p in rows[y+1][left:right])
+            for y in range(top-4, top+1)
+        )
+
+    def wall(top, left, right):
+        # Eight consecutive exact pixels at one x, clear of rounded corners.
+        return any(
+            all(rows[y][x_pos] == ink for y in range(start, start+8))
+            for x_pos in range(left, right)
+            for start in range(top+6, top+11)
+        )
+
+    shapes = []
+    for ordinal in range(6):
+        top = 8 + 36*ordinal
+        # The rail has 8px insets per side and the attached Close is 26px
+        # wide; thus the select/close join is near x134, not the rail edge.
+        left = wall(top, 3, 14)
+        join = wall(top, 128, 140)
+        right = wall(top, 154, 167)
+        sides = (left, join, right)
+        if sides == (True, False, True) and roof(top, 24, 124):
+            shapes.append("full-select")
+        elif sides == (True, True, False) and roof(top, 24, 124):
+            shapes.append("short-select")
+        elif sides == (False, True, True) and roof(top, 139, 155):
+            shapes.append("close")
+        else:
+            shapes.append("ambiguous" if sum(sides) >= 2 else "none")
+    wanted = "full-select" if action == "select" else "close"
+    strict = shapes == ["none"]*5 + [wanted]
+
+    def tone(pixel):
+        if pixel == 0x0B57D0:
+            return "A"
+        if pixel == 0x1A73E8:
+            return "B"
+        r, g, b = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+        return "C" if b >= 128 and b >= r+32 and b >= g+32 else ""
+
+    ranks = []
+    for ordinal in range(6):
+        top = 8 + 36*ordinal
+        best = (0, 0, 0, "")
+        for y in range(top-3, min(top+33, len(rows))):
+            run = 0
+            run_tone = ""
+            for x_pos, pixel in enumerate(rows[y][8:160]):
+                color = tone(pixel)
+                if color and color == run_tone:
+                    run += 1
+                else:
+                    run = int(bool(color))
+                run_tone = color
+                if run > best[0]:
+                    best = (run, x_pos-run+9, edge+y, color)
+        length, x_start, absolute_y, color = best
+        ranks.append(
+            f"{ordinal+1}:{color}{length}@{x_start}:{absolute_y}" if length >= 6
+            else f"{ordinal+1}:none"
+        )
+    return f"strict={'hit' if strict else 'miss'} targets={','.join(shapes)} rows={','.join(ranks)}"
+
 try:
     root, dx, dy = wid(), ii(), ii()
     width, height, border, depth = uu(), uu(), uu(), uu()
     if not x.XGetGeometry(d, xid, *(c.byref(v) for v in (root, dx, dy, width, height, border, depth))):
         raise SystemExit("missing exact client geometry")
-    if (width.value, height.value, depth.value) != (expected_width, 620, 24):
-        raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
     mode = sys.argv[3]
+    minimum = mode.startswith("minimum-")
+    expected_height = 300 if minimum else 620
+    if ((minimum and expected_width != 720)
+            or (width.value, height.value, depth.value) != (expected_width, expected_height, 24)):
+        raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
     expected_rail = 168 if expected_width >= 720 else 0
     columns = (expected_rail+4, expected_width-12)
     edges = [start(pixels(pos, 0, 8, 240)) for pos in columns]
     if edges[0] is None or edges[0] != edges[1]:
         raise SystemExit(f"disagreeing content boundaries: {edges}")
     edge = edges[0]
+    if minimum and edge != 83:
+        raise SystemExit(f"minimum wide browser did not have the exact y83 deck edge: {edge}")
     for x0 in columns:
-        for y0 in (edge+12, 608):
+        for y0 in (edge+12, expected_height-12):
             if any(c != 0x1D7358 for row in pixels(x0, y0, 8, 8) for c in row):
                 raise SystemExit("fixture paint did not reach the clipped deck")
     if expected_rail:
-        for y0 in (edge+144, 608):
-            if any(c != 0xDEE1E6 for row in pixels(4, y0, 8, 8) for c in row):
-                raise SystemExit("the left rail paint did not remain separate from the live web deck")
+        # At the minimum width/height the sixth row can reach the bottom.
+        # Qualify x=167/168 from adjacent owned pixels, not the row fill.
+        if minimum:
+            for y0 in (edge+12, expected_height-12):
+                if any(row[:4] != [0xDEE1E6]*4 or row[4:] != [0x1D7358]*4
+                       for row in pixels(164, y0, 8, 8)):
+                    raise SystemExit("minimum client lost the exact native rail/page seam")
+        else:
+            for y0 in (edge+144, 608):
+                if any(c != 0xDEE1E6 for row in pixels(4, y0, 8, 8) for c in row):
+                    raise SystemExit("the left rail paint did not remain separate from the live web deck")
         if any(c != 0xDEE1E6 for row in pixels(500, 12, 12, 8) for c in row):
             raise SystemExit("the exact neutral branded titlebar did not paint")
         if any(c != 0xFFFFFF for row in pixels(expected_width-66, 37, 8, 4) for c in row):
@@ -368,6 +459,44 @@ try:
                     raise SystemExit("the exact native title card focus ring did not return")
         if mode == "count":
             badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
+        if mode == "minimum-row":
+            ordinal, label = int(sys.argv[4]), sys.argv[5]
+            if (ordinal, label) not in enumerate(
+                ("alphapage", "betapage", "cedarpage", "deltapage", "echopage", "foxpage")
+            ):
+                raise SystemExit("invalid minimum synthetic row")
+            top = edge + 8 + 36*ordinal
+            tall = min(28, expected_height - top - 2)
+            if tall < 24:
+                raise SystemExit(f"minimum row {ordinal+1} lacks its visible caption interior: {tall}")
+            # A complete, contained glyph defines the physical hit; don't
+            # capture pixels below the actual 300px client.
+            print(*word_box(pixels(10, top+2, 122, tall), 10, top+2, label))
+        if mode == "minimum-focus-trace":
+            action = sys.argv[4]
+            if action not in ("select", "close"):
+                raise SystemExit("invalid minimum focus probe")
+            print(minimum_focus_readout(pixels(0, edge, 168, expected_height-edge), edge, action))
+        if mode == "minimum-pointer":
+            want_x, want_y = map(int, sys.argv[4:6])
+            sixth_top = edge + 8 + 36*5
+            if not (10 <= want_x < 132 and sixth_top+2 <= want_y < expected_height-2):
+                raise SystemExit("invalid minimum label hit")
+            current = root.value
+            for _ in range(8):
+                child, rx, ry, wx, wy, flags = wid(), ii(), ii(), ii(), ii(), uu()
+                if not x.XQueryPointer(d, current, c.byref(root), c.byref(child),
+                                       *(c.byref(v) for v in (rx, ry, wx, wy, flags))):
+                    raise SystemExit("minimum pointer ancestry unavailable")
+                if current == xid:
+                    if child.value or (wx.value, wy.value) != (want_x, want_y):
+                        raise SystemExit("minimum physical pointer is not on the exact fixture client")
+                    break
+                if child.value in (0, current):
+                    raise SystemExit("minimum fixture client is not the real pointer target")
+                current = child.value
+            else:
+                raise SystemExit("minimum pointer ancestry exceeds its bound")
         if mode == "row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
             if not 0 <= ordinal < 3 or not re.fullmatch("[a-z]{1,24}", label):
@@ -385,7 +514,7 @@ try:
             raise SystemExit(f"unexpected closed wide deck boundary: {edge}")
     elif mode != "compact" or not 85 <= edge <= 88:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
-    if mode != "row":
+    if mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
     x.XCloseDisplay(d)
@@ -418,7 +547,9 @@ diagnostic_failure() {
   if [[ -n "${primary:-}" ]] && owned "$primary"; then
     if at "$primary"; then echo "fixture-owned client active"; else echo "fixture-owned client inactive"; fi
     printf 'synthetic page route counts: '
-    for route in alpha beta cedar; do grep -cFx "/$route" "$scratch/requests" || :; done
+    local -a tracked=(alpha beta cedar)
+    if [[ "$fixture_mode" == minimum-six-behavior ]]; then tracked+=(delta echo fox); fi
+    for route in "${tracked[@]}"; do grep -cFx "/$route" "$scratch/requests" || :; done
     [[ -s $scratch/paint-class.log ]] && cat -- "$scratch/paint-class.log"
   fi
   fail "$*"
@@ -426,6 +557,123 @@ diagnostic_failure() {
 phase='launch and resize exact client'
 wait_for 24 find_title Start || fail 'Could not identify the exact native Start client.'
 primary=$found
+if [[ "$fixture_mode" == minimum-six-behavior ]]; then
+  phase='minimum wide real client geometry'
+  front "$primary" && xdo windowsize "$primary" 720 300 ||
+    fail 'The private X11 client could not be resized normally.'
+  minimum_geometry() {
+    local geometry
+    at "$primary" && geometry=$(xdo getwindowgeometry --shell "$primary") &&
+      grep -Fxq 'WIDTH=720' <<<"$geometry" && grep -Fxq 'HEIGHT=300' <<<"$geometry"
+  }
+  if ! wait_for 8 minimum_geometry; then
+    xdo getwindowgeometry --shell "$primary" | grep -E '^(WIDTH|HEIGHT)=[0-9]+$' >&2 || true
+    fail 'The X11 client did not accept exactly 720×300; no larger geometry is substituted.'
+  fi
+
+  minimum_title() { at "$primary" && title "$primary" "$1"; }
+  minimum_row() {
+    local xy
+    xy=$(probe "$primary" 720 minimum-row "$1" "$2") &&
+      [[ "$xy" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+    read -r hit_x hit_y <<<"$xy"
+  }
+  minimum_focus_trace() {
+    local want=$1 step=$2 frame=$3 receipt
+    if receipt=$(probe "$primary" 720 minimum-focus-trace "$want") &&
+      [[ "$receipt" =~ ^strict=(hit|miss)\ targets=[a-z,-]+\ rows=[A-Za-z0-9,:@]+$ ]]; then
+      printf 'MINIMUM_RAIL_FOCUS want=%s step=%s frame=%s %s\n' "$want" "$step" "$frame" "$receipt" >&2
+      [[ "$receipt" == 'strict=hit '* ]]
+    else
+      printf 'MINIMUM_RAIL_FOCUS want=%s step=%s frame=%s class=probe-unavailable\n' "$want" "$step" "$frame" >&2
+      return 1
+    fi
+  }
+  minimum_tab_until_focus() {
+    local want=$1 caption=$2 step
+    key "$primary" ctrl+l || return 1
+    minimum_title "$caption" && requests_exact || return 1
+    minimum_focus_trace "$want" 0 baseline || :
+    for step in {1..12}; do
+      minimum_title "$caption" && requests_exact && key "$primary" Tab || return 1
+      if minimum_focus_trace "$want" "$step" first; then
+        sleep 0.08
+        minimum_title "$caption" && requests_exact &&
+          minimum_focus_trace "$want" "$step" confirmation
+        return $?
+      fi
+      # A delayed-only receipt stays diagnostic; do not send Space for it.
+      sleep 0.08
+      minimum_title "$caption" && requests_exact || return 1
+      minimum_focus_trace "$want" "$step" delayed || :
+    done
+    return 1
+  }
+
+  phase='six separate loopback tabs in the exact native client'
+  minimum_routes=(alpha beta cedar delta echo fox)
+  minimum_titles=('Alpha Page' 'Beta Page' 'Cedar Page' 'Delta Page' 'Echo Page' 'Fox Page')
+  minimum_labels=(alphapage betapage cedarpage deltapage echopage foxpage)
+  for n in "${!minimum_routes[@]}"; do
+    if (( n != 0 )); then
+      key "$primary" ctrl+t && wait_for 10 minimum_title Start ||
+        fail 'Could not create an ordinary distinct Start tab.'
+    fi
+    visit "$primary" "/${minimum_routes[n]}" "${minimum_titles[n]}" ||
+      fail 'A distinct loopback page did not commit exactly once.'
+  done
+  xdo mousemove --window "$primary" 500 200 && at "$primary" && minimum_geometry ||
+    diagnostic_failure 'The exact native client was lost before inspection.'
+  for n in "${!minimum_labels[@]}"; do
+    wait_for 8 minimum_row "$n" "${minimum_labels[n]}" ||
+      diagnostic_failure "Native rail caption $((n+1)) was not complete in its measured row."
+  done
+
+  phase='measured sixth pointer selection without a reload'
+  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
+    requests_exact && wait_for 8 minimum_row 5 foxpage ||
+    diagnostic_failure 'Could not focus a different tab and read its sixth mounted neighbor.'
+  at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
+    probe "$primary" 720 minimum-pointer "$hit_x" "$hit_y" >/dev/null &&
+    minimum_title 'Alpha Page' && requests_exact && xdo click 1 &&
+    at "$primary" && xdo mousemove --window "$primary" 500 200 &&
+    wait_for 8 minimum_title 'Fox Page' && requests_exact ||
+    diagnostic_failure 'The sixth measured rail caption was not actually pointer selectable.'
+
+  phase='keyboard baseline switches from Fox to Alpha'
+  minimum_title 'Fox Page' && requests_exact &&
+    key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
+    diagnostic_failure 'The trusted baseline shortcut did not establish Alpha and the exact ledger.'
+  phase='physical keyboard traversal to sixth select without activating'
+  minimum_tab_until_focus select 'Alpha Page' ||
+    diagnostic_failure 'Twelve bounded native Tab steps did not prove sixth-select focus.'
+  phase='physical keyboard activation of verified sixth select'
+  minimum_title 'Alpha Page' && requests_exact && key "$primary" space &&
+    wait_for 8 minimum_title 'Fox Page' && requests_exact ||
+    diagnostic_failure 'Verified sixth-select focus did not yield the expected Fox activation.'
+
+  phase='physical keyboard traversal to sixth close without activating'
+  minimum_tab_until_focus close 'Fox Page' ||
+    diagnostic_failure 'Twelve bounded native Tab steps did not prove sixth-close focus.'
+  phase='physical keyboard close on exact active sixth rail control'
+  minimum_title 'Fox Page' && requests_exact && key "$primary" space &&
+    wait_for 8 minimum_title 'Echo Page' && requests_exact ||
+    diagnostic_failure 'Verified sixth-close focus did not close Fox to the expected Echo tab.'
+  for n in 0 1 2 3 4; do
+    wait_for 8 minimum_row "$n" "${minimum_labels[n]}" ||
+      diagnostic_failure "A surviving native rail caption $((n+1)) unexpectedly changed."
+  done
+  minimum_geometry && requests_exact && front "$primary" && key "$primary" alt+F4 &&
+    wait_for 16 browser_gone && owns_wm && gone "$primary" ||
+    fail 'The same minimum native client did not close normally.'
+  wait "$browser" || fail 'The actual minimum browser process did not exit cleanly.'
+  browser=''
+  requests_exact || fail 'Minimum rail interactions changed the exact six requests.'
+  # Minimum badge glyph recognition is a separate, unverified diagnostic.
+  # This CI mode asserts only the row and interaction behavior proven above.
+  printf '%s\n' 'Native 720×300: six painted tab captions; sixth selected by real pointer/keyboard and closed by keyboard, with no extra loopback requests.'
+  exit 0
+fi
 front "$primary" && xdo windowsize "$primary" 900 620 ||
   diagnostic_failure 'Could not resize the owned native client.'
 phase='first loopback page'
