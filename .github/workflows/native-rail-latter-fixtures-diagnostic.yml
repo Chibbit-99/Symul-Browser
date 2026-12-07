@@ -1,0 +1,91 @@
+name: Observe the remaining native rail compatibility fixtures
+on:
+  push:
+    branches: [dot/native-rail-latter-fixtures]
+permissions:
+  contents: read
+jobs:
+  remaining-fixtures:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare pinned runtime for the stock local fixtures
+        run: |
+          rustup toolchain install stable --profile minimal
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Run each unobserved Foundation fixture without changing its assertions
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo +stable build --locked --features desktop --bin symul
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" = 1
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          failed=0
+          observe() {
+            local label='' arg
+            for arg in "$@"; do
+              case "$arg" in scripts/*.sh) label="$arg"; break ;; esac
+            done
+            test -n "$label"
+            if "$@"; then
+              printf 'RAIL_TAIL %s pass\n' "$label"
+            else
+              printf 'RAIL_TAIL %s fail\n' "$label"
+              failed=1
+            fi
+          }
+          private_json="$(cargo +stable test --locked --features desktop --test linux-private-context-fixture --no-run --message-format=json)"
+          private_test="$(printf '%s\n' "$private_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-private-context-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-private-context-fixture.sh "$private_test" "${libraries[0]}"
+          context_cancel_json="$(cargo +stable test --locked --features desktop --test linux-context-cancel-fixture --no-run --message-format=json)"
+          context_cancel_test="$(printf '%s\n' "$context_cancel_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-context-cancel-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          observe xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp" bash scripts/linux-context-cancel-fixture.sh "$context_cancel_test" "${libraries[0]}"
+          lifetime_json="$(cargo +stable test --locked --features desktop --test linux-window-lifetime-fixture --no-run --message-format=json)"
+          lifetime_test="$(printf '%s\n' "$lifetime_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-lifetime-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-window-lifetime-fixture.sh "$lifetime_test" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-new-window-product-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-picker-new-tab-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-about-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          fullscreen_json="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"
+          fullscreen_test="$(printf '%s\n' "$fullscreen_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-fullscreen-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-window-fullscreen-fixture.sh "$fullscreen_test" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-manual-home-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-new-tab-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-folder-rename-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-reload-keys-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-reload-post-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-page-mute-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-picker-mute-markers-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-picker-same-title-host-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-case-control-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-alt-d-address-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-f6-address-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-link-chooser-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-link-name-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-filter-paging-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-site-groups-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-last-tab-shortcut-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-tab-cycle-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-tab-order-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-recent-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-close-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-new-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-replace-query-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-first-bookmark-save-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --held-confirm
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-calculator-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-work-tab-set-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-open-page-copy-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          observe xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-open-tab-suggestions-preference-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          test "$failed" = 0
