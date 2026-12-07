@@ -8,6 +8,7 @@ import sys
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
 RAIL = 168
 RAIL_COLORS = (0xDEE1E6, 0x1F1F23)
+APPLY_RING = 0x0B57D0
 
 
 def solid_rail(pixels):
@@ -21,6 +22,23 @@ def green_top(stripe, rail_columns):
     # locate the deck. The compact probe retains its original four columns.
     return next((y for y in range(len(stripe) - 9)
                  if all(p == GREEN for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
+
+
+def preapply_rail(stripe, top, client_focus):
+    # Wide stripe is x160..175: the final four rail pixels are x164..167.
+    rail_rows = [row[4:8] for row in stripe[top:top + 10]]
+    if solid_rail([pixel for row in rail_rows for pixel in row]) is not None:
+        return True
+    # A focused Apply button can outline the top edge of the rail, as
+    # observed on compact -> wide. Require both measured ring edges within
+    # the same image, exact client focus, and all other rows still neutral.
+    return (
+        client_focus
+        and top >= 33
+        and stripe[top - 33][:4] == [APPLY_RING] * 4
+        and rail_rows[2:4] == [[APPLY_RING] * 4] * 2
+        and all(row == [0xDEE1E6] * 4 for row in rail_rows[:2] + rail_rows[4:])
+    )
 
 
 def main():
@@ -37,6 +55,8 @@ def main():
         c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned),
     ]
     x.XGetGeometry.restype = integer
+    x.XGetInputFocus.argtypes = [pointer, c.POINTER(window), c.POINTER(integer)]
+    x.XGetInputFocus.restype = integer
     x.XGetImage.argtypes = [pointer, window, integer, integer, unsigned, unsigned, window, integer]
     x.XGetImage.restype = pointer
     x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], window
@@ -66,9 +86,9 @@ def main():
         deck_left = RAIL if wide in (1168, 1088) else 0
         deck_width = wide - deck_left
         rail_columns = 4 if deck_left else 0
-        stripe = (sample(deck_left - rail_columns, 42, rail_columns + 8, 188)
+        stripe = (sample(deck_left - 8, 42, 16, 188)
                   if deck_left else sample(4, 42, 4, 188))
-        top = green_top(stripe, rail_columns)
+        top = green_top(stripe, 8 if deck_left else 0)
         if top is None:
             raise SystemExit("first fixture page has not painted")
         edge = top + 42
@@ -77,9 +97,12 @@ def main():
                 raise SystemExit("unexpected split edge operation")
             # Qualify the pre-Apply click from the same sampled stripe as
             # the first green page. Do not take a second asynchronous image.
-            if deck_left and solid_rail([p for row in stripe[top:top + 10]
-                                        for p in row[:rail_columns]]) is None:
-                raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
+            if deck_left:
+                focused, revert = window(), integer()
+                client_focus = bool(x.XGetInputFocus(display, c.byref(focused), c.byref(revert))
+                                    and focused.value == xid)
+                if not preapply_rail(stripe, top, client_focus):
+                    raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
             print(edge)
             return
         expected_width, left_span, right_span = map(int, sys.argv[2:])
