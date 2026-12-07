@@ -385,6 +385,52 @@ def minimum_badge_digit(rows, expected):
         raise SystemExit(f"minimum badge expected={expected} observed={digit} peak={peak} "
                          f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)}")
 
+def minimum_focus_readout(rows, edge, action):
+    # Keep the previous exact focus predicate. The broader scan is diagnostic
+    # only, from the same client image: it neither grants focus nor clicks.
+    last_top = 8 + 36*5
+    strict_rows = [row[14:148] for row in rows[last_top-3:last_top+5]]
+    def ring(span):
+        return any(
+            all(p == 0x0B57D0 for p in strict_rows[y][span])
+            and all(p == 0x0B57D0 for p in strict_rows[y+1][span])
+            for y in range(7)
+        )
+    selected = ring(slice(0, 32))
+    closing = ring(slice(116, 132))
+    strict = selected if action == "select" else closing and not selected
+
+    def tone(pixel):
+        if pixel == 0x0B57D0:
+            return "A"
+        if pixel == 0x1A73E8:
+            return "B"
+        r, g, b = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+        return "C" if b >= 128 and b >= r+32 and b >= g+32 else ""
+
+    ranks = []
+    for ordinal in range(6):
+        top = 8 + 36*ordinal
+        best = (0, 0, 0, "")
+        for y in range(top-3, min(top+33, len(rows))):
+            run = 0
+            run_tone = ""
+            for x_pos, pixel in enumerate(rows[y]):
+                color = tone(pixel)
+                if color and color == run_tone:
+                    run += 1
+                else:
+                    run = int(bool(color))
+                run_tone = color
+                if run > best[0]:
+                    best = (run, x_pos-run+9, edge+y, color)
+        length, x_start, absolute_y, color = best
+        ranks.append(
+            f"{ordinal+1}:{color}{length}@{x_start}:{absolute_y}" if length >= 6
+            else f"{ordinal+1}:none"
+        )
+    return f"strict={'hit' if strict else 'miss'} rows={','.join(ranks)}"
+
 try:
     root, dx, dy = wid(), ii(), ii()
     width, height, border, depth = uu(), uu(), uu(), uu()
@@ -473,25 +519,11 @@ try:
             # A complete, contained glyph defines the physical hit; don't
             # capture pixels below the actual 300px client.
             print(*word_box(pixels(10, top+2, 122, tall), 10, top+2, label))
-        if mode == "minimum-focus":
+        if mode == "minimum-focus-trace":
             action = sys.argv[4]
             if action not in ("select", "close"):
                 raise SystemExit("invalid minimum focus probe")
-            top = edge + 8 + 36*5
-            # Match the physical native blue ring on the upper side of
-            # exactly one target. Do not require the clipped bottom rim.
-            rows = pixels(22, top-3, 134, 8)
-            def ring(span):
-                return any(
-                    all(p == 0x0B57D0 for p in rows[y][span])
-                    and all(p == 0x0B57D0 for p in rows[y+1][span])
-                    for y in range(7)
-                )
-            selected = ring(slice(0, 32))
-            closing = ring(slice(116, 132))
-            if ((action == "select" and not selected)
-                    or (action == "close" and (selected or not closing))):
-                raise SystemExit(f"sixth rail {action} did not have its own physical focus ring")
+            print(minimum_focus_readout(pixels(8, edge, 152, expected_height-edge), edge, action))
         if mode == "minimum-pointer":
             want_x, want_y = map(int, sys.argv[4:6])
             sixth_top = edge + 8 + 36*5
@@ -529,7 +561,7 @@ try:
             raise SystemExit(f"unexpected closed wide deck boundary: {edge}")
     elif mode != "compact" or not 85 <= edge <= 88:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
-    if mode not in ("row", "minimum-row"):
+    if mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
     x.XCloseDisplay(d)
@@ -593,12 +625,30 @@ if [[ "$fixture_mode" == minimum-six ]]; then
       [[ "$xy" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
     read -r hit_x hit_y <<<"$xy"
   }
+  minimum_focus_trace() {
+    local want=$1 step=$2 frame=$3 receipt
+    if receipt=$(probe "$primary" 720 minimum-focus-trace "$want") &&
+      [[ "$receipt" =~ ^strict=(hit|miss)\ rows=[A-Za-z0-9,:@]+$ ]]; then
+      printf 'MINIMUM_RAIL_FOCUS want=%s step=%s frame=%s %s\n' "$want" "$step" "$frame" "$receipt" >&2
+      [[ "$receipt" == 'strict=hit '* ]]
+    else
+      printf 'MINIMUM_RAIL_FOCUS want=%s step=%s frame=%s class=probe-unavailable\n' "$want" "$step" "$frame" >&2
+      return 1
+    fi
+  }
   minimum_tab_until_focus() {
-    local want=$1 caption=$2
+    local want=$1 caption=$2 step
     key "$primary" ctrl+l || return 1
-    for _ in {1..12}; do
+    minimum_title "$caption" && requests_exact || return 1
+    minimum_focus_trace "$want" 0 baseline || :
+    for step in {1..12}; do
       minimum_title "$caption" && requests_exact && key "$primary" Tab || return 1
-      if probe "$primary" 720 minimum-focus "$want" >/dev/null; then return 0; fi
+      if minimum_focus_trace "$want" "$step" first; then return 0; fi
+      # Make a delayed strict-looking result observable, not authoritative.
+      # Never press Space without passing the original strict first sample.
+      sleep 0.08
+      minimum_title "$caption" && requests_exact || return 1
+      minimum_focus_trace "$want" "$step" delayed || :
     done
     return 1
   }
@@ -640,16 +690,24 @@ if [[ "$fixture_mode" == minimum-six ]]; then
     wait_for 8 minimum_title 'Fox Page' && requests_exact ||
     diagnostic_failure 'The sixth measured rail caption was not actually pointer selectable.'
 
-  phase='physical keyboard traversal activates the same sixth native row'
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
-    minimum_tab_until_focus select 'Alpha Page' &&
-    key "$primary" space && wait_for 8 minimum_title 'Fox Page' && requests_exact ||
-    diagnostic_failure 'The sixth tab was not natively keyboard reachable and selectable.'
+  phase='keyboard baseline switches from Fox to Alpha'
+  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
+    diagnostic_failure 'The trusted baseline shortcut did not establish Alpha and the exact ledger.'
+  phase='physical keyboard traversal to sixth select without activating'
+  minimum_tab_until_focus select 'Alpha Page' ||
+    diagnostic_failure 'Twelve bounded native Tab steps did not prove sixth-select focus.'
+  phase='physical keyboard activation of verified sixth select'
+  minimum_title 'Alpha Page' && requests_exact && key "$primary" space &&
+    wait_for 8 minimum_title 'Fox Page' && requests_exact ||
+    diagnostic_failure 'Verified sixth-select focus did not yield the expected Fox activation.'
 
+  phase='physical keyboard traversal to sixth close without activating'
+  minimum_tab_until_focus close 'Fox Page' ||
+    diagnostic_failure 'Twelve bounded native Tab steps did not prove sixth-close focus.'
   phase='physical keyboard close on exact active sixth rail control'
-  minimum_tab_until_focus close 'Fox Page' &&
-    key "$primary" space && wait_for 8 minimum_title 'Echo Page' && requests_exact ||
-    diagnostic_failure 'The exact sixth tab was not removable via the guarded keyboard control.'
+  minimum_title 'Fox Page' && requests_exact && key "$primary" space &&
+    wait_for 8 minimum_title 'Echo Page' && requests_exact ||
+    diagnostic_failure 'Verified sixth-close focus did not close Fox to the expected Echo tab.'
   five_badge=0
   if wait_for 4 probe "$primary" 720 minimum-count 5 >/dev/null; then
     five_badge=1
