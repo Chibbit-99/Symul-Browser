@@ -20,6 +20,7 @@ on:
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/deb-envelope-preflight.py'
       - 'scripts/test-deb-envelope-preflight.py'
+      - 'scripts/test-deb-control-compression-witness.py'
       - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'scripts/rust-notice-source-receipt.py'
@@ -47,6 +48,7 @@ on:
       - 'scripts/test-linux-synthetic-deb.py'
       - 'scripts/deb-envelope-preflight.py'
       - 'scripts/test-deb-envelope-preflight.py'
+      - 'scripts/test-deb-control-compression-witness.py'
       - 'scripts/test-linux-deb-channel-paths.py'
       - 'scripts/test-synthetic-rust-notice-inventory.py'
       - 'scripts/rust-notice-source-receipt.py'
@@ -95,6 +97,8 @@ jobs:
       - name: Verify the inert unsigned gzip Debian envelope
         if: matrix.platform == 'linux'
         run: python -I -B scripts/test-deb-envelope-preflight.py -v
+      - name: Check the exact synthetic Debian control compression stream
+        run: python -I -B scripts/test-deb-control-compression-witness.py -v
       - name: Check proposed Debian channel paths with inert manifests
         if: matrix.platform == 'linux'
         run: python -I scripts/test-linux-deb-channel-paths.py -v
