@@ -216,7 +216,6 @@ pub(super) fn detach(window: &Window) {
 
 wrap_panel_delegate! {
     struct RowDelegate {}
-    impl PanelDelegate {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 320, height: 36 }
@@ -228,16 +227,17 @@ wrap_panel_delegate! {
             }
         }
     }
+    impl PanelDelegate {}
 }
 
 wrap_panel_delegate! {
     struct GutterDelegate {}
-    impl PanelDelegate {}
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 24, height: 24 }
         }
     }
+    impl PanelDelegate {}
 }
 
 wrap_task! {

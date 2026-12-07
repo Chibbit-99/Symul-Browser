@@ -379,7 +379,7 @@ fn caption_bounds(
     let mut sibling_bounds = Vec::with_capacity(count - 1);
     let mut found_gutter = false;
     for index in 0..count {
-        let mut child = titlebar.child_view_at(index)?;
+        let mut child = titlebar.child_view_at(i32::try_from(index).ok()?)?;
         if gutter.is_same(Some(&mut child)) != 0 {
             found_gutter = true;
         } else if child.is_drawn() != 0 {
