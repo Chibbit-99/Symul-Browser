@@ -371,6 +371,7 @@ wrap_window_delegate! {
             }
             if let Some(window) = window.as_deref() {
                 self.tabs.revoke_bookmark_create(window);
+                self.tabs.dismiss_work_picker(window);
             }
             self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
@@ -389,6 +390,7 @@ wrap_window_delegate! {
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
                     self.tabs.dismiss_bookmark_create_review(window);
+                    self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);
                 }
             }
