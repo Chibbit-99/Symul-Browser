@@ -438,9 +438,15 @@ try:
             qx,qy,pressed = map(int,args[1:])
             root, sub = wid(),wid()
             rx,ry,lx,ly,mask = ii(),ii(),ii(),ii(),uu()
-            if (not x.XQueryPointer(d,xid,*(c.byref(value) for value in (root,sub,rx,ry,lx,ly,mask)))
-                    or (lx.value,ly.value)!=(qx,qy) or bool(mask.value&0x100)!=bool(pressed)):
-                raise SystemExit("no exact owned client pointer state at the recorded hit point")
+            same_screen = x.XQueryPointer(
+                d,xid,*(c.byref(value) for value in (root,sub,rx,ry,lx,ly,mask))
+            )
+            observed = lx.value,ly.value,int(bool(mask.value&0x100))
+            wanted = qx,qy,pressed
+            if not same_screen or observed != wanted:
+                raise SystemExit(
+                    f"owned pointer x,y,Button1={observed}, expected={wanted}; same_screen={int(bool(same_screen))}"
+                )
         else:
             raise SystemExit("unknown native Work fixture observation")
 finally:
@@ -572,12 +578,17 @@ xdo mousemove --window "$primary" "$stale_x" "$stale_y" && at "$primary" &&
   paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 0 ||
   fail 'The exact old member hit did not own the physical pointer.'
 held_window=$primary
-xdo mousedown 1 && paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 1 &&
-  key "$primary" Escape && wait_for 8 closed "$primary" 456 beta &&
-  title "$primary" 'Beta Report' &&
-  paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 1 &&
-  at "$primary" && xdo mouseup 1 ||
-  fail 'Could not prove the complete held-button/Escape/release sequence on the old row.'
+xdo mousedown 1 && paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 1 ||
+  fail 'Button1 was not held at the exact old row before Escape.'
+# This held gesture must use raw keys. The ordinary key helper uses
+# --clearmodifiers, which sends a mouse-up for an already held Button1.
+at "$primary" && xdo key Escape && wait_for 8 closed "$primary" 456 beta &&
+  title "$primary" 'Beta Report' ||
+  fail 'Physical Escape did not close the owned picker over the same Beta.'
+paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 1 ||
+  fail 'Button1 did not stay held at the exact old row after Escape.'
+at "$primary" && xdo mouseup 1 ||
+  fail 'Could not release the old gesture on the exact owned Beta window.'
 held_window=''
 paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 0 &&
   wait_for 8 closed "$primary" 456 beta && title "$primary" 'Beta Report' && requests_exact ||
