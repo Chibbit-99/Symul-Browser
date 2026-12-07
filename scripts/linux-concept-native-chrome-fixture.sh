@@ -334,13 +334,23 @@ def minimum_badge_digit(rows, expected):
             for xx, val in enumerate(row) if val >= cut]
     left, right = min(xx for xx, _ in core), max(xx for xx, _ in core) + 1
     top, bottom = min(yy for _, yy in core), max(yy for _, yy in core) + 1
-    if (not (2 <= left < right <= 16 and 2 <= top < bottom <= 16
+    # The real native LabelButton can put the core one pixel from the left.
+    # Accept that position only with a full untouched original blue column,
+    # including low-opacity fringe pixels that did not reach the core cut.
+    left_blue = sum(row[0] == 0x1A73E8 for row in badge)
+    left_core = sum(row[0] >= cut for row in red)
+    left_other = len(badge) - left_blue - left_core
+    if (not (1 <= left < right <= 16 and 2 <= top < bottom <= 16
              and 3 <= right-left <= 12 and 5 <= bottom-top <= 13)
-            or not 5 <= len(core) <= 100):
+            or (left == 1 and left_blue != 18) or not 5 <= len(core) <= 100):
         raise SystemExit(f"minimum badge glyph outside isolated interior: peak={peak} "
-                         f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)}")
+                         f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)} "
+                         f"left-column blue={left_blue} core={left_core} other={left_other}")
 
-    ink = [[max(0, val-26) / (peak-26) for val in row[left-2:right+2]]
+    # Do not synthesize a source pixel outside the original badge. The
+    # reader still adds its independent white padding after interpolation.
+    read_left = max(0, left-2)
+    ink = [[max(0, val-26) / (peak-26) for val in row[read_left:right+2]]
            for row in red[top-2:bottom+2]]
     scale, pad = 8, 24
     source_w, source_h = len(ink[0]), len(ink)
