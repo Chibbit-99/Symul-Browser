@@ -119,7 +119,8 @@ impl RowChrome {
         let Some(style) = self.current.get() else {
             return;
         };
-        self.face.fill(style.background(self.select_state.get(), false));
+        self.face
+            .fill(style.background(self.select_state.get(), false));
         let close = self.close_state.get();
         let close_hot = matches!(close, ButtonState::HOVERED | ButtonState::PRESSED);
         self.close_pill.fill(if style.selected && close_hot {
@@ -321,7 +322,8 @@ impl Rail {
             {
                 if let Some((mut normal, mut disabled)) = icons.clone() {
                     row.select.set_image(ButtonState::NORMAL, Some(&mut normal));
-                    row.select.set_image(ButtonState::DISABLED, Some(&mut disabled));
+                    row.select
+                        .set_image(ButtonState::DISABLED, Some(&mut disabled));
                     row.paint.icon_tone.set(Some(colors.text));
                 } else {
                     // A failed optional glyph must leave the real title legible.
@@ -613,7 +615,10 @@ mod tests {
 
     #[test]
     fn rounded_caps_leave_the_existing_full_hit_rect_and_gutter_intact() {
-        assert_eq!((WIDTH, ROW_WIDTH, ROW_HEIGHT, CLOSE_WIDTH), (168, 152, 32, 26));
+        assert_eq!(
+            (WIDTH, ROW_WIDTH, ROW_HEIGHT, CLOSE_WIDTH),
+            (168, 152, 32, 26)
+        );
         let mut bottom = 0;
         for (top, height, inset) in ROUNDED_ROW {
             assert_eq!(top, bottom);
