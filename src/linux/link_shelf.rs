@@ -62,6 +62,9 @@ const NAME_FORM: i32 = 223;
 const NAME_INPUT: i32 = 224;
 const NAME_APPLY: i32 = 225;
 const NAME_CANCEL: i32 = 226;
+const MOVE_ROW: i32 = 227;
+const MOVE_LINK: i32 = 228;
+const STATUS_ROW: i32 = 229;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
 const ROOT_LINE_BYTES: usize = 24;
@@ -86,6 +89,8 @@ enum Status {
     FolderNameUnchanged,
     LinkNamed,
     LinkNameCleared,
+    LinkMovedToFolder,
+    LinkMovedToUnfiled,
     InvalidName,
     FolderMissing,
     InvalidFolder,
@@ -115,6 +120,8 @@ impl Status {
             Self::FolderNameUnchanged => "Name unchanged",
             Self::LinkNamed => "Link name saved",
             Self::LinkNameCleared => "Link name cleared",
+            Self::LinkMovedToFolder => "Moved to folder",
+            Self::LinkMovedToUnfiled => "Moved to Unfiled",
             Self::InvalidName => "Use up to 20 plain characters",
             Self::FolderMissing => "No session folder",
             Self::InvalidFolder => "Use 1–20 plain characters",
@@ -175,6 +182,14 @@ impl NameEdit {
                 .get(links.selected)
                 .is_some_and(|row| row.id == self.record)
     }
+}
+
+#[derive(Clone, Eq, PartialEq)]
+struct MoveLink {
+    scope: Scope,
+    record: BookmarkId,
+    destination: Option<FolderId>,
+    revision: u64,
 }
 
 #[derive(Default)]
@@ -369,6 +384,52 @@ impl SessionLinks {
         } else {
             Status::LinkNameCleared
         })
+    }
+
+    fn move_target(&self, owner: &WindowKey, revision: u64) -> Option<(MoveLink, &LinkRecord)> {
+        if self.folder.is_none() || !(1..u64::MAX).contains(&revision) {
+            return None;
+        }
+        let destination = match self.parent {
+            None => Some(SESSION_FOLDER),
+            Some(SESSION_FOLDER) => None,
+            Some(_) => return None,
+        };
+        let record = *self.scoped().get(self.selected)?;
+        if self
+            .records
+            .iter()
+            .any(|other| other.id != record.id && other.address == record.address)
+        {
+            return None;
+        }
+        Some((
+            MoveLink {
+                scope: Scope::new(owner, self.parent),
+                record: record.id,
+                destination,
+                revision,
+            },
+            record,
+        ))
+    }
+
+    fn move_selected(&mut self, owner: &WindowKey, target: &MoveLink) -> Option<Status> {
+        let (live, _) = self.move_target(owner, target.revision)?;
+        if live != *target {
+            return None;
+        }
+        let row = self.records.iter_mut().find(|row| row.id == live.record)?;
+        // Change only the parent. The global rank, ID, name, and exact URL
+        // remain unchanged; the existing tree projects the destination.
+        row.parent = live.destination;
+        self.selected = self.selected.min(self.scoped().len().saturating_sub(1));
+        self.status = if live.destination.is_some() {
+            Status::LinkMovedToFolder
+        } else {
+            Status::LinkMovedToUnfiled
+        };
+        Some(self.status)
     }
 
     fn current(&self) -> Option<&Url> {
@@ -595,6 +656,9 @@ struct Driver {
     name_edit: RefCell<Option<NameEdit>>,
     name_revision: Cell<u64>,
     pending_name: PendingChoice,
+    move_target: RefCell<Option<MoveLink>>,
+    move_revision: Cell<u64>,
+    pending_move: PendingChoice,
     review_visible: Cell<bool>,
     review_busy: Cell<bool>,
     review_epoch: Cell<u64>,
@@ -660,6 +724,9 @@ impl LinkShelf {
             name_edit: RefCell::new(None),
             name_revision: Cell::new(0),
             pending_name: PendingChoice::default(),
+            move_target: RefCell::new(None),
+            move_revision: Cell::new(0),
+            pending_move: PendingChoice::default(),
             review_visible: Cell::new(false),
             review_busy: Cell::new(false),
             review_epoch: Cell::new(0),
@@ -745,8 +812,16 @@ impl LinkShelf {
         name_form.set_visible(0);
         panel.add_child_view(Some(&mut View::from(&name_form)));
 
+        let (status_row, status_layout) = row()?;
+        status_row.set_id(STATUS_ROW);
         let status = control(&driver, appearance, Action::Display, STATUS, "", 180)?;
-        panel.add_child_view(Some(&mut View::from(&status)));
+        add_flexible(&status_row, &status_layout, View::from(&status));
+        let move_row = panel_create(None)?;
+        move_row.set_id(MOVE_ROW);
+        move_row.set_to_fill_layout()?;
+        move_row.set_visible(0);
+        status_row.add_child_view(Some(&mut View::from(&move_row)));
+        panel.add_child_view(Some(&mut View::from(&status_row)));
 
         let (list, list_layout) = row()?;
         list.set_id(LINK_LIST);
@@ -1042,6 +1117,7 @@ fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
     clear_choice(window, driver);
     clear_review(window, driver);
     clear_name_edit(window, driver);
+    clear_move(window, driver);
     let Some(panel) = visible_panel(window) else {
         return false;
     };
@@ -1073,11 +1149,22 @@ fn render(window: &Window, driver: &Driver) {
         render_review(window, driver);
         return;
     }
-    set_visible(window, STATUS, true);
+    set_visible(window, STATUS_ROW, true);
     let folders = driver.folders_visible.get();
     let naming = driver.name_edit.borrow().is_some();
     set_visible(window, NAME_FORM, naming);
-    let (label, hint, status, previous, next, can_act, can_choose, folder_name, in_folder) = {
+    let (
+        label,
+        hint,
+        status,
+        previous,
+        next,
+        can_act,
+        can_choose,
+        folder_name,
+        in_folder,
+        move_label,
+    ) = {
         let links = driver.links.borrow();
         let scoped = links.scoped();
         let current = scoped.get(links.selected);
@@ -1102,8 +1189,17 @@ fn render(window: &Window, driver: &Driver) {
             scoped.len() >= 2,
             links.folder.clone(),
             links.parent.is_some(),
+            (folders && links.status == Status::Ready)
+                .then(|| {
+                    let move_target = driver.move_target.try_borrow().ok()?;
+                    let target = move_target.as_ref()?;
+                    let record = current.filter(|record| record.id == target.record)?;
+                    Some(format!("Selected: {}", record.label()))
+                })
+                .flatten(),
         )
     };
+    set_visible(window, MOVE_ROW, move_label.is_some());
     let heading = if folders {
         "Session folders"
     } else if in_folder {
@@ -1166,7 +1262,11 @@ fn render(window: &Window, driver: &Driver) {
         open.set_accessible_name(Some(&name));
         open.set_tooltip_text(Some(&name));
     }
-    set_label(window, STATUS, status.label());
+    set_label(
+        window,
+        STATUS,
+        move_label.as_deref().unwrap_or_else(|| status.label()),
+    );
     for (id, enabled) in [
         (PREVIOUS, previous && !naming),
         (NEXT, next && !naming),
@@ -1189,7 +1289,7 @@ fn choice_panel(window: &Window) -> Option<Panel> {
 fn render_choice(window: &Window) {
     set_label(window, HEADING, "Choose link");
     set_label(window, MODE, "Back");
-    for id in [CHOOSE_LINK, LINK_FORM, STATUS, LINK_LIST, LINK_ACTIONS] {
+    for id in [CHOOSE_LINK, LINK_FORM, STATUS_ROW, LINK_LIST, LINK_ACTIONS] {
         set_visible(window, id, false);
     }
     set_visible(window, CHOICE_PANEL, true);
@@ -1397,7 +1497,7 @@ fn render_review(window: &Window, driver: &Driver) {
     };
     for id in [
         LINK_FORM,
-        STATUS,
+        STATUS_ROW,
         LINK_LIST,
         LINK_ACTIONS,
         FOLDER_FORM,
@@ -1466,6 +1566,7 @@ fn start_review(window: &Window, driver: &Driver) {
     if !review_context(window, driver, epoch, false) || window.is_active() == 0 {
         return;
     }
+    clear_move(window, driver);
     let parent = driver.links.borrow().parent;
     driver.review_busy.set(true);
     let candidates = (driver.capture_bulk)(window);
@@ -1560,6 +1661,7 @@ fn begin_rename(window: &Window, driver: &Driver) {
     };
     // Any hidden or stale review belongs to the old view of the folder.
     clear_review(window, driver);
+    clear_move(window, driver);
     driver.links.borrow_mut().status = Status::Ready;
     driver.renaming_folder.set(true);
     input.set_text(Some(&CefString::from(name.as_str())));
@@ -1579,12 +1681,13 @@ fn finish_rename(window: &Window, driver: &Driver, status: Status) {
     focus_button(window, RENAME_FOLDER);
 }
 
-fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
+fn switch_mode(window: &Window, driver: &Rc<Driver>, folders: bool) {
     clear_review(window, driver);
     driver.renaming_folder.set(false);
     clear_editor(window, INPUT);
     clear_editor(window, FOLDER_INPUT);
     driver.folders_visible.set(folders);
+    prepare_move(window, driver);
     render(window, driver);
     window.layout();
     if folders && driver.links.borrow().folder.is_some() {
@@ -1730,7 +1833,124 @@ fn current_name_edit(driver: &Driver, target: &NameEdit) -> bool {
             .is_ok_and(|links| target.matches(&driver.window_key, &links))
 }
 
-fn dispatch(window: &Window, driver: &Driver, action: Action) {
+fn move_row(window: &Window) -> Option<Panel> {
+    window.view_for_id(MOVE_ROW)?.as_panel()
+}
+
+fn clear_move(window: &Window, driver: &Driver) {
+    driver.pending_move.cancel();
+    if driver.move_target.borrow_mut().take().is_some()
+        && let Some(row) = move_row(window)
+    {
+        row.set_visible(0);
+        row.remove_all_child_views();
+    }
+}
+
+fn move_context(window: &Window, driver: &Driver) -> bool {
+    currently_on(ThreadId::UI) != 0
+        && window.is_valid() != 0
+        && window.is_active() != 0
+        && window.is_closed() == 0
+        && window.client_area_bounds_in_screen().width >= 320
+        && visible_panel(window).is_some_and(|panel| panel.is_drawn() != 0)
+        && driver.folders_visible.get()
+        && !driver.renaming_folder.get()
+        && !driver.review_busy.get()
+        && !driver.review_visible.get()
+        && driver
+            .choice
+            .try_borrow()
+            .is_ok_and(|choice| choice.is_none())
+        && driver
+            .name_edit
+            .try_borrow()
+            .is_ok_and(|name| name.is_none())
+}
+
+fn move_source(window: &Window, driver: &Driver, source: &View, target: &MoveLink) -> bool {
+    move_context(window, driver)
+        && source.id() == MOVE_LINK
+        && name_source(window, source, STATUS_ROW, true)
+        && move_row(window).is_some_and(|row| {
+            source
+                .parent_view()
+                .is_some_and(|mut parent| row.is_same(Some(&mut parent)) != 0)
+        })
+        && driver
+            .move_target
+            .try_borrow()
+            .is_ok_and(|current| current.as_ref() == Some(target))
+        && driver.links.try_borrow().is_ok_and(|links| {
+            links
+                .move_target(&driver.window_key, target.revision)
+                .is_some_and(|(live, _)| live == *target)
+        })
+}
+
+fn prepare_move(window: &Window, driver: &Rc<Driver>) {
+    clear_move(window, driver);
+    if !move_context(window, driver) {
+        return;
+    }
+    let (Some(panel), Some(revision)) = (
+        move_row(window),
+        driver
+            .move_revision
+            .get()
+            .checked_add(1)
+            .filter(|revision| *revision != u64::MAX),
+    ) else {
+        return;
+    };
+    let Some(target) = ({
+        let links = driver.links.borrow();
+        (links.status == Status::Ready)
+            .then(|| links.move_target(&driver.window_key, revision))
+            .flatten()
+            .map(|(target, _)| target)
+    }) else {
+        return;
+    };
+    let to_folder = target.destination.is_some();
+    let text = CefString::from(if to_folder {
+        "File link"
+    } else {
+        "Unfile link"
+    });
+    let name = CefString::from(if to_folder {
+        "Move selected session link to folder"
+    } else {
+        "Move selected session link to Unfiled"
+    });
+    let mut delegate = MoveLinkButton::new(Rc::downgrade(driver), target.clone());
+    let Some(action) = label_button_create(Some(&mut delegate), Some(&text)) else {
+        return;
+    };
+    action.set_id(MOVE_LINK);
+    action.set_accessible_name(Some(&name));
+    action.set_focusable(1);
+    driver.appearance.apply_tab(&action, false);
+    let still_current = move_context(window, driver)
+        && driver.move_revision.get().checked_add(1) == Some(revision)
+        && driver
+            .move_target
+            .try_borrow()
+            .is_ok_and(|current| current.is_none())
+        && driver.links.try_borrow().is_ok_and(|links| {
+            links
+                .move_target(&driver.window_key, revision)
+                .is_some_and(|(live, _)| live == target)
+        });
+    if !still_current {
+        return;
+    }
+    driver.move_revision.set(revision);
+    driver.move_target.replace(Some(target));
+    panel.add_child_view(Some(&mut View::from(&action)));
+}
+
+fn dispatch(window: &Window, driver: &Rc<Driver>, action: Action) {
     if visible_panel(window).is_none() {
         return;
     }
@@ -1999,6 +2219,64 @@ wrap_textfield_delegate! {
         }
     }
     impl TextfieldDelegate {}
+}
+
+wrap_button_delegate! {
+    struct MoveLinkButton {
+        driver: Weak<Driver>,
+        target: MoveLink,
+    }
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            // Reuse the existing status row at 320px; the normal Links
+            // control row and Folders-mode shelf height do not grow.
+            Size { width: 100, height: ROW_HEIGHT }
+        }
+    }
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(driver), Some(button)) = (self.driver.upgrade(), button) else { return };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            if !move_source(&window, &driver, &source, &self.target)
+                || !driver.pending_move.offer(self.target.revision)
+            {
+                return;
+            }
+            let mut task = CommitMove::new(self.driver.clone(), self.target.clone(), window, source);
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                driver.pending_move.consume(self.target.revision);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitMove {
+        driver: Weak<Driver>,
+        target: MoveLink,
+        window: Window,
+        source: View,
+    }
+    impl Task {
+        fn execute(&self) {
+            let Some(driver) = self.driver.upgrade() else { return };
+            if !driver.pending_move.consume(self.target.revision)
+                || !move_source(&self.window, &driver, &self.source, &self.target)
+            {
+                return;
+            }
+            let moved = driver.links.borrow_mut().move_selected(&driver.window_key, &self.target);
+            if moved.is_none() {
+                return;
+            }
+            clear_move(&self.window, &driver);
+            render(&self.window, &driver);
+            self.window.layout();
+            // Do not focus another Move, Open, or Remove action.
+            focus_button(&self.window, MODE);
+        }
+    }
 }
 
 wrap_button_delegate! {
@@ -2538,6 +2816,128 @@ mod tests {
             "https://test.example/unfiled"
         );
         assert!(SessionLinks::default().folder.is_none());
+    }
+
+    #[test]
+    fn moved_links_keep_their_original_rank_identity_name_and_address() {
+        let mut shelf = SessionLinks::default();
+        let owner = WindowKey::new();
+        assert_eq!(
+            shelf.add("https://example.test/report?local=one#section"),
+            Status::Added
+        );
+        let a = shelf.records[0].id;
+        let name = NameEdit {
+            scope: Scope::new(&owner, None),
+            record: a,
+            revision: 1,
+        };
+        assert_eq!(
+            shelf.apply_name(&owner, &name, "Synthetic notes"),
+            Some(Status::LinkNamed)
+        );
+        assert_eq!(shelf.create_folder("Trips"), Status::FolderCreated);
+        assert!(shelf.choose_scope(true));
+        assert_eq!(shelf.add("https://example.test/there"), Status::Added);
+        let b = shelf.records[1].id;
+        assert!(shelf.choose_scope(false));
+        for index in 0..4 {
+            assert_eq!(
+                shelf.add(&format!("https://example.test/other-{index}")),
+                Status::Added
+            );
+        }
+        assert!(shelf.choose_scope(false));
+        let before = shelf
+            .records
+            .iter()
+            .map(|r| (r.id, r.order, r.address.clone(), r.name.clone()))
+            .collect::<Vec<_>>();
+        let next_order = shelf.next_order;
+
+        let (target, _) = shelf.move_target(&owner, 2).unwrap();
+        assert_eq!(
+            shelf.move_selected(&owner, &target),
+            Some(Status::LinkMovedToFolder)
+        );
+        assert_eq!(shelf.records.len(), LIMIT);
+        assert_eq!(shelf.next_order, next_order);
+        assert_eq!(shelf.parent, None);
+        assert_eq!(shelf.selected, 0);
+        assert_eq!(shelf.move_selected(&owner, &target), None);
+        assert_eq!(
+            shelf.add("https://example.test/report?local=one#section"),
+            Status::OtherFolder
+        );
+        assert_eq!(
+            shelf.add("https://example.test/would-overflow"),
+            Status::AtCapacity
+        );
+        assert!(shelf.choose_scope(true));
+        assert_eq!(
+            shelf.scoped().into_iter().map(|r| r.id).collect::<Vec<_>>(),
+            [a, b]
+        );
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            "https://example.test/report?local=one#section"
+        );
+        let (back, _) = shelf.move_target(&owner, 3).unwrap();
+        assert_eq!(
+            shelf.move_selected(&owner, &back),
+            Some(Status::LinkMovedToUnfiled)
+        );
+        assert_eq!(
+            shelf.scoped().into_iter().map(|r| r.id).collect::<Vec<_>>(),
+            [b]
+        );
+        assert_eq!(shelf.selected, 0);
+        assert_eq!(shelf.parent, Some(SESSION_FOLDER));
+        assert!(shelf.choose_scope(false));
+        assert_eq!(shelf.scoped()[0].id, a);
+        assert_eq!(shelf.next_order, next_order);
+        assert_eq!(
+            shelf
+                .records
+                .iter()
+                .map(|r| (r.id, r.order, r.address.clone(), r.name.clone()))
+                .collect::<Vec<_>>(),
+            before
+        );
+    }
+
+    #[test]
+    fn moving_rejects_missing_or_stale_scope_selection_and_duplicate_addresses() {
+        let mut shelf = SessionLinks::default();
+        let owner = WindowKey::new();
+        let foreign = WindowKey::new();
+        assert_eq!(shelf.add("https://example.test/a"), Status::Added);
+        assert!(shelf.move_target(&owner, 1).is_none());
+        assert_eq!(shelf.create_folder("Folder"), Status::FolderCreated);
+        assert!(shelf.move_target(&owner, 0).is_none());
+        assert!(shelf.move_target(&owner, u64::MAX).is_none());
+        let (target, _) = shelf.move_target(&owner, 1).unwrap();
+        let ranks = shelf.next_order;
+        assert_eq!(shelf.move_selected(&foreign, &target), None);
+        let wrong_destination = MoveLink {
+            destination: None,
+            ..target.clone()
+        };
+        assert_eq!(shelf.move_selected(&owner, &wrong_destination), None);
+        assert_eq!(shelf.next_order, ranks);
+        assert_eq!(shelf.add("https://example.test/b"), Status::Added);
+        assert_eq!(shelf.move_selected(&owner, &target), None);
+        assert!(shelf.choose_scope(true));
+        assert_eq!(shelf.move_selected(&owner, &target), None);
+        assert_eq!(shelf.add("https://example.test/c"), Status::Added);
+        let address = shelf.records[0].address.clone();
+        shelf.records[2].address = address; // Reject any malformed duplicate, never merge it.
+        assert!(shelf.choose_scope(false));
+        assert!(shelf.move_target(&owner, 2).is_none());
+        assert_eq!(shelf.move_selected(&owner, &target), None);
+        assert_eq!(shelf.records[0].parent, None);
+        assert_eq!(shelf.records[2].parent, Some(SESSION_FOLDER));
+        assert_eq!(shelf.records.len(), 3);
     }
 
     #[test]
