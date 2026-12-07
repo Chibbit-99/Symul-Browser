@@ -9,7 +9,7 @@ fail() { printf 'Tab pin (%s): %s\n' "$phase" "$*" >&2; exit 1; }
   fail 'Run with the ordinary unprivileged user.'
 [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
   fail 'An authenticated dedicated Xvfb display is required.'
-for name in python3 openbox xdotool timeout realpath mktemp tesseract xwininfo; do
+for name in python3 openbox xdotool timeout realpath mktemp tesseract xwininfo xprop; do
   command -v "$name" >/dev/null || fail 'A declared fixture dependency is unavailable.'
 done
 binary=$(realpath -e -- "$1") && lib=$(realpath -e -- "$2") &&
@@ -137,18 +137,42 @@ point() {
   at "$window" && xdo mousemove --window "$window" "$2" "$3" && at "$window" &&
     xdo click 1 && xdo mousemove --window "$window" 48 520 && at "$window"
 }
-title() { owned "$1" && [[ $(xdo getwindowname "$1") == "Symul | $2" ]]; }
+title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
+# Only inspect the private window manager's top-level managed list. Recursive
+# X_QueryTree over CEF's transient children can race an unrelated BadWindow.
+managed_clients() {
+  local listing first second
+  local re='^_NET_CLIENT_LIST\(WINDOW\): window id # (0x[[:xdigit:]]{1,8})(,[[:space:]]*(0x[[:xdigit:]]{1,8}))?$'
+  listing=$(LC_ALL=C timeout -k 1s 2s xprop -root _NET_CLIENT_LIST 2>/dev/null) &&
+    [[ $listing =~ $re ]] || return 1
+  first=$((BASH_REMATCH[1]))
+  second=${BASH_REMATCH[3]}
+  (( first > 0 )) && owned "$first" || return 1
+  if [[ -n $second ]]; then
+    second=$((second))
+    (( second > 0 && first != second )) && owned "$second" || return 1
+    printf '%s\n' "$first" "$second"
+  else
+    printf '%s\n' "$first"
+  fi
+}
 find_title() {
-  local -a hits
-  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" || true)
-  [[ ${#hits[@]} == 1 && ${hits[0]} =~ ^[1-9][0-9]*$ ]] && owned "${hits[0]}" || return 1
+  local clients id
+  local -a hits=()
+  clients=$(managed_clients) || return 1
+  while read -r id; do
+    if title "$id" "$1"; then hits+=("$id"); fi
+  done <<<"$clients"
+  [[ ${#hits[@]} == 1 ]] || return 1
   found=${hits[0]}
 }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 owners_are() {
   local -a hits
-  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul \|' || true)
+  local clients
+  clients=$(managed_clients) || return 1
+  mapfile -t hits <<<"$clients"
   [[ ${#hits[@]} == 2 ]] &&
     [[ ( ${hits[0]} == "$primary" && ${hits[1]} == "$secondary" ) ||
        ( ${hits[1]} == "$primary" && ${hits[0]} == "$secondary" ) ]] &&
@@ -207,6 +231,11 @@ field.addEventListener("input", event => {
 });
 addEventListener("keydown", event => {
   if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.target === document.body && document.activeElement === document.body &&
+      document.hasFocus() && reached && location.hash === "#edited" && field.value === wanted) {
+    if (event.key === "v" && document.title === "Draft Held") document.title = "Draft Body Focus";
+    if (event.key === "b" && document.title === "Draft Body Focus") document.title = "Draft Body Ready";
+  }
   if (event.key === "k" && event.target !== field && reached
       && location.hash === "#edited" && field.value === wanted) {
     document.title = "Draft Retained " + ++reads;
@@ -217,7 +246,8 @@ addEventListener("keydown", event => {
         content = f"""<!doctype html><meta charset=utf-8><title>{title}</title>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <meta http-equiv=Content-Security-Policy content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
-<style>html {{background:{color}}} body {{margin:0;width:100%;height:100%;font:16px sans-serif}}
+<style>html {{width:100%;height:100%;background:{color}}}
+body {{margin:0;width:100%;height:100%;font:16px sans-serif}}
 #draft {{position:absolute;top:230px;left:28px;width:160px}}</style>
 <body tabindex="0">{draft}</body>""".encode("ascii")
         self.send_response(200 if path != "unexpected" else 409)
@@ -527,11 +557,22 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
-phase='two distinct managed and disjoint native clients of the same ordinary process'
-page_key "$primary" ctrl+n && wait_for 12 find_title Start ||
-  fail 'Stock secondary window did not open.'
+phase='trusted noneditable Draft Body before the single ordinary Ctrl+N'
+wait_for 8 closed "$primary" 900 edited && title "$primary" "$draft_title" &&
+  at "$primary" && xdo mousemove --window "$primary" 500 510 &&
+  paint "$primary" 900 edited pointer 500 510 && requests_exact && xdo click 1 &&
+  key "$primary" v && wait_for 8 title "$primary" 'Draft Body Focus' &&
+  key "$primary" b && wait_for 8 title "$primary" 'Draft Body Ready' &&
+  at "$primary" && paint "$primary" 900 edited pointer 500 510 && requests_exact ||
+  fail 'Trusted keys did not prove the actual noneditable Draft Body and intact draft.'
+draft_title='Draft Body Ready'
+
+phase='one ordinary Ctrl+N and two distinct managed, disjoint native clients'
+key "$primary" ctrl+n || fail 'Could not send the exact native chord from the verified Draft Body.'
+wait_for 12 find_title Start || fail 'No unique owned managed Start after the exact page chord.'
 secondary=$found
-[[ $primary != "$secondary" ]] && owners_are && front "$secondary" &&
+[[ $primary != "$secondary" ]] && owners_are && title "$primary" "$draft_title" && requests_exact &&
+  front "$secondary" && title "$secondary" Start &&
   xdo windowmove "$secondary" 1110 55 && resize "$secondary" 900 &&
   wait_for 8 disjoint && visit "$secondary" side 'Side Window' side 900 ||
   fail 'Two distinct owned native rectangles did not settle.'
