@@ -386,19 +386,44 @@ def minimum_badge_digit(rows, expected):
                          f"cut={cut} core={left},{top}:{right},{bottom} samples={len(core)}")
 
 def minimum_focus_readout(rows, edge, action):
-    # Keep the previous exact focus predicate. The broader scan is diagnostic
-    # only, from the same client image: it neither grants focus nor clicks.
-    last_top = 8 + 36*5
-    strict_rows = [row[14:148] for row in rows[last_top-3:last_top+5]]
-    def ring(span):
+    # The previous horizontal-only check accepted row five's bottom stroke
+    # (observed y269) as row six's top. Require a top stroke PLUS both side
+    # strokes wholly inside the same row. Do not inspect its clipped bottom.
+    ink = 0x0B57D0
+    def roof(top, left, right):
         return any(
-            all(p == 0x0B57D0 for p in strict_rows[y][span])
-            and all(p == 0x0B57D0 for p in strict_rows[y+1][span])
-            for y in range(7)
+            all(p == ink for p in rows[y][left:right])
+            and all(p == ink for p in rows[y+1][left:right])
+            for y in range(top-4, top+1)
         )
-    selected = ring(slice(0, 32))
-    closing = ring(slice(116, 132))
-    strict = selected if action == "select" else closing and not selected
+
+    def wall(top, left, right):
+        # Eight consecutive exact pixels at one x, clear of rounded corners.
+        return any(
+            all(rows[y][x_pos] == ink for y in range(start, start+8))
+            for x_pos in range(left, right)
+            for start in range(top+6, top+11)
+        )
+
+    shapes = []
+    for ordinal in range(6):
+        top = 8 + 36*ordinal
+        # The rail has 8px insets per side and the attached Close is 26px
+        # wide; thus the select/close join is near x134, not the rail edge.
+        left = wall(top, 3, 14)
+        join = wall(top, 128, 140)
+        right = wall(top, 154, 167)
+        sides = (left, join, right)
+        if sides == (True, False, True) and roof(top, 24, 124):
+            shapes.append("full-select")
+        elif sides == (True, True, False) and roof(top, 24, 124):
+            shapes.append("short-select")
+        elif sides == (False, True, True) and roof(top, 139, 155):
+            shapes.append("close")
+        else:
+            shapes.append("ambiguous" if sum(sides) >= 2 else "none")
+    wanted = "full-select" if action == "select" else "close"
+    strict = shapes == ["none"]*5 + [wanted]
 
     def tone(pixel):
         if pixel == 0x0B57D0:
@@ -415,7 +440,7 @@ def minimum_focus_readout(rows, edge, action):
         for y in range(top-3, min(top+33, len(rows))):
             run = 0
             run_tone = ""
-            for x_pos, pixel in enumerate(rows[y]):
+            for x_pos, pixel in enumerate(rows[y][8:160]):
                 color = tone(pixel)
                 if color and color == run_tone:
                     run += 1
@@ -429,7 +454,7 @@ def minimum_focus_readout(rows, edge, action):
             f"{ordinal+1}:{color}{length}@{x_start}:{absolute_y}" if length >= 6
             else f"{ordinal+1}:none"
         )
-    return f"strict={'hit' if strict else 'miss'} rows={','.join(ranks)}"
+    return f"strict={'hit' if strict else 'miss'} targets={','.join(shapes)} rows={','.join(ranks)}"
 
 try:
     root, dx, dy = wid(), ii(), ii()
@@ -523,7 +548,7 @@ try:
             action = sys.argv[4]
             if action not in ("select", "close"):
                 raise SystemExit("invalid minimum focus probe")
-            print(minimum_focus_readout(pixels(8, edge, 152, expected_height-edge), edge, action))
+            print(minimum_focus_readout(pixels(0, edge, 168, expected_height-edge), edge, action))
         if mode == "minimum-pointer":
             want_x, want_y = map(int, sys.argv[4:6])
             sixth_top = edge + 8 + 36*5
@@ -628,7 +653,7 @@ if [[ "$fixture_mode" == minimum-six ]]; then
   minimum_focus_trace() {
     local want=$1 step=$2 frame=$3 receipt
     if receipt=$(probe "$primary" 720 minimum-focus-trace "$want") &&
-      [[ "$receipt" =~ ^strict=(hit|miss)\ rows=[A-Za-z0-9,:@]+$ ]]; then
+      [[ "$receipt" =~ ^strict=(hit|miss)\ targets=[a-z,-]+\ rows=[A-Za-z0-9,:@]+$ ]]; then
       printf 'MINIMUM_RAIL_FOCUS want=%s step=%s frame=%s %s\n' "$want" "$step" "$frame" "$receipt" >&2
       [[ "$receipt" == 'strict=hit '* ]]
     else
@@ -643,9 +668,13 @@ if [[ "$fixture_mode" == minimum-six ]]; then
     minimum_focus_trace "$want" 0 baseline || :
     for step in {1..12}; do
       minimum_title "$caption" && requests_exact && key "$primary" Tab || return 1
-      if minimum_focus_trace "$want" "$step" first; then return 0; fi
-      # Make a delayed strict-looking result observable, not authoritative.
-      # Never press Space without passing the original strict first sample.
+      if minimum_focus_trace "$want" "$step" first; then
+        sleep 0.08
+        minimum_title "$caption" && requests_exact &&
+          minimum_focus_trace "$want" "$step" confirmation
+        return $?
+      fi
+      # A delayed-only receipt stays diagnostic; do not send Space for it.
       sleep 0.08
       minimum_title "$caption" && requests_exact || return 1
       minimum_focus_trace "$want" "$step" delayed || :
@@ -691,7 +720,8 @@ if [[ "$fixture_mode" == minimum-six ]]; then
     diagnostic_failure 'The sixth measured rail caption was not actually pointer selectable.'
 
   phase='keyboard baseline switches from Fox to Alpha'
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
+  minimum_title 'Fox Page' && requests_exact &&
+    key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
     diagnostic_failure 'The trusted baseline shortcut did not establish Alpha and the exact ledger.'
   phase='physical keyboard traversal to sixth select without activating'
   minimum_tab_until_focus select 'Alpha Page' ||
