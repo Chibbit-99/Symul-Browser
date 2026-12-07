@@ -1,0 +1,49 @@
+name: Run the focused guarded bookmark fixture
+
+on:
+  push:
+    branches: [dot/native-guarded-bookmark-focused]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-guarded-bookmark-focused-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux:
+    name: Synthetic guarded bookmark fixture
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Validate Rust formatting before compilation
+        run: cargo +stable fmt --all -- --check
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the native executable
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Run the real browser under Xvfb
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          if [[ "${#libraries[@]}" != 1 ]]; then
+            printf 'Expected one CEF runtime, found %s.\n' "${#libraries[@]}" >&2
+            exit 1
+          fi
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
+          ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-reopen-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
