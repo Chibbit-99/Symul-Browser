@@ -470,7 +470,7 @@ at "$first" && title "$first" 'Choice Source' &&
   edge "$first" "$((base+118))" && requests_are "$baseline" || fail
 
 phase=keyboard_folder_scope_positive
-scope_point 140 3 && wait_for 8 edge "$first" "$((base+146))" &&
+scope_point 208 0 && wait_for 8 edge "$first" "$((base+146))" &&
   wait_for 8 words "$first" "$base" 0 'foldered links' &&
   wait_for 8 observe_scope && requests_are "$baseline" || fail
 keyboard_folder=$scope_result
