@@ -319,6 +319,7 @@ pub(super) fn prepare_primary() -> io::Result<Option<String>> {
             next_message_id: 1,
             pending: None,
         });
+        super::close_trace::enable();
         Ok(Some(initial))
     })
 }

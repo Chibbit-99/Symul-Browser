@@ -87,6 +87,17 @@ pub(crate) struct WindowLifetime {
 }
 
 impl WindowLifetime {
+    #[cfg(test)]
+    pub(super) fn trace_counts(&self) -> (usize, usize) {
+        // Browser receipts include both reserved and bound browsers.
+        let browsers = self
+            .windows
+            .values()
+            .map(|window| window.browsers.len())
+            .sum();
+        (self.windows.len(), browsers)
+    }
+
     /// Reserve the primary slot before asking the native toolkit to create it.
     pub(crate) fn reserve_primary(&mut self) -> Option<WindowId> {
         if self.startup != Startup::Unreserved {

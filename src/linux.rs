@@ -20,6 +20,8 @@ mod bookmark_create_intent;
 mod bookmark_create_worker;
 mod bookmark_save_panel;
 mod bookmark_startup;
+#[cfg(test)]
+mod close_trace;
 mod closed_pages;
 mod content_deck;
 mod find_bar;
@@ -150,8 +152,14 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     if !lifetime.finished() {
         inconsistent("the CEF loop stopped before the application drained");
     }
+    #[cfg(test)]
+    lifetime.trace_close(close_trace::Phase::MessageLoopReturned);
     drop(timer_routing);
+    #[cfg(test)]
+    lifetime.trace_close(close_trace::Phase::ShutdownEnter);
     shutdown();
+    #[cfg(test)]
+    lifetime.trace_close(close_trace::Phase::ShutdownReturned);
     drop(app);
     drop(owners);
     if let Some(error) = lifetime.error() {
@@ -376,6 +384,8 @@ wrap_window_delegate! {
 
         fn can_close(&self, window: Option<&mut Window>) -> i32 {
             #[cfg(test)]
+            self.owner.trace_close(close_trace::Phase::CanCloseEnter);
+            #[cfg(test)]
             if let Some(window) = window.as_deref() {
                 split_pointer_fixture::invalidate_pending(window);
             }
@@ -385,7 +395,14 @@ wrap_window_delegate! {
             }
             self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
-            i32::from(self.tabs.can_close_window())
+            let ready = self.tabs.can_close_window();
+            #[cfg(test)]
+            self.owner.trace_close(if ready {
+                close_trace::Phase::CanCloseReady
+            } else {
+                close_trace::Phase::CanClosePending
+            });
+            i32::from(ready)
         }
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
@@ -425,6 +442,7 @@ wrap_window_delegate! {
             }
             #[cfg(test)]
             {
+                self.owner.trace_close(close_trace::Phase::DestroyBegin);
                 private_context_cancel_fixture::window_destroyed();
                 history_fixture::note_window_destroyed();
                 offline_save_fixture::note_window_destroyed();
@@ -432,9 +450,13 @@ wrap_window_delegate! {
                 window_fullscreen_fixture::detach(window);
             }
             self.tabs.window_destroyed();
+            #[cfg(test)]
+            self.owner.trace_close(close_trace::Phase::DestroyTabsClean);
             // Tab cleanup can synchronously emit OnBeforeClose. Those callbacks
             // must finish before the final window receipt can cause shutdown.
             self.owner.finish_destroy();
+            #[cfg(test)]
+            self.owner.trace_close(close_trace::Phase::DestroyComplete);
         }
     }
 }
@@ -629,6 +651,8 @@ wrap_life_span_handler! {
                 }
                 return;
             };
+            #[cfg(test)]
+            tabs.trace_close(close_trace::Phase::BeforeCloseEnter);
             let identifier = browser.as_ref().map(|browser| browser.identifier());
             if let Some(ticket) = self.ticket {
                 if !identifier.is_some_and(|identifier| identifier > 0) {
@@ -638,9 +662,15 @@ wrap_life_span_handler! {
                     return;
                 }
             }
+            #[cfg(test)]
+            tabs.trace_close(close_trace::Phase::BeforeCloseApply);
             let window = navigation::window_for_browser(browser);
             tabs.browser_closed(self.id, identifier, window.as_ref());
+            #[cfg(test)]
+            tabs.trace_close(close_trace::Phase::BeforeCloseApplied);
             tabs.browser_close_cleanup_complete();
+            #[cfg(test)]
+            tabs.trace_close(close_trace::Phase::BeforeCloseComplete);
         }
     }
 }

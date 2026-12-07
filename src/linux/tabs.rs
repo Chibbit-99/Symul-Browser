@@ -2647,6 +2647,15 @@ impl Tabs {
         })
     }
 
+    #[cfg(test)]
+    pub(super) fn trace_close(&self, phase: super::close_trace::Phase) {
+        if let Some(owner) = self.window_owner.get() {
+            owner.trace_close(phase);
+        } else {
+            super::close_trace::record(phase, || None);
+        }
+    }
+
     pub(super) fn browser_close_cleanup_complete(&self) {
         if let Some(owner) = self.window_owner.get() {
             owner.browser_close_cleanup_complete();

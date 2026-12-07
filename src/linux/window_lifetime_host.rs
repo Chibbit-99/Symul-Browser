@@ -125,6 +125,16 @@ impl ProcessLifetime {
         self.pending_error.get()
     }
 
+    #[cfg(test)]
+    pub(super) fn trace_close(&self, phase: super::close_trace::Phase) {
+        super::close_trace::record(phase, || {
+            self.state
+                .try_borrow()
+                .ok()
+                .map(|state| state.trace_counts())
+        });
+    }
+
     fn maybe_quit(&self) {
         let receipt = self.state.borrow_mut().take_shutdown();
         if let Some(receipt) = receipt {
@@ -136,6 +146,8 @@ impl ProcessLifetime {
                     .set(Some("The first window did not become ready"));
             }
             self.finished.set(true);
+            #[cfg(test)]
+            self.trace_close(super::close_trace::Phase::DrainReady);
             quit_message_loop();
         }
     }
@@ -170,6 +182,11 @@ pub(super) struct WindowOwner {
 }
 
 impl WindowOwner {
+    #[cfg(test)]
+    pub(super) fn trace_close(&self, phase: super::close_trace::Phase) {
+        self.process.trace_close(phase);
+    }
+
     pub(super) fn is_normal(&self) -> bool {
         self.kind.is_normal()
     }

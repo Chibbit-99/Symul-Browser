@@ -202,11 +202,24 @@ click_probe() {
   return 1
 }
 
+emit_close_trace() {
+  local pid="$1" log_file="$2"
+  awk -v pid="$pid" '
+    $1 == "SYMUL_CLOSE_TRACE" && $2 == "pid=" pid &&
+    NF == 6 && $3 ~ /^seq=[0-9]+$/ && $4 ~ /^phase=[A-Za-z]+$/ &&
+    $5 ~ /^windows=([0-9]+|-)$/ && $6 ~ /^browsers=([0-9]+|-)$/ {
+      print
+      if (++lines >= 64) exit
+    }
+  ' "$log_file" >&2 || true
+}
+
 close_and_verify() {
   local pid="$1"
   local log_file="$2"
   local run_label="$3"
   timeout 5 xdotool windowactivate --sync "$window"
+  printf 'SYMUL_CLOSE_DISPATCH pid=%s\n' "$pid" >&2
   xdotool key --clearmodifiers --delay 120 alt+F4
   for _ in {1..80}; do
     if ! kill -0 "$pid" 2>/dev/null; then
@@ -215,6 +228,7 @@ close_and_verify() {
     sleep 0.15
   done
   if kill -0 "$pid" 2>/dev/null; then
+    emit_close_trace "$pid" "$log_file"
     echo "Offline save fixture did not close normally during $run_label." >&2
     return 1
   fi
@@ -223,6 +237,7 @@ close_and_verify() {
   local rc=$?
   set -e
   browser_pid=''
+  emit_close_trace "$pid" "$log_file"
   grep -E '^OFFLINE_SAVE_(OBSERVATION|CONSOLE) ' "$log_file" || true
   if (( rc != 0 )); then
     echo "Offline save fixture exited with status $rc during $run_label." >&2
