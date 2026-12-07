@@ -1,0 +1,69 @@
+name: Measure the exact Symul UI concept
+on:
+  push:
+    branches: [dot/capture-symul-b9e0a76]
+    paths: ['.github/workflows/measure-symul-ui-concept.yml']
+permissions:
+  contents: read
+jobs:
+  reference:
+    if: github.ref == 'refs/heads/dot/capture-symul-b9e0a76'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 2cc77f4493d775b01f43990912dafc0c7c4cd3fe
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - name: Measure the checked-in chrome and mock blank separately
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ $(git rev-parse HEAD) == 2cc77f4493d775b01f43990912dafc0c7c4cd3fe ]]
+          npm install --no-save --ignore-scripts playwright-core@1.65.2
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import crypto from 'node:crypto';
+          import assert from 'node:assert/strict';
+          import { chromium } from 'playwright-core';
+          const browser = await chromium.launch({channel:'chrome',headless:true,chromiumSandbox:true});
+          try {
+            const ctx=await browser.newContext({viewport:{width:900,height:620},deviceScaleFactor:1,colorScheme:'light',serviceWorkers:'block'});
+            await ctx.route('**/*',r=>r.abort());
+            const page=await ctx.newPage();
+            const emit=(role,png)=>{
+              assert.ok(png.length>=1000 && png.length<=200000);
+              const b64=png.toString('base64'), xs=b64.match(/.{1,180}/g);
+              console.log('CONCEPT_PNG_BEGIN '+role+' '+png.length+' '+crypto.createHash('sha256').update(png).digest('hex')+' '+xs.length);
+              xs.forEach((chunk,i)=>console.log('CONCEPT_PNG '+role+' '+String(i).padStart(4,'0')+' '+chunk));
+              console.log('CONCEPT_PNG_END '+role);
+            };
+            const measure = async selectors => page.evaluate(list => Object.fromEntries(list.map(selector => {
+              const e=document.querySelector(selector);
+              if (!e) return [selector,null];
+              const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+              return [selector, { x:r.x,y:r.y,width:r.width,height:r.height,font:s.fontSize,fg:s.color,bg:s.backgroundColor,radius:s.borderRadius }];
+            })),selectors);
+            const mock=fs.readFileSync('resources/Browser UI.html','utf8');
+            await page.setContent(mock);
+            await page.locator('.blank .big').waitFor({state:'visible'});
+            console.log('CONCEPT_MOCK_METRICS '+JSON.stringify(await measure(['.toolbar','.bookmarks','.content','#view','.blank','.blank .big'])));
+            emit('mock',await page.screenshot({type:'png',animations:'disabled'}));
+            let chrome=fs.readFileSync('resources/browser_chrome.html','utf8');
+            const icon='data:image/png;base64,'+fs.readFileSync('icon.png').toString('base64');
+            chrome=chrome.replaceAll('../icon.png',icon);
+            chrome=chrome.replace('<script src="qrc:///qtwebchannel/qwebchannel.js"></script>','');
+            const q='new QWebChannel(qt.webChannelTransport,channel=>{bridge=channel.objects.browserBridge;call("ready");});';
+            assert.equal(chrome.split(q).length,2);
+            chrome=chrome.replace(q,'setBrowserState({tabs:[{title:"New Tab",url:""}],active:0,bookmarks:[],url:"",title:"New Tab",canBack:false,canForward:false});');
+            await page.setContent(chrome);
+            await page.locator('.title-brand').waitFor({state:'visible'});
+            console.log('CONCEPT_CHROME_METRICS '+JSON.stringify(await measure(['.titlebar','.title-brand','.current-tab-card','.current-tab-count','.window-controls','.toolbar','.omnibox','.toolbar-right','.bookmarks'])));
+            const viewport=await page.locator('#window').boundingBox();
+            assert.ok(viewport && viewport.width===900 && viewport.height>=80 && viewport.height<=100);
+            emit('chrome',await page.screenshot({type:'png',animations:'disabled',clip:{x:0,y:0,width:900,height:viewport.height}}));
+          } finally {await browser.close();}
+          NODE
