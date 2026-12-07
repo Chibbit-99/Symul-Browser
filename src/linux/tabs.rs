@@ -18,6 +18,9 @@ use super::{
     app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
+    bookmark_create_intent::{Capture as BookmarkCapture, Source as BookmarkSource},
+    bookmark_create_worker::SaveStatus,
+    bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
     bookmark_startup::BookmarkPreview,
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     content_deck,
@@ -199,6 +202,7 @@ struct LiveView {
     view: BrowserView,
     button: LabelButton,
     site_receipt: SiteReceipt,
+    ticket: Option<BrowserTicket>,
 }
 
 #[derive(Default)]
@@ -526,6 +530,152 @@ impl Tabs {
         if let Some(menu) = self.menu() {
             menu.close(window, false);
         }
+    }
+
+    pub(super) fn bookmark_create_available(&self, window: &Window) -> bool {
+        self.normal_window_request_source(window)
+            .and_then(|(owner, _)| owner.bookmark_create_for(window))
+            .is_some()
+    }
+
+    pub(super) fn bookmark_create_status(&self, window: &Window) -> Option<SaveStatus> {
+        let (owner, _) = self.normal_window_request_source(window)?;
+        Some(owner.bookmark_create_for(window)?.1.status())
+    }
+
+    pub(super) fn revoke_bookmark_create(&self, window: &Window) {
+        if let Some(owner) = self.window_owner.get() {
+            owner.revoke_bookmark_create(window);
+        }
+    }
+
+    pub(super) fn dismiss_bookmark_create_review(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.clear_bookmark_create(window, false);
+        } else {
+            self.revoke_bookmark_create(window);
+        }
+    }
+
+    pub(super) fn bookmark_create_action(
+        &self,
+        window: &Window,
+        button: &Button,
+        action: BookmarkCreateAction,
+    ) {
+        let Some(menu) = self.menu() else { return };
+        let Some(panel) = menu.bookmark_create_control(window, button, action) else {
+            return;
+        };
+        let candidate = if action == BookmarkCreateAction::Cancel {
+            None
+        } else {
+            self.bookmark_save_capture(window)
+        };
+        let Some((owner, _)) = self.normal_window_request_source(window) else {
+            return;
+        };
+        let Some((_, flow)) = owner.bookmark_create_for(window) else {
+            return;
+        };
+        // Reacquire the exact live control after CEF getters; no worker
+        // result processing or external call runs under a native view borrow.
+        if menu.bookmark_create_control(window, button, action).is_none() {
+            return;
+        }
+        match action {
+            BookmarkCreateAction::Review => {
+                if let Some(view) = candidate.and_then(|candidate| flow.begin(candidate)) {
+                    if panel.show_review(window, view) {
+                        window.layout();
+                        if !panel.focus_cancel(window) {
+                            flow.revoke();
+                            window.layout();
+                            panel.focus_review();
+                        }
+                    } else {
+                        flow.revoke();
+                        window.layout();
+                    }
+                } else {
+                    let status = flow.status();
+                    if status == SaveStatus::Idle {
+                        panel.unavailable_source();
+                    } else {
+                        panel.show_status(status);
+                    }
+                    window.layout();
+                }
+            }
+            BookmarkCreateAction::Confirm(id) => {
+                if panel.shown_review() == Some(id) {
+                    if let Some(status) = flow.confirm(id, candidate) {
+                        panel.show_status(status);
+                        menu.focus_trigger();
+                    } else {
+                        panel.unavailable_source();
+                        panel.focus_review();
+                    }
+                    window.layout();
+                }
+            }
+            BookmarkCreateAction::Cancel => {
+                flow.revoke();
+                panel.show_status(flow.status());
+                window.layout();
+                panel.focus_review();
+            }
+        }
+        menu.paint_bookmark_create();
+    }
+
+    fn bookmark_save_capture(&self, window: &Window) -> Option<BookmarkSiteCapture> {
+        let (owner, browser_id) = self.normal_window_request_source(window)?;
+        let (window_id, _) = owner.bookmark_create_for(window)?;
+        let browser_id = std::num::NonZeroI32::new(browser_id)?;
+        let tab = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        let (view, ticket, stamp) = {
+            let views = self.views.try_borrow().ok()?;
+            let entry = views.iter().find(|entry| entry.id == tab)?;
+            (entry.view.clone(), entry.ticket?, entry.site_receipt.clone())
+        };
+        let browser = view.browser()?;
+        let mut actual = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        if !owner.has_browser(ticket, browser_id.get())
+            || browser.is_valid() == 0
+            || browser.identifier() != browser_id.get()
+            || actual.is_valid() == 0
+            || browser.is_same(Some(&mut actual)) == 0
+        {
+            return None;
+        }
+        let captured = stamp.with_bulk_address(&browser, |revision, raw| {
+            let source = BookmarkSource {
+                window: window_id,
+                tab,
+                browser: browser_id,
+                document: std::num::NonZeroU64::new(revision)?,
+            };
+            BookmarkCapture::from_live_root(source, raw, super::link_shelf::eligible_root)
+        })?;
+        if self.normal_window_request_source(window)?.1 != browser_id.get()
+            || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(tab)
+            || !owner.has_browser(ticket, browser_id.get())
+            || owner.bookmark_create_for(window)?.0 != window_id
+        {
+            return None;
+        }
+        self.views
+            .try_borrow()
+            .ok()?
+            .iter()
+            .find(|entry| entry.id == tab && entry.ticket == Some(ticket))?
+            .site_receipt
+            .same_bookmark_stamp(&stamp)
+            .then_some(captured)
     }
 
     pub(super) fn bookmark_preview(&self, window: &Window) -> Option<&BookmarkPreview> {
@@ -1121,6 +1271,7 @@ impl Tabs {
             button: button.clone(),
             view: view.clone(),
             site_receipt: SiteReceipt::default(),
+            ticket,
         });
         strip.add_child_view(Some(&mut View::from(&button)));
         content_deck::mount(&deck, &deck_layout, &view);
@@ -2021,6 +2172,9 @@ impl Tabs {
             self.dismiss_history(false);
             let window = navigation::window_for_browser(Some(browser));
             self.clear_attachment_notice(window.as_ref());
+            if let Some(window) = &window {
+                self.dismiss_bookmark_create_review(window);
+            }
         }
         let observation = event.read(browser);
         let change = {
@@ -2283,6 +2437,7 @@ impl Tabs {
             return;
         }
         navigation::window_resized(window);
+        self.dismiss_bookmark_create_review(window);
         if !focus_timer::fits(window)
             && let Some(timer) = self.focus_timer_panel()
         {

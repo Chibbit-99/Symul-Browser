@@ -9,7 +9,10 @@ use cef::*;
 use symul_chrome::{TabId, TabMove};
 
 use super::{
-    appearance::ChromeAppearance, bookmark_startup::BookmarkPreview, focus_timer, tab_audio,
+    appearance::ChromeAppearance,
+    bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
+    bookmark_startup::BookmarkPreview,
+    focus_timer, tab_audio,
     tabs::Tabs,
 };
 
@@ -86,6 +89,11 @@ pub(super) enum Action {
     CloseTab,
 }
 
+enum BookmarkSlot {
+    Preview(BookmarkListing),
+    Create(SavePanel),
+}
+
 #[derive(Clone)]
 pub(super) struct AppMenu {
     trigger: LabelButton,
@@ -100,7 +108,7 @@ pub(super) struct AppMenu {
     recent_browser: Rc<Cell<Option<i32>>>,
     new_window: LabelButton,
     about: AboutDisclosure,
-    bookmarks: Rc<RefCell<Option<BookmarkListing>>>,
+    bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
     page_audio: LabelButton,
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
     tab_order: [LabelButton; 2],
@@ -370,6 +378,7 @@ impl AppMenu {
         self.sync_tab_order(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
+        self.open_bookmark_create(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
         window.layout();
@@ -384,6 +393,7 @@ impl AppMenu {
         self.order_targets.set([None; 2]);
         self.recent_browser.set(None);
         self.clear_bookmark_preview(window);
+        self.clear_bookmark_create(window, true);
         if !self.is_open() {
             return false;
         }
@@ -405,8 +415,77 @@ impl AppMenu {
         true
     }
 
+    fn create_panel(&self) -> Option<SavePanel> {
+        match self.bookmarks.try_borrow().ok()?.as_ref()? {
+            BookmarkSlot::Create(panel) => Some(panel.clone()),
+            BookmarkSlot::Preview(_) => None,
+        }
+    }
+
+    fn preview_panel(&self) -> Option<BookmarkListing> {
+        match self.bookmarks.try_borrow().ok()?.as_ref()? {
+            BookmarkSlot::Preview(listing) => Some(listing.clone()),
+            BookmarkSlot::Create(_) => None,
+        }
+    }
+
+    fn open_bookmark_create(&self, window: &Window) {
+        let Some(tabs) = self.tabs.upgrade() else {
+            return;
+        };
+        if !tabs.bookmark_create_available(window) {
+            return;
+        }
+        let panel = self.create_panel().or_else(|| {
+            if self.bookmarks.try_borrow().ok()?.is_some() {
+                return None;
+            }
+            let panel = SavePanel::build(self.tabs.clone())?;
+            // Publish exact widget identity before CEF can reenter attachment.
+            *self.bookmarks.try_borrow_mut().ok()? = Some(BookmarkSlot::Create(panel.clone()));
+            panel.attach(&self.panel);
+            Some(panel)
+        });
+        // Only explicit Menu open samples the worker (not resize or hidden).
+        if let Some(panel) = panel
+            && let Some(status) = tabs.bookmark_create_status(window)
+        {
+            panel.show_status(status);
+        }
+    }
+
+    pub(super) fn bookmark_create_control(
+        &self,
+        window: &Window,
+        source: &Button,
+        action: BookmarkCreateAction,
+    ) -> Option<SavePanel> {
+        let panel = self.create_panel()?;
+        (self.is_open() && panel.accepts(window, &self.panel, source, action)).then_some(panel)
+    }
+
+    pub(super) fn paint_bookmark_create(&self) {
+        if let Some(panel) = self.create_panel() {
+            panel.paint(self.appearance);
+        }
+    }
+
+    pub(super) fn clear_bookmark_create(&self, window: &Window, hide: bool) {
+        if let Some(tabs) = self.tabs.upgrade() {
+            tabs.revoke_bookmark_create(window);
+        }
+        let panel = self.create_panel();
+        if let Some(panel) = panel
+            && panel.clear(window, &self.panel, hide)
+            && !hide
+            && window.is_closed() == 0
+        {
+            window.layout();
+        }
+    }
+
     fn clear_bookmark_preview(&self, window: &Window) -> bool {
-        let listing = self.bookmarks.borrow().clone();
+        let listing = self.preview_panel();
         listing.is_some_and(|listing| listing.close(window, &self.panel))
     }
 
@@ -427,11 +506,14 @@ impl AppMenu {
             self.dismiss_bookmark_preview(window);
             return;
         }
-        let listing = self.bookmarks.borrow().clone();
+        let listing = self.preview_panel();
         let listing = listing.or_else(|| {
+            if self.bookmarks.try_borrow().ok()?.is_some() {
+                return None;
+            }
             let listing = BookmarkListing::build(self.tabs.clone())?;
+            *self.bookmarks.try_borrow_mut().ok()? = Some(BookmarkSlot::Preview(listing.clone()));
             listing.attach(&self.panel);
-            *self.bookmarks.borrow_mut() = Some(listing.clone());
             Some(listing)
         });
         if let Some(listing) = listing {
@@ -449,7 +531,7 @@ impl AppMenu {
         button: &Button,
         preview: &BookmarkPreview,
     ) {
-        let listing = self.bookmarks.borrow().clone();
+        let listing = self.preview_panel();
         if listing.is_some_and(|listing| {
             if !listing.toggle(window, &self.panel, button, preview) {
                 return false;
@@ -589,6 +671,7 @@ impl AppMenu {
             button.set_text_color(ButtonState::DISABLED, color);
         }
         self.about.paint(self.appearance);
+        self.paint_bookmark_create();
     }
 }
 

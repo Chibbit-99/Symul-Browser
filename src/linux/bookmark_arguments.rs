@@ -10,6 +10,8 @@ use std::{
 
 const FLAG: &[u8] = b"--bookmarks-dir";
 const PREFIX: &[u8] = b"--bookmarks-dir=";
+const CREATE_FLAG: &[u8] = b"--bookmark-create-dir";
+const CREATE_PREFIX: &[u8] = b"--bookmark-create-dir=";
 const MAX_DIRECTORY_BYTES: usize = 4096;
 const MAX_DIRECTORY_COMPONENTS: usize = 64;
 
@@ -33,11 +35,23 @@ pub(crate) enum BookmarksOptionError {
     Syntax,
     Duplicate,
     InvalidDirectory,
+    CreateSyntax,
+    DuplicateCreate,
+    InvalidCreateDirectory,
+    ConflictingModes,
 }
 
 impl fmt::Display for BookmarksOptionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Give one --bookmarks-dir with an absolute path in the equals form.")
+        f.write_str(match self {
+            Self::CreateSyntax | Self::DuplicateCreate | Self::InvalidCreateDirectory => {
+                "Give one --bookmark-create-dir with an absolute path in the equals form."
+            }
+            Self::ConflictingModes => {
+                "Choose either --bookmarks-dir or --bookmark-create-dir, not both."
+            }
+            _ => "Give one --bookmarks-dir with an absolute path in the equals form.",
+        })
     }
 }
 
@@ -47,6 +61,7 @@ impl std::error::Error for BookmarksOptionError {}
 pub(crate) struct LaunchArguments {
     cef: CefArgv,
     bookmarks: Option<PathBuf>,
+    bookmark_create: Option<PathBuf>,
     refusal: Option<BookmarksOptionError>,
 }
 
@@ -56,6 +71,7 @@ impl LaunchArguments {
         let executable = args.next().ok_or(ArgvError::MissingExecutable)?;
         let mut native = vec![native_string(executable)?];
         let mut bookmarks = None;
+        let mut bookmark_create = None;
         let mut terminated = false;
         for argument in args {
             let bytes = argument.as_os_str().as_bytes();
@@ -70,19 +86,33 @@ impl LaunchArguments {
                     }
                 };
                 bookmarks = Some(parsed);
+            } else if bytes == CREATE_FLAG || bytes.starts_with(CREATE_PREFIX) {
+                let parsed = if bookmark_create.is_some() {
+                    Err(BookmarksOptionError::DuplicateCreate)
+                } else {
+                    match (terminated, bytes.strip_prefix(CREATE_PREFIX)) {
+                        (false, Some(path)) => directory_argument(path)
+                            .map_err(|_| BookmarksOptionError::InvalidCreateDirectory),
+                        _ => Err(BookmarksOptionError::CreateSyntax),
+                    }
+                };
+                bookmark_create = Some(parsed);
             } else {
                 terminated |= bytes == b"--";
                 native.push(native_string(argument)?);
             }
         }
-        let (bookmarks, refusal) = match bookmarks {
-            Some(Ok(path)) => (Some(path), None),
-            Some(Err(error)) => (None, Some(error)),
-            None => (None, None),
+        let (bookmarks, bookmark_create, refusal) = match (bookmarks, bookmark_create) {
+            (Some(_), Some(_)) => (None, None, Some(BookmarksOptionError::ConflictingModes)),
+            (Some(Ok(path)), None) => (Some(path), None, None),
+            (None, Some(Ok(path))) => (None, Some(path), None),
+            (Some(Err(error)), None) | (None, Some(Err(error))) => (None, None, Some(error)),
+            (None, None) => (None, None, None),
         };
         Ok(Self {
             cef: CefArgv::new(native)?,
             bookmarks,
+            bookmark_create,
             refusal,
         })
     }
@@ -109,6 +139,15 @@ impl LaunchArguments {
             return Err(error);
         }
         Ok(self.bookmarks.take())
+    }
+
+    /// Consume the distinct write-intent directory only in the browser process.
+    /// Taking the value never clears a refusal or adds arguments to CEF argv.
+    pub(crate) fn take_bookmark_create(&mut self) -> Result<Option<PathBuf>, BookmarksOptionError> {
+        if let Some(error) = self.refusal {
+            return Err(error);
+        }
+        Ok(self.bookmark_create.take())
     }
 }
 
@@ -334,6 +373,82 @@ mod tests {
         );
         assert_eq!(launch.take_bookmarks(), Ok(None));
         assert_eq!(launch.with_cef_argv(|argc, _| argc).unwrap(), 5);
+    }
+
+    #[test]
+    fn explicit_create_path_never_reaches_cef_and_does_not_confer_read_mode() {
+        let path = b"/tmp/synthetic \xff write selection";
+        let mut flag = CREATE_PREFIX.to_vec();
+        flag.extend_from_slice(path);
+        let mut launch = LaunchArguments::split(
+            strings(&["symul", "--type=renderer", "--lang=en-US"])
+                .into_iter()
+                .chain([OsString::from_vec(flag)]),
+        )
+        .unwrap();
+        assert_eq!(
+            native(&launch),
+            [b"symul".as_slice(), b"--type=renderer", b"--lang=en-US"]
+        );
+        assert_eq!(launch.take_bookmarks(), Ok(None));
+        let supplied = launch.take_bookmark_create().unwrap().unwrap();
+        assert_eq!(supplied.as_os_str().as_bytes(), path);
+        assert_eq!(launch.take_bookmark_create(), Ok(None));
+        for _ in 0..2 {
+            assert_eq!(launch.with_cef_argv(|argc, _| argc), Ok(3));
+        }
+        let mut read =
+            LaunchArguments::split(strings(&["symul", "--bookmarks-dir=/tmp/read-only"])).unwrap();
+        assert_eq!(read.take_bookmark_create(), Ok(None));
+        assert_eq!(
+            read.take_bookmarks(),
+            Ok(Some(PathBuf::from("/tmp/read-only")))
+        );
+    }
+
+    #[test]
+    fn malformed_create_and_conflicting_modes_refuse_before_both_cef_calls() {
+        for (arguments, error) in [
+            (
+                &["--bookmark-create-dir", "/tmp/synthetic separate token"][..],
+                BookmarksOptionError::CreateSyntax,
+            ),
+            (
+                &["--bookmark-create-dir=relative"][..],
+                BookmarksOptionError::InvalidCreateDirectory,
+            ),
+            (
+                &["--", "--bookmark-create-dir=/tmp/synthetic"][..],
+                BookmarksOptionError::CreateSyntax,
+            ),
+            (
+                &["--bookmark-create-dir=/tmp/a", "--bookmark-create-dir=/tmp/b"][..],
+                BookmarksOptionError::DuplicateCreate,
+            ),
+            (
+                &["--bookmarks-dir=/tmp/read", "--bookmark-create-dir=/tmp/write"][..],
+                BookmarksOptionError::ConflictingModes,
+            ),
+            (
+                &["--bookmark-create-dir=/tmp/same", "--bookmarks-dir=/tmp/same"][..],
+                BookmarksOptionError::ConflictingModes,
+            ),
+        ] {
+            let mut launch = LaunchArguments::split(
+                strings(&["symul", "--type=renderer"])
+                    .into_iter()
+                    .chain(strings(arguments)),
+            )
+            .unwrap();
+            assert_eq!(launch.take_bookmark_create(), Err(error));
+            assert_eq!(launch.take_bookmarks(), Err(error));
+            let mut calls = 0;
+            for _ in 0..2 {
+                assert_eq!(launch.with_cef_argv(|_, _| calls += 1), Err(error));
+            }
+            assert_eq!(calls, 0);
+            assert!(!error.to_string().contains("/tmp/"));
+        }
     }
 
     #[test]

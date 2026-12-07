@@ -11,6 +11,7 @@ use url::Url;
 
 use super::{
     HostWindow, Tabs,
+    bookmark_save_panel::{Flow as BookmarkCreateFlow, Selection as BookmarkCreateSelection},
     bookmark_startup::BookmarkPreview,
     tabs::PageWindowSource,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
@@ -25,6 +26,7 @@ pub(super) struct ProcessLifetime {
     owned: Weak<OwnedWindows>,
     pending_primary_home: Cell<Option<Url>>,
     pending_primary_bookmarks: Cell<Option<BookmarkPreview>>,
+    pending_primary_bookmark_create: Cell<Option<BookmarkCreateSelection>>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
 }
@@ -34,12 +36,14 @@ impl ProcessLifetime {
         owned: &Rc<OwnedWindows>,
         primary_home: Option<Url>,
         primary_bookmarks: Option<BookmarkPreview>,
+        primary_bookmark_create: Option<BookmarkCreateSelection>,
     ) -> Self {
         Self {
             state: RefCell::default(),
             owned: Rc::downgrade(owned),
             pending_primary_home: Cell::new(primary_home),
             pending_primary_bookmarks: Cell::new(primary_bookmarks),
+            pending_primary_bookmark_create: Cell::new(primary_bookmark_create),
             pending_error: Cell::default(),
             finished: Cell::default(),
         }
@@ -101,6 +105,13 @@ impl ProcessLifetime {
             } else {
                 None
             },
+            bookmark_create: if kind == OwnerKind::Primary {
+                self.pending_primary_bookmark_create
+                    .take()
+                    .map(|selection| BookmarkCreateFlow::new(id, selection))
+            } else {
+                None
+            },
             destroying: Cell::new(false),
             queued_open: Cell::new(false),
         })
@@ -153,6 +164,7 @@ pub(super) struct WindowOwner {
     kind: OwnerKind,
     home_override: Option<Url>,
     bookmark_preview: Option<BookmarkPreview>,
+    bookmark_create: Option<BookmarkCreateFlow>,
     destroying: Cell<bool>,
     queued_open: Cell<bool>,
 }
@@ -206,6 +218,29 @@ impl WindowOwner {
             && window.is_closed() == 0
             && window.is_active() != 0)
             .then_some(self.id)
+    }
+
+    pub(super) fn bookmark_create_for(
+        &self,
+        window: &Window,
+    ) -> Option<(WindowId, &BookmarkCreateFlow)> {
+        if self.kind != OwnerKind::Primary
+            || self.bookmark_preview.is_some()
+            || !self.owns(window)
+            || self.destroying.get()
+            || window.is_active() == 0
+            || window.is_closed() != 0
+        {
+            return None;
+        }
+        Some((self.id, self.bookmark_create.as_ref()?))
+    }
+
+    /// Revocation needs no focused window but is limited to the same owner.
+    pub(super) fn revoke_bookmark_create(&self, window: &Window) {
+        if self.owns(window) && let Some(flow) = &self.bookmark_create {
+            flow.revoke();
+        }
     }
 
     pub(super) fn bookmark_preview_for(&self, window: &Window) -> Option<&BookmarkPreview> {
@@ -362,6 +397,9 @@ impl WindowOwner {
         }
         self.destroying.set(true);
         self.queued_open.set(false);
+        if let Some(flow) = &self.bookmark_create {
+            flow.close();
+        }
         true
     }
 

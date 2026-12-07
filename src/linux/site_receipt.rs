@@ -9,7 +9,7 @@ const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
 
 type Token = String;
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 enum Phase {
     #[default]
     Idle,
@@ -18,7 +18,7 @@ enum Phase {
     Unattributed,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct Receipt {
     phase: Phase,
     confirmed: Option<Token>,
@@ -49,6 +49,10 @@ pub(super) enum HostUpdate {
 }
 
 impl Receipt {
+    pub(super) fn same_bookmark_stamp(&self, copied: &Self) -> bool {
+        self.document_revision == copied.document_revision && self.confirmed == copied.confirmed
+    }
+
     pub(super) fn matches_current(&self, browser: &Browser) -> bool {
         let current = browser.main_frame().as_ref().and_then(token);
         self.matches_token(current.as_ref())
