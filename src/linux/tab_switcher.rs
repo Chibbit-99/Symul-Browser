@@ -10,6 +10,12 @@ use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
 use super::{appearance::ChromeAppearance, closed_pages::ReopenEntry, tab_audio, tabs::Tabs};
 
+#[path = "work_tab_picker.rs"]
+mod work_tab_picker;
+pub(super) use work_tab_picker::{
+    Context as WorkContext, MIN_WIDTH as WORK_MIN_WIDTH, Outcome as WorkOutcome, WorkPicker,
+};
+
 pub(super) const TOGGLE: i32 = 115;
 pub(super) const ESCAPE_PICKER: i32 = 117;
 pub(super) const SUMMARY_WIDTH: i32 = 204;
@@ -126,6 +132,7 @@ pub(super) fn project(
 #[derive(Clone)]
 pub(super) struct Picker {
     summary: LabelButton,
+    work: Rc<WorkPicker>,
     panel: Panel,
     header: Panel,
     search: Textfield,
@@ -239,8 +246,10 @@ impl Picker {
         empty.set_visible(0);
         panel.add_child_view(Some(&mut View::from(&empty)));
         panel.set_visible(0);
+        let work = Rc::new(WorkPicker::new(tabs, &panel, &header, &new_tab));
         Some(Self {
             summary,
+            work,
             panel,
             header,
             search,
@@ -257,6 +266,10 @@ impl Picker {
         strip.add_child_view(Some(&mut View::from(&self.summary)));
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(TOGGLE, KEY_A, 1, 1, 0, 1);
+    }
+
+    pub(super) fn work(&self) -> Rc<WorkPicker> {
+        self.work.clone()
     }
 
     pub(super) fn reset_query(&self) {
@@ -310,6 +323,7 @@ impl Picker {
         appearance: ChromeAppearance,
         can_open_tab: bool,
         normal_picker: bool,
+        work_context: Option<&WorkContext>,
     ) {
         if !view.expanded {
             let _ = self.recent.borrow_mut().take();
@@ -322,6 +336,25 @@ impl Picker {
         appearance.apply_tab(&self.summary, view.expanded || view.muted);
         appearance.apply_tab_strip(&self.panel);
         appearance.apply_tab_strip(&self.header);
+
+        self.work.sync(
+            work_context.filter(|_| view.expanded && !is_recent),
+            appearance,
+        );
+        let work_shown = self.work.shown();
+        if (self.header.is_visible() != 0) == work_shown {
+            self.header.set_visible(i32::from(!work_shown));
+        }
+        if work_shown {
+            for result in &self.results {
+                result.clear();
+            }
+            self.empty.set_visible(0);
+            // Work is entered only from an already drawn live picker, so
+            // the stock panel and its Escape accelerator stay installed.
+            window.layout();
+            return;
+        }
 
         self.search.set_visible(i32::from(!is_recent));
         self.recent_status.set_visible(i32::from(is_recent));

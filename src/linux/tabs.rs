@@ -397,6 +397,7 @@ impl Tabs {
     }
 
     pub(super) fn address_focused(&self, window: &Window, text: &str) {
+        self.dismiss_work_picker(window);
         if let Some(list) = self.suggestions() {
             list.focused(window, text);
         }
@@ -1345,7 +1346,166 @@ impl Tabs {
         }
     }
 
+    pub(super) fn work_picker(&self) -> Option<Rc<tab_switcher::WorkPicker>> {
+        Some(self.picker.try_borrow().ok()?.as_ref()?.work())
+    }
+
+    pub(super) fn work_picker_context(&self, window: &Window) -> Option<tab_switcher::WorkContext> {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
+            || window.client_area_bounds_in_screen().width < tab_switcher::WORK_MIN_WIDTH
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+        {
+            return None;
+        }
+        let (owner, active_browser) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        let picker = self.picker.try_borrow().ok()?.as_ref()?.clone();
+        if picker.recent_mode()
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+        {
+            return None;
+        }
+        let (active, ids) = {
+            let model = self.model.try_borrow().ok()?;
+            model.switcher_view()?;
+            let chrome = model.view(u32::MAX);
+            let ids: Vec<_> = chrome.visible_tabs.iter().map(Tab::id).collect();
+            if ids.is_empty() || ids.len() > MAX_TABS || ids.len() != chrome.tab_count {
+                return None;
+            }
+            (chrome.active?, ids)
+        };
+        let candidates = {
+            let registered = self.browsers.try_borrow().ok()?;
+            let live = self.views.try_borrow().ok()?;
+            if ids.len() != registered.len() || ids.len() != live.len() {
+                return None;
+            }
+            ids.iter()
+                .map(|id| {
+                    if !registered.contains(id) {
+                        return None;
+                    }
+                    Some((*id, live.iter().find(|item| item.id == *id)?.view.clone()))
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        let mut deck = window.view_for_id(CONTENT_DECK)?;
+        if deck.as_panel()?.child_view_count() != ids.len() {
+            return None;
+        }
+        let mut window_view = View::from(window);
+        let mut observed = Vec::with_capacity(ids.len());
+        for (id, view) in candidates {
+            if view.is_valid() == 0
+                || view.is_attached() == 0
+                || view.window()?.is_same(Some(&mut window_view)) == 0
+                || view.parent_view()?.is_same(Some(&mut deck)) == 0
+            {
+                return None;
+            }
+            let mut browser = view.browser()?;
+            let browser_id = browser.identifier();
+            if browser.is_valid() == 0
+                || browser_id <= 0
+                || browser_view_get_for_browser(Some(&mut browser))?
+                    .is_same(Some(&mut View::from(&view)))
+                    == 0
+                || (id == active && browser_id != active_browser)
+                || observed.iter().any(|(_, prior)| *prior == browser_id)
+            {
+                return None;
+            }
+            observed.push((id, browser_id));
+        }
+        let document_generation = self.link_generation.get();
+        if document_generation == 0 || document_generation == u64::MAX {
+            return None;
+        }
+        Some(tab_switcher::WorkContext {
+            owner: std::num::NonZeroU64::new(u64::try_from(window.id()).ok()?)?,
+            active,
+            document_generation,
+            mounted: observed,
+        })
+    }
+
+    pub(super) fn work_picker_titles(&self) -> Vec<(TabId, String)> {
+        self.model.try_borrow().map_or_else(
+            |_| Vec::new(),
+            |model| {
+                model
+                    .view(u32::MAX)
+                    .visible_tabs
+                    .iter()
+                    .map(|tab| (tab.id(), tab.title().to_owned()))
+                    .collect()
+            },
+        )
+    }
+
+    pub(super) fn work_picker_appearance(&self) -> ChromeAppearance {
+        self.appearance.get()
+    }
+
+    pub(super) fn apply_work_picker_outcome(
+        &self,
+        window: &Window,
+        outcome: tab_switcher::WorkOutcome,
+    ) {
+        if !matches!(outcome, tab_switcher::WorkOutcome::NoChange)
+            && !self
+                .normal_window_request_source(window)
+                .is_some_and(|(owner, _)| owner.is_normal() && owner.owns(window))
+        {
+            return;
+        }
+        match outcome {
+            tab_switcher::WorkOutcome::NoChange => {}
+            tab_switcher::WorkOutcome::Activate(id) => self.activate(window, id),
+            tab_switcher::WorkOutcome::Refresh { focus_stock_search } => {
+                self.render_switcher(window);
+                if let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) {
+                    if focus_stock_search {
+                        picker.focus_search();
+                    } else {
+                        picker.work().focus_back();
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn dismiss_work_picker(&self, window: &Window) {
+        if !self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.is_normal() && owner.owns(window))
+        {
+            return;
+        }
+        if self.work_picker().is_some_and(|work| work.revoke()) {
+            // Existing chord/address/deactivation paths retain their own focus.
+            self.dismiss_switcher(window);
+        }
+    }
+
+    fn retire_work_tab(&self, id: TabId) {
+        if let Some(work) = self.work_picker() {
+            work.forget_closed(id);
+        }
+    }
+
     pub(super) fn update_switcher_query(&self, window: &Window, query: &str) {
+        if self.work_picker().is_some_and(|work| work.shown()) {
+            return;
+        }
         let changed = {
             let mut model = self.model.borrow_mut();
             model
@@ -1363,6 +1523,9 @@ impl Tabs {
             key,
             SwitcherKey::Previous | SwitcherKey::Next | SwitcherKey::Confirm | SwitcherKey::Cancel
         ) {
+            return false;
+        }
+        if key != SwitcherKey::Cancel && self.work_picker().is_some_and(|work| work.shown()) {
             return false;
         }
         let handled = {
@@ -1384,6 +1547,9 @@ impl Tabs {
     }
 
     pub(super) fn choose_switcher_result(&self, window: &Window, id: TabId) {
+        if self.work_picker().is_some_and(|work| work.shown()) {
+            return;
+        }
         let valid = self
             .model
             .borrow()
@@ -1461,7 +1627,10 @@ impl Tabs {
     }
 
     pub(super) fn toggle_recent_picker(&self, window: &Window) {
-        if self.destroyed.get() || self.model.borrow().switcher_view().is_none() {
+        if self.destroyed.get()
+            || self.model.borrow().switcher_view().is_none()
+            || self.work_picker().is_some_and(|work| work.shown())
+        {
             return;
         }
         let picker = self.picker.borrow().clone();
@@ -1598,12 +1767,14 @@ impl Tabs {
                 Vec::new()
             };
             let projection = tab_switcher::project(&self.model.borrow(), sound_muted, &muted_rows);
+            let work = self.work_picker_context(window);
             picker.render(
                 window,
                 &projection,
                 self.appearance.get(),
                 self.can_open_tab(),
                 normal_picker,
+                work.as_ref(),
             );
         }
     }
@@ -1739,7 +1910,10 @@ impl Tabs {
         if self.is_active(id) {
             self.dismiss_find(&window);
         }
-        self.model.borrow_mut().close_tab(id);
+        let closed = self.model.borrow_mut().close_tab(id);
+        if closed {
+            self.retire_work_tab(id);
+        }
         tab.view.set_id(0);
         tab.view.set_visible(0);
         strip.remove_child_view(Some(&mut View::from(&tab.button)));
@@ -2021,6 +2195,9 @@ impl Tabs {
             self.dismiss_history(false);
             let window = navigation::window_for_browser(Some(browser));
             self.clear_attachment_notice(window.as_ref());
+            if let Some(window) = &window {
+                self.dismiss_work_picker(window);
+            }
         }
         let observation = event.read(browser);
         let change = {
@@ -2149,7 +2326,10 @@ impl Tabs {
             recent.forget_pending_tab(id);
         }
         self.browsers.borrow_mut().remove(&id);
-        self.model.borrow_mut().close_tab(id);
+        let closed = self.model.borrow_mut().close_tab(id);
+        if closed {
+            self.retire_work_tab(id);
+        }
         let removed = {
             let mut views = self.views.borrow_mut();
             views
