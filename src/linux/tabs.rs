@@ -8,7 +8,8 @@ use std::{
 
 use cef::*;
 use symul_chrome::{
-    Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove, address_suggestions::OpenTab,
+    ActivePinPlan, Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove,
+    address_suggestions::OpenTab,
 };
 use symul_portable::calculator::Calculation;
 
@@ -85,6 +86,21 @@ pub(super) struct OpenPageTarget {
     ticket: BrowserTicket,
     document: u64,
     generation: u64,
+}
+
+/// One proposed gesture for the actual current tab in a fresh live picker.
+pub(super) struct PinPickerTarget {
+    context: tab_switcher::WorkContext,
+    size: (i32, i32),
+    plan: ActivePinPlan,
+    pub(super) pin: bool,
+}
+
+impl PinPickerTarget {
+    pub(super) fn same_client_size(&self, window: &Window) -> bool {
+        let size = window.client_area_bounds_in_screen();
+        (size.width, size.height) == self.size
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2076,6 +2092,167 @@ impl Tabs {
         }
     }
 
+    pub(super) fn prepare_pin_picker_target(
+        &self,
+        window: &Window,
+        context: &tab_switcher::WorkContext,
+    ) -> Option<PinPickerTarget> {
+        let size = window.client_area_bounds_in_screen();
+        if size.width < concept_titlebar::MIN_WIDTH || size.height < 300 {
+            return None;
+        }
+        let model = self.model.try_borrow().ok()?;
+        let strip = model.view(u32::MAX);
+        if strip.active != Some(context.active) {
+            return None;
+        }
+        let current = strip
+            .visible_tabs
+            .iter()
+            .find(|tab| tab.id() == context.active)?;
+        let pin = !current.is_pinned();
+        Some(PinPickerTarget {
+            context: context.clone(),
+            size: (size.width, size.height),
+            plan: model.plan_active_pin(context.owner, pin).ok()??,
+            pin,
+        })
+    }
+
+    pub(super) fn pin_picker_target_current(
+        &self,
+        window: &Window,
+        context: &tab_switcher::WorkContext,
+        target: &PinPickerTarget,
+    ) -> bool {
+        target.same_client_size(window)
+            && *context == target.context
+            && self.model.try_borrow().is_ok_and(|model| {
+                model
+                    .planned_active_pin_order(context.owner, &target.plan)
+                    .is_some()
+            })
+    }
+
+    pub(super) fn pin_from_live_picker(&self, window: &Window, button: &Button) {
+        let Some(picker) = self
+            .picker
+            .try_borrow()
+            .ok()
+            .and_then(|picker| picker.clone())
+        else {
+            return;
+        };
+        let Some(target) = picker.take_pin_target(window, button) else {
+            return;
+        };
+        if self
+            .commit_picker_pin(window, button, &picker, &target)
+            .is_none()
+        {
+            self.render_switcher(window);
+            return;
+        }
+
+        // End this picker session instead of making the same press an Unpin.
+        // Do not use present/activate: the mounted page and its state stay put.
+        self.dismiss_switcher(window);
+        self.update_labels(window);
+        if self.normal_window_request_source(window).is_some() {
+            picker.focus_summary();
+        }
+    }
+
+    fn commit_picker_pin(
+        &self,
+        window: &Window,
+        button: &Button,
+        picker: &Picker,
+        target: &PinPickerTarget,
+    ) -> Option<()> {
+        let before = self.work_picker_context(window)?;
+        let owner = self.window_owner.get()?;
+        let (_, active_browser) = before.mounted.iter().find(|(id, _)| *id == before.active)?;
+        let ticket = self
+            .views
+            .try_borrow()
+            .ok()?
+            .iter()
+            .find(|item| item.id == before.active)?
+            .ticket?;
+        if !owner.has_browser(ticket, *active_browser)
+            || !self.pin_picker_target_current(window, &before, target)
+        {
+            return None;
+        }
+        let after = {
+            let model = self.model.try_borrow().ok()?;
+            model
+                .planned_active_pin_order(before.owner, &target.plan)?
+                .iter()
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>()
+        };
+        let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
+        let count = before.mounted.len();
+        if count == 0
+            || count > MAX_TABS
+            || count != after.len()
+            || strip.child_view_count() != count + FIXED_STRIP_CONTROLS
+        {
+            return None;
+        }
+        let mut chips = {
+            let views = self.views.try_borrow().ok()?;
+            before
+                .mounted
+                .iter()
+                .map(|(id, _)| {
+                    let chip = views.iter().find(|entry| entry.id == *id)?;
+                    Some((*id, View::from(&chip.button)))
+                })
+                .collect::<Option<Vec<_>>>()?
+        };
+        let from = before
+            .mounted
+            .iter()
+            .position(|(id, _)| *id == before.active)?;
+        let to = after.iter().position(|id| *id == before.active)?;
+        let child_index = |index| (index + FIXED_STRIP_CONTROLS) as i32;
+        for (index, (_, chip)) in chips.iter_mut().enumerate() {
+            if !chip_at(&strip, child_index(index), chip) {
+                return None;
+            }
+        }
+        if from != to {
+            strip.reorder_child_view(Some(&mut chips[from].1), child_index(to));
+        }
+        let committed = after.iter().enumerate().all(|(index, id)| {
+            chips
+                .iter_mut()
+                .find(|(old, _)| old == id)
+                .is_some_and(|(_, chip)| chip_at(&strip, child_index(index), chip))
+        }) && picker.owns_pin_button(window, button)
+            && owner.has_browser(ticket, *active_browser)
+            && self
+                .work_picker_context(window)
+                .is_some_and(|fresh| self.pin_picker_target_current(window, &fresh, target))
+            && self
+                .model
+                .try_borrow_mut()
+                .is_ok_and(|mut model| model.commit_active_pin(before.owner, &target.plan));
+        if !committed {
+            if from != to
+                && strip.is_valid() != 0
+                && chip_at(&strip, child_index(to), &mut chips[from].1)
+            {
+                strip.reorder_child_view(Some(&mut chips[from].1), child_index(from));
+            }
+            return None;
+        }
+        Some(())
+    }
+
     pub(super) fn recent_menu_browser(&self, window: &Window) -> Option<i32> {
         let (owner, browser_id) = self.normal_window_request_source(window)?;
         if !owner.is_normal()
@@ -2265,6 +2442,13 @@ impl Tabs {
                 self.can_open_tab(),
                 normal_picker,
                 work.as_ref(),
+            );
+            picker.sync_pin(
+                window,
+                self,
+                projection.expanded,
+                work.as_ref(),
+                self.appearance.get(),
             );
         }
     }
@@ -2969,6 +3153,9 @@ impl Tabs {
             self.revoke_open_page_copy(window);
         }
         self.dismiss_bookmark_create_review(window);
+        if let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) {
+            picker.revoke_pin_resized(window);
+        }
         if !focus_timer::fits(window)
             && let Some(timer) = self.focus_timer_panel()
         {
