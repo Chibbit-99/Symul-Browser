@@ -145,6 +145,14 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
                 title
             };
             let button = label_button_create(Some(&mut delegate), Some(&CefString::from(shown)))?;
+            if concept {
+                button.set_horizontal_alignment(HorizontalAlignment::CENTER);
+                if id == RELOAD {
+                    // Keep the native symbolic caption: the pressed control's
+                    // actual Reload/Stop text is also its stale-intent guard.
+                    button.set_font_list(Some(&CefString::from("Arial, 18px")));
+                }
+            }
             button.set_id(if concept { id + CONCEPT_NAV_OFFSET } else { id });
             set_button_name(&button, title);
             button.set_enabled(0);
@@ -230,12 +238,147 @@ pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) 
     }
     for id in [BACK, FORWARD, RELOAD, HOME] {
         if let Some(button) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
+            let palette_changed = button.background_color() != toolbar;
             button.set_background_color(toolbar);
             if let Some(text) = text {
                 button.set_enabled_text_colors(text);
+                if let Some(glyph) = ToolbarGlyph::for_button(id)
+                    && (palette_changed || button.image(ButtonState::NORMAL).is_none())
+                {
+                    glyph.apply(&button, text);
+                }
             }
         }
     }
+}
+
+// Independent simple strokes, drawn into the existing native LabelButtons.
+// Match the concept's roughly 11×10 arrows and 14×14 home footprint without
+// page assets, icon fonts, extra views, or a different input receiver.
+#[derive(Clone, Copy)]
+enum ToolbarGlyph {
+    Back,
+    Forward,
+    Home,
+}
+
+type PointF = (f32, f32);
+type Stroke = (PointF, PointF);
+
+impl ToolbarGlyph {
+    const EDGE: usize = 16;
+    const OPACITY_DISABLED: u8 = 89;
+
+    fn for_button(id: i32) -> Option<Self> {
+        match id {
+            BACK => Some(Self::Back),
+            FORWARD => Some(Self::Forward),
+            HOME => Some(Self::Home),
+            _ => None,
+        }
+    }
+
+    fn captions(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Back => ("Back", "←"),
+            Self::Forward => ("Forward", "→"),
+            Self::Home => ("Home", "⌂"),
+        }
+    }
+
+    fn raster(self, rgb: u32, opacity: u8, scale: usize) -> Vec<u8> {
+        const ARROW: &[Stroke] = &[
+            ((3.5, 8.0), (12.6, 8.0)),
+            ((3.5, 8.0), (7.6, 4.1)),
+            ((3.5, 8.0), (7.6, 11.9)),
+        ];
+        const HOME: &[Stroke] = &[
+            ((2.0, 7.7), (8.0, 2.5)),
+            ((8.0, 2.5), (14.0, 7.7)),
+            ((3.5, 6.5), (3.5, 13.6)),
+            ((3.5, 13.6), (12.5, 13.6)),
+            ((12.5, 13.6), (12.5, 6.5)),
+            ((6.6, 13.6), (6.6, 10.0)),
+            ((6.6, 10.0), (9.4, 10.0)),
+            ((9.4, 10.0), (9.4, 13.6)),
+        ];
+        let strokes = match self {
+            Self::Back | Self::Forward => ARROW,
+            Self::Home => HOME,
+        };
+        let [_, red, green, blue] = rgb.to_be_bytes();
+        let edge = Self::EDGE * scale;
+        let step = 1.0 / scale as f32;
+        let mut pixels = Vec::with_capacity(edge * edge * 4);
+        for y in 0..edge {
+            for x in 0..edge {
+                let mut covered = 0_u16;
+                for sy in [0.125, 0.375, 0.625, 0.875] {
+                    for sx in [0.125, 0.375, 0.625, 0.875] {
+                        let px = (x as f32 + sx) * step;
+                        let px = if matches!(self, Self::Forward) {
+                            Self::EDGE as f32 - px
+                        } else {
+                            px
+                        };
+                        let py = (y as f32 + sy) * step;
+                        if strokes.iter().any(|&stroke| on_stroke((px, py), stroke)) {
+                            covered += 1;
+                        }
+                    }
+                }
+                let alpha = ((covered * u16::from(opacity) + 8) / 16) as u8;
+                pixels.extend_from_slice(&[red, green, blue, alpha]);
+            }
+        }
+        pixels
+    }
+
+    fn image(self, rgb: u32, opacity: u8) -> Option<Image> {
+        let image = image_create()?;
+        for scale in [1, 2] {
+            let size = (Self::EDGE * scale) as i32;
+            if image.add_bitmap(
+                scale as f32,
+                size,
+                size,
+                ColorType::RGBA_8888,
+                AlphaType::POSTMULTIPLIED,
+                Some(&self.raster(rgb, opacity, scale)),
+            ) == 0
+            {
+                return None;
+            }
+        }
+        Some(image)
+    }
+
+    fn apply(self, button: &LabelButton, rgb: u32) {
+        let (name, fallback) = self.captions();
+        if let (Some(mut normal), Some(mut disabled)) = (
+            self.image(rgb, u8::MAX),
+            self.image(rgb, Self::OPACITY_DISABLED),
+        ) {
+            button.set_image(ButtonState::NORMAL, Some(&mut normal));
+            button.set_image(ButtonState::DISABLED, Some(&mut disabled));
+            button.set_text(Some(&CefString::from("")));
+        } else {
+            // Never leave an actionable button blank or keep a stale palette
+            // if either native image cannot be constructed.
+            button.set_image(ButtonState::NORMAL, None);
+            button.set_image(ButtonState::DISABLED, None);
+            button.set_text(Some(&CefString::from(fallback)));
+        }
+        // Reapply the established accessible name after changing visible text.
+        set_button_name(button, name);
+    }
+}
+
+fn on_stroke((x, y): PointF, ((left, top), (right, bottom)): Stroke) -> bool {
+    let (dx, dy) = (right - left, bottom - top);
+    let progress = (((x - left) * dx + (y - top) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
+    let (rx, ry) = (x - (left + progress * dx), y - (top + progress * dy));
+    rx * rx + ry * ry <= 0.82 * 0.82
 }
 
 wrap_panel_delegate! {
@@ -1234,6 +1377,47 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_toolbar_rasters_keep_shape_and_disabled_contrast_at_both_densities() {
+        for scale in [1, 2] {
+            let edge = ToolbarGlyph::EDGE * scale;
+            let rgba = 0xff20_2124;
+            for glyph in [
+                ToolbarGlyph::Back,
+                ToolbarGlyph::Forward,
+                ToolbarGlyph::Home,
+            ] {
+                let enabled = glyph.raster(rgba, u8::MAX, scale);
+                let disabled = glyph.raster(rgba, ToolbarGlyph::OPACITY_DISABLED, scale);
+                assert_eq!(enabled.len(), edge * edge * 4);
+                assert_eq!(disabled.len(), enabled.len());
+                assert!(enabled.chunks_exact(4).any(|p| p[3] == u8::MAX));
+                assert!(enabled.chunks_exact(4).any(|p| (1..255).contains(&p[3])));
+                assert!(
+                    disabled
+                        .chunks_exact(4)
+                        .all(|p| p[3] <= ToolbarGlyph::OPACITY_DISABLED)
+                );
+                for step in 0..edge {
+                    assert_eq!(enabled[(step * edge) * 4 + 3], 0);
+                    assert_eq!(enabled[(step * edge + edge - 1) * 4 + 3], 0);
+                    assert_eq!(enabled[step * 4 + 3], 0);
+                    assert_eq!(enabled[((edge - 1) * edge + step) * 4 + 3], 0);
+                }
+            }
+            let left = ToolbarGlyph::Back.raster(rgba, u8::MAX, scale);
+            let right = ToolbarGlyph::Forward.raster(rgba, u8::MAX, scale);
+            for y in 0..edge {
+                for x in 0..edge {
+                    assert_eq!(
+                        left[(y * edge + x) * 4 + 3],
+                        right[(y * edge + edge - 1 - x) * 4 + 3]
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn calculator_claims_literal_prefix_without_decoding_oversized_drafts() {
