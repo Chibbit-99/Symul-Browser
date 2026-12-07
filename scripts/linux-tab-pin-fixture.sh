@@ -5,10 +5,10 @@ umask 077
 phase='owned fixture startup'
 fail() { printf 'Tab pin (%s): %s\n' "$phase" "$*" >&2; exit 1; }
 fixture_mode=positive
-if (( $# == 3 )) && [[ $3 == --stale-resize ]]; then
-  fixture_mode=stale-resize
+if (( $# == 3 )) && [[ $3 == --stale-resize || $3 == --observe-held-header ]]; then
+  fixture_mode=${3#--}
 elif (( $# != 2 )); then
-  fail 'Pass the ordinary Symul executable, exact pinned libcef.so and optional --stale-resize.'
+  fail 'Pass ordinary Symul, exact libcef.so and optional --stale-resize or --observe-held-header.'
 fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
@@ -444,6 +444,52 @@ try:
         if width != 900 or count or not all(
                 all(px == 0x0B57D0 for row in sample(*band) for px in row) for band in bands):
             raise SystemExit("native summary focus was not restored")
+    elif mode == "held-header-bands":
+        if width != 719 or count != 1 or len(args) != 2:
+            raise SystemExit("bands restricted to exact held 719px one-row picker")
+        # Start at the native deck baseline so the 41px chrome-only region
+        # includes the top/bottom margins of the 34px header. The first
+        # result starts at base+42; the real WebContents starts at base+76.
+        rows = sample(4,base,288,41)
+
+        def band(cells):
+            out = {"f": [], "t": [], "d": [], "w": [], "g": [], "o": []}
+            for offset, value in cells:
+                r, g, b = value >> 16, (value >> 8) & 255, value & 255
+                if value == 0x0B57D0:
+                    kind = "f"  # exact native blue, not semantic focus
+                elif b >= r+16 and g >= r+8:
+                    kind = "t"  # tinted, including possible selection fill
+                elif max(r,g,b) < 176:
+                    kind = "d"  # same dark cutoff as the old probe
+                elif min(r,g,b) >= 235:
+                    kind = "w"  # bright/white
+                elif max(r,g,b)-min(r,g,b) <= 12:
+                    kind = "g"  # neutral mid
+                else:
+                    kind = "o"
+                out[kind].append(offset)
+            # Counts plus bounded first/last only for focus/tint/dark. Never
+            # output raw RGB, captured pixels, unsupported labels or OCR text.
+            counts = ",".join(f"{k}{len(v)}" for k,v in out.items())
+            extents = ",".join(f"{k}{v[0]}:{v[-1]}" for k,v in out.items()
+                               if k in ("f","t","d") and v)
+            return f"{counts}/{extents or '-'}"
+
+        existing = [(i+4,pixel) for i,pixel in enumerate(rows[0])]
+        if existing[0][0] != 4 or existing[-1][0] != 291:
+            raise SystemExit("unexpected native header sample bounds")
+        for dy,row in enumerate(rows):
+            cells = [(i+4,pixel) for i,pixel in enumerate(row)]
+            print(f"PIN_HELD_BAND y={dy:02d} old={band(cells[:140])} shifted={band(cells[140:])}")
+        try:
+            # Positive painted row identifies the real filtered result
+            # independently of whether the edit control paints its query.
+            caption(11,base+44,230,24,"fourth page")
+        except SystemExit:
+            print("PIN_HELD_FILTER_ROW not-proved")
+        else:
+            print("PIN_HELD_FILTER_ROW exact-fourth-page")
     elif mode == "held-header-diagnostic":
         if width not in (719,900) or count != 1:
             raise SystemExit("diagnostic header is not the exact held one-row picker")
@@ -585,6 +631,17 @@ observe_held_resize() {
     fail 'The original open one-row picker was not proved; this diagnostic does not authorize any release.'
   fi
   printf 'PIN_HELD_DIAG width=%s exact-deck-edge=%s one-row-picker base=%s\n' "$width" "$observed" "$layout_base"
+  if [[ $fixture_mode == observe-held-header ]]; then
+    phase='observe held native 719 header bands, no physical release'
+    paint "$primary" "$width" edited held-header-bands "$layout_base" 1 &&
+      paint "$primary" "$width" edited pointer "$old_x" "$old_y" 1 &&
+      title "$primary" "$draft_title" && requests_exact ||
+      fail 'Bounded held header observation did not complete; no release sent.'
+    echo 'PIN_HELD_HEADER_OBSERVED observation-only; no physical release and no acceptance claim.'
+    # Stop the owned browser and private display through the fixture trap.
+    # This branch cannot reach the regrow, mouseup, or further input.
+    exit 0
+  fi
   phase="held/$width: classify old and shifted header paint without moving focus"
   paint "$primary" "$width" edited held-header-diagnostic "$layout_base" 1 ||
     fail 'The exact header diagnostic could not be classified; no release sent.'
@@ -662,7 +719,7 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
-if [[ $fixture_mode == stale-resize ]]; then
+if [[ $fixture_mode == stale-resize || $fixture_mode == observe-held-header ]]; then
   run_stale_resize
 else
 phase='pin/open original six-row live picker'
