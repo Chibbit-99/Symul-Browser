@@ -36,6 +36,37 @@ pub(super) fn shortcut(event: &KeyboardInputEvent, editable: bool) -> Option<Aud
     )
 }
 
+/// Legacy CEF Views keyboard presentation; it is a separate scope from
+/// the active BrowserView shortcut and never dispatches to that route.
+pub(super) fn live_search_shortcut(event: &KeyEvent) -> Option<AudioKey> {
+    if event.type_ != KeyEventType::RAWKEYDOWN
+        || event.is_system_key != 0
+        || event.windows_key_code != KEY_M
+        || event.modifiers & MODIFIER_MASK != REQUIRED
+        || event.modifiers & EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0 != 0
+    {
+        return None;
+    }
+    Some(
+        if event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 != 0 {
+            AudioKey::IgnoreRepeat
+        } else {
+            AudioKey::Toggle
+        },
+    )
+}
+
+/// The caller authenticated this exact host, freshly committed background
+/// document and current displayed selection. Never reverse a changed flag.
+pub(super) fn toggle_reviewed_host(host: &BrowserHost, shown_muted: bool) -> bool {
+    if currently_on(ThreadId::UI) == 0 || (host.is_audio_muted() != 0) != shown_muted {
+        return false;
+    }
+    let next = !shown_muted;
+    host.set_audio_muted(i32::from(next));
+    (host.is_audio_muted() != 0) == next
+}
+
 fn live_host(browser: &Browser) -> Option<BrowserHost> {
     if currently_on(ThreadId::UI) == 0 || browser.is_valid() == 0 {
         return None;
@@ -114,6 +145,40 @@ mod tests {
         event.modifiers = REQUIRED;
         event.windows_key_code = KEY_M + 1;
         assert_eq!(shortcut(&event, false), None);
+    }
+
+    #[test]
+    fn search_audio_key_requires_initial_owned_views_presentation() {
+        let mut event = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            windows_key_code: KEY_M,
+            modifiers: REQUIRED,
+            ..Default::default()
+        };
+        assert_eq!(live_search_shortcut(&event), Some(AudioKey::Toggle));
+        event.modifiers = REQUIRED | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+        assert_eq!(live_search_shortcut(&event), Some(AudioKey::IgnoreRepeat));
+        for blocked in [
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+        ] {
+            event.modifiers = REQUIRED | blocked.0;
+            assert_eq!(live_search_shortcut(&event), None);
+        }
+        event.modifiers = REQUIRED;
+        event.is_system_key = 1;
+        assert_eq!(live_search_shortcut(&event), None);
+        event.is_system_key = 0;
+        for phase in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = phase;
+            assert_eq!(live_search_shortcut(&event), None);
+        }
     }
 
     #[test]

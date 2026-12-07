@@ -411,6 +411,16 @@ impl Picker {
     }
 
     pub(super) fn owns_live_search(&self, window: &Window, field: &Textfield) -> bool {
+        self.owns_live_search_input(window, field)
+            && endpoint_search_fits(
+                &window.client_area_bounds_in_screen(),
+                &field.bounds_in_screen(),
+            )
+    }
+
+    // An owned Search can reserve a key without granting its action if the
+    // visible area or authenticated browser subsequently fails a stricter gate.
+    pub(super) fn owns_live_search_input(&self, window: &Window, field: &Textfield) -> bool {
         if currently_on(ThreadId::UI) == 0
             || window.is_valid() == 0
             || window.is_active() == 0
@@ -438,13 +448,17 @@ impl Picker {
             && self.panel.is_same(Some(&mut panel)) != 0
             && self.header.is_same(Some(&mut header)) != 0
             && self.search.is_same(Some(&mut View::from(field))) != 0
-            && endpoint_search_fits(
-                &window.client_area_bounds_in_screen(),
-                &field.bounds_in_screen(),
-            )
     }
 
     pub(super) fn live_endpoint_is_drawn(&self, window: &Window, id: TabId) -> bool {
+        self.live_result_is_drawn(window, id, false)
+    }
+
+    pub(super) fn highlighted_audio_row_is_drawn(&self, window: &Window, id: TabId) -> bool {
+        self.live_result_is_drawn(window, id, true)
+    }
+
+    fn live_result_is_drawn(&self, window: &Window, id: TabId, must_be_highlighted: bool) -> bool {
         let client = window.client_area_bounds_in_screen();
         let panel = self.panel.bounds_in_screen();
         self.results.iter().any(|result| {
@@ -465,6 +479,10 @@ impl Picker {
             };
             let bounds = result.button.bounds_in_screen();
             self.panel.is_same(Some(&mut parent)) != 0
+                && (!must_be_highlighted || {
+                    let selected = self.summary.background_color();
+                    selected != 0 && result.button.background_color() == selected
+                })
                 && contains_drawn_rect(&panel, &bounds)
                 && contains_drawn_rect(&client, &bounds)
                 && is_target()
@@ -941,6 +959,10 @@ wrap_textfield_delegate! {
                 || !matches!(event.type_, KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN)
             {
                 return 0;
+            }
+            if let Some(action) = tab_audio::live_search_shortcut(event) {
+                let Some(window) = field.window() else { return 0 };
+                return i32::from(tabs.live_search_audio_key(&window, field, action));
             }
             if let Some(endpoint) = live_search_endpoint_key(event) {
                 let Some(window) = field.window() else { return 0 };
