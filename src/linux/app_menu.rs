@@ -50,6 +50,8 @@ const TAB_ORDER_WIDTH: i32 = 112;
 const TAB_ORDER_CLIENT_MIN: i32 = 560;
 const OPEN_PAGE_WIDTH: i32 = 160;
 pub(super) const OPEN_PAGE_CLIENT_MIN: i32 = 600;
+const TAB_SUGGESTIONS_WIDTH: i32 = 148;
+pub(super) const TAB_SUGGESTIONS_CLIENT_MIN: i32 = 616;
 pub(super) const TAB_ORDER_DIRECTIONS: [TabMove; 2] = [TabMove::Earlier, TabMove::Later];
 
 #[derive(Clone, Copy)]
@@ -115,6 +117,7 @@ pub(super) struct AppMenu {
     focus_timer: LabelButton,
     recent: LabelButton,
     recent_browser: Rc<Cell<Option<i32>>>,
+    tab_suggestions: LabelButton,
     new_window: LabelButton,
     about: AboutDisclosure,
     bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
@@ -203,6 +206,15 @@ impl AppMenu {
         recent.set_enabled(0);
         recent.set_visible(0);
         action_row.add_child_view(Some(&mut View::from(&recent)));
+        // 446px for the existing wide row, plus a 6px gap and 148px
+        // control. Only expose it with headroom; compact layout is unchanged.
+        let mut suggestions_delegate = TabSuggestionsButton::new(tabs.clone());
+        let tab_suggestions =
+            label_button_create(Some(&mut suggestions_delegate), Some(&CefString::from("")))?;
+        tab_suggestions.set_focusable(1);
+        tab_suggestions.set_enabled(0);
+        tab_suggestions.set_visible(0);
+        action_row.add_child_view(Some(&mut View::from(&tab_suggestions)));
         let appearance_row = panel_create(None)?;
         // 124 + 75 + 72 + two gaps + both insets = 299px.
         // Keep the tile actions on the existing second row.
@@ -322,6 +334,7 @@ impl AppMenu {
             focus_timer,
             recent,
             recent_browser: Rc::new(Cell::new(None)),
+            tab_suggestions,
             new_window,
             about,
             bookmarks: Rc::new(RefCell::new(None)),
@@ -388,6 +401,7 @@ impl AppMenu {
         );
         self.panel.set_visible(1);
         self.sync_recent(window);
+        self.sync_tab_suggestions(window);
         self.sync_tab_order(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
@@ -417,6 +431,8 @@ impl AppMenu {
         self.focus_timer.set_visible(0);
         self.recent.set_enabled(0);
         self.recent.set_visible(0);
+        self.tab_suggestions.set_enabled(0);
+        self.tab_suggestions.set_visible(0);
         for button in &self.tab_order {
             button.set_enabled(0);
             button.set_visible(0);
@@ -732,6 +748,57 @@ impl AppMenu {
             .then_some(browser_id)
     }
 
+    pub(super) fn sync_tab_suggestions(&self, window: &Window) {
+        if !self.is_open() {
+            return;
+        }
+        let current = self
+            .tabs
+            .upgrade()
+            .and_then(|tabs| tabs.tab_suggestions_setting(window));
+        let show = current.is_some();
+        if let Some(enabled) = current {
+            let (caption, label) = if enabled {
+                (
+                    "Tab suggestions: On",
+                    "Open-tab suggestions are on. Turn off.",
+                )
+            } else {
+                (
+                    "Tab suggestions: Off",
+                    "Open-tab suggestions are off. Turn on.",
+                )
+            };
+            let label = CefString::from(label);
+            self.tab_suggestions
+                .set_text(Some(&CefString::from(caption)));
+            self.tab_suggestions.set_accessible_name(Some(&label));
+            self.tab_suggestions.set_tooltip_text(Some(&label));
+        } else if self.tab_suggestions.has_focus() != 0 {
+            self.items[usize::from(self.items[0].is_enabled() == 0)].request_focus();
+        }
+        self.tab_suggestions.set_enabled(i32::from(show));
+        self.tab_suggestions.set_visible(i32::from(show));
+    }
+
+    pub(super) fn owns_tab_suggestions_button(&self, window: &Window, button: &Button) -> bool {
+        self.is_open()
+            && self.panel.is_drawn() != 0
+            && window.is_active() != 0
+            && window.client_area_bounds_in_screen().width >= TAB_SUGGESTIONS_CLIENT_MIN
+            && button.is_valid() != 0
+            && button.is_drawn() != 0
+            && button.is_enabled() != 0
+            && button
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[1].is_same(Some(&mut parent)) != 0)
+            && self
+                .panel
+                .window()
+                .is_some_and(|owner| window.is_same(Some(&mut View::from(&owner))) != 0)
+            && self.tab_suggestions.is_same(Some(&mut View::from(button))) != 0
+    }
+
     pub(super) fn sync_tab_order(&self, window: &Window) {
         if !self.is_open() {
             return;
@@ -793,6 +860,7 @@ impl AppMenu {
             self.appearance.apply_tab(&control.view, false);
         }
         self.appearance.apply_tab(&self.recent, false);
+        self.appearance.apply_tab(&self.tab_suggestions, false);
         self.appearance.apply_tab(&self.new_window, false);
         self.appearance.apply_tab(&self.page_audio, false);
         for button in &self.tab_order {
@@ -999,6 +1067,31 @@ wrap_button_delegate! {
                 && let Some(window) = button.window()
             {
                 tabs.open_recent_from_menu(&window, button);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct TabSuggestionsButton {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: TAB_SUGGESTIONS_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.toggle_tab_suggestions(&window, button);
             }
         }
     }

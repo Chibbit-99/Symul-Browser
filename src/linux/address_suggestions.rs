@@ -20,6 +20,7 @@ use super::{appearance::ChromeAppearance, tabs::Tabs};
 const ROW_HEIGHT: i32 = 28;
 const MAX_TITLE_CHARS: usize = 60;
 const MAX_SITE_CHARS: usize = 64;
+type RowButtons = [LabelButton; MAX_ROWS];
 
 /// Address-field keys the list may claim while it is visible.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -100,7 +101,9 @@ fn project(state: &AddressSuggestions) -> Vec<RowText> {
 pub(super) struct SuggestionList {
     appearance: ChromeAppearance,
     panel: Panel,
-    rows: Vec<LabelButton>,
+    tabs: Weak<Tabs>,
+    rows: RefCell<RowButtons>,
+    live_rows_enabled: Cell<bool>,
     calculator_row: LabelButton,
     calculator_dismissed: Cell<bool>,
     state: RefCell<AddressSuggestions>,
@@ -126,17 +129,9 @@ impl SuggestionList {
             ..BoxLayoutSettings::default()
         }))?;
         appearance.apply_suggestion_list(&panel);
-        let mut rows = Vec::with_capacity(MAX_ROWS);
-        for index in 0..MAX_ROWS {
-            let mut delegate = SuggestionRow::new(tabs.clone(), index);
-            let button = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
-            // Rows never take focus. A press leaves the address field focused,
-            // so its blur handling cannot hide the list before the click lands.
-            button.set_focusable(0);
-            button.set_horizontal_alignment(HorizontalAlignment::LEFT);
-            button.set_visible(0);
-            panel.add_child_view(Some(&mut View::from(&button)));
-            rows.push(button);
+        let rows = Self::new_rows(&tabs)?;
+        for button in &rows {
+            panel.add_child_view(Some(&mut View::from(button)));
         }
         let mut delegate = CalculatorRow::new(appearance);
         let calculator_row = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
@@ -149,11 +144,76 @@ impl SuggestionList {
         Some(Rc::new(Self {
             appearance,
             panel,
-            rows,
+            tabs,
+            rows: RefCell::new(rows),
+            live_rows_enabled: Cell::new(true),
             calculator_row,
             calculator_dismissed: Cell::default(),
             state: RefCell::default(),
         }))
+    }
+
+    fn new_rows(tabs: &Weak<Tabs>) -> Option<RowButtons> {
+        let mut rows = Vec::with_capacity(MAX_ROWS);
+        for index in 0..MAX_ROWS {
+            let mut delegate = SuggestionRow::new(tabs.clone(), index);
+            let button = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+            // A row must not take focus from the address field on press.
+            button.set_focusable(0);
+            button.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            button.set_visible(0);
+            rows.push(button);
+        }
+        rows.try_into().ok()
+    }
+
+    pub(super) fn live_rows_enabled(&self) -> bool {
+        self.live_rows_enabled.get()
+    }
+
+    pub(super) fn set_live_rows_enabled(&self, window: &Window, enabled: bool) {
+        if !self.belongs_to_window(window) || enabled == self.live_rows_enabled.get() {
+            return;
+        }
+        self.state.borrow_mut().rebase("");
+        if !enabled {
+            // Revoke dispatch before changing Views. Leave pressed native
+            // objects attached and inert until a distinct Menu action.
+            self.live_rows_enabled.set(false);
+            let buttons = self.rows.borrow().clone();
+            for button in &buttons {
+                button.set_enabled(0);
+            }
+            self.render(window);
+            return;
+        }
+        let Some(fresh) = Self::new_rows(&self.tabs) else {
+            return;
+        };
+        // Retired buttons are never made eligible again. The calculator and
+        // panel themselves are not replaced, nor is a prior draft rematched.
+        let retired = self.rows.replace(fresh.clone());
+        for button in &retired {
+            if button
+                .parent_view()
+                .is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
+            {
+                self.panel.remove_child_view(Some(&mut View::from(button)));
+            }
+        }
+        for (index, button) in fresh.iter().enumerate() {
+            self.panel
+                .add_child_view_at(Some(&mut View::from(button)), index as i32);
+        }
+        if !fresh.iter().enumerate().all(|(index, expected)| {
+            self.panel
+                .child_view_at(index as i32)
+                .is_some_and(|child| child.is_same(Some(&mut View::from(expected))) != 0)
+        }) {
+            return;
+        }
+        self.live_rows_enabled.set(true);
+        self.render(window);
     }
 
     /// Install directly below the navigation toolbar in the window column.
@@ -258,6 +318,9 @@ impl SuggestionList {
                 Key::Down | Key::Up => Outcome::Continue,
             };
         }
+        if !self.live_rows_enabled.get() {
+            return Outcome::Continue;
+        }
         let (outcome, changed) = {
             let mut state = self.state.borrow_mut();
             let was_visible = state.is_visible();
@@ -281,8 +344,19 @@ impl SuggestionList {
         outcome
     }
 
-    pub(super) fn choose(&self, window: &Window, index: usize) -> Option<TabId> {
-        if self.calculator_row.is_visible() != 0
+    pub(super) fn choose(&self, window: &Window, hit: &Button, index: usize) -> Option<TabId> {
+        let expected = self.rows.borrow().get(index)?.clone();
+        if currently_on(ThreadId::UI) == 0
+            || !self.live_rows_enabled.get()
+            || !self.belongs_to_window(window)
+            || hit.is_valid() == 0
+            || hit.is_drawn() == 0
+            || hit.is_enabled() == 0
+            || !hit
+                .parent_view()
+                .is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
+            || expected.is_same(Some(&mut View::from(hit))) == 0
+            || self.calculator_row.is_visible() != 0
             || super::navigation::calculator_address_claimed(window)
         {
             return None;
@@ -295,8 +369,13 @@ impl SuggestionList {
     }
 
     fn render(&self, window: &Window) {
-        let rows = project(&self.state.borrow());
-        for (index, button) in self.rows.iter().enumerate() {
+        let rows = if self.live_rows_enabled.get() {
+            project(&self.state.borrow())
+        } else {
+            Vec::new()
+        };
+        let buttons = self.rows.borrow().clone();
+        for (index, button) in buttons.iter().enumerate() {
             if let Some(row) = rows.get(index) {
                 button.set_text(Some(&CefString::from(row.caption.as_str())));
                 button.set_accessible_name(Some(&CefString::from(row.accessible_name.as_str())));
@@ -405,7 +484,7 @@ wrap_button_delegate! {
                 return;
             }
             if let (Some(tabs), Some(window)) = (self.tabs.upgrade(), button.window()) {
-                tabs.choose_address_suggestion(&window, self.index);
+                tabs.choose_address_suggestion(&window, button, self.index);
             }
         }
     }

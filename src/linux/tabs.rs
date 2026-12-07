@@ -410,6 +410,34 @@ impl Tabs {
         self.address_suggestions.borrow().clone()
     }
 
+    pub(super) fn tab_suggestions_setting(&self, window: &Window) -> Option<bool> {
+        if window.client_area_bounds_in_screen().width < app_menu::TAB_SUGGESTIONS_CLIENT_MIN {
+            return None;
+        }
+        let (owner, _) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        Some(self.suggestions()?.live_rows_enabled())
+    }
+
+    pub(super) fn toggle_tab_suggestions(&self, window: &Window, source: &Button) {
+        let Some(menu) = self
+            .menu()
+            .filter(|menu| menu.owns_tab_suggestions_button(window, source))
+        else {
+            return;
+        };
+        let Some(enabled) = self.tab_suggestions_setting(window) else {
+            return;
+        };
+        if let Some(list) = self.suggestions() {
+            list.set_live_rows_enabled(window, !enabled);
+            menu.sync_tab_suggestions(window);
+            window.layout();
+        }
+    }
+
     pub(super) fn address_focused(&self, window: &Window, text: &str) {
         self.dismiss_work_picker(window);
         if let Some(list) = self.suggestions() {
@@ -449,6 +477,12 @@ impl Tabs {
         let Some(list) = self.suggestions() else {
             return;
         };
+        if !list.live_rows_enabled() {
+            // The normal edit can still dismiss a previous calculator value.
+            // It never builds candidates or queries any live tab URL here.
+            list.dismiss_calculator(window);
+            return;
+        }
         let (active, entries) = self.address_candidates();
         let candidates: Vec<_> = entries
             .iter()
@@ -504,10 +538,10 @@ impl Tabs {
         }
     }
 
-    pub(super) fn choose_address_suggestion(&self, window: &Window, index: usize) {
+    pub(super) fn choose_address_suggestion(&self, window: &Window, source: &Button, index: usize) {
         let chosen = self
             .suggestions()
-            .and_then(|list| list.choose(window, index));
+            .and_then(|list| list.choose(window, source, index));
         if let Some(id) = chosen {
             self.switch_to_suggestion(window, id);
         }
@@ -2799,6 +2833,7 @@ impl Tabs {
         {
             if let Some(menu) = self.menu() {
                 menu.sync_recent(window);
+                menu.sync_tab_suggestions(window);
                 menu.sync_tab_order(window);
             }
             self.update_labels(window);
