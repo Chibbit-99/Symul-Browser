@@ -2193,6 +2193,13 @@ still_title() {
 # The palette follows the window's seeded chrome theme (light by default).
 omni_theme=light
 omni_paint() {
+  if [[ "$1" == hidden-start ]] &&
+     [[ "$(xdotool getactivewindow)" != "$window" ||
+        "$(xdotool getwindowpid "$window")" != "$browser_pid" ||
+        "$(xdotool getwindowname "$window")" != 'Symul | Start' ]]; then
+    echo 'Start suggestion paint requires the focused owned Start window.' >&2
+    return 1
+  fi
   python3 - "$window" "$(width_now)" "$1" "$omni_theme" <<'PY'
 import ctypes
 import os
@@ -2218,16 +2225,74 @@ TOP, BAND, LEFT = 40, 200, 12
 ROW, SELECTED = {"light": (0xFFFFFF, 0xE7DEF4), "dark": (0x24212F, 0x392E50)}[theme]
 try:
     span = width - 2 * LEFT
-    image = x.XGetImage(display, window, LEFT, TOP, span, BAND, xid(-1), 2)
+    origin = 0 if mode == "hidden-start" else LEFT
+    capture_width = width if mode == "hidden-start" else span
+    image = x.XGetImage(display, window, origin, TOP, capture_width, BAND, xid(-1), 2)
     if not image:
         raise SystemExit("could not read the owned Symul window")
     try:
+        def pixel_at(xx, yy):
+            return x.XGetPixel(image, xx - origin, yy - TOP) & 0xFFFFFF
+
+        start_edge = None
+        if mode == "hidden-start":
+            # Suggestion rows are above the native tab strip, not inside the
+            # browser document. Its white rows and Start's white canvas cannot
+            # be distinguished by color alone. Prove the body starts here from
+            # the known tab-strip color and the CSS text-free 16px left margin.
+            margin = (6, 9, 12)
+            anchor = TOP + BAND - 24
+            canvas = {pixel_at(xx, yy) for xx in margin for yy in range(anchor, anchor + 8)}
+            if len(canvas) != 1 or not canvas <= {0xFFFFFF, 0x202124}:
+                raise SystemExit("Start body canvas was not observed.")
+            canvas = canvas.pop()
+            edge = anchor
+            while edge > TOP + 2 and all(pixel_at(xx, edge - 1) == canvas for xx in margin):
+                edge -= 1
+            preceding = {pixel_at(xx, yy) for xx in margin for yy in (edge - 2, edge - 1)}
+            if (not TOP + 6 <= edge <= TOP + BAND - 70
+                    or preceding != {0xF3F2F8 if theme == "light" else 0x181620}
+                    or any(pixel_at(xx, yy) != canvas for xx in margin
+                           for yy in range(edge, TOP + BAND))):
+                raise SystemExit(f"Distinct native-strip to Start-canvas edge not observed: {edge}.")
+            # Corroborate the Start heading/hint geometry independently of the
+            # edge and of the suggestion-row classifier. Reject any third line.
+            bands = []
+            for yy in range(edge, TOP + BAND):
+                ink = [xx for xx in range(LEFT, width - 22) if pixel_at(xx, yy) != canvas]
+                if not ink:
+                    continue
+                row = yy - edge
+                if not bands or row > bands[-1][3]:
+                    bands.append([ink[0], row, ink[-1] + 1, row + 1])
+                else:
+                    bounds = bands[-1]
+                    bounds[0], bounds[2], bounds[3] = (
+                        min(bounds[0], ink[0]), max(bounds[2], ink[-1] + 1), row + 1
+                    )
+            if len(bands) != 2:
+                raise SystemExit(f"Start heading/hint paint not corroborated: {len(bands)} bands.")
+            heading, hint = bands
+            if (heading[1] > 11 or hint[3] > 54
+                    or not 14 <= heading[3] - heading[1] <= 24
+                    or not 10 <= hint[3] - hint[1] <= 20
+                    or not 0 < hint[1] - heading[3] <= 18
+                    or any(abs((left + right) / 2 - width / 2) > 11
+                           for left, _, right, _ in bands)):
+                raise SystemExit(f"Start heading/hint paint was outside its expected band: {bands}.")
+            start_edge = edge
+
         lines, dominant = [], []
         for row in range(BAND):
-            pixels = [x.XGetPixel(image, column, row) & 0xFFFFFF for column in range(0, span, 2)]
+            pixels = [pixel_at(LEFT + column, TOP + row) for column in range(0, span, 2)]
             plain = sum(pixel == ROW for pixel in pixels) / len(pixels)
             selected = sum(pixel == SELECTED for pixel in pixels) / len(pixels)
-            lines.append("W" if plain >= 0.55 else "S" if selected >= 0.55 else "-")
+            kind = "W" if plain >= 0.55 else "S" if selected >= 0.55 else "-"
+            if start_edge is not None and TOP + row >= start_edge:
+                # Do not turn the proven Start body into false plain rows.
+                # A selection-color line is never exempted.
+                kind = "S" if selected >= 0.55 else "-"
+            lines.append(kind)
             common = max(set(pixels), key=pixels.count)
             dominant.append(f"{common:06x}@{100 * pixels.count(common) // len(pixels)}")
     finally:
@@ -2257,8 +2322,10 @@ for color in dominant + [None]:
         runs.append(f"{count}x{previous}")
     previous, count = color, 1
 summary += " map=" + ",".join(runs[:24])
-if mode == "hidden":
+if mode in {"hidden", "hidden-start"}:
     ok = length <= 12 and lines.count("S") <= 2
+    if start_edge is not None:
+        summary += f" start-edge={start_edge}"
 else:
     count, selection = mode.split(":")
     count = int(count)
@@ -2375,7 +2442,7 @@ xdotool type --clearmodifiers 'omni'
 wait_omni_paint 2:none
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Symul | Start'
-wait_omni_paint hidden
+wait_omni_paint hidden-start
 expect_omni_requests 4
 for path in alpha bravo charlie; do
   [[ "$(grep -cF "\"GET /symul-omni-$path HTTP/" "$scratch/fixture.log")" == 1 ]]
