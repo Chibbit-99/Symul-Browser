@@ -285,31 +285,45 @@ def word_box(rows, left, top, label):
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
+BADGE_SIZE = 20
+
+
 def badge_bounds(rows):
     # Find the exact native badge, excluding the app icon and adjacent title.
     blue = [(x, y) for y, row in enumerate(rows) for x, px in enumerate(row)
             if px == 0x1A73E8]
-    if len(blue) < 260:
+    # Preserve the former 80% minimum solid-accent coverage at the new size.
+    if len(blue) < 322:
         raise SystemExit("native tab count badge did not paint")
     lx, rx = min(x for x, _ in blue), max(x for x, _ in blue) + 1
     ty, by = min(y for _, y in blue), max(y for _, y in blue) + 1
-    if rx - lx != 18 or by - ty != 18 or not (3 <= lx and rx <= len(rows[0]) - 3):
+    if (rx - lx, by - ty) != (BADGE_SIZE, BADGE_SIZE) or not (3 <= lx and rx <= len(rows[0]) - 3):
         raise SystemExit("count is not an isolated complete native badge")
     return lx, rx, ty, by
 
 
-def badge_digit(rows, expected):
-    lx, rx, ty, by = badge_bounds(rows)
-    # Keep antialias coverage instead of thresholding the tiny digit.
-    red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
-    max_red = max(max(row) for row in red)
+def centered_badge_ink(red, max_red):
     if max_red < 225:
         raise SystemExit("native count contains no light glyph")
+    # Allow ink side bearings and odd-pixel centering, not a left-edge glyph.
+    cutoff = (26 + max_red) // 2
+    ink_x = [x for row in red for x, level in enumerate(row) if level >= cutoff]
+    left, right = min(ink_x), len(red[0]) - 1 - max(ink_x)
+    if min(left, right) < 3 or abs(left - right) > 3:
+        raise SystemExit(f"native tab count not centered: ink gutters {left}/{right}")
+
+
+def badge_digit(rows, expected):
+    lx, rx, ty, by = badge_bounds(rows)
+    # Keep antialias coverage instead of thresholding the tiny digit for OCR.
+    red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
+    max_red = max(max(row) for row in red)
+    centered_badge_ink(red, max_red)
     scale = 4
     gray = b"".join(bytes(value for level in row for value in
                          [255 - max(0, level - 26) * 255 // (max_red - 26)] * scale) * scale
                     for row in red)
-    data = f"P5\n{18*scale} {18*scale}\n255\n".encode("ascii") + gray
+    data = f"P5\n{BADGE_SIZE*scale} {BADGE_SIZE*scale}\n255\n".encode("ascii") + gray
     response = subprocess.run(
         ["tesseract", "stdin", "stdout", "--psm", "10", "-c", "tessedit_char_whitelist=123456"],
         input=data, capture_output=True, timeout=2, check=True,
@@ -457,7 +471,7 @@ try:
                 if not all(all(c == 0x0B57D0 for row in pixels(*band) for c in row)
                            for band in bands):
                     raise SystemExit("the exact native title card focus ring did not return")
-        if mode == "count":
+        if mode in ("count", "minimum-count"):
             badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
         if mode == "minimum-row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
@@ -652,6 +666,12 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
     wait_for 8 minimum_title 'Fox Page' && requests_exact ||
     diagnostic_failure 'Verified sixth-select focus did not yield the expected Fox activation.'
 
+  phase='minimum native badge paint and count with six live tabs'
+  minimum_title 'Fox Page' && requests_exact &&
+    wait_for 8 probe "$primary" 720 minimum-count 6 >/dev/null &&
+    minimum_title 'Fox Page' && requests_exact ||
+    diagnostic_failure 'The centered native badge did not show six in the exact client.'
+
   phase='physical keyboard traversal to sixth close without activating'
   minimum_tab_until_focus close 'Fox Page' ||
     diagnostic_failure 'Twelve bounded native Tab steps did not prove sixth-close focus.'
@@ -663,15 +683,19 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
     wait_for 8 minimum_row "$n" "${minimum_labels[n]}" ||
       diagnostic_failure "A surviving native rail caption $((n+1)) unexpectedly changed."
   done
+  phase='minimum native badge paint and count after closing sixth tab'
+  minimum_title 'Echo Page' && requests_exact &&
+    wait_for 8 probe "$primary" 720 minimum-count 5 >/dev/null &&
+    minimum_title 'Echo Page' && requests_exact ||
+    diagnostic_failure 'The centered native badge did not show five in the exact client.'
+
   minimum_geometry && requests_exact && front "$primary" && key "$primary" alt+F4 &&
     wait_for 16 browser_gone && owns_wm && gone "$primary" ||
     fail 'The same minimum native client did not close normally.'
   wait "$browser" || fail 'The actual minimum browser process did not exit cleanly.'
   browser=''
   requests_exact || fail 'Minimum rail interactions changed the exact six requests.'
-  # Minimum badge glyph recognition is a separate, unverified diagnostic.
-  # This CI mode asserts only the row and interaction behavior proven above.
-  printf '%s\n' 'Native 720×300: six painted tab captions; sixth selected by real pointer/keyboard and closed by keyboard, with no extra loopback requests.'
+  printf '%s\n' 'Native 720×300: centered badges six and five; six painted tab captions; sixth selected by real pointer/keyboard and closed by keyboard, with no extra loopback requests.'
   exit 0
 fi
 front "$primary" && xdo windowsize "$primary" 900 620 ||
