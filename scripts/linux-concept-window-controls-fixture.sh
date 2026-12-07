@@ -308,7 +308,10 @@ prompt_seen() {
     owned "$1"
 }
 painted_prompt() {
-  size_is "$1" 320 440 || return 1
+  size_is "$1" 320 440 || {
+    echo 'same-XID dialog geometry unavailable' >&2
+    return 1
+  }
   # Same-XID constrained view: both exact English native dialog labels must
   # be physically painted. Neither occurs anywhere in the loopback body.
   python3 -I -B - "$1" <<'PROMPT'
@@ -352,23 +355,49 @@ ocr = subprocess.run(
     env=dict(os.environ, OMP_THREAD_LIMIT="1"),
 ).stdout.decode("utf-8")
 lines = [" ".join(re.findall(r"[a-z]+", line.lower())) for line in ocr.splitlines()]
-assert "leave site" in lines and "cancel" in lines, "same-window native modal labels not observed"
+leave, cancel = "leave site" in lines, "cancel" in lines
+if not (leave and cancel):
+    changes = "changes you made may not be saved" in lines
+    raise SystemExit(
+        f"same-XID native prompt paint: leave={int(leave)} cancel={int(cancel)} "
+        f"standard-body={int(changes)}"
+    )
 PROMPT
 }
-cancel_prompt() {
+prompt_target() {
   local active expected
-  wm_ready && owned "$1" || return 1
-  active=$(xdo getactivewindow) && [[ "$active" =~ ^[1-9][0-9]*$ ]] && owned "$active" || return 1
+  wm_ready || { echo 'owned window manager not ready' >&2; return 1; }
+  owned "$1" || { echo 'original primary no longer owned or visible to X11' >&2; return 1; }
+  active=$(xdo getactivewindow 2>/dev/null) && [[ "$active" =~ ^[1-9][0-9]*$ ]] ||
+    { echo 'active native XID unavailable' >&2; return 1; }
+  owned "$active" || { echo 'active XID not proven same-PID' >&2; return 1; }
   # Require an independent native modal witness, not just the CEF receipt.
   if [[ "$active" == "$1" ]]; then
-    at "$1" && painted_prompt "$1" && at "$1" || return 1
+    at "$1" || { echo 'same-XID prompt lacks exact foreground focus' >&2; return 1; }
+    painted_prompt "$1" || return 1
+    at "$1" || { echo 'same-XID focus changed during paint scan' >&2; return 1; }
   else
-    [[ $(xdo getwindowfocus -f) == "$active" ]] || return 1
+    [[ $(xdo getwindowfocus -f 2>/dev/null) == "$active" ]] ||
+      { echo 'same-PID alternate active XID does not own exact focus' >&2; return 1; }
     expected=$(printf '0x%x' "$1")
-    [[ $(prop -id "$active" WM_TRANSIENT_FOR) == *"window id # $expected" &&
-       $(prop -id "$active" _NET_WM_STATE) == *'_NET_WM_STATE_MODAL'* ]] || return 1
+    [[ $(prop -id "$active" WM_TRANSIENT_FOR 2>/dev/null) == *"window id # $expected" ]] ||
+      { echo 'same-PID focused window is not the exact primary transient' >&2; return 1; }
+    [[ $(prop -id "$active" _NET_WM_STATE 2>/dev/null) == *'_NET_WM_STATE_MODAL'* ]] ||
+      { echo 'exact focused transient does not attest WM modal state' >&2; return 1; }
   fi
-  xdo key --clearmodifiers Escape
+  printf '%s\n' "$active"
+}
+wait_prompt_target() {
+  prompt_xid=$(prompt_target "$1" 2>"$scratch/prompt-focus.log")
+}
+primary_status() {
+  if owned "$1"; then
+    echo 'Original primary XID remains owned.' >&2
+  elif info -id "$1" >/dev/null 2>&1; then
+    echo 'Original primary XID exists but ownership is unavailable.' >&2
+  else
+    echo 'Original primary XID no longer exists.' >&2
+  fi
 }
 request_witness() {
   [[ $(grep -cx '/caption' "$scratch/requests") == "$1" ]] &&
@@ -450,10 +479,34 @@ for mode in decorated frameless; do
   click "$primary" 92 381 && wait_for 8 owned_title "$primary" 'Caption armed' ||
     fail 'Trusted pointer could not arm the real page beforeunload.'
   [[ ! -e "$witness/$primary.beforeunload" ]] || fail 'Stale prompt witness before close.'
-  if [[ "$mode" == decorated ]]; then stroke "$primary" alt+F4; else control "$primary" close; fi
-  wait_for 8 prompt_seen "$primary" && wait_for 8 cancel_prompt "$primary" &&
-    wait_for 8 at "$primary" && owned_title "$primary" 'Caption armed' ||
-    fail 'The default prompt did not allow physical Cancel on the same window.'
+  if [[ "$mode" == decorated ]]; then
+    stroke "$primary" alt+F4 || fail 'Could not dispatch normal WM close to the armed primary.'
+  else
+    control "$primary" close || fail 'Could not press the native Close on the armed primary.'
+  fi
+  phase="$mode beforeunload observer witness"
+  wait_for 8 prompt_seen "$primary" || {
+    primary_status "$primary"
+    fail 'No beforeunload observation for the same still-owned primary.'
+  }
+  phase="$mode independently attest visible native prompt"
+  wait_for 8 wait_prompt_target "$primary" || {
+    primary_status "$primary"
+    [[ ! -s "$scratch/prompt-focus.log" ]] || tail -n 4 "$scratch/prompt-focus.log" >&2
+    fail 'CEF observed beforeunload, but no independently witnessed native Cancel target.'
+  }
+  phase="$mode physical Escape on the exact modal"
+  [[ $(xdo getactivewindow) == "$prompt_xid" &&
+     $(xdo getwindowfocus -f) == "$prompt_xid" ]] && owned "$prompt_xid" &&
+    xdo key --clearmodifiers Escape ||
+    fail 'Native prompt focus changed before physical Escape.'
+  phase="$mode return to exact primary after physical Cancel"
+  wait_for 8 at "$primary" || {
+    primary_status "$primary"
+    fail 'Physical Escape did not restore exact original primary focus.'
+  }
+  owned_title "$primary" 'Caption armed' ||
+    fail 'The same primary did not retain the armed document after physical Cancel.'
   click "$primary" 92 381 && wait_for 8 owned_title "$primary" 'Caption disarmed' ||
     fail 'The retained original document did not accept further physical input.'
   if [[ "$mode" == decorated ]]; then stroke "$primary" alt+F4; else control "$primary" close; fi
