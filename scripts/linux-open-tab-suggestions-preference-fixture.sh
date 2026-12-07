@@ -255,8 +255,73 @@ def start(stripe, color=0x1D7358):
             return y
     return None
 
-def word_box(rows, left, top, label):
+def dark_glyph(pixel):
+    red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+    return max(red, green, blue) <= 132 and max(red, green, blue) - min(red, green, blue) <= 52
+
+def focus_contour(rows, glyph_box):
+    x0, y0, x1, y1 = glyph_box
+    width = len(rows[0])
+
+    def horizontal(first, last):
+        for y in range(first, last):
+            row = rows[y]
+            left = 0
+            for right in range(1, width + 1):
+                if right < width and row[right] == row[left]:
+                    continue
+                color = row[left]
+                red, green, blue = (color >> 16) & 255, (color >> 8) & 255, color & 255
+                if (max(red, green, blue) - min(red, green, blue) >= 38
+                        and left <= min(16, x0-2) and right >= max(width-16, x1+2)):
+                    yield (y, left, right, color)
+                left = right
+
+    matches = set()
+    for top, left, right, color in horizontal(0, y0-1):
+        for bottom, bl, br, bcolor in horizontal(y1+1, len(rows)):
+            if color != bcolor or not 20 <= bottom-top <= 35:
+                continue
+            if abs(left-bl) > 3 or abs(right-br) > 3:
+                continue
+            middle = range(max(y0, top+3), min(y1, bottom-2))
+            if len(middle) < 5:
+                continue
+            sides = []
+            for start, stop in ((0, min(x0-1, left+3)), (max(x1+1, right-3), width)):
+                hits = [x for x in range(start, stop) if
+                        sum(rows[y][x] == color for y in middle) >= len(middle)-1]
+                if hits:
+                    sides.append(hits)
+            if len(sides) == 2:
+                matches.add((color, min(sides[0]), max(sides[1])))
+    return len(matches) == 1
+
+def word_box(rows, left, top, label, *, menu_text=False, outline=None):
     width, height, scale = len(rows[0]), len(rows), 4
+    if menu_text:
+        # The native button caption is dark and near-neutral. Keep it separate
+        # from the independently visible colored focus contour.
+        ink = [(x, y) for y, row in enumerate(rows) for x, pixel in enumerate(row)
+               if dark_glyph(pixel)]
+        if len(ink) < 12:
+            raise SystemExit(f"no native caption ink in {mode}")
+        ix0, iy0 = min(x for x, _ in ink), min(y for _, y in ink)
+        ix1, iy1 = max(x for x, _ in ink)+1, max(y for _, y in ink)+1
+        if not (2 <= ix0 < ix1 <= width-2 and 1 <= iy0 < iy1 <= height-1):
+            raise SystemExit(f"native glyphs touch the {mode} crop edge")
+        if outline is not None and not focus_contour(outline, (ix0, iy0+3, ix1, iy1+3)):
+            raise SystemExit(f"no unique enclosing focus contour for {mode}")
+        def caption_pixel(x, y, pixel):
+            red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+            if (ix0-1 <= x <= ix1 and iy0-1 <= y <= iy1
+                    and max(red, green, blue) - min(red, green, blue) <= 52):
+                return pixel
+            return 0xFFFFFF
+
+        # Preserve text antialiasing within the observed glyph envelope.
+        rows = [[caption_pixel(x, y, pixel) for x, pixel in enumerate(row)]
+                for y, row in enumerate(rows)]
     data = b"".join(
         bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
         for row in rows
@@ -308,15 +373,16 @@ try:
                                    c.byref(ry), c.byref(winx), c.byref(winy), c.byref(mask))
             assert same and (winx.value, winy.value) == (px, py)
             assert bool(mask.value & (1 << 8)) == bool(held)
-        elif mode in ("on", "off", "cutoff", "compact"):
+        elif mode in ("on", "off", "focus-on", "focus-off", "cutoff", "compact"):
             if edge != base + 102:
                 raise SystemExit(f"wrong Menu height: {edge-base}")
-            if mode in ("on", "off") and expected_width == 616:
-                # Keep the entire 30px-tall last control in the action row.
-                # The preceding Recent ends at x438; this crop spans the
-                # setting and its untouched side gaps, not another caption.
-                print(*word_box(pixels(440, edge-66, 156, 30),
-                                440, edge-66, "tabsuggestions"+mode))
+            if mode in ("on", "off", "focus-on", "focus-off") and expected_width == 616:
+                # The caption lives in the 30px control; sample the distinct
+                # focus contour with both 3px row insets and the same disjoint x.
+                outline = pixels(440, edge-69, 156, 36) if mode.startswith("focus-") else None
+                print(*word_box(pixels(440, edge-66, 156, 30), 440, edge-66,
+                                "tabsuggestions"+mode.removeprefix("focus-"),
+                                menu_text=True, outline=outline))
             elif mode == "cutoff" and expected_width == 615:
                 if any(p != 0xF3F2F8 for row in pixels(454, edge-62, 135, 22) for p in row):
                     raise SystemExit("the exact otherwise empty settings area is not blank")
@@ -403,10 +469,13 @@ turn_off_while_held() {
   at "$1" && xdo key alt+f && wait_for 8 menu_hit "$1" "$base" on ||
     fail 'The exact Menu On control did not paint after holding the old row.'
   # New -> Find -> Tabs -> Links -> Recently closed -> Tab suggestions.
-  at "$1" && xdo key Tab Tab Tab Tab Tab Return ||
-    fail 'Could not deliver the physical Off keyboard sequence while held.'
-  wait_for 8 menu_hit "$1" "$base" off ||
-    fail 'The exact Menu Off control did not paint after the physical keyboard sequence.'
+  at "$1" && xdo key Tab Tab Tab Tab Tab &&
+    wait_for 8 menu_hit "$1" "$base" focus-on && pointer_state "$1" 1 ||
+    fail 'The exact On control did not obtain physical keyboard focus while held.'
+  at "$1" && xdo key Return ||
+    fail 'Could not deliver physical Return to the observed target while held.'
+  wait_for 8 menu_hit "$1" "$base" focus-off ||
+    fail 'The exact focused Off control did not paint after physical Return.'
   pointer_state "$1" 1 ||
     fail 'The original Button1 press did not remain held after observing Off.'
 }
@@ -489,7 +558,7 @@ key "$primary" alt+f && wait_for 8 menu_hit "$primary" "$base" off &&
 
 phase='old press stays held through Off and On; same-position fresh row cannot take old release'
 hold_real_row "$primary" && turn_off_while_held "$primary" &&
-  at "$primary" && xdo key Return && wait_for 8 menu_hit "$primary" "$base" on &&
+  at "$primary" && xdo key Return && wait_for 8 menu_hit "$primary" "$base" focus-on &&
   pointer_state "$primary" 1 && at "$primary" && xdo key Escape &&
   wait_for 8 closed "$primary" 616 && prepare_query "$primary" 'Alpha Page' &&
   wait_for 8 row_hit "$primary" 616 "$base" "$alpha_label" &&
