@@ -309,12 +309,26 @@ for width in 320 720; do
     no_navigation "$primary" 'Bookmark Source' "$prior" ||
     fail 'Title input altered the source or exposed Open.'
 
-  phase="Review and default Cancel at ${width}px"
-  review "$primary" "$width" && no_navigation "$primary" 'Bookmark Source' "$prior" &&
-    key "$primary" space && notice "$primary" "$width" review &&
-    definite_absent "$primary" "$width" open &&
-    no_navigation "$primary" 'Bookmark Source' "$prior" ||
-    fail 'A plain Space did not cancel the exact review without navigation.'
+  phase="Review pointer delivery at ${width}px"
+  click "$primary" "$width" review || fail 'Could not deliver the verified native Review click.'
+  phase="Review Cancel text at ${width}px"
+  notice "$primary" "$width" cancel || fail 'The exact Cancel control was never witnessed.'
+  phase="Review Open text at ${width}px"
+  notice "$primary" "$width" open || fail 'The exact Open control was never witnessed.'
+  phase="Review stays inert at ${width}px"
+  no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'Review changed the source, request ledger, grant, or owner.'
+
+  phase="Physical Space delivery to the owned Review window at ${width}px"
+  key "$primary" space || fail 'Could not deliver one Space to the verified target window.'
+  phase="Review trigger restoration after Space at ${width}px"
+  notice "$primary" "$width" review || fail 'The exact Review trigger did not return after Space.'
+  phase="Open action torn down after Space at ${width}px"
+  wait_for 8 definite_absent "$primary" "$width" open ||
+    fail 'Could not witness two stock-Menu frames without Open after Space.'
+  phase="No navigation or writes after default Cancel at ${width}px"
+  no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'Default Cancel changed the source, request ledger, grant, or owner.'
 
   phase="Escape and source-tab switch at ${width}px"
   review "$primary" "$width" && key "$primary" Escape &&
