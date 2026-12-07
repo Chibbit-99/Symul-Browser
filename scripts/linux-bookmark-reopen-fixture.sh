@@ -329,6 +329,7 @@ for width in 320 720; do
   click "$primary" "$width" review || fail 'Could not deliver the verified native Review click.'
   phase="Review Cancel text at ${width}px"
   if ! notice "$primary" "$width" cancel; then
+    probe "$primary" "$width" cancel-crop-diagnostic >&2 || true
     review_diagnostics "$primary" "$width"
     fail 'The exact Cancel control was never witnessed.'
   fi

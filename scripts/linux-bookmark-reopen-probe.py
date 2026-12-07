@@ -20,6 +20,8 @@ LABELS = {
 }
 SOURCE = 0x17AC79
 FAIL = 3  # acquisition failed, not a positive absent witness
+ACTION_HEIGHT = 28  # bookmark_listing.rs: adjacent Cancel/Open label buttons
+INK_HALF_HEIGHT = 10  # omit the focus outline at the row boundary
 
 
 def norm(word):
@@ -74,6 +76,55 @@ def pixels(x, display, xid, left, top, width, height):
         x.XDestroyImage(image)
 
 
+def read_words(region, segmentation):
+    """OCR only the exact acquired rectangle; do not log raw text or pixels."""
+    width, height = len(region[0]), len(region)
+    enlarged = bytearray()
+    for row in region:
+        scan = bytes(v for p in row for v in (((p >> 16) & 255, (p >> 8) & 255, p & 255) * 2))
+        enlarged.extend(scan * 2)
+    ppm = f"P6\n{width*2} {height*2}\n255\n".encode("ascii") + enlarged
+    return subprocess.run(
+        ["tesseract", "stdin", "stdout", "--psm", str(segmentation), "-l", "eng", "tsv"],
+        input=ppm, capture_output=True, check=True, timeout=4,
+        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+    ).stdout.decode("utf-8")
+
+
+def cancel_crop(region, open_point, recognize=read_words):
+    """Diagnostic: prove the full Cancel label in the one exact sibling row.
+
+    Open is independently recognized in the same owned native capture. The
+    layout has adjacent equally high Cancel/Open buttons in that order;
+    neither an empty crop nor geometry alone may witness a label.
+    """
+    width, edge = len(region[0]), len(region)
+    open_x, open_y = open_point
+    center_y = open_y - ACTION_HEIGHT
+    left, right = max(12, open_x - 128), min(width - 12, open_x + 128)
+    top, bottom = center_y - INK_HALF_HEIGHT, center_y + INK_HALF_HEIGHT + 1
+    if not (0 < left < open_x < right < width and right - left >= 144
+            and 38 <= top < bottom < open_y < edge):
+        return "out-of-geometry", None, "unknown"
+    rows = [row[left:right] for row in region[top:bottom]]
+    dark = [(x, y) for y, row in enumerate(rows) for x, p in enumerate(row)
+            if max(p >> 16, (p >> 8) & 255, p & 255) < 128]
+    if not dark:
+        return "no-ink", None, "empty"
+    ink = ("touches-crop" if any(x in (0, right - left - 1) or y in (0, bottom - top - 1)
+                               for x, y in dark) else "interior")
+    try:
+        hit = matching_control(recognize(rows, 7), LABELS["cancel"], right - left, bottom - top)
+    except ValueError:
+        return "ambiguous-or-clipped", None, ink
+    if hit is None:
+        return "not-exact", None, ink
+    x, y = hit[0] + left, hit[1] + top
+    if abs(x - open_x) > 32 or abs(y - center_y) > 3:
+        return "misaligned", None, ink
+    return "exact", (x, y), ink
+
+
 def probe(x, d, xid, width, mode, fields):
     root, left, top = c.c_ulong(), c.c_int(), c.c_int()
     w, h, thick, depth = (c.c_uint() for _ in range(4))
@@ -105,21 +156,23 @@ def probe(x, d, xid, width, mode, fields):
     if mode == "edge" and not fields:
         print(edge)
         return
-    if mode not in ("present", "absent") or len(fields) != 1:
+    if mode == "cancel-crop-diagnostic" and not fields:
+        expected = LABELS["cancel"]
+    elif mode in ("present", "absent") and len(fields) == 1:
+        expected = LABELS[fields[0]]
+    else:
         raise ValueError("unknown probe")
-    expected = LABELS[fields[0]]
     region = pixels(x, d, xid, 0, 0, width, edge)
-    # Keep the OCR and bounded screenshot in memory, including all failures.
-    enlarged = bytearray()
-    for row in region:
-        scan = bytes(v for p in row for v in (((p >> 16) & 255, (p >> 8) & 255, p & 255) * 2))
-        enlarged.extend(scan * 2)
-    ppm = f"P6\n{width*2} {edge*2}\n255\n".encode("ascii") + enlarged
-    output = subprocess.run(
-        ["tesseract", "stdin", "stdout", "--psm", "11", "-l", "eng", "tsv"],
-        input=ppm, capture_output=True, check=True, timeout=4,
-        env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-    ).stdout.decode("utf-8")
+    output = read_words(region, 11)
+    if mode == "cancel-crop-diagnostic":
+        stock = matching_control(output, LABELS["stock"], width, edge)
+        anchor = matching_control(output, LABELS["open"], width, edge)
+        if stock is None or anchor is None:
+            print("BOOKMARK_CANCEL_CROP anchor-unproven")
+        else:
+            code, _, ink = cancel_crop(region, anchor)
+            print(f"BOOKMARK_CANCEL_CROP {code} ink={ink}")
+        return
     result = matching_control(output, expected, width, edge)
     if mode == "absent" and matching_control(output, LABELS["stock"], width, edge) is None:
         # An optical acquisition that cannot independently see the
