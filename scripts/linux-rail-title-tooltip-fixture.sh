@@ -298,46 +298,90 @@ diag_ocr() {
   done
 }
 typed_popup() {
-  timeout 5s python3 -I -B - "$browser" <<'PY'
+  # Pinned Ozone X11 creates native tooltip windows directly under the root.
+  # Do not recurse through Openbox frame/internal children.
+  timeout -k 1s 5s python3 -I -B - "$browser" <<'PY'
 import re
 import subprocess
 import sys
 
-def read(tool, *args):
-    return subprocess.run(["/usr/bin/" + tool, *args], capture_output=True,
-                          timeout=0.45, check=True).stdout.decode("ascii", "replace")
+def stop(code):
+    print(code, flush=True)
+    raise SystemExit(2)
+
+def read(stage, tool, *args):
+    try:
+        data = subprocess.run(["/usr/bin/" + tool, *args], capture_output=True,
+                              timeout=0.65, check=True).stdout
+    except subprocess.TimeoutExpired:
+        stop(stage + "_TIMEOUT")
+    except (OSError, subprocess.CalledProcessError):
+        stop(stage + "_READ")
+    return data.decode("ascii", "replace")
 
 pid = int(sys.argv[1])
-tree = read("xwininfo", "-root", "-tree")
-if len(tree) > 32768:
-    raise ValueError("unexpected fixture tree size")
-ids = tuple(set(re.findall(r"(?m)^\s+(0x[0-9a-fA-F]+)\b", tree)))
+tree = read("ROOT", "xwininfo", "-root", "-children")
+if len(tree) > 16384:
+    stop("ROOT_SIZE")
+header = re.findall(r"(?m)^[ \t]+([0-9]{1,4}) child(?:ren)?[:.]?[ \t]*$", tree)
+ids = re.findall(r"(?m)^[ \t]+(0x[0-9a-fA-F]{1,8})[ \t]", tree)
+if len(header) != 1 or int(header[0]) != len(ids) or len(set(ids)) != len(ids):
+    stop("ROOT_FORMAT")
 if len(ids) > 48:
-    raise ValueError("unexpected fixture window count")
+    stop("ROOT_COUNT")
+
 found = []
 for xid in ids:
-    try:
-        props = read("xprop", "-id", xid, "_NET_WM_WINDOW_TYPE", "_NET_WM_PID")
-        if "_NET_WM_WINDOW_TYPE_TOOLTIP" not in props:
-            continue
-        info = read("xwininfo", "-id", xid)
-    except subprocess.CalledProcessError:
-        # A compositor may remove an unrelated transient between reads.
+    props = read("PROP", "xprop", "-id", xid, "_NET_WM_WINDOW_TYPE", "_NET_WM_PID")
+    kind = [line for line in props.splitlines() if line.startswith("_NET_WM_WINDOW_TYPE")]
+    if len(kind) != 1:
+        stop("PROP_FORMAT")
+    kind = kind[0]
+    if re.fullmatch(r"_NET_WM_WINDOW_TYPE:[ \t]*(?:not found|no such atom on any window)\.", kind):
         continue
-    if "Map State: IsViewable" not in info:
+    if not kind.startswith("_NET_WM_WINDOW_TYPE(ATOM) = "):
+        stop("PROP_FORMAT")
+    if "_NET_WM_WINDOW_TYPE_TOOLTIP" not in kind:
         continue
-    if ("Override Redirect State: yes" not in info or
-        not re.search(r"(?m)^_NET_WM_PID\(CARDINAL\) = " + str(pid) + r"$", props) or
-        not re.search(r"(?m)^_NET_WM_WINDOW_TYPE\(ATOM\) = _NET_WM_WINDOW_TYPE_TOOLTIP$", props)):
-        raise ValueError("ambiguous typed tooltip")
+    info = read("INFO", "xwininfo", "-id", xid, "-stats")
+    states = re.findall(r"(?m)^[ \t]*Map State:[ \t]*(IsViewable|IsUnMapped|IsUnviewable)$", info)
+    if len(states) != 1:
+        stop("INFO_FORMAT")
+    if states[0] != "IsViewable":
+        continue
+    if kind != "_NET_WM_WINDOW_TYPE(ATOM) = _NET_WM_WINDOW_TYPE_TOOLTIP":
+        stop("TIP_TYPE")
+    if not re.search(r"(?m)^_NET_WM_PID\(CARDINAL\) = " + str(pid) + r"$", props):
+        stop("TIP_PID")
+    if not re.search(r"(?m)^[ \t]*Override Redirect State:[ \t]*yes$", info):
+        stop("TIP_OVERRIDE")
     keys = ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")
-    x, y, w, h = (int(re.search(r"(?m)^\s*" + k + r":\s*(-?\d+)$", info)[1]) for k in keys)
-    found.append((x, y, w, h))
+    fields = [re.findall(r"(?m)^[ \t]*" + k + r":[ \t]*(-?[0-9]{1,6})$", info)
+              for k in keys]
+    if any(len(field) != 1 for field in fields):
+        stop("TIP_GEOMETRY")
+    found.append(tuple(int(field[0]) for field in fields))
 if len(found) > 1:
-    raise ValueError("multiple typed tooltips")
+    stop("TIP_MULTIPLE")
 if found:
     print(*found[0])
 PY
+}
+popup_probe_failed() {
+  local which=$1 phase=$2 rc=$3 code=$4
+  if [[ $rc == 124 || $rc == 137 ]]; then
+    code=DEADLINE
+  elif [[ $rc == 2 ]]; then
+    case "$code" in
+      ROOT_READ|ROOT_TIMEOUT|ROOT_SIZE|ROOT_FORMAT|ROOT_COUNT|\
+      PROP_READ|PROP_TIMEOUT|PROP_FORMAT|INFO_READ|INFO_TIMEOUT|INFO_FORMAT|\
+      TIP_TYPE|TIP_PID|TIP_OVERRIDE|TIP_GEOMETRY|TIP_MULTIPLE) ;;
+      *) code=PROTOCOL ;;
+    esac
+  else
+    code=PROTOCOL
+  fi
+  printf 'TIP_%s_%s_POPUP_%s\n' "$which" "$phase" "$code"
 }
 point_info() {
   local loc client geom_x geom_y
@@ -363,7 +407,7 @@ diag_target() {
       printf 'TIP_%s_ROW_CAPTION_NOT_PROVED\n' "$which"; return 1
     fi
   fi
-  typ=$(typed_popup) || { printf 'TIP_%s_BASE_POPUP_PROBE_FAILED\n' "$which"; return 1; }
+  typ=$(typed_popup) || { popup_probe_failed "$which" BASE "$?" "$typ"; return 1; }
   if [[ -n $typ ]]; then printf 'TIP_%s_BASE_ALREADY_HAS_POPUP\n' "$which"; return 1; fi
 
   move "$tx" "$ty" && point_info "$tx" "$ty" ||
@@ -387,7 +431,7 @@ diag_target() {
   sleep 1
   at && ledger_exact && point_info "$tx" "$ty" ||
     { printf 'TIP_%s_OWNER_CHANGED\n' "$which"; return 1; }
-  typ=$(typed_popup) || { printf 'TIP_%s_POPUP_PROBE_FAILED\n' "$which"; return 1; }
+  typ=$(typed_popup) || { popup_probe_failed "$which" AFTER "$?" "$typ"; return 1; }
   if [[ -n $typ ]]; then
     read -r x y w h <<<"$typ"
     if ! (( w >= 20 && w <= 720 && h >= 12 && h <= 120 &&
@@ -398,7 +442,9 @@ diag_target() {
     fi
     rect="${w}x${h}+$x+$y"
     payload=$(diag_ocr root "$rect")
-    if ! at || [[ $(typed_popup) != "$typ" ]]; then
+    local check
+    check=$(typed_popup) || { popup_probe_failed "$which" RECHECK "$?" "$check"; return 1; }
+    if ! at || [[ $check != "$typ" ]]; then
       printf 'TIP_%s_TYPED_POPUP_UNSTABLE\n' "$which"; return 1
     fi
     if [[ $payload == *"$needle"* ]]; then
