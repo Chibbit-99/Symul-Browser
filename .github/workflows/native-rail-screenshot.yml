@@ -1,0 +1,50 @@
+name: Native Symul rail screenshot (temporary)
+
+on:
+  push:
+    branches: [dot/native-rail-screenshot]
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/native-rail-screenshot'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require the exact main parent and capture-only changes
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = cea828c2a643a6299d55601e50861fe84e8141ad
+          test "$(git diff --name-only --no-renames HEAD^ HEAD)" = \
+            "$(printf '%s\n' .github/workflows/native-rail-screenshot.yml scripts/linux-native-rail-screenshot.py)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the native fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr xauth xdotool x11-utils xvfb
+      - name: Build locked Symul from main
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture only the verified native client
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" \
+            python3 -I -B scripts/linux-native-rail-screenshot.py \
+            "$PWD/target/debug/symul" "${libraries[0]}" "$RUNNER_TEMP/symul-ui-900.png"
+      - name: Keep the exact PNG for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-native-rail-900
+          path: ${{ runner.temp }}/symul-ui-900.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
