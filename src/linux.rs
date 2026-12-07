@@ -359,6 +359,9 @@ wrap_window_delegate! {
             if let Some(window) = window.as_deref() {
                 split_pointer_fixture::invalidate_pending(window);
             }
+            if let Some(window) = window.as_deref() {
+                self.tabs.dismiss_work_picker(window);
+            }
             self.tabs.clear_attachment_notice(window.as_deref());
             self.tabs.dismiss_history(false);
             i32::from(self.tabs.can_close_window())
@@ -375,6 +378,7 @@ wrap_window_delegate! {
                 if let Some(window) = window.as_deref() {
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
+                    self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);
                 }
             }
