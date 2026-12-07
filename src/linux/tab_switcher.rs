@@ -246,7 +246,7 @@ impl Picker {
         empty.set_visible(0);
         panel.add_child_view(Some(&mut View::from(&empty)));
         panel.set_visible(0);
-        let work = Rc::new(WorkPicker::new(tabs, &panel, &header));
+        let work = Rc::new(WorkPicker::new(tabs, &panel, &header, &new_tab));
         Some(Self {
             summary,
             work,

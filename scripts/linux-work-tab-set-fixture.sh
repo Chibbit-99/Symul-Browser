@@ -334,6 +334,49 @@ def caption(left, top, wide, high, want):
         raise SystemExit("known caption touched its independently bounded native crop")
     return left+((x0+x1)//2-pad)//scale, top+((y0+y1)//2-pad)//scale
 
+def plus_center(rows):
+    # Require one isolated, crossing pair of dark strokes. Button text can
+    # shift with native sizing; neighboring search/mode letters are not +.
+    ink = {(u, v) for v, row in enumerate(rows) for u, pixel in enumerate(row)
+           if max((pixel >> n) & 255 for n in (0, 8, 16)) < 176}
+    painted = ink.copy()
+    matches = []
+    while ink:
+        todo = [ink.pop()]
+        glyph = set(todo)
+        while todo:
+            u, v = todo.pop()
+            for p in ((u-1, v), (u+1, v), (u, v-1), (u, v+1)):
+                if p in ink:
+                    ink.remove(p)
+                    glyph.add(p)
+                    todo.append(p)
+        l, r = min(u for u, _ in glyph), max(u for u, _ in glyph)
+        t, b = min(v for _, v in glyph), max(v for _, v in glyph)
+        if not (4 <= r-l <= 14 and 4 <= b-t <= 14 and abs((r-l) - (b-t)) <= 3):
+            continue
+        if l < 3 or t < 2 or r >= len(rows[0])-3 or b >= len(rows)-2:
+            continue
+        if any((u, v) in painted for u in (l-3, l-2, l-1, r+1, r+2, r+3)
+               for v in range(t-1, b+2)):
+            continue
+        i, j = (l+r)//2, (t+b)//2
+        side = abs(sum(u < i-1 for u, _ in glyph) - sum(u > i+1 for u, _ in glyph))
+        upright = abs(sum(v < j-1 for _, v in glyph) - sum(v > j+1 for _, v in glyph))
+        if side > len(glyph)//3 or upright > len(glyph)//3:
+            continue
+        for u in range(i-1, i+2):
+            for v in range(j-1, j+2):
+                if (all((col, v) in glyph for col in range(l+1, r))
+                        and all((u, row) in glyph for row in range(t+1, b))
+                        and all(abs(col-u) <= 2 or abs(row-v) <= 2 for col, row in glyph)):
+                    matches.append((i, j))
+                    break
+            else:
+                continue
+            break
+    return matches
+
 try:
     root, gx, gy, w, h, border, depth = wid(), ii(), ii(), uu(), uu(), uu(), uu()
     if (not x.XGetGeometry(d,xid,*(c.byref(v) for v in (root,gx,gy,w,h,border,depth)))
@@ -360,10 +403,17 @@ try:
             count = int(args[1])
             if not 1 <= count <= 3 or edge != base+44+32*count:
                 raise SystemExit(f"wrong stock picker height: {edge-base}")
-            right, near = width-128, width-254
+            right = width-128
+            # Existing + is 44px, exactly 6px before the fixed 120px Recent.
+            # Use the already calibrated isolated '+' glyph detector.
+            plus_left = width-178
+            crosses = plus_center(sample(plus_left+3,base+7,38,29))
+            if len(crosses) != 1:
+                raise SystemExit(f"stock New tab did not paint in its original position at {width}px")
             if width==456:
-                caption(near+3,base+7,114,27,"recently closed")
-                print(*caption(right+3,base+7,114,27,"work tabs"))
+                caption(right+3,base+7,114,27,"recently closed")
+                work = width-304  # before unchanged + and Recently closed
+                print(*caption(work+3,base+7,114,27,"work tabs"))
             else:
                 print(*caption(right+3,base+7,114,27,"recently closed"))
         elif mode=="recent":
@@ -464,10 +514,27 @@ open_picker "$primary" 320 beta &&
   close_picker "$primary" 455 beta && title "$primary" 'Beta Report' && requests_exact ||
   fail 'The rightmost stock action or Recent layout changed below 456px.'
 
+phase='456px fixed New and Recent controls keep their native keyboard actions'
+width_is "$primary" 456 beta && open_picker "$primary" 456 beta &&
+  wait_for 8 hit "$primary" 456 beta stock "$base" 3 &&
+  at "$primary" && xdo type --clearmodifiers Beta &&
+  wait_for 8 hit "$primary" 456 beta stock "$base" 1 &&
+  key "$primary" ctrl+a BackSpace &&
+  wait_for 8 hit "$primary" 456 beta stock "$base" 3 &&
+  key "$primary" Tab Tab Return && wait_for 10 title "$primary" Start &&
+  key "$primary" ctrl+w && wait_for 10 title "$primary" 'Cedar Report' &&
+  wait_for 8 closed "$primary" 456 cedar && requests_exact ||
+  fail 'The 456px Search did not remain editable or keyboard New did not open one offline Start.'
+open_picker "$primary" 456 cedar &&
+  wait_for 8 hit "$primary" 456 cedar stock "$base" 3 &&
+  key "$primary" Tab Tab Tab Return &&
+  wait_for 8 paint "$primary" 456 cedar recent "$base" &&
+  close_picker "$primary" 456 cedar &&
+  title "$primary" 'Cedar Report' && requests_exact ||
+  fail 'The fixed rightmost keyboard Recent action did not open only its stock panel.'
+
 phase='456px Work opens without activation; mark Cedar then Alpha'
-width_is "$primary" 456 beta && point "$primary" 48 450 && key "$primary" ctrl+9 &&
-  wait_for 8 title "$primary" 'Cedar Report' &&
-  start_work "$primary" cedar 3 &&
+start_work "$primary" cedar 3 &&
   wait_for 8 hit "$primary" 456 cedar work "$base" 2 \
     'work tabs no marked tabs' 'back to open tabs' 'add current tab' &&
   point "$primary" "$hit_x" "$hit_y" &&
@@ -515,6 +582,57 @@ held_window=''
 paint "$primary" 456 beta pointer "$base" "$stale_x" "$stale_y" 0 &&
   wait_for 8 closed "$primary" 456 beta && title "$primary" 'Beta Report' && requests_exact ||
   fail 'A released stale row selected against the closed picker.'
+
+
+phase='calibrate native keyboard-only Work re-entry before attempting a held release'
+keyboard_work_beta() {
+  wait_for 8 closed "$primary" 456 beta || return 1
+  base=$observed_base
+  # Use only native keys, without xdotool's modifier-clearing option in
+  # this sequence, so it does not transiently normalize other input state.
+  at "$primary" && xdo key ctrl+shift+a &&
+    wait_for 8 hit "$primary" 456 beta stock "$base" 3 &&
+    at "$primary" && xdo key b e t a &&
+    wait_for 8 hit "$primary" 456 beta stock "$base" 1 &&
+    at "$primary" && xdo key ctrl+a BackSpace &&
+    wait_for 8 hit "$primary" 456 beta stock "$base" 3 &&
+    at "$primary" && xdo key Tab space &&
+    wait_for 8 hit "$primary" 456 beta work "$base" 3 \
+      'work tabs' 'back to open tabs' 'add current tab' 'tab 1 alpha draft' 'tab 3 cedar report'
+}
+keyboard_work_beta && title "$primary" 'Beta Report' && requests_exact ||
+  fail 'Keyboard alone did not prove Search focus and enter the exact two-member Work presentation.'
+# Keep this separately armed version distinct from both the earlier native
+# Escape-only negative and the later independently deliberate new selection.
+recreated_x=$hit_x
+recreated_y=$hit_y
+xdo mousemove --window "$primary" "$recreated_x" "$recreated_y" && at "$primary" &&
+  paint "$primary" 456 beta pointer "$base" "$recreated_x" "$recreated_y" 0 ||
+  fail 'The old Work member did not own the available pointer at its exact caption hit.'
+held_window=$primary
+xdo mousedown 1 && paint "$primary" 456 beta pointer "$base" "$recreated_x" "$recreated_y" 1 ||
+  fail 'The native left button was not held over the old active member.'
+
+phase='release an old physical press over a recreated active Work member at the same point'
+at "$primary" && xdo key Escape && wait_for 8 closed "$primary" 456 beta &&
+  paint "$primary" 456 beta pointer "$base" "$recreated_x" "$recreated_y" 1 &&
+  keyboard_work_beta &&
+  [[ $hit_x == "$recreated_x" && $hit_y == "$recreated_y" ]] &&
+  paint "$primary" 456 beta pointer "$base" "$recreated_x" "$recreated_y" 1 &&
+  title "$primary" 'Beta Report' && requests_exact ||
+  fail 'Held input did not survive an exact same-point new visible active Work member.'
+at "$primary" && xdo mouseup 1 ||
+  fail 'Could not deliver the original release over the recreated native member.'
+held_window=''
+paint "$primary" 456 beta pointer "$base" "$recreated_x" "$recreated_y" 0 &&
+  wait_for 8 hit "$primary" 456 beta work "$base" 3 \
+    'work tabs' 'back to open tabs' 'add current tab' 'tab 1 alpha draft' 'tab 3 cedar report' &&
+  [[ $hit_x == "$recreated_x" && $hit_y == "$recreated_y" ]] &&
+  at "$primary" && xdo key Tab &&
+  wait_for 8 paint "$primary" 456 beta work "$base" -1 \
+    'work tabs' 'back to open tabs' 'add current tab' 'tab 1 alpha draft' 'tab 3 cedar report' &&
+  title "$primary" 'Beta Report' && requests_exact && close_picker "$primary" 456 beta ||
+  fail 'The old release selected or changed a newly recreated active row.'
 
 phase='fresh physical row returns the existing Alpha document and its trusted draft'
 start_work "$primary" beta 3 &&
@@ -574,4 +692,4 @@ front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
 wait "$browser"
 browser=''
 requests_exact || fail 'Closing changed the exact synthetic request ledger.'
-echo 'Work tabs stayed stock at 320/455, scoped mark/remove and actual live-tab selection at 456, preserved a trusted draft, rejected an old release after Escape, and isolated both owners without extra requests.'
+echo 'Work tabs stayed stock at 320/455, scoped mark/remove and actual live-tab selection at 456, preserved a trusted draft, rejected old releases after Escape and over a newly rendered same-position member, and isolated both owners without extra requests.'

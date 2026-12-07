@@ -87,6 +87,7 @@ pub(in crate::linux) struct WorkPicker {
     tabs: Weak<Tabs>,
     host: Panel,
     header: Panel,
+    insert_before: LabelButton,
     serial: Cell<u64>,
     projecting: Cell<bool>,
     invalidated: Cell<bool>,
@@ -99,11 +100,17 @@ pub(in crate::linux) struct WorkPicker {
 }
 
 impl WorkPicker {
-    pub fn new(tabs: Weak<Tabs>, host: &Panel, header: &Panel) -> Self {
+    pub fn new(
+        tabs: Weak<Tabs>,
+        host: &Panel,
+        header: &Panel,
+        insert_before: &LabelButton,
+    ) -> Self {
         Self {
             tabs,
             host: host.clone(),
             header: header.clone(),
+            insert_before: insert_before.clone(),
             serial: Cell::new(0),
             projecting: Cell::new(false),
             invalidated: Cell::new(false),
@@ -202,9 +209,22 @@ impl WorkPicker {
             self.header
                 .remove_child_view(Some(&mut View::from(&button)));
         }
+        // Consume space from Search's flex slot. Keep both existing
+        // fixed-width buttons (+ and Recently closed) at the same right edge.
+        let anchor = View::from(&self.insert_before);
+        let Some(index) = (0..self.header.child_view_count())
+            .filter_map(|index| i32::try_from(index).ok())
+            .find(|&index| {
+                self.header
+                    .child_view_at(index)
+                    .is_some_and(|child| same(&child, &anchor))
+            })
+        else {
+            return;
+        };
         appearance.apply_tab(&command.button, false);
         self.header
-            .add_child_view(Some(&mut View::from(&command.button)));
+            .add_child_view_at(Some(&mut View::from(&command.button)), index);
         self.trigger.replace(Some(Trigger {
             command,
             source: context.clone(),
