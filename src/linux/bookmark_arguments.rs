@@ -382,7 +382,6 @@ mod tests {
         flag.extend_from_slice(path);
         let mut launch = LaunchArguments::split(
             strings(&["symul", "--type=renderer", "--lang=en-US"])
-                .into_iter()
                 .chain([OsString::from_vec(flag)]),
         )
         .unwrap();
@@ -445,7 +444,6 @@ mod tests {
         ] {
             let mut launch = LaunchArguments::split(
                 strings(&["symul", "--type=renderer"])
-                    .into_iter()
                     .chain(strings(arguments)),
             )
             .unwrap();
