@@ -1,0 +1,81 @@
+name: Capture Symul Linux Start pair (temporary)
+
+on:
+  push:
+    branches: [dot/native-start-pair-a7e6f52]
+    paths:
+      - '.github/workflows/native-start-pair-a7e6f52.yml'
+      - 'scripts/linux-native-start-pair.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-native-start-pair-a7e6f52
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/native-start-pair-a7e6f52'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require one exact product parent and only two capture additions
+        run: |
+          set -euo pipefail
+          base=a7e6f52c1f21f18c7e651e4d0cd73218665fbbaa
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff --name-status --no-renames "$base" HEAD)" = \
+            "$(printf 'A\t%s\n' .github/workflows/native-start-pair-a7e6f52.yml scripts/linux-native-start-pair.py)"
+          test "$(git rev-parse HEAD:scripts/linux-native-start-pair.py)" = fde88825c114a74eb0dd27ce48c6ae089740e5eb
+          test -z "$(git status --porcelain=1 --untracked-files=all)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the standard authenticated X11 fixture runtime
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the exact pinned native product once
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture the same disposable client at both widths
+        run: |
+          set -euo pipefail
+          umask 077
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          cef=$(realpath -e -- "${libraries[0]}")
+          output="$RUNNER_TEMP/symul-start-pair"
+          mkdir -m 700 -- "$output"
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-native-start-pair.py \
+            "$(realpath -e target/debug/symul)" "$cef" "$(realpath -e "$output")"
+          test "$(find "$output" -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort)" = \
+            "$(printf '%s\n' symul-linux-compact-320.png symul-linux-wide-900.png)"
+          test "$(find "$output" -mindepth 1 -maxdepth 1 | wc -l)" -eq 2
+      - name: Record the two screenshot captions and exact source
+        run: |
+          {
+            echo '### Symul Browser: verified native Linux desktop Start'
+            echo
+            echo '- **900 × 620:** wide Linux desktop with real vertical tabs.'
+            echo '- **320 × 620:** compact Linux desktop, not a mobile or Windows build.'
+            echo
+            echo 'Exact product: a7e6f52c1f21f18c7e651e4d0cd73218665fbbaa, Ubuntu 22.04, pinned CEF 158.0.6.'
+            echo 'Real client-area screenshots of synthetic offline Start. No OS decoration is captured; this does not establish frameless or full UI-concept parity.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only the two native PNGs for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-a7e6f52-linux-client-views
+          path: |
+            ${{ runner.temp }}/symul-start-pair/symul-linux-wide-900.png
+            ${{ runner.temp }}/symul-start-pair/symul-linux-compact-320.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
