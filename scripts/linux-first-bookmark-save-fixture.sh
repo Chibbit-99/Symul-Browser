@@ -1147,14 +1147,32 @@ close_normal
 store_file verify-created "$save_dir" "$root" && requests_exact ||
   fail 'The published entry did not survive the normal process boundary.'
 
-phase='fresh ordinary read-only launch previews the same saved host and exact bytes'
+phase='fresh ordinary read-only launch in a distinct process'
 launch read --bookmarks-dir "$save_dir"
 [[ $browser != "$save_pid" ]] || fail 'Readback did not run in a distinct process.'
 visit readback 'Bookmark Readback' readback
-menu_open && wait_for 10 find_button read-button 0 'bookmark preview' &&
-  point "$hit_x" "$hit_y" &&
-  wait_for 10 paint mode "$stock" read -1 'bookmark preview' 'bookmarks 1 shown 1' 'localhost' ||
-  fail 'Fresh read-only Menu did not show the saved host in its one-row preview.'
+phase='fresh read-only Menu has the exact offset Preview disclosure'
+menu_open && wait_for 10 find_button read-button 0 'bookmark preview' ||
+  fail 'The owned read-only Menu did not expose its exact collapsed Preview control.'
+phase='one physical Preview reveal preserves saved bytes and network ledger'
+point "$hit_x" "$hit_y" || fail 'Could not deliver the exact Preview disclosure click.'
+store_file verify-created "$save_dir" "$root" && requests_exact ||
+  fail 'Preview disclosure changed file identity, bytes, mode or network activity.'
+phase='fresh read-only Menu paints the legacy three-caption preview'
+if ! wait_for 10 paint mode "$stock" read -1 'bookmark preview' 'bookmarks 1 shown 1' 'localhost'; then
+  if grep -Fxq 'expected 3 caption bands, saw 4' "$scratch/paint-class.log"; then
+    printf '%s\n' 'FIRST_SAVE_READBACK observed-four-caption-bands' >&2
+  fi
+  # Diagnostic only. Inspect the entire exact expanded preview with its
+  # possible fourth command. Do not activate that command or pass the test.
+  if wait_for 5 paint mode "$stock" read -1 'bookmark preview' 'bookmarks 1 shown 1' \
+    'localhost' 'review saved bookmark'; then
+    store_file verify-created "$save_dir" "$root" && requests_exact ||
+      fail 'Four-caption readback changed file identity, bytes, mode or network activity.'
+    printf '%s\n' 'FIRST_SAVE_READBACK exact-preview-count-host-review bytes-and-ledger-unchanged' >&2
+  fi
+  fail 'Fresh read-only Menu did not match the legacy three-caption preview.'
+fi
 store_file verify-created "$save_dir" "$root" && requests_exact ||
   fail 'Read-only preview changed file identity, bytes, mode or network activity.'
 menu_close
