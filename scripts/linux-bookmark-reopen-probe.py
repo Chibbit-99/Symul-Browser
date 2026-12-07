@@ -170,11 +170,26 @@ def probe(x, d, xid, width, mode, fields):
     if mode == "edge" and not fields:
         print(edge)
         return
-    if mode not in ("present", "absent") or len(fields) != 1:
+    wide_diagnostic = mode == "wide-cancel-diagnostic"
+    if wide_diagnostic:
+        if width != 720 or fields:
+            raise ValueError("diagnostic requires exact 720px and no label input")
+        expected = LABELS["cancel"]
+    elif mode in ("present", "absent") and len(fields) == 1:
+        expected = LABELS[fields[0]]
+    else:
         raise ValueError("unknown probe")
-    expected = LABELS[fields[0]]
     region = pixels(x, d, xid, 0, 0, width, edge)
     output = read_words(region, 11)
+    if wide_diagnostic:
+        stock = matching_control(output, LABELS["stock"], width, edge)
+        anchor = matching_control(output, LABELS["open"], width, edge)
+        if stock is None or anchor is None:
+            print("BOOKMARK_WIDE_CANCEL anchor-unproven")
+        else:
+            status, _, ink = cancel_crop(region, anchor)
+            print(f"BOOKMARK_WIDE_CANCEL anchored-stock-and-open {status} ink={ink}")
+        return
     result = observed_control(region, output, expected, mode)
     if mode == "absent" and matching_control(output, LABELS["stock"], width, edge) is None:
         # An optical acquisition that cannot independently see the
