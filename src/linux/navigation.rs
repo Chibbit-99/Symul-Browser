@@ -55,6 +55,7 @@ const COMPACT_BELOW: i32 = 520;
 const WIDE_BUTTON_WIDTH: i32 = 76;
 const COMPACT_BUTTON_WIDTH: i32 = 38;
 const CONCEPT_BUTTON_WIDTH: i32 = 32;
+const CONCEPT_EDITOR_HEIGHT: i32 = 34;
 const CONTROL_HEIGHT: i32 = 34;
 const STATIC_BUTTONS: [(i32, &str, &str); 3] = [
     (BACK, "Back", "←"),
@@ -223,6 +224,7 @@ pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) 
     for (id, color) in [
         (TOOLBAR, toolbar),
         (ADDRESS_SURROUND, field),
+        (CONCEPT_TRAILING, toolbar),
         (CONCEPT_RULE, border),
     ] {
         if let Some(view) = window.view_for_id(id) {
@@ -256,7 +258,7 @@ wrap_panel_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 0, height: 1 }
+            Size { width: 1, height: 1 }
         }
     }
 
@@ -298,6 +300,9 @@ pub(super) fn window_resized(window: &Window) {
         };
         row.set_flex_for_view(Some(&mut View::from(&surround)), 1);
         field.set_flex_for_view(Some(&mut editor), 1);
+        // The same editor uses a concept-only height. Clear its cached
+        // preference on a mode change, without replacing its text or focus.
+        editor.invalidate_layout();
         for id in [BACK, FORWARD, RELOAD, HOME] {
             if let Some(legacy) = navigation_button(window, id) {
                 legacy.set_visible(i32::from(!concept));
@@ -1096,6 +1101,19 @@ wrap_textfield_delegate! {
     }
 
     impl ViewDelegate {
+        fn preferred_size(&self, view: Option<&mut View>) -> Size {
+            if view
+                .and_then(|view| view.window())
+                .as_ref()
+                .is_some_and(|window| Density::for_window(window) == Density::Concept)
+            {
+                Size { width: 120, height: CONCEPT_EDITOR_HEIGHT }
+            } else {
+                // Let CEF compute the existing native compact editor size.
+                Size::default()
+            }
+        }
+
         fn on_focus(&self, view: Option<&mut View>) {
             self.draft_edited.set(false);
             *self.last_calculator.borrow_mut() = None;
