@@ -245,8 +245,9 @@ one_get
 xdotool key --clearmodifiers Escape
 
 # Physical click into a visible synthetic page editor, then Tab to its button.
+# The measured 720px concept client reserves 168px beside the live page.
 owned_active
-xdotool mousemove --window "$window" 80 "$((height - 55))" click 1
+xdotool mousemove --window "$window" "$((168 + 80))" "$((height - 55))" click 1
 wait_title 'Fullscreen textarea focused'
 xdotool type --clearmodifiers 'synthetic page draft'
 wait_title 'Fullscreen page draft ready'

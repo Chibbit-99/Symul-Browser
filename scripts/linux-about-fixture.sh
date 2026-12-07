@@ -96,6 +96,7 @@ addEventListener("keydown", event => {
   if (event.target !== field && event.key === "j") {
     event.preventDefault();
     field.focus();
+    if (document.activeElement === field) document.title = "About Draft Input Focused";
   }
   if (event.target !== field && event.key === "k" && field.value === "keep this draft") {
     document.title = "About Draft Retained " + ++checked;
@@ -188,8 +189,10 @@ try:
             or width.value != wide or wide not in (320, 1000)
             or not 500 <= height.value <= 800 or depth.value != 24):
         raise SystemExit(1)
+    # The measured concept rail is beside the deck, not above the Menu.
+    rail = 168 if wide >= 720 else 0
     edges = []
-    for xoff in (4, wide - 12):
+    for xoff in (rail + 4, wide - 12):
         stripe = pixels(xoff, 0, 8, 315)
         edge = next((y for y in range(42, 301) if flat_green(stripe[y:y+10])), None)
         if edge is None or not flat_green(pixels(xoff, height.value - 12, 8, 8)):
@@ -198,8 +201,23 @@ try:
     if edges[0] != edges[1]:
         raise SystemExit(1)
     edge = edges[0]
+    if rail:
+        for y in (edge + 12, height.value - 12):
+            rail_side = pixels(rail - 1, y, 1, 8)
+            deck_side = pixels(rail, y, 1, 8)
+            if (any(pixel != 0xdee1e6 for row in rail_side for pixel in row)
+                    or not flat_green(deck_side)):
+                raise SystemExit(1)
     if mode == "edge":
         print(edge)
+        raise SystemExit(0)
+    if mode == "page-point":
+        # Select only an inert point that the actual synthetic document paints.
+        xx = rail + 150
+        yy = edge + min(200, (height.value - edge) // 2)
+        if not flat_green(pixels(xx - 4, yy - 4, 8, 8)):
+            raise SystemExit(1)
+        print(xx, yy)
         raise SystemExit(0)
     if mode != "version" or edge < 160:
         raise SystemExit(1)
@@ -235,6 +253,13 @@ print(edge)
 PROBE
 }
 capture_closed() { closed_top=$(probe "$wid" "$width"); }
+capture_page_point() { page_point=$(probe "$wid" "$width" page-point); }
+point_page() {
+  local x y
+  wait_for 8 capture_page_point && [[ "$page_point" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r x y <<<"$page_point"
+  point "$wid" "$x" "$y"
+}
 closed_again() { [[ $(probe "$wid" "$width" 2>/dev/null) == "$closed_top" ]]; }
 stock_menu() {
   menu_top=$(probe "$wid" "$width" 2>/dev/null) &&
@@ -250,7 +275,12 @@ only_one_fixture_get() { printf 'draft\n' | cmp -s - "$scratch/requests"; }
 
 wait_for 24 find_title 'About Fixture Ready'
 wid=$found_window
-foreground "$wid" && point "$wid" 150 320 && key "$wid" j
+phase='wide initial painted deck and exact draft input focus'
+width=1000
+foreground "$wid" && xdo windowsize "$wid" "$width" 620 &&
+  point_page && key "$wid" j &&
+  wait_for 8 has_title "$wid" 'About Draft Input Focused' ||
+  fail 'Could not focus the draft input from the painted owned page.'
 at "$wid" && xdo type --clearmodifiers 'keep this draft'
 wait_for 10 has_title "$wid" 'About Draft Ready'
 retained=0
@@ -269,7 +299,7 @@ for width in 320 1000; do
   key "$wid" Return && wait_for 8 stock_menu
   # Reopening the menu must not retain the previously disclosed version row.
   key "$wid" Escape && wait_for 8 closed_again
-  point "$wid" 150 320 && key "$wid" k
+  point_page && key "$wid" k
   retained=$((retained + 1))
   wait_for 8 has_title "$wid" "About Draft Retained $retained"
   only_one_fixture_get

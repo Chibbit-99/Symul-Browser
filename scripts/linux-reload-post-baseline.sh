@@ -245,14 +245,69 @@ raw_focus() {
     $(xdo getactivewindow) == "$window" && $(xdo getwindowfocus -f) == "$window" ]] &&
     owned_visible_count 1
 }
+
+# Report fixed classifications for this fixture's original XID only.
+# This function never sends input, changes focus or initiates navigation.
+post_guard_snapshot() {
+  local reason="$1" owner=unknown active=no focused=no ledger=changed
+  local caption class=other geometry=unavailable
+  if [[ -n ${committed:-} ]] && exact_requests "$committed"; then ledger=exact; fi
+  if [[ "${window:-}" =~ ^[1-9][0-9]{0,9}$ && $(xdo getwindowpid "$window" 2>/dev/null) == "$browser_pid" ]]; then
+    owner=matched
+    [[ $(xdo getactivewindow 2>/dev/null) != "$window" ]] || active=yes
+    [[ $(xdo getwindowfocus -f 2>/dev/null) != "$window" ]] || focused=yes
+    caption=$(xdo getwindowname "$window" 2>/dev/null) || caption=
+    case "$caption" in
+      'Symul | POST guard Form') class=form ;;
+      'Symul | POST guard Committed') class=committed ;;
+      'Symul | POST guard Before') class=before ;;
+      'Symul | POST guard Toolbar') class=toolbar ;;
+      'Symul | POST guard CtrlR') class=ctrl-r ;;
+      'Symul | POST guard F5') class=f5 ;;
+      'Symul | POST guard Recovery') class=recovery ;;
+    esac
+    geometry=$(LC_ALL=C timeout -k 1s 2s xwininfo -id "$window" 2>/dev/null | awk '
+      /^[[:space:]]*Width:/ { w = $NF }
+      /^[[:space:]]*Height:/ { h = $NF }
+      /Map State:/ { m = $NF }
+      END {
+        if (w > 0 && w <= 32768 && h > 0 && h <= 32768 &&
+            m ~ /^Is(Viewable|Unmapped|Unviewable)$/)
+          printf "%dx%d/%s\n", w, h, m
+        else print "unavailable"
+      }') || geometry=unavailable
+  fi
+  printf 'POST_GUARD_OBSERVATION cause=%s owner=%s active=%s raw_focus=%s title=%s geometry=%s ledger=%s\n' \
+    "$reason" "$owner" "$active" "$focused" "$class" "$geometry" "$ledger" >&2
+}
+post_deck_failure() {
+  local readout="$scratch/deck-observation" detail=unclassified
+  if [[ -r "$readout" ]]; then
+    if grep -Fxq 'fixture window geometry is not settled at the requested 24-bit width' "$readout"; then
+      detail=client-geometry
+    elif grep -Fxq 'the same native web fixture is not painted at both viewport edges' "$readout"; then
+      detail=viewport-edges
+    elif grep -Fxq 'fixture paint does not meet the exact native rail boundary' "$readout"; then
+      detail=rail-boundary
+    elif grep -Fxq 'the web fixture does not fill the entire expected viewport' "$readout"; then
+      detail=viewport-coverage
+    fi
+  fi
+  printf 'POST_GUARD_OBSERVATION deck_detail=%s\n' "$detail" >&2
+}
+
 guarded_focus() {
-  if ! raw_focus; then fail 'POST_GUARD_INPUT_BLOCKED_OR_FOCUS_LOST; no confirmation attempted.'; fi
+  if ! raw_focus; then
+    post_guard_snapshot focus
+    fail 'POST_GUARD_INPUT_BLOCKED_OR_FOCUS_LOST; no confirmation attempted.'
+  fi
 }
 title() { visible_owned "$window" "POST guard $1"; }
 exact_requests() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 deck_ready() {
-  local text
-  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>/dev/null) || return 1
+  local text stderr=/dev/null
+  if [[ ${1:-} == observation ]]; then stderr="$scratch/deck-observation"; fi
+  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>"$stderr") || return 1
   [[ "$text" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
   page_left=168  # Qualified by the actual adjacent rail/deck paint above.
@@ -358,9 +413,24 @@ ready_reload=$(button_sample)
 # possible repost is observed. Never send Enter or any confirmation input.
 witness_no_repost() {
   local marker=$1 key=$2
-  guarded_focus && exact_requests "$committed" && deck_ready &&
-    click_painted "$((page_left + 430))" "$((page_top + 120))" 126574 && press "$key" ||
+  guarded_focus
+  if ! exact_requests "$committed"; then
+    post_guard_snapshot early-ledger
     fail 'Could not address the real committed content.'
+  fi
+  if ! deck_ready observation; then
+    post_deck_failure
+    post_guard_snapshot deck
+    fail 'Could not address the real committed content.'
+  fi
+  if ! click_painted "$((page_left + 430))" "$((page_top + 120))" 126574; then
+    post_guard_snapshot physical-target
+    fail 'Could not address the real committed content.'
+  fi
+  if ! press "$key"; then
+    post_guard_snapshot physical-key
+    fail 'Could not address the real committed content.'
+  fi
   local deadline=$((SECONDS + 8)) stable=-1
   while (( SECONDS < deadline )); do
     guarded_focus
