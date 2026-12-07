@@ -126,6 +126,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-link-name-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-filter-paging-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-site-groups-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-clear-filter-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-last-tab-shortcut-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-tab-cycle-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-tab-order-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
