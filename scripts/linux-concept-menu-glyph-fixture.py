@@ -21,6 +21,7 @@ WIDTH, HEIGHT = 900, 620
 TRIGGER = (860, 44, 32, 30)
 HIT = (876, 59)
 GREEN = H["GREEN"]
+DARK_COMPACT_CANVAS = 0x181620
 PALETTE = {
     "light": (0xFFFFFF, 0xE8EAED, 0xDADCE0, 0xCFD3DA, 0x202124),
     "dark": (0x35363A, 0x2B2C30, 0x3C4043, 0x2B2C30, 0xE8EAED),
@@ -150,10 +151,19 @@ def label_at(frame, xid, width, x, y, w, h, want):
     return "".join(label_tokens(clip)) == want
 
 
-def compact_text_menu(frame, xid, edge):
+def compact_text_menu(frame, xid, edge, theme):
     # Current compact strip: 8px padding, 204px summary and 6px gap;
     # the existing 70×30 stock Menu is x218..287 in this exact shell.
-    return label_at(frame, xid, 320, 222, edge - 30, 62, 25, "menu")
+    # Callers have already qualified the exact owned, closed 320px deck.
+    if theme != "dark":
+        return label_at(frame, xid, 320, 222, edge - 30, 62, 25, "menu")
+    clip = frame.capture(xid, 320, 222, edge - 30, 62, 25)
+    matching = sum(pixel == DARK_COMPACT_CANVAS for row in clip for pixel in row)
+    if matching * 2 <= 62 * 25:
+        return False
+    # CI observed the stock dark crop parse only with inverted polarity.
+    # Preserve every pixel and require one exact token; never fall back to raw.
+    return label_tokens(clip, invert=True) == ["menu"]
 
 def compact_diagnostic(frame, xid, edge, closed):
     print(f"Owned compact deck edge={edge}, observed closed edge={closed}", file=sys.stderr)
@@ -270,7 +280,7 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, mode):
                 if not 72 <= closed <= 96:
                     raise RuntimeError("compact base deck edge outside the stock band")
                 PHASE = f"{theme}: read exact stock compact Menu before opening"
-                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
+                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed, theme))
                 PHASE = f"{theme}: Alt+F opens the stock compact Menu at exact height"
                 keys("alt+f")
                 wait(lambda: (edge := native_edge(320)) is not None
@@ -279,7 +289,7 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, mode):
                 keys("Escape")
                 wait(lambda: native_edge(320) == closed)
                 PHASE = f"{theme}: read exact stock compact Menu after Escape"
-                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
+                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed, theme))
                 PHASE = f"{theme}: verify compact request ledger"
                 traffic()
             except RuntimeError:
