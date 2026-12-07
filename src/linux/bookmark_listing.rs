@@ -76,11 +76,7 @@ struct PageControls {
 
 impl PageControls {
     fn button(&self, forward: bool) -> &LabelButton {
-        if forward {
-            &self.next
-        } else {
-            &self.previous
-        }
+        if forward { &self.next } else { &self.previous }
     }
 }
 
@@ -393,7 +389,10 @@ impl Listing {
             || source.is_valid() == 0
             || source.is_drawn() == 0
             || source.is_enabled() == 0
-            || controls.button(forward).is_same(Some(&mut View::from(source))) == 0
+            || controls
+                .button(forward)
+                .is_same(Some(&mut View::from(source)))
+                == 0
             || !source
                 .parent_view()
                 .is_some_and(|mut parent| controls.row.is_same(Some(&mut parent)) != 0)
@@ -570,7 +569,10 @@ mod tests {
             pos = page.step(32, true).unwrap_or(usize::MAX);
         }
         assert_eq!(pos, usize::MAX);
-        assert_eq!(Page::for_view(900, 620, 32, 0, true).step(32, true), Some(7));
+        assert_eq!(
+            Page::for_view(900, 620, 32, 0, true).step(32, true),
+            Some(7)
+        );
     }
 
     #[test]
