@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Native wide Menu paint, pointer ownership, focus and compact fallback."""
 
+from collections import Counter
 import ctypes as c
 import os
 from pathlib import Path
@@ -129,11 +130,11 @@ def deck_edge(frame, xid, width):
     return edges[0] if edges[0] == edges[1] else None
 
 
-def label_at(frame, xid, width, x, y, w, h, want):
-    clip = frame.capture(xid, width, x, y, w, h)
+def label_tokens(clip, invert=False):
+    w, h = len(clip[0]), len(clip)
     data = bytearray()
     for row in clip:
-        scan = bytes(v for p in row for v in rgb(p) * 3)
+        scan = bytes((255 - v if invert else v) for p in row for v in rgb(p) * 3)
         data.extend(scan * 3)
     ocr = subprocess.run(
         ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
@@ -141,7 +142,12 @@ def label_at(frame, xid, width, x, y, w, h, want):
         capture_output=True, check=True, timeout=5,
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     ).stdout.decode("utf-8")
-    return re.sub(r"[^a-z]", "", ocr.lower()) == want
+    return re.findall(r"[a-z]+", ocr.lower())
+
+
+def label_at(frame, xid, width, x, y, w, h, want):
+    clip = frame.capture(xid, width, x, y, w, h)
+    return "".join(label_tokens(clip)) == want
 
 
 def compact_text_menu(frame, xid, edge):
@@ -149,7 +155,30 @@ def compact_text_menu(frame, xid, edge):
     # the existing 70×30 stock Menu is x218..287 in this exact shell.
     return label_at(frame, xid, 320, 222, edge - 30, 62, 25, "menu")
 
-def exercise(binary, lib, base, frame, server, theme, ordinal, baseline):
+def compact_diagnostic(frame, xid, edge, closed):
+    print(f"Owned compact deck edge={edge}, observed closed edge={closed}", file=sys.stderr)
+    if edge is None or edge != closed:
+        return
+    # Run only after the exact owner and closed native deck are revalidated.
+    # Emit finite classes and a dominant palette sample, not OCR or pixels.
+    clip = frame.capture(xid, 320, 222, closed - 30, 62, 25)
+    fill, population = Counter(p for row in clip for p in row).most_common(1)[0]
+
+    def classify(tokens):
+        return "MENU" if "".join(tokens) == "menu" else "OTHER" if tokens else "EMPTY"
+
+    try:
+        ordinary = classify(label_tokens(clip))
+        inverted = classify(label_tokens(clip, invert=True))
+    except (subprocess.SubprocessError, UnicodeError) as error:
+        print(f"Owned compact OCR diagnostic unavailable ({type(error).__name__})", file=sys.stderr)
+        return
+    print(f"Owned compact crop majority=0x{fill:06x}/{population}; "
+          f"original OCR={ordinary}, polarity-only diagnostic={inverted}",
+          file=sys.stderr)
+
+
+def exercise(binary, lib, base, frame, server, theme, ordinal, mode):
     global PHASE
     PHASE = f"{theme}: fresh owned native window"
     idle, hover, pressed, opened, text = PALETTE[theme]
@@ -230,6 +259,36 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, baseline):
                 raise
             traffic()
 
+        def compact():
+            global PHASE
+            closed = None
+            try:
+                PHASE = f"{theme}: resize to exact owned 320px compact client"
+                resize(320)
+                PHASE = f"{theme}: paint the closed compact deck"
+                closed = wait(lambda: native_edge(320))
+                if not 72 <= closed <= 96:
+                    raise RuntimeError("compact base deck edge outside the stock band")
+                PHASE = f"{theme}: read exact stock compact Menu before opening"
+                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
+                PHASE = f"{theme}: Alt+F opens the stock compact Menu at exact height"
+                keys("alt+f")
+                wait(lambda: (edge := native_edge(320)) is not None
+                     and 98 <= edge - closed <= 106)
+                PHASE = f"{theme}: Escape restores exact compact deck and stock Menu"
+                keys("Escape")
+                wait(lambda: native_edge(320) == closed)
+                PHASE = f"{theme}: read exact stock compact Menu after Escape"
+                wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
+                PHASE = f"{theme}: verify compact request ledger"
+                traffic()
+            except RuntimeError:
+                if live(320):
+                    compact_diagnostic(frame, xid, native_edge(320), closed)
+                else:
+                    print("Exact owned compact 320px client unavailable; no capture", file=sys.stderr)
+                raise
+
         resize(WIDTH)
         move((420, 340))
         keys("ctrl+l", "ctrl+a")
@@ -239,13 +298,26 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, baseline):
         wait(lambda: native_edge(WIDTH) == 83 and frame.chrome(xid, WIDTH, theme))
         traffic()
 
-        if baseline:
+        if mode in ("--baseline", "--stock-compact"):
             PHASE = f"{theme}: measure the unmodified native baseline"
             crop = trigger_crop(frame, xid)
             if qualifies_trigger(crop, idle, text):
                 raise RuntimeError("old native paint unexpectedly meets the proposed glyph contract")
             print(f"{theme} baseline interior 0x{crop[6][6]:06x}; "
                   f"old dots {dot_profile(crop, idle, text)}")
+            if mode == "--stock-compact":
+                # Match the candidate's preceding stock keyboard close, not
+                # its new pointer paint. This is a read-only comparison of
+                # the unchanged compact product, not candidate acceptance.
+                PHASE = f"{theme}: stock control Alt+F then Escape before compact"
+                keys("alt+f")
+                wait(lambda: (edge := native_edge(WIDTH)) is not None
+                     and 178 <= edge <= 196
+                     and label_at(frame, xid, WIDTH, 14, 90, 102, 21, "newwindow"))
+                keys("Escape")
+                wait(lambda: native_edge(WIDTH) == 83 and has_trigger_focus(frame, xid))
+                traffic()
+                compact()
         else:
             PHASE = f"{theme}: idle dots are centered in the unchanged trigger"
             paint(idle)
@@ -287,17 +359,7 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, baseline):
             keys("Escape")
             paint(idle, focus=True)
 
-            PHASE = f"{theme}: unchanged 320px text Menu and stock keyboard path"
-            resize(320)
-            closed = wait(lambda: native_edge(320))
-            if not 72 <= closed <= 96:
-                raise RuntimeError("compact base deck edge outside the stock band")
-            wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
-            keys("alt+f")
-            wait(lambda: (edge := native_edge(320)) is not None and 98 <= edge - closed <= 106)
-            keys("Escape")
-            wait(lambda: native_edge(320) == closed and compact_text_menu(frame, xid, closed))
-            traffic()
+            compact()
             PHASE = f"{theme}: restoration to the original wide client"
             resize(WIDTH)
             paint(idle)
@@ -313,10 +375,11 @@ def exercise(binary, lib, base, frame, server, theme, ordinal, baseline):
 
 def main(argv):
     H["assert_private_display"]()
-    if len(argv) not in (2, 3) or (len(argv) == 3 and argv[2] != "--baseline"):
-        raise ValueError("expected BINARY LIBCEF [--baseline]")
+    if len(argv) not in (2, 3) or (len(argv) == 3 and
+                                  argv[2] not in ("--baseline", "--stock-compact")):
+        raise ValueError("expected BINARY LIBCEF [--baseline|--stock-compact]")
     binary, lib = (Path(p).resolve(strict=True) for p in argv[:2])
-    baseline = len(argv) == 3
+    mode = argv[2] if len(argv) == 3 else None
     assert binary.name == "symul" and os.access(binary, os.X_OK)
     assert lib.name == "libcef.so" and (lib.parent / "resources.pak").is_file()
     assert (lib.parent / "locales").is_dir()
@@ -343,7 +406,7 @@ def main(argv):
                     thread.start()
                     try:
                         for ordinal, theme in enumerate(("light", "dark"), 1):
-                            exercise(binary, lib, scratch, frame, server, theme, ordinal, baseline)
+                            exercise(binary, lib, scratch, frame, server, theme, ordinal, mode)
                     finally:
                         server.shutdown()
                         thread.join(timeout=2)
@@ -353,8 +416,10 @@ def main(argv):
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         finally:
             H["close_child"](wm)
-    if not baseline:
+    if mode is None:
         print("Native Menu: both themes, real pointer/keyboard/focus, compact fallback and unchanged requests.")
+    elif mode == "--stock-compact":
+        print("Stock compact control only: both themes; no candidate acceptance.")
 
 
 if __name__ == "__main__":
