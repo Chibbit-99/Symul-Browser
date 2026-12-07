@@ -572,6 +572,55 @@ def colored_outline(image, x0, y0, x1, y1, origin):
                 matches.add((color, min(sides[0]), max(sides[1])))
     return len(matches) == 1
 
+def full_review_outline(image, x0, y0, x1, y1, origin):
+    """Native Review spans the optional row; require its whole closed ring."""
+    # The vertical CEF BoxLayout stretches this one focusable Review button
+    # between the measured 320px client's 8px insets. Unlike Create/Cancel,
+    # the label's short glyph width cannot bound its enclosing focus ring.
+    if not 12 <= x0 < x1 <= 308:
+        return False
+
+    def horizontal(begin, end):
+        result = []
+        for y in range(max(begin, origin), min(end, origin + len(image))):
+            row = image[y - origin]
+            left = 0
+            for right in range(1, len(row) + 1):
+                if right != len(row) and row[right] == row[left]:
+                    continue
+                color = row[left]
+                red, green, blue = (color >> 16) & 255, (color >> 8) & 255, color & 255
+                if (color != 0x1D7358 and max(red, green, blue) - min(red, green, blue) >= 38
+                        and 3 <= left <= 26 and 294 <= right <= 318 and right - left >= 268):
+                    result.append((y, color, left, right))
+                left = right
+        return result
+
+    sides = set()
+    for top, color, left, right in horizontal(y0 - 18, y0 - 1):
+        for bottom, bcolor, bleft, bright in horizontal(y1 + 1, y1 + 18):
+            if bcolor != color or not 17 <= bottom - top <= 40:
+                continue
+            if abs(left - bleft) > 4 or abs(right - bright) > 4:
+                continue
+            middle = range(max(y0, top + 4), min(y1 + 1, bottom - 3))
+            if len(middle) < 5:
+                continue
+            # Require both far edges in the same exact color and across the
+            # actual label's vertical band. Nearby controls cannot supply just
+            # one rail or a colored line above Review as proof of focus.
+            present = [
+                [
+                    col for col in region
+                    if sum(image[y - origin][col] == color for y in middle) >= len(middle) - 1
+                ]
+                for region in (range(3, min(17, x0)), range(max(304, x1), 319))
+            ]
+            if all(present):
+                sides.add((color, min(present[0]), max(present[1])))
+    return len(sides) == 1
+
+
 def audit_outline(image, x0, y0, x1, y1, origin, legacy):
     """Fixed metrics of synthetic caption boundary only. Never prove focus."""
     histogram = {}
@@ -684,10 +733,25 @@ try:
                     (12, 152) if requested == "review" else (12, 308))
                 if not (left_limit <= x0 < x1 < right_limit and stock < y0 < y1 < edge):
                     raise SystemExit("exact action words are outside the expected side of the owned row")
-                if witness.startswith("focus-"):
+                if witness == "focus-review":
+                    origin = max(42, stock-22)
+                    raster = pixels(0, origin, 320, min(408, edge+6)-origin)
+                    if not full_review_outline(raster, x0, y0, x1, y1, origin):
+                        raise SystemExit("no full-width native focus contour around exact Review")
+                    result = ()
+                elif witness in ("focus-confirm", "focus-cancel"):
                     raster = pixels(0, stock, 320, edge-stock)
                     if not colored_outline(raster, x0, y0, x1, y1, stock):
                         raise SystemExit("no unique enclosing native focus ring on the target caption")
+                    others = boxes[:2] if witness == "focus-cancel" else boxes[2:]
+                    if len(others) != 2:
+                        raise SystemExit("other native review action has no exact caption")
+                    ox0 = min(box[0] for box in others)
+                    oy0 = min(box[1] for box in others)
+                    ox1 = max(box[0]+box[2] for box in others)
+                    oy1 = max(box[1]+box[3] for box in others)
+                    if colored_outline(raster, ox0, oy0, ox1, oy1, stock):
+                        raise SystemExit("both native review actions claim a focus contour")
                     result = ()
                 elif witness.startswith("audit-"):
                     ordinary = pixels(0, stock, 320, edge-stock)
@@ -896,11 +960,15 @@ held_confirm_rectangle() {
 held_stale_confirm() {
   phase='held Confirm: calibrate independent native keyboard focus with button up'
   race_state=up race_x=48 race_y=520
-  park && race_pointer && held_keyboard_review &&
-    race_key shift+Tab && wait_for 8 held_card focus-confirm &&
+  park && race_pointer && held_menu_open && seek_review_by_keyboard ||
+    fail 'Unsupported native focus witness: full-width Review contour was not measured.'
+  race_key space && wait_for 8 held_card focus-cancel && held_exact_root ||
+    fail 'The positively focused Review did not activate the full card with Cancel focused.'
+  printf '%s\n' 'Held Confirm: named native Review focus and actual keyboard activation verified.'
+  race_key shift+Tab && wait_for 8 held_card focus-confirm &&
     race_key Tab && wait_for 8 held_card focus-cancel && held_exact_root &&
     held_menu_close && held_exact_root ||
-    fail 'Unsupported native focus witness: positive Review/Confirm/Cancel keyboard traversal was not measured.'
+    fail 'Unsupported native focus witness: reversible exclusive Create/Cancel focus was not measured.'
   printf '%s\n' 'Held Confirm: independently painted keyboard focus in the exact native review.'
 
   phase='held Confirm: old complete card, interior press and new keyboard-only review'
@@ -921,6 +989,7 @@ held_stale_confirm() {
     fail 'Escape did not retire the old complete card while preserving the held gesture.'
   held_keyboard_review && held_confirm_rectangle ||
     fail 'Could not independently rearm and measure a fresh complete card by keyboard while still held.'
+  printf '%s\n' 'Held Confirm: fresh keyboard Review was independently verified before releasing Button1.'
   (( rect_l + 1 <= race_x && race_x <= rect_r - 2 && rect_t + 1 <= race_y && race_y <= rect_b - 2 )) &&
     held_exact_root ||
     fail 'The unchanged held pointer is not interior to the new Create caption.'
