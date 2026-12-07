@@ -177,7 +177,7 @@ uid = os.geteuid()
 flag = b"--bookmark-create-dir="
 private_path = os.fsencode(raw_store)
 private_marker = os.fsencode(Path(raw_store).parent.name)
-if not private_marker.startswith(b"bookmark-first-save-"):
+if not private_marker.startswith(b"bookmark-first-save-source-"):
     raise ValueError("unexpected scratch identifier")
 
 def read(path, limit=16_384):
@@ -257,8 +257,11 @@ PY
 }
 
 
-save_dir="$scratch/new"
-existing_dir="$scratch/existing"
+# The selected-path redaction marker must not also name the ordinary CEF
+# profile/TMPDIR root or its legitimate helper arguments.
+store_root=$(mktemp -d "$scratch/bookmark-first-save-source-XXXXXXXX")
+save_dir="$store_root/new"
+existing_dir="$store_root/existing"
 mkdir -m 700 -- "$save_dir" "$existing_dir"
 store_file() {
   python3 -I -B - "$1" "$2" "${3:-}" "$scratch/store-receipt" \
@@ -700,6 +703,7 @@ helper_ok() {
   return 1
 }
 wait_for 8 helper_ok || fail 'Could not prove the exact guarded helper argv boundary.'
+printf '%s\n' 'First bookmark save: exact private option absent from positively owned helper argv.'
 stage_review || fail 'Review did not show the full host, transport/port, warning and both actions.'
 stale_x=$hit_x
 stale_y=$hit_y
