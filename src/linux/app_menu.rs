@@ -759,12 +759,19 @@ impl AppMenu {
         let show = current.is_some();
         if let Some(enabled) = current {
             let (caption, label) = if enabled {
-                ("Tab suggestions: On", "Open-tab suggestions are on. Turn off.")
+                (
+                    "Tab suggestions: On",
+                    "Open-tab suggestions are on. Turn off.",
+                )
             } else {
-                ("Tab suggestions: Off", "Open-tab suggestions are off. Turn on.")
+                (
+                    "Tab suggestions: Off",
+                    "Open-tab suggestions are off. Turn on.",
+                )
             };
             let label = CefString::from(label);
-            self.tab_suggestions.set_text(Some(&CefString::from(caption)));
+            self.tab_suggestions
+                .set_text(Some(&CefString::from(caption)));
             self.tab_suggestions.set_accessible_name(Some(&label));
             self.tab_suggestions.set_tooltip_text(Some(&label));
         } else if self.tab_suggestions.has_focus() != 0 {
