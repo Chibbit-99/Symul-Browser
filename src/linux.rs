@@ -16,6 +16,9 @@ mod app_menu;
 mod appearance;
 mod blocked_attachment;
 mod bookmark_arguments;
+mod bookmark_create_intent;
+mod bookmark_create_worker;
+mod bookmark_save_panel;
 mod bookmark_startup;
 mod closed_pages;
 mod content_deck;
@@ -97,6 +100,12 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     let primary_bookmarks = bookmark_startup::load_preview(arguments.take_bookmarks()?.as_deref());
     #[cfg(test)]
     let primary_bookmarks = None;
+    #[cfg(not(test))]
+    let primary_bookmark_create = arguments
+        .take_bookmark_create()?
+        .map(bookmark_save_panel::Selection::open);
+    #[cfg(test)]
+    let primary_bookmark_create = None;
     let runtime = resource_directory()?;
     let profile = tempfile::Builder::new()
         .prefix("symul-profile-")
@@ -115,6 +124,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         &owners,
         primary_home,
         primary_bookmarks,
+        primary_bookmark_create,
     ));
     let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
     if arguments.with_cef_argv(|argc, argv| {
@@ -360,6 +370,7 @@ wrap_window_delegate! {
                 split_pointer_fixture::invalidate_pending(window);
             }
             if let Some(window) = window.as_deref() {
+                self.tabs.revoke_bookmark_create(window);
                 self.tabs.dismiss_work_picker(window);
             }
             self.tabs.clear_attachment_notice(window.as_deref());
@@ -378,6 +389,7 @@ wrap_window_delegate! {
                 if let Some(window) = window.as_deref() {
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
+                    self.tabs.dismiss_bookmark_create_review(window);
                     self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);
                 }
