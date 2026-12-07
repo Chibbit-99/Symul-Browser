@@ -213,17 +213,14 @@ fn surround_layout(concept: bool) -> BoxLayoutSettings {
 }
 
 pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) {
-    let (toolbar, field, text, border) = appearance.map_or((0, 0, None, 0), |colors| {
-        (
-            colors.toolbar,
-            colors.field,
-            Some(colors.text),
-            colors.border,
-        )
+    let (toolbar, text, border) = appearance.map_or((0, None, 0), |colors| {
+        (colors.toolbar, Some(colors.text), colors.border)
     });
     for (id, color) in [
         (TOOLBAR, toolbar),
-        (ADDRESS_SURROUND, field),
+        // Keep the inset container on the toolbar surface. The native
+        // editor remains solely responsible for its fill and focus border.
+        (ADDRESS_SURROUND, toolbar),
         (CONCEPT_TRAILING, toolbar),
         (CONCEPT_RULE, border),
     ] {
