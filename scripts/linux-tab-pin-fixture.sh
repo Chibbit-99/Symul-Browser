@@ -1,0 +1,595 @@
+#!/usr/bin/env bash
+# Native window-local Pin/Unpin acceptance under an authenticated private Xvfb.
+set -euo pipefail
+umask 077
+phase='owned fixture startup'
+fail() { printf 'Tab pin (%s): %s\n' "$phase" "$*" >&2; exit 1; }
+(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+[[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
+  fail 'Run with the ordinary unprivileged user.'
+[[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
+  fail 'An authenticated dedicated Xvfb display is required.'
+for name in python3 openbox xdotool timeout realpath mktemp tesseract xwininfo; do
+  command -v "$name" >/dev/null || fail 'A declared fixture dependency is unavailable.'
+done
+binary=$(realpath -e -- "$1") && lib=$(realpath -e -- "$2") &&
+  [[ $binary == /*/symul && -x $binary && $lib == /*/libcef.so && -f $lib ]] ||
+  fail 'Expected the ordinary build and exact CEF runtime path.'
+runtime=${lib%/*}
+[[ -f $runtime/resources.pak && -d $runtime/locales ]] || fail 'Incomplete pinned CEF resources.'
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+[[ -r $here/linux-offline-x11-ready.py ]] || fail 'The native readiness helper is unavailable.'
+
+python3 -I -B - <<'DISPLAY_CHECK' || fail 'Could not verify the exact private Xvfb owner.'
+import os
+from pathlib import Path
+
+def process(pid):
+    path = Path("/proc") / str(pid)
+    assert path.stat().st_uid == os.geteuid()
+    return path
+
+def argv(pid):
+    raw = (process(pid) / "cmdline").read_bytes()
+    assert 0 < len(raw) <= 8192 and raw.endswith(b"\0")
+    return raw[:-1].split(b"\0")
+
+def parent(pid):
+    return int((process(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+
+display = os.environ["DISPLAY"].split(".")[0].encode("ascii")
+auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
+assert auth.is_file() and auth.stat().st_uid == os.geteuid()
+pid = os.getppid()
+for _ in range(5):
+    if pid <= 1:
+        break
+    if any(Path(os.fsdecode(a)).name == "xvfb-run" for a in argv(pid)[:2]):
+        matches = []
+        found = (process(pid) / "task" / str(pid) / "children").read_text().split()
+        assert len(found) <= 16
+        for child in found:
+            try:
+                args = argv(int(child))
+            except FileNotFoundError:
+                continue
+            flags = tuple(zip(args, args[1:]))
+            if (Path(os.fsdecode(args[0])).name == "Xvfb" and display in args
+                    and b"-listen" not in args and (b"-nolisten", b"tcp") in flags
+                    and [Path(os.fsdecode(b)).resolve(strict=True) for a, b in flags
+                         if a == b"-auth"] == [auth]):
+                matches.append(child)
+        assert len(matches) == 1
+        break
+    pid = parent(pid)
+else:
+    raise SystemExit("missing bounded private Xvfb ancestry")
+if pid <= 1:
+    raise SystemExit("not in the isolated fixture process tree")
+DISPLAY_CHECK
+root_geometry=$(timeout -k 1s 2s xwininfo -root)
+grep -Eq '^[[:space:]]*Width:[[:space:]]+2304$' <<<"$root_geometry" &&
+  grep -Eq '^[[:space:]]*Height:[[:space:]]+900$' <<<"$root_geometry" ||
+  fail 'Use the exact 2304x900 private Xvfb with room for two disjoint native clients.'
+
+scratch=$(mktemp -d /tmp/symul-native-tab-pin-XXXXXXXX)
+browser='' server='' wm='' held_window=''
+cleanup() {
+  local rc=$? pid
+  trap - EXIT
+  # Release fixture-only input, never point into another display or session.
+  if [[ -n "$held_window" ]]; then xdo mouseup 1 2>/dev/null || true; fi
+  for pid in "$browser" "$server" "$wm"; do
+    [[ -n "$pid" ]] || continue
+    if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
+    for _ in {1..20}; do
+      if ! jobs -pr | grep -Fxq -- "$pid"; then break; fi
+      sleep 0.1
+    done
+    if jobs -pr | grep -Fxq -- "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  if (( rc )); then
+    printf 'Tab pin failed at %s.\n' "$phase" >&2
+    [[ ! -f "$scratch/paint-class.log" ]] || cat -- "$scratch/paint-class.log" >&2
+    [[ ! -f "$scratch/requests" ]] || wc -l <"$scratch/requests" >&2
+  fi
+  rm -rf -- "$scratch"
+  exit "$rc"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Do not emit profile arguments, routes, complete pixels or actual data bytes.
+timeout -k 2s 240s env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B \
+  "$here/linux-offline-x11-ready.py" start "$scratch/wm.ready" "$(type -P openbox)" \
+  >"$scratch/wm.log" 2>&1 &
+wm=$!
+wait_for() {
+  local end=$((SECONDS + $1)); shift
+  while (( SECONDS < end )); do
+    "$@" && return 0
+    sleep 0.15
+  done
+  return 1
+}
+owns_wm() {
+  local pid
+  [[ -s "$scratch/wm.ready" ]] && kill -0 "$wm" 2>/dev/null || return 1
+  read -r pid <"$scratch/wm.ready"
+  [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] &&
+    timeout -k 1s 3s env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B \
+      "$here/linux-offline-x11-ready.py" verify "$pid" >"$scratch/wm-verify.log" 2>&1
+}
+wait_for 20 owns_wm || fail 'Missing the exact private window manager.'
+
+xdo() { timeout -k 1s 3s xdotool "$@"; }
+owned() { [[ $(xdo getwindowpid "$1" 2>/dev/null) == "$browser" ]]; }
+at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus -f) == "$1" ]]; }
+front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
+key() {
+  local window=$1
+  shift
+  at "$window" && xdo key --clearmodifiers "$@"
+}
+point() {
+  local window=$1
+  at "$window" && xdo mousemove --window "$window" "$2" "$3" && at "$window" &&
+    xdo click 1 && xdo mousemove --window "$window" 48 520 && at "$window"
+}
+title() { owned "$1" && [[ $(xdo getwindowname "$1") == "Symul | $2" ]]; }
+find_title() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name "^Symul \| $1$" || true)
+  [[ ${#hits[@]} == 1 && ${hits[0]} =~ ^[1-9][0-9]*$ ]] && owned "${hits[0]}" || return 1
+  found=${hits[0]}
+}
+gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
+browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
+owners_are() {
+  local -a hits
+  mapfile -t hits < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul \|' || true)
+  [[ ${#hits[@]} == 2 ]] &&
+    [[ ( ${hits[0]} == "$primary" && ${hits[1]} == "$secondary" ) ||
+       ( ${hits[1]} == "$primary" && ${hits[0]} == "$secondary" ) ]] &&
+    owned "$primary" && owned "$secondary"
+}
+
+python3 -I -B - "$scratch" >"$scratch/server.log" 2>&1 <<'SERVER' &
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock
+import sys
+
+root = Path(sys.argv[1])
+log = root / "requests"
+log.touch(exist_ok=False)
+lock = Lock()
+routes = {
+    "/first": ("first", "First Page", "#1d7358"),
+    "/second": ("second", "Second Page", "#29689d"),
+    "/draft": ("draft", "Draft Page", "#5a365c"),
+    "/fourth": ("fourth", "Fourth Page", "#875038"),
+    "/fifth": ("fifth", "Fifth Page", "#415c38"),
+    "/sixth": ("sixth", "Sixth Page", "#6f4962"),
+    "/side": ("side", "Side Window", "#85473e"),
+}
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        correct = self.headers.get("Host") == f"127.0.0.1:{self.server.server_port}"
+        path, title, color = routes.get(self.path, ("unexpected", "Unexpected", "#601e25"))
+        if not correct:
+            path, title, color = "unexpected", "Unexpected", "#601e25"
+        with lock, log.open("a", encoding="ascii") as out:
+            print(path, file=out)
+        draft = """
+<a href="#edited" style="position:absolute;left:28px;top:170px;color:white">Open draft section</a>
+<input id="draft" aria-label="Synthetic draft" autocomplete="off">
+<script>
+const field = document.getElementById("draft"), wanted = "keep this pin draft";
+let reached = false, reads = 0;
+addEventListener("hashchange", event => {
+  if (!event.isTrusted) return;
+  if (location.hash === "#edited") {
+    reached = true;
+    document.documentElement.style.backgroundColor = "#38566a";
+    document.title = "Draft Section";
+  } else if (reached && location.hash === "" && field.value === wanted) {
+    document.documentElement.style.backgroundColor = "#5a365c";
+    document.title = "Draft Back Retained";
+  }
+});
+field.addEventListener("input", event => {
+  if (event.isTrusted && reached && field.value === wanted) document.title = "Draft Held";
+});
+addEventListener("keydown", event => {
+  if (!event.isTrusted || event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
+  if (event.key === "k" && event.target !== field && reached
+      && location.hash === "#edited" && field.value === wanted) {
+    document.title = "Draft Retained " + ++reads;
+  }
+});
+</script>
+""" if path == "draft" else ""
+        content = f"""<!doctype html><meta charset=utf-8><title>{title}</title>
+<link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
+<meta http-equiv=Content-Security-Policy content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:">
+<style>html {{background:{color}}} body {{margin:0;width:100%;height:100%;font:16px sans-serif}}
+#draft {{position:absolute;top:230px;left:28px;width:160px}}</style>
+<body tabindex="0">{draft}</body>""".encode("ascii")
+        self.send_response(200 if path != "unexpected" else 409)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(content)))
+        self.end_headers()
+        self.wfile.write(content)
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+    stage = root / "port.wait"
+    stage.write_text(str(server.server_port), encoding="ascii")
+    stage.replace(root / "port")
+    server.serve_forever()
+SERVER
+server=$!
+wait_for 8 test -s "$scratch/port" || fail 'Missing the private synthetic server.'
+port=$(cat -- "$scratch/port")
+[[ $port =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || fail 'Invalid loopback port.'
+root="http://127.0.0.1:$port"
+private="$scratch/browser"
+mkdir -m 700 -- "$private" "$private/home" "$private/tmp" "$private/cache" "$private/config" \
+  "$private/data" "$private/state" "$private/run"
+env -i PATH=/usr/bin:/bin HOME="$private/home" TMPDIR="$private/tmp" \
+  XDG_CACHE_HOME="$private/cache" XDG_CONFIG_HOME="$private/config" \
+  XDG_DATA_HOME="$private/data" XDG_STATE_HOME="$private/state" \
+  XDG_RUNTIME_DIR="$private/run" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+  LC_ALL=C.UTF-8 SYMUL_CHROME_THEME=light SYMUL_CEF_RESOURCES="$runtime" \
+  LD_LIBRARY_PATH="$runtime" LD_PRELOAD="$lib" "$binary" \
+  >"$scratch/browser.log" 2>&1 &
+browser=$!
+
+declare -a wanted_requests=()
+requests_exact() { printf '%s\n' "${wanted_requests[@]}" | cmp -s - "$scratch/requests"; }
+visit() {
+  local window=$1 route=$2 caption=$3 token=$4 wide=$5
+  key "$window" ctrl+l && key "$window" ctrl+a &&
+    at "$window" && xdo type --clearmodifiers "$root/$route" &&
+    key "$window" Return && wait_for 10 title "$window" "$caption" &&
+    wait_for 8 closed "$window" "$wide" "$token" || return 1
+  wanted_requests+=("$token")
+  requests_exact
+}
+open_tab() {
+  local window=$1
+  shift
+  key "$window" ctrl+t && wait_for 10 title "$window" Start && visit "$window" "$@"
+}
+
+
+paint() {
+  local window=$1
+  at "$window" &&
+    timeout -k 1s 10s python3 -I -B - "$@" 2>"$scratch/paint-class.log" <<'PAINT'
+import csv
+import ctypes as c
+import io
+import os
+import re
+import subprocess
+import sys
+
+raw_xid, raw_width, role, mode, *args = sys.argv[1:]
+xid, width = int(raw_xid), int(raw_width)
+expected = {"first":0x1D7358,"second":0x29689D,"draft":0x5A365C,"edited":0x38566A,
+            "fourth":0x875038,"fifth":0x415C38,"sixth":0x6F4962,"side":0x85473E}[role]
+if width not in (320, 719, 900) or not 0 < xid < 2**32:
+    raise SystemExit("invalid isolated native probe")
+x = c.CDLL("libX11.so.6")
+ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+x.XCloseDisplay.argtypes = [ptr]
+x.XGetGeometry.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(ii), c.POINTER(ii)] + [c.POINTER(uu)] * 4
+x.XGetGeometry.restype = ii
+x.XGetImage.argtypes, x.XGetImage.restype = [ptr, wid, ii, ii, uu, uu, wid, ii], ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
+x.XDestroyImage.argtypes = [ptr]
+x.XGetInputFocus.argtypes = [ptr, c.POINTER(wid), c.POINTER(ii)]
+x.XGetInputFocus.restype = ii
+x.XQueryTree.argtypes = [ptr,wid,c.POINTER(wid),c.POINTER(wid),c.POINTER(ptr),c.POINTER(uu)]
+x.XQueryTree.restype = ii
+x.XFree.argtypes = [ptr]
+x.XQueryPointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid)] + [c.POINTER(ii)] * 4 + [c.POINTER(uu)]
+x.XQueryPointer.restype = ii
+d = x.XOpenDisplay(None)
+if not d:
+    raise SystemExit("no private display")
+
+def sample(left, top, wide, height):
+    if not (0 <= left < left+wide <= width and 0 <= top < top+height <= 620):
+        raise SystemExit("fixture rectangle escaped its exact owned client")
+    img = x.XGetImage(d, xid, left, top, wide, height, wid(-1), 2)
+    if not img:
+        raise SystemExit("missing exact fixture raster")
+    try:
+        return [[x.XGetPixel(img, i, j) & 0xFFFFFF for i in range(wide)] for j in range(height)]
+    finally:
+        x.XDestroyImage(img)
+
+def solid(rgb):
+    return all(pixel == expected for line in rgb for pixel in line)
+
+def caption(left, top, wide, high, want):
+    rgb = sample(left, top, wide, high)
+    scale, pad = 4, 16
+    gray = [[(77*(p >> 16)+150*((p >> 8)&255)+29*(p&255)) >> 8 for p in line] for line in rgb]
+    levels = sorted(v for row in gray for v in row)
+    lo, hi = levels[len(levels)//200], levels[len(levels)*3//4]
+    if hi-lo < 24:
+        raise SystemExit("captured caption had no exact dark/light contrast")
+    out_width = wide*scale+2*pad
+    white = b"\xff"*out_width
+    rows = [white]*pad
+    for line in gray:
+        row = b"".join(bytes([max(0,min(255,(v-lo)*255//(hi-lo)))])*scale for v in line)
+        rows.extend([b"\xff"*pad+row+b"\xff"*pad]*scale)
+    rows.extend([white]*pad)
+    reply = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","--dpi","300","tsv"],
+                           input=f"P5\n{out_width} {len(rows)}\n255\n".encode("ascii")+b"".join(rows),
+                           capture_output=True, timeout=2, check=True, env={**os.environ,"OMP_THREAD_LIMIT":"1"})
+    words, boxes = [], []
+    for entry in csv.DictReader(io.StringIO(reply.stdout.decode("utf-8")), delimiter="\t"):
+        if entry["level"] != "5":
+            continue
+        tokens = re.findall(r"[a-z0-9]+", entry["text"].casefold())
+        if not tokens:
+            continue
+        words.extend(tokens)
+        px,py,pw,ph = (int(entry[k]) for k in ("left","top","width","height"))
+        boxes.append((px,py,pw,ph))
+    actual = " ".join(words)
+    if actual != want:
+        raise SystemExit(f"exact known caption did not match ({len(words)} tokens, expected {len(want.split())})")
+    x0,y0 = min(b[0] for b in boxes),min(b[1] for b in boxes)
+    x1,y1 = max(b[0]+b[2] for b in boxes),max(b[1]+b[3] for b in boxes)
+    if not (pad+scale <= x0 < x1 <= pad+(wide-1)*scale
+            and pad+scale <= y0 < y1 <= pad+(high-1)*scale):
+        raise SystemExit("known caption touched its independently bounded native crop")
+    return left+((x0+x1)//2-pad)//scale, top+((y0+y1)//2-pad)//scale
+ 
+
+try:
+    root, gx, gy, w, h, border, depth = wid(), ii(), ii(), uu(), uu(), uu(), uu()
+    focus, revert = wid(), ii()
+    if (not x.XGetGeometry(d,xid,*(c.byref(v) for v in (root,gx,gy,w,h,border,depth)))
+            or (w.value,h.value,depth.value) != (width,620,24)
+            or not x.XGetInputFocus(d,c.byref(focus),c.byref(revert)) or focus.value != xid):
+        raise SystemExit("owned native client geometry or focus changed")
+    if mode == "pointer":
+        qx,qy = map(int,args)
+        actual_root, child = wid(), wid()
+        rx,ry,lx,ly,mask = ii(),ii(),ii(),ii(),uu()
+        if (not x.XQueryPointer(d,xid,*(c.byref(v) for v in (actual_root,child,rx,ry,lx,ly,mask)))
+                or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,0)):
+            raise SystemExit("physical pointer is not at the owned native hit point")
+        ancestor = xid
+        for _ in range(6):
+            tree_root, parent, children, count = wid(), wid(), ptr(), uu()
+            if not x.XQueryTree(d,ancestor,*(c.byref(v) for v in (tree_root,parent,children,count))):
+                raise SystemExit("owned pointer ancestry unavailable")
+            if children:
+                x.XFree(children)
+            if tree_root.value != root.value or not parent.value:
+                raise SystemExit("unexpected pointer ancestry")
+            if parent.value == root.value:
+                break
+            ancestor = parent.value
+        else:
+            raise SystemExit("owned pointer ancestry exceeded its bound")
+        if (not x.XQueryPointer(d,root.value,*(c.byref(v) for v in (actual_root,child,rx,ry,lx,ly,mask)))
+                or child.value != ancestor):
+            raise SystemExit("physical pointer is above another native window")
+        raise SystemExit(0)
+
+    cols = (172 if width == 900 else 4,width-12)
+    edges = []
+    for col in cols:
+        rows = sample(col,0,8,400)
+        edges.append(next((y for y in range(40,391) if solid(rows[y:y+10])),None))
+    edge = edges[0]
+    if edge is None or edge != edges[1] or not all(solid(sample(col,608,8,8)) for col in cols):
+        raise SystemExit("same live content color not measured on both viewport sides")
+    if mode == "edge":
+        print(edge)
+        raise SystemExit(0)
+    base, count = map(int,args[:2])
+    if ((width == 900 and base != 83) or (width != 900 and not 85 <= base <= 88)
+            or not 0 <= count <= 6 or edge != base + (44 + 32*count if mode != "summary" else 0)):
+        raise SystemExit(f"unexpected chrome extent: base={base}, edge={edge}")
+    if mode in ("pin","focus"):
+        want = args[2]
+        if width != 900 or not count or want not in ("pin current tab","unpin current tab"):
+            raise SystemExit("invalid live Pin caption target")
+        hit = caption(15,base+8,124,26,want)
+        if mode == "focus":
+            blue = 0x0B57D0
+            roof = sample(15,base,121,5)
+            left = sample(3,base+10,9,18)
+            right = sample(139,base+10,9,18)
+            if not (any(row.count(blue) >= 108 for row in roof)
+                    and any(line.count(blue) >= 13 for line in zip(*left))
+                    and any(line.count(blue) >= 13 for line in zip(*right))):
+                raise SystemExit("native focus did not reach the exclusive Pin button rails")
+        print(*hit)
+    elif mode == "summary":
+        bands = ((137,11,2,12), (156,1,33,2))
+        if width != 900 or count or not all(
+                all(px == 0x0B57D0 for row in sample(*band) for px in row) for band in bands):
+            raise SystemExit("native summary focus was not restored")
+    elif mode == "search":
+        if width not in (320,719) or count != 1:
+            raise SystemExit("not the tested compact picker")
+        caption(8,base+8,136,26,"fourth")
+    elif mode != "open":
+        raise SystemExit("invalid native Pin probe")
+finally:
+    x.XCloseDisplay(d)
+PAINT
+}
+
+closed() {
+  local edge
+  edge=$(paint "$1" "$2" "$3" edge) || return 1
+  if [[ $2 == 900 ]]; then [[ $edge == 83 ]] || return 1
+  else [[ $edge =~ ^(85|86|87|88)$ ]] || return 1
+  fi
+  observed_base=$edge
+}
+open_picker() {
+  wait_for 8 closed "$1" "$2" "$3" || return 1
+  base=$observed_base
+  key "$1" ctrl+shift+a && wait_for 8 paint "$1" "$2" "$3" open "$base" "$4"
+}
+close_picker() { key "$1" Escape && wait_for 8 closed "$1" "$2" "$3"; }
+stable_hit() {
+  local first second
+  first=$(paint "$@") && [[ $first =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  sleep 0.10
+  second=$(paint "$@") && [[ $first == "$second" ]] || return 1
+  read -r hit_x hit_y <<<"$second"
+}
+page_key() {
+  local win=$1
+  shift
+  point "$win" 240 510 && key "$win" "$@"
+}
+resize() { at "$1" && xdo windowsize "$1" "$2" 620; }
+client_x() {
+  local raw
+  raw=$(timeout -k 1s 2s xwininfo -id "$1") &&
+    grep -Eq '^[[:space:]]*Map State:[[:space:]]+IsViewable$' <<<"$raw" &&
+    sed -n 's/^[[:space:]]*Absolute upper-left X:[[:space:]]*\([0-9]\+\)$/\1/p' <<<"$raw"
+}
+disjoint() {
+  local ax bx
+  owners_are && ax=$(client_x "$primary") && bx=$(client_x "$secondary") &&
+    [[ $ax =~ ^[0-9]{1,4}$ && $bx =~ ^[0-9]{1,4}$ ]] &&
+    (( ax + 900 <= bx && bx + 900 <= 2304 ))
+}
+select_slot() {
+  page_key "$primary" "ctrl+$1" &&
+    wait_for 8 title "$primary" "$2" && wait_for 8 closed "$primary" 900 "$3" &&
+    requests_exact
+}
+# Every ordinal must select the exact pre-existing title AND live painted color.
+order_is() {
+  local index=1 tab
+  local -a colors=(first second edited fourth fifth sixth)
+  local -a names=('First Page' 'Second Page' "$draft_title" 'Fourth Page' 'Fifth Page' 'Sixth Page')
+  for tab in "$@"; do
+    select_slot "$index" "${names[tab]}" "${colors[tab]}" || return 1
+    ((index+=1))
+  done
+}
+focus_restored() {
+  paint "$primary" 900 edited summary 83 0 && title "$primary" "$draft_title" && requests_exact
+}
+check_draft() {
+  local n=$1
+  page_key "$primary" k && wait_for 8 title "$primary" "Draft Retained $n" &&
+    wait_for 8 closed "$primary" 900 edited && requests_exact || return 1
+  draft_title="Draft Retained $n"
+}
+cap_stays() {
+  page_key "$primary" ctrl+t && sleep 0.35 && title "$primary" 'Sixth Page' &&
+    wait_for 8 closed "$primary" 900 sixth && requests_exact
+}
+
+phase='six distinct committed tabs and a non-last current live draft'
+wait_for 24 find_title Start || fail 'Ordinary primary Start client not found.'
+primary=$found
+front "$primary" && xdo windowmove "$primary" 12 55 && resize "$primary" 900 &&
+  visit "$primary" first 'First Page' first 900 || fail 'Native first tab did not load exactly once.'
+routes=(second draft fourth fifth sixth)
+names=('Second Page' 'Draft Page' 'Fourth Page' 'Fifth Page' 'Sixth Page')
+for i in "${!routes[@]}"; do
+  open_tab "$primary" "${routes[i]}" "${names[i]}" "${routes[i]}" 900 ||
+    fail 'A native tab failed its distinct page paint or exact request ledger.'
+done
+cap_stays && select_slot 3 'Draft Page' draft ||
+  fail 'The original non-last ordinal and six-tab cap were not established.'
+point "$primary" 218 "$((observed_base+179))" &&
+  wait_for 8 title "$primary" 'Draft Section' && wait_for 8 closed "$primary" 900 edited &&
+  requests_exact && point "$primary" 310 "$((observed_base+239))" &&
+  at "$primary" && xdo type --clearmodifiers 'keep this pin draft' &&
+  wait_for 8 title "$primary" 'Draft Held' && requests_exact ||
+  fail 'Trusted form draft and physical same-document history were not established.'
+draft_title='Draft Held'
+
+phase='two distinct managed and disjoint native clients of the same ordinary process'
+page_key "$primary" ctrl+n && wait_for 12 find_title Start ||
+  fail 'Stock secondary window did not open.'
+secondary=$found
+[[ $primary != "$secondary" ]] && owners_are && front "$secondary" &&
+  xdo windowmove "$secondary" 1110 55 && resize "$secondary" 900 &&
+  wait_for 8 disjoint && visit "$secondary" side 'Side Window' side 900 ||
+  fail 'Two distinct owned native rectangles did not settle.'
+
+phase='physical pointer pin while picker filters away the actual current tab'
+front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 &&
+  at "$primary" && xdo type --clearmodifiers Fourth &&
+  wait_for 8 stable_hit "$primary" 900 edited pin "$base" 1 'pin current tab' &&
+  at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
+  paint "$primary" 900 edited pointer "$hit_x" "$hit_y" && requests_exact &&
+  xdo click 1 && wait_for 8 focus_restored && check_draft 1 ||
+  fail 'Real pointer Pin, current draft or summary focus did not survive.'
+order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited ||
+  fail 'Pinned order changed the wrong tab, another relation, the cap, or the ledger.'
+
+phase='secondary picker has an independent unpinned first tab'
+front "$secondary" && title "$secondary" 'Side Window' && open_picker "$secondary" 900 side 1 &&
+  wait_for 8 stable_hit "$secondary" 900 side pin "$base" 1 'pin current tab' &&
+  close_picker "$secondary" 900 side && requests_exact && disjoint ||
+  fail 'Second native owner inherited pin state or lost its independent source.'
+
+phase='at each actual compact width, focused Search occupies the absent Pin control band'
+front "$primary" && title "$primary" "$draft_title" || fail 'Primary lost the original pinned page.'
+for width in 719 320; do
+  resize "$primary" "$width" && open_picker "$primary" "$width" edited 6 &&
+    at "$primary" && xdo type --clearmodifiers Fourth &&
+    wait_for 8 paint "$primary" "$width" edited search "$base" 1 &&
+    close_picker "$primary" "$width" edited && title "$primary" "$draft_title" &&
+    requests_exact || fail 'Compact picker changed the focused Search geometry or committed source.'
+done
+
+phase='exact physical keyboard Unpin control receives Space only after two focus witnesses'
+resize "$primary" 900 && open_picker "$primary" 900 edited 6 &&
+  key "$primary" shift+Tab &&
+  wait_for 8 stable_hit "$primary" 900 edited focus "$base" 6 'unpin current tab' &&
+  title "$primary" "$draft_title" && requests_exact &&
+  key "$primary" space && wait_for 8 focus_restored && check_draft 2 ||
+  fail 'Real keyboard Unpin, restored summary focus or the same form did not survive.'
+# Unpin inserts first in the remaining band; here no other tab was pinned.
+order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited &&
+  open_picker "$primary" 900 edited 6 &&
+  wait_for 8 stable_hit "$primary" 900 edited pin "$base" 6 'pin current tab' &&
+  close_picker "$primary" 900 edited ||
+  fail 'Unpin did not clear actual pin state while keeping the exact strip and cap.'
+
+phase='real native Back to previously painted same-document section, no cache or refetch'
+page_key "$primary" alt+Left &&
+  wait_for 10 title "$primary" 'Draft Back Retained' &&
+  wait_for 8 closed "$primary" 900 draft &&
+  requests_exact && title "$secondary" 'Side Window' && disjoint ||
+  fail 'Real Back, draft, previous paint, owner, or exact request ledger was lost.'
+
+phase='normal close of the two exact owned windows'
+front "$secondary" && key "$secondary" alt+F4 && wait_for 12 gone "$secondary" &&
+  title "$primary" 'Draft Back Retained' && front "$primary" &&
+  key "$primary" alt+F4 && wait_for 16 browser_gone && owns_wm && gone "$primary" ||
+  fail 'Exact ordinary clients did not close independently and normally.'
+wait "$browser" || fail 'Exact ordinary browser process failed to exit cleanly.'
+browser=''
+requests_exact || fail 'Exact seven requests changed through normal close.'
+echo 'Native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, real retained form and same-document Back, stock 719/320 Search, independent window, no extra GETs.'
