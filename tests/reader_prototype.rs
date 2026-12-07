@@ -7,9 +7,9 @@
 //! not Symul's native Reader and satisfies none of the four acceptance
 //! scenarios; those placeholders stay skipped in `tests/reader_acceptance.rs`.
 //!
-//! Dot's `reader_preferences` model is compiled in verbatim through `#[path]`
-//! (the same pattern `session_site_policy` uses for `eligible_site`): this
-//! prototype consumes the model and must never grow a competing copy of it.
+//! The portable Reader article admission and preferences modules are included
+//! through `#[path]`. The prototype uses their existing boundaries rather than
+//! maintaining a second text validator, escape function or preference model.
 
 // Dot's model, verbatim. Only the value-level preference API is exercised
 // here; the update/owner surface (readers, patches) stays intentionally
@@ -18,6 +18,10 @@
 #[path = "../crates/symul-content-primitives/src/reader_preferences.rs"]
 mod reader_preferences;
 
+#[path = "../crates/symul-content-primitives/src/reader_article.rs"]
+mod reader_article;
+
+use reader_article::{ArticleError, ReaderArticle};
 use reader_preferences::{
     LineLength, PageColor, ProfileReader, ReaderPreferences, ResolvedPageColor, TextSize, Typeface,
     WindowContrast,
@@ -31,15 +35,10 @@ const READER_CSP: &str =
 
 /// The already-supplied synthetic article: plain structured text handed to
 /// the prototype by its caller — never scraped out of a live page.
-struct SyntheticArticle {
-    title: &'static str,
-    paragraphs: &'static [&'static str],
-}
-
-fn sample_article() -> SyntheticArticle {
-    SyntheticArticle {
-        title: "Notes on steady work",
-        paragraphs: &[
+fn sample_article() -> ReaderArticle<'static> {
+    ReaderArticle::admit(
+        "Notes on steady work",
+        &[
             "A quiet workshop keeps its rhythm: tools return to their hooks before the \
              next task begins.",
             "A reading surface deserves the same discipline: supply the text, choose \
@@ -47,7 +46,8 @@ fn sample_article() -> SyntheticArticle {
             "Raw markup stays literal: <em>emphasis</em>, \"quotes\", and an ampersand \
              & nothing else.",
         ],
-    }
+    )
+    .expect("the fixed fixture stays within the portable admission boundary")
 }
 
 /// The prototype: an in-memory preference owner plus a pure render step. It
@@ -68,10 +68,19 @@ impl ReaderPrototype {
         self.profile.snapshot()
     }
 
-    /// Renders the supplied article with the stored preferences applied. The
-    /// environment's contrast only resolves `FollowWindow`; it never changes
-    /// the declared choice.
-    fn render(&self, article: &SyntheticArticle, window: WindowContrast) -> String {
+    fn render_supplied(
+        &self,
+        title: &str,
+        paragraphs: &[&str],
+        window: WindowContrast,
+    ) -> Result<String, ArticleError> {
+        let article = ReaderArticle::admit(title, paragraphs)?;
+        Ok(self.render(&article, window))
+    }
+
+    /// Renders only admitted article text with the stored preferences applied.
+    /// Window contrast resolves `FollowWindow` without changing that choice.
+    fn render(&self, article: &ReaderArticle<'_>, window: WindowContrast) -> String {
         let preferences = self.preferences();
         let typeface = typeface_marker(preferences.typeface);
         let size = size_marker(preferences.size);
@@ -82,11 +91,12 @@ impl ReaderPrototype {
         let resolved = preferences.resolved_page_color(window);
         let resolved_color = resolved_marker(resolved);
         let (background, foreground, scheme) = color_pair(resolved);
-        let title = escape_html(article.title);
+        // These typed values go only into the fixed title, heading and
+        // paragraph text nodes below; preferences alone select the attributes.
+        let title = article.title_text();
         let paragraphs: String = article
-            .paragraphs
-            .iter()
-            .map(|paragraph| format!("      <p>{}</p>\n", escape_html(paragraph)))
+            .paragraph_text()
+            .map(|text| format!("      <p>{text}</p>\n"))
             .collect();
 
         format!(
@@ -206,13 +216,6 @@ fn color_pair(resolved: ResolvedPageColor) -> (&'static str, &'static str, &'sta
     }
 }
 
-fn escape_html(text: &str) -> String {
-    text.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-}
-
 fn attribute(rendered: &str, name: &str) -> String {
     let needle = format!("{name}=\"");
     let start = rendered
@@ -258,6 +261,50 @@ fn the_supplied_article_is_rendered_as_escaped_text_under_the_strict_reader_csp(
     assert!(rendered.contains(&csp_meta));
     assert!(!rendered.contains("href="));
     assert!(!rendered.contains("src="));
+}
+
+#[test]
+fn supplied_closing_tags_cannot_change_the_fixed_title_heading_or_paragraphs() {
+    let reader = ReaderPrototype::new(ReaderPreferences::default());
+    let title = "</title><script>trap()</script></h1> \"title\" & text";
+    let paragraphs = [
+        "</p><img src='trap.png'><p>paragraph",
+        "Plain text: <a href='https://invalid.example/'>link</a> & already &lt;b&gt;",
+    ];
+    let html = reader
+        .render_supplied(title, &paragraphs, WindowContrast::Light)
+        .expect("the synthetic article is valid plain text");
+
+    let expected_title = concat!(
+        "&lt;/title&gt;&lt;script&gt;trap()&lt;/script&gt;",
+        "&lt;/h1&gt; &quot;title&quot; &amp; text"
+    );
+    assert!(html.contains(&format!("<title>{expected_title}</title>")));
+    assert!(html.contains(&format!("<h1>{expected_title}</h1>")));
+    assert!(html.contains("<p>&lt;/p&gt;&lt;img src=&#39;trap.png&#39;&gt;&lt;p&gt;paragraph</p>"));
+    let expected_paragraph = concat!(
+        "<p>Plain text: &lt;a href=&#39;https://invalid.example/&#39;&gt;",
+        "link&lt;/a&gt; &amp; already &amp;lt;b&amp;gt;</p>"
+    );
+    assert!(html.contains(expected_paragraph));
+    assert_eq!(html.matches("</title>").count(), 1);
+    assert_eq!(html.matches("</h1>").count(), 1);
+    assert_eq!(html.matches("<p>").count(), 2);
+    assert_eq!(html.matches("</p>").count(), 2);
+    assert!(!html.contains("<script"));
+    assert!(!html.contains("<img"));
+    assert!(!html.contains("<a href"));
+}
+
+#[test]
+fn an_invalid_supplied_paragraph_returns_the_typed_error_not_partial_html() {
+    let reader = ReaderPrototype::new(ReaderPreferences::default());
+    let oversized = "x".repeat(2_049);
+    let paragraphs = ["An admitted-looking prefix", oversized.as_str()];
+    assert_eq!(
+        reader.render_supplied("An article", &paragraphs, WindowContrast::Light),
+        Err(ArticleError::ParagraphTooLong(1))
+    );
 }
 
 #[test]
@@ -429,11 +476,13 @@ fn render_is_a_pure_function_that_never_mutates_the_stored_preferences() {
     assert_eq!(prototype.preferences(), preferences);
 
     // Swapping the supplied article changes the body, never the look.
-    let other = SyntheticArticle {
-        title: "Second article",
-        paragraphs: &["Different words entirely."],
-    };
-    let rerendered = prototype.render(&other, WindowContrast::Light);
+    let rerendered = prototype
+        .render_supplied(
+            "Second article",
+            &["Different words entirely."],
+            WindowContrast::Light,
+        )
+        .expect("the second fixture is valid plain text");
     assert_ne!(first, rerendered);
     assert!(rerendered.contains("<h1>Second article</h1>"));
     assert_eq!(
