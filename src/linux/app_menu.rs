@@ -13,7 +13,7 @@ use super::{
     bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
     bookmark_startup::BookmarkPreview,
     focus_timer, tab_audio,
-    tabs::Tabs,
+    tabs::{OpenPageTarget, Tabs},
 };
 
 mod about;
@@ -48,6 +48,8 @@ const RECENT_WIDTH: i32 = 136;
 const RECENT_CLIENT_MIN: i32 = 456;
 const TAB_ORDER_WIDTH: i32 = 112;
 const TAB_ORDER_CLIENT_MIN: i32 = 560;
+const OPEN_PAGE_WIDTH: i32 = 160;
+pub(super) const OPEN_PAGE_CLIENT_MIN: i32 = 600;
 pub(super) const TAB_ORDER_DIRECTIONS: [TabMove; 2] = [TabMove::Earlier, TabMove::Later];
 
 #[derive(Clone, Copy)]
@@ -95,6 +97,13 @@ enum BookmarkSlot {
 }
 
 #[derive(Clone)]
+struct OpenPageControl {
+    view: LabelButton,
+    target: OpenPageTarget,
+    epoch: u64,
+}
+
+#[derive(Clone)]
 pub(super) struct AppMenu {
     trigger: LabelButton,
     panel: Panel,
@@ -113,6 +122,8 @@ pub(super) struct AppMenu {
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
     tab_order: [LabelButton; 2],
     order_targets: Rc<Cell<[Option<TabOrderTarget>; 2]>>,
+    open_page: Rc<RefCell<Option<OpenPageControl>>>,
+    open_page_epoch: Rc<Cell<u64>>,
     tabs: Weak<Tabs>,
     appearance: ChromeAppearance,
 }
@@ -318,6 +329,8 @@ impl AppMenu {
             audio_target,
             tab_order,
             order_targets,
+            open_page: Rc::new(RefCell::new(None)),
+            open_page_epoch: Rc::new(Cell::new(0)),
             tabs,
             appearance,
         })
@@ -379,6 +392,7 @@ impl AppMenu {
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
         self.open_bookmark_create(window);
+        self.attach_open_page_copy(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
         self.paint();
         window.layout();
@@ -388,6 +402,7 @@ impl AppMenu {
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // Also revoke any stale registration when the panel is already hidden.
+        self.revoke_open_page_copy();
         window.remove_accelerator(CLOSE_MENU);
         self.audio_target.set(None);
         self.order_targets.set([None; 2]);
@@ -413,6 +428,118 @@ impl AppMenu {
             self.trigger.request_focus();
         }
         true
+    }
+
+    fn attach_open_page_copy(&self, window: &Window) {
+        // A fresh Menu presentation creates a different button. Remove the
+        // retired View only from the separate Menu toggle's call, not its press.
+        let retired = self.open_page.replace(None);
+        if let Some(retired) = retired {
+            self.rows[2].remove_child_view(Some(&mut View::from(&retired.view)));
+        }
+        if window.client_area_bounds_in_screen().width < OPEN_PAGE_CLIENT_MIN
+            || self.bookmarks.borrow().is_some()
+        {
+            return;
+        }
+        let epoch = self.open_page_epoch.get();
+        if epoch == u64::MAX {
+            return;
+        }
+        let Some(target) = self
+            .tabs
+            .upgrade()
+            .and_then(|tabs| tabs.open_page_target(window))
+        else {
+            return;
+        };
+        let mut delegate = OpenPageButton::new(self.tabs.clone(), target, epoch);
+        let Some(view) = label_button_create(
+            Some(&mut delegate),
+            Some(&CefString::from("Open page in new tab")),
+        ) else {
+            return;
+        };
+        view.set_accessible_name(Some(&CefString::from("Open page in new tab")));
+        view.set_tooltip_text(Some(&CefString::from("Load this address in a fresh tab")));
+        view.set_focusable(1);
+        view.set_enabled(0);
+        view.set_visible(0);
+        if self.open_page_epoch.get() != epoch || !self.is_open() {
+            return;
+        }
+        *self.open_page.borrow_mut() = Some(OpenPageControl {
+            view: view.clone(),
+            target,
+            epoch,
+        });
+        // 417px of existing controls + 6px gap + 160px, with headroom.
+        self.rows[2].add_child_view(Some(&mut View::from(&view)));
+        if self.open_page_epoch.get() == epoch
+            && self.is_open()
+            && window.is_active() != 0
+            && self
+                .tabs
+                .upgrade()
+                .is_some_and(|tabs| tabs.open_page_target(window) == Some(target))
+        {
+            view.set_visible(1);
+            if self.open_page_epoch.get() == epoch {
+                view.set_enabled(1);
+            }
+        }
+    }
+
+    pub(super) fn revoke_open_page_copy(&self) {
+        self.open_page_epoch
+            .set(self.open_page_epoch.get().saturating_add(1));
+        let control = self.open_page.borrow().as_ref().cloned();
+        if let Some(control) = control {
+            control.view.set_enabled(0);
+            control.view.set_visible(0);
+        }
+    }
+
+    pub(super) fn owns_open_page_copy(
+        &self,
+        window: &Window,
+        button: &Button,
+        target: OpenPageTarget,
+        epoch: u64,
+    ) -> bool {
+        let Some(control) = self.open_page.borrow().as_ref().cloned() else {
+            return false;
+        };
+        if epoch == u64::MAX
+            || self.open_page_epoch.get() != epoch
+            || control.epoch != epoch
+            || control.target != target
+            || !self.is_open()
+            || self.panel.is_drawn() == 0
+            || window.is_active() == 0
+            || window.client_area_bounds_in_screen().width < OPEN_PAGE_CLIENT_MIN
+            || button.is_valid() == 0
+            || button.is_drawn() == 0
+            || button.is_enabled() == 0
+        {
+            return false;
+        }
+        let Some(mut parent) = button.parent_view() else {
+            return false;
+        };
+        let Some(mut owner) = self.panel.window().map(|owner| View::from(&owner)) else {
+            return false;
+        };
+        window.is_same(Some(&mut owner)) != 0
+            && self.rows[2].is_same(Some(&mut parent)) != 0
+            && control.view.is_same(Some(&mut View::from(button))) != 0
+    }
+
+    pub(super) fn remains_closed_after_open_page_copy(&self, epoch: u64) -> bool {
+        !self.is_open()
+            && epoch
+                .checked_add(1)
+                .is_some_and(|closed| self.open_page_epoch.get() == closed)
     }
 
     fn create_panel(&self) -> Option<SavePanel> {
@@ -661,6 +788,10 @@ impl AppMenu {
         self.appearance.apply_tab(&self.history, false);
         self.appearance.apply_tab(&self.close_tab, false);
         self.appearance.apply_tab(&self.focus_timer, false);
+        let control = self.open_page.borrow().as_ref().cloned();
+        if let Some(control) = control {
+            self.appearance.apply_tab(&control.view, false);
+        }
         self.appearance.apply_tab(&self.recent, false);
         self.appearance.apply_tab(&self.new_window, false);
         self.appearance.apply_tab(&self.page_audio, false);
@@ -868,6 +999,33 @@ wrap_button_delegate! {
                 && let Some(window) = button.window()
             {
                 tabs.open_recent_from_menu(&window, button);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct OpenPageButton {
+        tabs: Weak<Tabs>,
+        target: OpenPageTarget,
+        epoch: u64,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: OPEN_PAGE_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.queue_open_page_copy(&window, button, self.target, self.epoch);
             }
         }
     }

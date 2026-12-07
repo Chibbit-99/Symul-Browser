@@ -76,6 +76,15 @@ pub(super) struct PageWindowSource {
     generation: u64,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) struct OpenPageTarget {
+    tab: TabId,
+    browser_id: i32,
+    ticket: BrowserTicket,
+    document: u64,
+    generation: u64,
+}
+
 #[derive(Default)]
 struct PageWindowCloseQueue {
     serial: Cell<u64>,
@@ -223,6 +232,7 @@ pub(super) struct Tabs {
     browsers: RefCell<HashSet<TabId>>,
     tab_closes: RefCell<HashMap<TabId, TabClose>>,
     window_close_from_page: PageWindowCloseQueue,
+    open_page_pending: Cell<bool>,
     closed_pages: RefCell<ClosedPages>,
     status_tab: Cell<Option<TabId>>,
     page_status: RefCell<PageStatus>,
@@ -949,6 +959,147 @@ impl Tabs {
         let _ = self.move_active_tab(window, shown.tab, direction);
     }
 
+    fn with_open_page_address<T>(
+        &self,
+        window: &Window,
+        accept: impl FnOnce(OpenPageTarget, &str) -> Option<T>,
+    ) -> Option<T> {
+        if currently_on(ThreadId::UI) == 0
+            || self.destroyed.get()
+            || window.is_valid() == 0
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+            || window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN
+            || self.views.try_borrow().ok()?.len() >= MAX_TABS
+            || self.browsers.try_borrow().ok()?.len() >= MAX_TABS
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+        {
+            return None;
+        }
+        let (owner, browser_id) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        let tab = {
+            let model = self.model.try_borrow().ok()?;
+            if model.switcher_view().is_some() {
+                return None;
+            }
+            model.view(u32::MAX).active?
+        };
+        let generation = self.link_generation.get();
+        if generation == 0 || generation == u64::MAX {
+            return None;
+        }
+        let (view, ticket, receipt) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == tab)?;
+            (live.view.clone(), live.ticket?, live.site_receipt.clone())
+        };
+        let browser = view.browser()?;
+        let mut actual = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        if !owner.has_browser(ticket, browser_id)
+            || browser.is_valid() == 0
+            || actual.is_valid() == 0
+            || browser.identifier() != browser_id
+            || browser.is_same(Some(&mut actual)) == 0
+        {
+            return None;
+        }
+        receipt.with_plain_page_address(&browser, |document, address| {
+            let still_current = {
+                let views = self.views.try_borrow().ok()?;
+                let live = views.iter().find(|live| live.id == tab)?;
+                live.ticket == Some(ticket) && live.site_receipt.same_bookmark_stamp(&receipt)
+            };
+            if !still_current
+                || self.link_generation.get() != generation
+                || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(tab)
+                || self.normal_window_request_source(window)?.1 != browser_id
+            {
+                return None;
+            }
+            accept(
+                OpenPageTarget {
+                    tab,
+                    browser_id,
+                    ticket,
+                    document,
+                    generation,
+                },
+                address,
+            )
+        })
+    }
+
+    pub(super) fn open_page_target(&self, window: &Window) -> Option<OpenPageTarget> {
+        self.with_open_page_address(window, |target, _| Some(target))
+    }
+
+    pub(super) fn revoke_open_page_copy(&self, window: &Window) {
+        if self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.owns(window))
+            && let Some(menu) = self.menu()
+        {
+            menu.revoke_open_page_copy();
+        }
+    }
+
+    pub(super) fn queue_open_page_copy(
+        self: &Rc<Self>,
+        window: &Window,
+        button: &Button,
+        target: OpenPageTarget,
+        epoch: u64,
+    ) {
+        if !self
+            .menu()
+            .is_some_and(|menu| menu.owns_open_page_copy(window, button, target, epoch))
+            || self.open_page_target(window) != Some(target)
+            || self.open_page_pending.replace(true)
+        {
+            return;
+        }
+        let mut task = OpenPageCopy::new(Rc::downgrade(self), button.clone(), target, epoch);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.open_page_pending.set(false);
+        }
+    }
+
+    fn finish_open_page_copy(self: &Rc<Self>, button: &Button, target: OpenPageTarget, epoch: u64) {
+        if !self.open_page_pending.replace(false) {
+            return;
+        }
+        let Some((window, browser_id)) = self.normal_window_source() else {
+            return;
+        };
+        let Some(menu) = self.menu() else {
+            return;
+        };
+        if browser_id != target.browser_id
+            || !menu.owns_open_page_copy(&window, button, target, epoch)
+            || self.open_page_target(&window) != Some(target)
+            || !menu.close(&window, false)
+        {
+            return;
+        }
+        // Keep the URL out of UI state and tasks. Closing can re-enter Views,
+        // so qualify the same document again after the Menu has closed.
+        let _ = self.with_open_page_address(&window, |current, address| {
+            if current == target && menu.remains_closed_after_open_page_copy(epoch) {
+                self.open_after_menu_closed(&window, address)
+            } else {
+                None
+            }
+        });
+    }
+
     pub(super) fn request_normal_window_from_page(
         &self,
         window: &Window,
@@ -1226,6 +1377,10 @@ impl Tabs {
 
     fn open(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
         self.dismiss_menu(window);
+        self.open_after_menu_closed(window, address)
+    }
+
+    fn open_after_menu_closed(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
         if !self.can_open_tab() {
             return None;
         }
@@ -2354,6 +2509,7 @@ impl Tabs {
             let window = navigation::window_for_browser(Some(browser));
             self.clear_attachment_notice(window.as_ref());
             if let Some(window) = &window {
+                self.revoke_open_page_copy(window);
                 self.dismiss_bookmark_create_review(window);
                 self.dismiss_work_picker(window);
             }
@@ -2621,6 +2777,9 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        if window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN {
+            self.revoke_open_page_copy(window);
+        }
         navigation::window_resized(window);
         self.dismiss_bookmark_create_review(window);
         if !focus_timer::fits(window)
@@ -2717,6 +2876,23 @@ wrap_button_delegate! {
                 (self.tabs.upgrade(), button.and_then(|button| button.window()))
             {
                 tabs.activate(&window, self.id);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct OpenPageCopy {
+        tabs: Weak<Tabs>,
+        button: Button,
+        target: OpenPageTarget,
+        epoch: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_open_page_copy(&self.button, self.target, self.epoch);
             }
         }
     }
