@@ -20,6 +20,63 @@ PHASE = "authenticate private display"
 DETAIL = "waiting for isolated native witness"
 
 
+def known_info_caption(items):
+    """Finite synthetic caption classes, never include observed OCR strings."""
+    return {
+        ("page", "app", "info"): "exact-three",
+        ("page", "appinfo"): "joined-tail",
+        ("pageapp", "info"): "joined-front",
+        ("page", "app"): "missing-final-word",
+        ("page", "info"): "missing-middle-word",
+        ("app", "info"): "missing-first-word",
+        ("page", "8", "app", "info"): "ampersand-as-eight",
+        ("page", "and", "app", "info"): "spelled-connector",
+        (): "none",
+    }.get(tuple(items), f"unclassified-{min(len(items), 9)}-tokens")
+
+
+def calibrated_caption(crop):
+    # Same bounded grayscale, fourfold scale, white border and OCR mode used
+    # by the existing native About version regression. Diagnostic only.
+    gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
+            for row in crop]
+    values = sorted(value for row in gray for value in row)
+    low, high = values[len(values) // 200], values[len(values) * 3 // 4]
+    if high - low < 32:
+        return "unreadable-contrast"
+    scale, pad = 4, 16
+    width = len(gray[0]) * scale + 2 * pad
+    rows = [b"\xff" * width] * pad
+    for row in gray:
+        mono = bytes(max(0, min(255, (p-low)*255//(high-low))) for p in row)
+        expanded = b"\xff" * pad + b"".join(bytes([p]) * scale for p in mono) + b"\xff" * pad
+        rows.extend([expanded] * scale)
+    rows.extend([b"\xff" * width] * pad)
+    header = f"P5\n{width} {len(rows)}\n255\n".encode("ascii")
+    done = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7",
+                           "--dpi", "300"], input=header+b"".join(rows),
+                          capture_output=True, check=True, timeout=4,
+                          env={**os.environ, "OMP_THREAD_LIMIT": "1"})
+    return known_info_caption(re.findall(r"[a-z0-9]+", done.stdout.decode("utf-8").lower()))
+
+
+def slot_ink(crop):
+    # 112x30 exact stock button, before pointer/keyboard focus is moved there.
+    # Original sampled crop is [5,107) x [4,26) within this native slot.
+    assert len(crop) == 30 and all(len(row) == 112 for row in crop)
+    ink = [(x, y) for y, row in enumerate(crop) for x, p in enumerate(row)
+           if max((p >> 16) & 255, (p >> 8) & 255, p & 255) < 156]
+    if not ink:
+        return "no-dark-ink"
+    xs, ys = zip(*ink)
+    guards = {
+        key for x, y in ink for key, hit in
+        (("left", x < 5), ("right", x >= 107), ("top", y < 4), ("bottom", y >= 26))
+        if hit
+    }
+    return f"ink x={min(xs)}..{max(xs)} y={min(ys)}..{max(ys)} guards={','.join(sorted(guards)) or 'none'}"
+
+
 class Source(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -184,8 +241,19 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                     stage("stock menu existed; exact owner/title lost before slot paint")
                     return False
                 actual = words(win, 131, base+7, 102, 22)
-                stage(f"stock menu exists; native info caption probe returned {len(actual)} tokens")
-                return actual == ["page", "app", "info"]
+                if actual == ["page", "app", "info"]:
+                    return True
+                # Whole slot is exact and still inside the owned row. The
+                # alternate readings explain failure only; they approve nothing.
+                if edge(win, title) != menu:
+                    stage("stock menu changed before isolated slot re-capture")
+                    return False
+                crop = frame.capture(win, width, 126, base+3, 112, 30)
+                inner = [row[5:107] for row in crop[4:26]]
+                stage(f"slot original={known_info_caption(actual)}, "
+                      f"calibrated-inner={calibrated_caption(inner)}, "
+                      f"calibrated-112px={calibrated_caption(crop)}; {slot_ink(crop)}")
+                return False
 
             wait(exact_slot)
             return base, menu
