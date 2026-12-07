@@ -342,9 +342,10 @@ scope_point() {
 observe_held_result() {
   if words "$first" "$base" 1 'moved to folder'; then
     held_result=moved
-  elif move_word "$first" "$base" filelink ||
-       words "$first" "$base" 1 'cleared when this window closes'; then
-    held_result=ready
+  elif move_word "$first" "$base" filelink; then
+    held_result=still_armed
+  elif words "$first" "$base" 1 'cleared when this window closes'; then
+    held_result=revoked
   else
     return 1
   fi
@@ -372,6 +373,12 @@ front "$other" && title "$other" 'Choice Second' && held_point && at "$other" ||
 
 phase=held_original_reactivation
 front "$first" && title "$first" 'Choice Source' && held_point && at "$first" || fail
+
+phase=held_original_revoked_before_release
+# Positive original full-width status replaces the retired control while
+# Button1 is still down. This observes the native shelf, not only X11 focus.
+wait_for 8 words "$first" "$base" 1 'cleared when this window closes' &&
+  edge "$first" "$((base+118))" && held_point && at "$first" || fail
 
 phase=held_original_release
 # The second window is no longer active; the original point has not moved
@@ -404,15 +411,17 @@ unfiled_scope=$scope_result
 
 case "$held_result:$folder_scope:$unfiled_scope" in
   moved:named:empty) phase=held_stale_move_confirmed; fail ;;
-  ready:named:empty) phase=held_stale_scope_move_without_status; fail ;;
-  ready:empty:named) printf 'SESSION_LINK_MOVE_HELD_PRESERVED\n' ;;
+  *:named:empty) phase=held_stale_scope_move_without_status; fail ;;
+  revoked:empty:named) printf 'SESSION_LINK_MOVE_HELD_PRESERVED\n' ;;
+  still_armed:empty:named) phase=held_control_not_revoked; fail ;;
   *) phase=held_inconsistent_scope_result; fail ;;
 esac
 
+phase=explicit_folders_reentry_rearms_move
+scope_point 208 0 && wait_for 8 edge "$first" "$((base+118))" &&
+  wait_for 8 move_word "$first" "$base" filelink && requests_are "$baseline" || fail
 phase=explicit_pointer_files_exact_live_row
-slot "$first" 208 "$base" 0 && wait_for 8 edge "$first" "$((base+118))" &&
-  wait_for 8 move_word "$first" "$base" filelink &&
-  move_point "$first" "$base" && xdo click 1 &&
+move_point "$first" "$base" && xdo click 1 &&
   wait_for 8 words "$first" "$base" 1 'moved to folder' && requests_are "$baseline" &&
   slot "$first" 140 "$base" 3 &&
   wait_for 8 words "$first" "$base" 3 'trip notes 127001' || fail

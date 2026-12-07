@@ -399,6 +399,7 @@ wrap_window_delegate! {
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
                 if let Some(window) = window.as_deref() {
+                    self.tabs.revoke_session_link_move(window);
                     self.tabs.revoke_open_page_copy(window);
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);

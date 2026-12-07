@@ -1000,6 +1000,26 @@ impl LinkShelf {
         }
     }
 
+    pub(super) fn revoke_move(&self, window: &Window) {
+        let Some(mut registered) = visible_panel(window) else {
+            return;
+        };
+        if View::from(&self.panel).is_same(Some(&mut registered)) == 0 {
+            return;
+        }
+        // Revoke before touching native views. The same owner may activate
+        // again before a held Button1 release or a posted commit arrives.
+        self.driver
+            .move_revision
+            .set(self.driver.move_revision.get().saturating_add(1));
+        if clear_move(window, &self.driver) {
+            let status = self.driver.links.borrow().status;
+            set_label(window, STATUS, status.label());
+            window.layout();
+        }
+        // Only a fresh, explicit entry into Folders can attach another Move.
+    }
+
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // The shell passes restore_focus=true for its Escape accelerator;
         // programmatic dismissals must still hide and discard in one call.
@@ -1837,14 +1857,16 @@ fn move_row(window: &Window) -> Option<Panel> {
     window.view_for_id(MOVE_ROW)?.as_panel()
 }
 
-fn clear_move(window: &Window, driver: &Driver) {
+fn clear_move(window: &Window, driver: &Driver) -> bool {
     driver.pending_move.cancel();
-    if driver.move_target.borrow_mut().take().is_some()
-        && let Some(row) = move_row(window)
-    {
+    let retired = driver.move_target.borrow_mut().take().is_some();
+    if retired && let Some(row) = move_row(window) {
         row.set_visible(0);
+        // Detach the native pressed view, not just its posted commit. Views
+        // retains the original handler for release unless it is removed.
         row.remove_all_child_views();
     }
+    retired
 }
 
 fn move_context(window: &Window, driver: &Driver) -> bool {
@@ -1870,6 +1892,7 @@ fn move_context(window: &Window, driver: &Driver) -> bool {
 
 fn move_source(window: &Window, driver: &Driver, source: &View, target: &MoveLink) -> bool {
     move_context(window, driver)
+        && driver.move_revision.get() == target.revision
         && source.id() == MOVE_LINK
         && name_source(window, source, STATUS_ROW, true)
         && move_row(window).is_some_and(|row| {
