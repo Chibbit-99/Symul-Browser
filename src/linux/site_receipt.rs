@@ -71,19 +71,19 @@ impl Receipt {
         browser: &Browser,
         accept_root: impl FnOnce(u64, &str) -> Option<T>,
     ) -> Option<T> {
-        self.with_completed_non_post_address(browser, accept_root)
+        self.with_completed_non_post_address(browser, |revision, raw, _| accept_root(revision, raw))
     }
 
     /// Supplies one transient address for an explicit fresh navigation.
     /// A non-POST entry does not prove the destination is side-effect free.
-    pub(super) fn with_plain_page_address<T>(
+    pub(super) fn with_plain_page_frame<T>(
         &self,
         browser: &Browser,
-        accept: impl FnOnce(u64, &str) -> Option<T>,
+        accept: impl FnOnce(u64, &str, Frame) -> Option<T>,
     ) -> Option<T> {
-        self.with_completed_non_post_address(browser, |revision, raw| {
+        self.with_completed_non_post_address(browser, |revision, raw, frame| {
             if plain_page_address(raw) {
-                accept(revision, raw)
+                accept(revision, raw, frame)
             } else {
                 None
             }
@@ -93,7 +93,7 @@ impl Receipt {
     fn with_completed_non_post_address<T>(
         &self,
         browser: &Browser,
-        accept: impl FnOnce(u64, &str) -> Option<T>,
+        accept: impl FnOnce(u64, &str, Frame) -> Option<T>,
     ) -> Option<T> {
         if currently_on(ThreadId::UI) == 0 || browser.is_valid() == 0 || browser.is_loading() != 0 {
             return None;
@@ -113,7 +113,7 @@ impl Receipt {
         if checked_string(&visible.url(), MAX_DOCUMENT_BYTES)? != address {
             return None;
         }
-        accept(revision, &address)
+        accept(revision, &address, frame)
     }
 
     fn bulk_revision(&self, current: Option<&Token>) -> Option<u64> {

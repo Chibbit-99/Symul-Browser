@@ -3,16 +3,20 @@
 use std::{
     cell::{Cell, RefCell},
     collections::BTreeMap,
+    num::NonZeroU64,
     rc::{Rc, Weak},
 };
 
 use cef::*;
+use symul_chrome::TabId;
 use url::Url;
 
 use super::{
     HostWindow, Tabs,
+    bookmark_reopen_bridge::Flow as BookmarkReopen,
+    bookmark_reopen_intent::ReviewId,
     bookmark_save_panel::{Flow as BookmarkCreateFlow, Selection as BookmarkCreateSelection},
-    bookmark_startup::BookmarkPreview,
+    bookmark_startup::{BookmarkPreview, LoadedBookmarks},
     tabs::PageWindowSource,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
 };
@@ -25,7 +29,7 @@ pub(super) struct ProcessLifetime {
     // and hence the ProcessLifetime; keep only a weak link in the other direction.
     owned: Weak<OwnedWindows>,
     pending_primary_home: Cell<Option<Url>>,
-    pending_primary_bookmarks: Cell<Option<BookmarkPreview>>,
+    pending_primary_bookmarks: Cell<Option<LoadedBookmarks>>,
     pending_primary_bookmark_create: Cell<Option<BookmarkCreateSelection>>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
@@ -35,7 +39,7 @@ impl ProcessLifetime {
     pub(super) fn new(
         owned: &Rc<OwnedWindows>,
         primary_home: Option<Url>,
-        primary_bookmarks: Option<BookmarkPreview>,
+        primary_bookmarks: Option<LoadedBookmarks>,
         primary_bookmark_create: Option<BookmarkCreateSelection>,
     ) -> Self {
         Self {
@@ -90,6 +94,21 @@ impl ProcessLifetime {
         let Some(marker) = id.native_view_id() else {
             inconsistent("a reserved window has no native identity");
         };
+        let (bookmark_preview, bookmark_reopen) = if kind == OwnerKind::Primary {
+            self.pending_primary_bookmarks
+                .take()
+                .map(|loaded| {
+                    (
+                        Some(loaded.preview),
+                        loaded
+                            .reopen
+                            .map(|grant| BookmarkReopen::new(id, NonZeroU64::MIN, grant)),
+                    )
+                })
+                .unwrap_or_default()
+        } else {
+            (None, None)
+        };
         Rc::new(WindowOwner {
             process: Rc::clone(self),
             id,
@@ -100,11 +119,8 @@ impl ProcessLifetime {
             } else {
                 None
             },
-            bookmark_preview: if kind == OwnerKind::Primary {
-                self.pending_primary_bookmarks.take()
-            } else {
-                None
-            },
+            bookmark_preview,
+            bookmark_reopen,
             bookmark_create: if kind == OwnerKind::Primary {
                 self.pending_primary_bookmark_create
                     .take()
@@ -164,6 +180,7 @@ pub(super) struct WindowOwner {
     kind: OwnerKind,
     home_override: Option<Url>,
     bookmark_preview: Option<BookmarkPreview>,
+    bookmark_reopen: Option<BookmarkReopen<WindowId, TabId, BrowserTicket>>,
     bookmark_create: Option<BookmarkCreateFlow>,
     destroying: Cell<bool>,
     queued_open: Cell<bool>,
@@ -255,6 +272,26 @@ impl WindowOwner {
             return None;
         }
         self.bookmark_preview.as_ref()
+    }
+
+    pub(super) fn bookmark_reopen_for(
+        &self,
+        window: &Window,
+    ) -> Option<(WindowId, &BookmarkReopen<WindowId, TabId, BrowserTicket>)> {
+        self.bookmark_preview_for(window)?;
+        Some((self.id, self.bookmark_reopen.as_ref()?))
+    }
+
+    pub(super) fn revoke_bookmark_reopen(&self, window: &Window, exact: Option<ReviewId>) {
+        if self.owns(window)
+            && let Some(flow) = &self.bookmark_reopen
+        {
+            if let Some(id) = exact {
+                flow.cancel(id);
+            } else {
+                flow.dismiss();
+            }
+        }
     }
 
     pub(super) fn can_request_normal_window(&self, window: &Window, browser_id: i32) -> bool {
@@ -469,6 +506,9 @@ impl WindowOwner {
         self.queued_open.set(false);
         if let Some(flow) = &self.bookmark_create {
             flow.close();
+        }
+        if let Some(flow) = &self.bookmark_reopen {
+            flow.remove_grant();
         }
         true
     }

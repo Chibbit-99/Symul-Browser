@@ -4,24 +4,43 @@ use std::path::Path;
 
 use symul_bookmark_store::{Record, Snapshot, linux_read::OwnedBookmarkDirectory};
 
+use super::{bookmark_reopen_bridge::GrantedRoot, link_shelf};
+
 const MAX_VISIBLE_TITLES: usize = 8;
 const MAX_TITLE_CHARS: usize = 72;
 const UNTITLED: &str = "Untitled bookmark";
 
-// Deliberately not Debug. No path, raw record, URL or filesystem error leaves
-// the one-time loader. Titles are user text, not a trust or privacy signal.
+// Deliberately not Debug. No path, raw record, URL or filesystem error enters
+// this preview. Titles are user text, not a trust or privacy signal.
 pub(super) enum BookmarkPreview {
     Unavailable,
     Ready { titles: Vec<String>, total: usize },
 }
 
-pub(super) fn load_preview(directory: Option<&Path>) -> Option<BookmarkPreview> {
+/// The preview and optional opaque reopen target share precisely one read grant.
+pub(super) struct LoadedBookmarks {
+    pub(super) preview: BookmarkPreview,
+    pub(super) reopen: Option<GrantedRoot>,
+}
+
+pub(super) fn load(directory: Option<&Path>) -> Option<LoadedBookmarks> {
     let directory = directory?;
-    let view = match OwnedBookmarkDirectory::open(directory).and_then(|store| store.read()) {
-        Ok(snapshot) => project(&snapshot),
-        Err(_) => BookmarkPreview::Unavailable,
+    let loaded = match OwnedBookmarkDirectory::open(directory).and_then(|store| store.read()) {
+        Ok(snapshot) => LoadedBookmarks {
+            preview: project(&snapshot),
+            reopen: GrantedRoot::from_snapshot(&snapshot, link_shelf::eligible_root),
+        },
+        Err(_) => LoadedBookmarks {
+            preview: BookmarkPreview::Unavailable,
+            reopen: None,
+        },
     };
-    Some(view)
+    Some(loaded)
+}
+
+#[cfg(test)]
+fn load_preview(directory: Option<&Path>) -> Option<BookmarkPreview> {
+    load(directory).map(|bookmarks| bookmarks.preview)
 }
 
 fn project(snapshot: &Snapshot) -> BookmarkPreview {

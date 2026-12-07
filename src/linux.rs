@@ -18,6 +18,8 @@ mod blocked_attachment;
 mod bookmark_arguments;
 mod bookmark_create_intent;
 mod bookmark_create_worker;
+mod bookmark_reopen_bridge;
+mod bookmark_reopen_intent;
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod closed_pages;
@@ -103,7 +105,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(test)]
     let primary_home = None;
     #[cfg(not(test))]
-    let primary_bookmarks = bookmark_startup::load_preview(arguments.take_bookmarks()?.as_deref());
+    let primary_bookmarks = bookmark_startup::load(arguments.take_bookmarks()?.as_deref());
     #[cfg(test)]
     let primary_bookmarks = None;
     #[cfg(not(test))]
@@ -383,6 +385,7 @@ wrap_window_delegate! {
             }
             if let Some(window) = window.as_deref() {
                 self.tabs.revoke_bookmark_create(window);
+                self.tabs.revoke_bookmark_reopen(window);
                 self.tabs.dismiss_work_picker(window);
             }
             self.tabs.clear_attachment_notice(window.as_deref());

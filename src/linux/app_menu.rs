@@ -10,6 +10,7 @@ use symul_chrome::{TabId, TabMove};
 
 use super::{
     appearance::{ChromeAppearance, ConceptColors},
+    bookmark_reopen_intent::{PresentedReview, ReviewId},
     bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
     bookmark_startup::BookmarkPreview,
     focus_timer, tab_audio,
@@ -20,7 +21,8 @@ mod about;
 #[path = "bookmark_listing.rs"]
 mod bookmark_listing;
 use about::AboutDisclosure;
-use bookmark_listing::BookmarkListing;
+pub(super) use bookmark_listing::BookmarkActivation;
+use bookmark_listing::{BookmarkListing, BookmarkReopenDriver};
 
 pub(super) const OPEN_MENU: i32 = 141;
 pub(super) const CLOSE_MENU: i32 = 142;
@@ -132,6 +134,32 @@ pub(super) struct AppMenu {
     open_page_epoch: Rc<Cell<u64>>,
     tabs: Weak<Tabs>,
     appearance: ChromeAppearance,
+}
+
+struct ReopenDriver(Weak<Tabs>);
+
+impl BookmarkReopenDriver for ReopenDriver {
+    fn available(&self, window: &Window) -> bool {
+        self.0
+            .upgrade()
+            .is_some_and(|tabs| tabs.bookmark_review_available(window))
+    }
+
+    fn begin(&self, window: &Window, action: &BookmarkActivation) -> Option<PresentedReview> {
+        self.0.upgrade()?.review_bookmark(window, action)
+    }
+
+    fn open(&self, window: &Window, action: BookmarkActivation, review: ReviewId) {
+        if let Some(tabs) = self.0.upgrade() {
+            tabs.queue_bookmark_open(window, action, review);
+        }
+    }
+
+    fn cancel(&self, window: &Window, review: ReviewId) {
+        if let Some(tabs) = self.0.upgrade() {
+            tabs.revoke_bookmark_reopen_owner(window, Some(review));
+        }
+    }
 }
 
 impl AppMenu {
@@ -659,8 +687,20 @@ impl AppMenu {
     }
 
     fn clear_bookmark_preview(&self, window: &Window) -> bool {
+        if let Some(tabs) = self.tabs.upgrade() {
+            tabs.revoke_bookmark_reopen_owner(window, None);
+        }
         let listing = self.preview_panel();
         listing.is_some_and(|listing| listing.close(window, &self.panel))
+    }
+
+    pub(super) fn revoke_bookmark_reopen(&self, window: &Window) {
+        if let Some(tabs) = self.tabs.upgrade() {
+            tabs.revoke_bookmark_reopen_owner(window, None);
+        }
+        if let Some(listing) = self.preview_panel() {
+            listing.revoke_reopen(window, &self.panel);
+        }
     }
 
     pub(super) fn dismiss_bookmark_preview(&self, window: &Window) {
@@ -694,6 +734,16 @@ impl AppMenu {
             // Creation/layout is native and potentially reentrant: take an
             // exact live primary-owner receipt again before any presentation.
             let preview = tabs.as_ref().and_then(|tabs| tabs.bookmark_preview(window));
+            if tabs
+                .as_ref()
+                .is_some_and(|tabs| tabs.has_bookmark_reopen(window))
+            {
+                let _ = listing.install_reopen(
+                    window,
+                    &self.panel,
+                    Rc::new(ReopenDriver(self.tabs.clone())),
+                );
+            }
             listing.sync(window, &self.panel, preview);
             listing.paint(self.appearance);
         }

@@ -1,0 +1,389 @@
+#!/usr/bin/env bash
+# Draft Linux same-tab bookmark witness; requires the exact candidate and pinned CEF.
+# This fixture never interacts with an unproven dialog; beforeunload is not tested.
+set -euo pipefail
+umask 077
+phase='private fixture startup'
+fail() { printf 'Bookmark reopen (%s): %s\n' "$phase" "$*" >&2; exit 1; }
+(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+[[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
+  fail 'Run as the ordinary unprivileged user.'
+[[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
+  fail 'An authenticated dedicated Xvfb display is required.'
+for name in python3 openbox xdotool timeout realpath mktemp tesseract; do
+  command -v "$name" >/dev/null || fail 'An existing native fixture dependency is unavailable.'
+done
+binary=$(realpath -e -- "$1") && lib=$(realpath -e -- "$2") &&
+  [[ $binary == /*/symul && -x $binary && $lib == /*/libcef.so && -f $lib ]] ||
+  fail 'Expected the ordinary build and exact CEF runtime path.'
+runtime=${lib%/*}
+[[ -f $runtime/resources.pak && -d $runtime/locales ]] || fail 'Incomplete pinned CEF resources.'
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+[[ -r $here/linux-offline-x11-ready.py && -r $here/linux-bookmark-reopen-probe.py ]] ||
+  fail 'Fixture helpers are missing.'
+
+python3 -I -B - <<'DISPLAY_CHECK' || fail 'Could not verify the exact private Xvfb owner.'
+import os
+from pathlib import Path
+
+def process(pid):
+    path = Path("/proc") / str(pid)
+    assert path.stat().st_uid == os.geteuid()
+    return path
+
+def argv(pid):
+    raw = (process(pid) / "cmdline").read_bytes()
+    assert 0 < len(raw) <= 8192 and raw.endswith(b"\0")
+    return raw[:-1].split(b"\0")
+
+def parent(pid):
+    return int((process(pid) / "stat").read_text().rsplit(")", 1)[1].split()[1])
+
+display = os.environ["DISPLAY"].split(".")[0].encode("ascii")
+auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
+assert auth.is_file() and auth.stat().st_uid == os.geteuid()
+pid = os.getppid()
+for _ in range(5):
+    if pid <= 1:
+        break
+    if any(Path(os.fsdecode(a)).name == "xvfb-run" for a in argv(pid)[:2]):
+        matches = []
+        found = (process(pid) / "task" / str(pid) / "children").read_text().split()
+        assert len(found) <= 16
+        for child in found:
+            try:
+                args = argv(int(child))
+            except FileNotFoundError:
+                continue
+            flags = tuple(zip(args, args[1:]))
+            if (Path(os.fsdecode(args[0])).name == "Xvfb" and display in args
+                    and b"-listen" not in args and (b"-nolisten", b"tcp") in flags
+                    and [Path(os.fsdecode(b)).resolve(strict=True) for a, b in flags
+                         if a == b"-auth"] == [auth]):
+                matches.append(child)
+        assert len(matches) == 1
+        break
+    pid = parent(pid)
+else:
+    raise SystemExit("missing bounded private Xvfb ancestry")
+if pid <= 1:
+    raise SystemExit("not in the isolated fixture process tree")
+DISPLAY_CHECK
+
+scratch=$(mktemp -d /tmp/symul-reopen-fixture-XXXXXXXX)
+browser='' server='' wm='' held=''
+cleanup() {
+  local result=$? pid
+  trap - EXIT
+  if [[ -n $held ]] && at "$held"; then xdo mouseup 1 >/dev/null 2>&1 || true; fi
+  for pid in "$browser" "$server" "$wm"; do
+    [[ -n $pid ]] || continue
+    if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
+    wait "$pid" 2>/dev/null || true
+  done
+  rm -rf -- "$scratch"
+  return "$result"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+wait_for() {
+  local end=$((SECONDS + $1)); shift
+  while (( SECONDS < end )); do "$@" && return 0; sleep 0.15; done
+  return 1
+}
+xdo() { timeout -k 1s 3s xdotool "$@" 2>/dev/null; }
+owned() { [[ $1 =~ ^[0-9]{1,12}$ && $(xdo getwindowpid "$1") == "$browser" ]]; }
+at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus -f) == "$1" ]]; }
+key() {
+  local target=$1; shift
+  at "$target" && xdo key --clearmodifiers "$@"
+}
+front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
+title() { at "$1" && [[ $(xdo getwindowname "$1") == "Symul | $2" ]]; }
+find_start() {
+  local -a matches
+  mapfile -t matches < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul | Start$' || true)
+  [[ ${#matches[@]} == 1 ]] && owned "${matches[0]}" && found=${matches[0]}
+}
+probe() {
+  local window=$1 width=$2; shift 2
+  at "$window" && timeout -k 1s 7s python3 -I -B "$here/linux-bookmark-reopen-probe.py" \
+    "$window" "$width" "$@" 2>/dev/null
+}
+hit() {
+  local got
+  got=$(probe "$1" "$2" present "$3") && [[ $got =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r hit_x hit_y <<<"$got"
+}
+point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1"; }
+click() {
+  wait_for 10 hit "$1" "$2" "$3" && point "$1" "$hit_x" "$hit_y" &&
+    probe "$1" "$2" pointer "$hit_x" "$hit_y" 0 && at "$1" && xdo click 1
+}
+check_closed() {
+  local edge
+  edge=$(probe "$1" "$2" edge) && [[ $edge =~ ^[0-9]+$ ]] && (( edge < 140 ))
+}
+check_size() { at "$1" && xdo getwindowgeometry --shell "$1" | grep -qx "WIDTH=$2"; }
+layout() { at "$1" && xdo windowsize "$1" "$2" 620 && wait_for 8 check_size "$1" "$2"; }
+notice() { wait_for 10 hit "$1" "$2" "$3" >/dev/null; }
+absent() { probe "$1" "$2" absent "$3"; }
+definite_absent() {
+  absent "$1" "$2" "$3" && sleep 0.15 && absent "$1" "$2" "$3"
+}
+normal_menu() {
+  wait_for 8 check_closed "$1" "$2" && key "$1" alt+f
+}
+preview() {
+  normal_menu "$1" "$2" && click "$1" "$2" preview &&
+    notice "$1" "$2" title && notice "$1" "$2" review
+}
+review() {
+  click "$1" "$2" review && notice "$1" "$2" cancel && notice "$1" "$2" open
+}
+
+timeout -k 2s 235s env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B \
+  "$here/linux-offline-x11-ready.py" start "$scratch/wm.ready" "$(type -P openbox)" \
+  >"$scratch/wm.log" 2>&1 &
+wm=$!
+owns_wm() {
+  local owner
+  [[ -s $scratch/wm.ready ]] && kill -0 "$wm" 2>/dev/null || return 1
+  read -r owner <"$scratch/wm.ready"
+  [[ $owner =~ ^[1-9][0-9]{0,9}$ ]] &&
+    timeout -k 1s 3s env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B \
+      "$here/linux-offline-x11-ready.py" verify "$owner" >"$scratch/wm-verify.log" 2>&1
+}
+wait_for 18 owns_wm || fail 'Missing verified dedicated Openbox.'
+
+python3 -I -B - "$scratch" >"$scratch/server.log" 2>&1 <<'SERVER' &
+import hashlib
+import json
+import os
+import sys
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Lock, Thread
+
+scratch = Path(sys.argv[1])
+root = scratch / "authorized"
+root.mkdir(mode=0o700)
+ledger = scratch / "requests"
+ledger.touch(exist_ok=False)
+lock = Lock()
+titles = {"/seed": "Bookmark Seed", "/source": "Bookmark Source", "/side": "Bookmark Side"}
+
+class Fixture(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        host = self.headers.get("Host")
+        expected_host = f"127.0.0.1:{self.server.server_port}"
+        outcome = "unexpected"
+        if host == expected_host:
+            if not self.server.saved and self.path in titles:
+                outcome, title = self.path[1:], titles[self.path]
+            elif self.server.saved and self.path == "/":
+                outcome, title = "destination", "Bookmark Destination"
+        with lock, ledger.open("a", encoding="ascii") as out:
+            out.write(outcome + "\n")
+        if outcome == "unexpected":
+            self.send_error(404)
+            return
+        body = (
+            f"<!doctype html><meta charset=utf-8><title>{title}</title>"
+            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
+            '<link rel="icon" href="data:,"><style>html{background:#17ac79}</style>'
+        ).encode("ascii")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as source, \
+     ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as saved:
+    source.saved, saved.saved = False, True
+    path = root / "bookmarks.json"
+    with path.open("x", encoding="ascii") as out:
+        json.dump({"version": 1, "records": [{
+            "kind": "link", "id": 1, "parent": None, "order": 0,
+            "title": "Proof Beacon",
+            "url": f"http://127.0.0.1:{saved.server_port}/",
+        }]}, out)
+    os.chmod(path, 0o600)
+    state = path.stat()
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    (scratch / "baseline").write_text(
+        f"{state.st_dev}:{state.st_ino}:{state.st_mode}:{state.st_mtime_ns}:{digest}\n", encoding="ascii")
+    ready = scratch / "source-port.pending"
+    ready.write_text(f"{source.server_port}\n", encoding="ascii")
+    ready.replace(scratch / "source-port")
+    Thread(target=saved.serve_forever, daemon=True).start()
+    source.serve_forever()
+SERVER
+server=$!
+ready_server() { [[ -s $scratch/source-port ]] && kill -0 "$server" 2>/dev/null; }
+wait_for 10 ready_server || fail 'Missing synthetic loopback and explicit grant.'
+read -r source_port < "$scratch/source-port"
+[[ $source_port =~ ^[1-9][0-9]{0,4}$ ]] && (( source_port < 65536 )) ||
+  fail 'Unexpected synthetic listen receipt.'
+store="$scratch/authorized"
+
+unchanged() {
+  python3 -I -B - "$store" "$scratch/baseline" 2>/dev/null <<'PY'
+import hashlib
+from pathlib import Path
+import stat
+import sys
+root, baseline = map(Path, sys.argv[1:])
+path = root / "bookmarks.json"
+i = path.lstat()
+assert root.is_dir() and not root.is_symlink() and stat.S_ISREG(i.st_mode)
+assert {p.name for p in root.iterdir()} == {"bookmarks.json"}
+digest = hashlib.sha256(path.read_bytes()).hexdigest()
+assert baseline.read_text(encoding="ascii") == f"{i.st_dev}:{i.st_ino}:{i.st_mode}:{i.st_mtime_ns}:{digest}\n"
+PY
+}
+requests() {
+  local expected=$1
+  ! grep -qvxE 'seed|source|side|destination' "$scratch/requests" &&
+    [[ $(grep -cFx destination "$scratch/requests" || true) == "$expected" ]]
+}
+no_navigation() {
+  # Keep the source and the exact network guard throughout a short quiet window.
+  local i
+  for i in 1 2 3; do
+    title "$1" "$2" && requests "$3" && unchanged || return 1
+    sleep 0.15
+  done
+}
+visit() {
+  key "$1" ctrl+l ctrl+a && at "$1" &&
+    xdo type --clearmodifiers "http://127.0.0.1:$source_port/$3" &&
+    key "$1" Return && wait_for 12 title "$1" "$4" && wait_for 8 check_closed "$1" "$2"
+}
+launch() {
+  local width=$1 grant=$2 profile
+  local -a options=()
+  [[ $grant == absent ]] || options+=("--bookmarks-dir=$store")
+  profile=$(mktemp -d "$scratch/profile-XXXXXXXX")
+  mkdir -m 700 -- "$profile/home" "$profile/tmp" "$profile/cache" "$profile/config" \
+    "$profile/data" "$profile/state" "$profile/run"
+  env -i PATH=/usr/bin:/bin HOME="$profile/home" TMPDIR="$profile/tmp" \
+    XDG_CACHE_HOME="$profile/cache" XDG_CONFIG_HOME="$profile/config" \
+    XDG_DATA_HOME="$profile/data" XDG_STATE_HOME="$profile/state" \
+    XDG_RUNTIME_DIR="$profile/run" DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" \
+    LC_ALL=C.UTF-8 SYMUL_CHROME_THEME=light SYMUL_CEF_RESOURCES="$runtime" \
+    LD_LIBRARY_PATH="$runtime" LD_PRELOAD="$lib" "$binary" "${options[@]}" \
+    >"$profile/browser.log" 2>&1 &
+  browser=$!
+  wait_for 22 find_start && primary=$found && front "$primary" && layout "$primary" "$width"
+}
+stop_browser() {
+  key "$primary" alt+F4 && wait_for 10 browser_exited && wait "$browser" || return 1
+  browser=''
+}
+browser_exited() { ! jobs -pr | grep -Fxq -- "$browser"; }
+closed_window() { ! xdo getwindowgeometry "$1" >/dev/null; }
+
+for width in 320 720; do
+  prior=$(( (width == 720) ? 1 : 0 ))
+  phase="exact source and granted preview at ${width}px"
+  launch "$width" present &&
+    visit "$primary" "$width" seed 'Bookmark Seed' &&
+    visit "$primary" "$width" source 'Bookmark Source' &&
+    preview "$primary" "$width" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'Could not establish the owned native preview on a committed source.'
+
+  phase="inert title hover and press at ${width}px"
+  hit "$primary" "$width" title && point "$primary" "$hit_x" "$hit_y" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" &&
+    click "$primary" "$width" title && notice "$primary" "$width" review &&
+    definite_absent "$primary" "$width" open &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'Title input altered the source or exposed Open.'
+
+  phase="Review and default Cancel at ${width}px"
+  review "$primary" "$width" && no_navigation "$primary" 'Bookmark Source' "$prior" &&
+    key "$primary" space && notice "$primary" "$width" review &&
+    definite_absent "$primary" "$width" open &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'A plain Space did not cancel the exact review without navigation.'
+
+  phase="Escape and source-tab switch at ${width}px"
+  review "$primary" "$width" && key "$primary" Escape &&
+    wait_for 8 check_closed "$primary" "$width" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" &&
+    preview "$primary" "$width" && review "$primary" "$width" &&
+    key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
+    key "$primary" ctrl+1 && wait_for 10 title "$primary" 'Bookmark Source' &&
+    preview "$primary" "$width" && definite_absent "$primary" "$width" open &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" && key "$primary" Escape ||
+    fail 'An old review survived Escape or active-tab round trip.'
+
+  phase="secondary owner and stale pressed Open at ${width}px"
+  wait_for 8 check_closed "$primary" "$width" && point "$primary" "$((width / 2))" 585 &&
+    at "$primary" && xdo click 1 && key "$primary" ctrl+n &&
+    wait_for 15 find_start && secondary=$found && [[ $secondary != "$primary" ]] &&
+    front "$secondary" && layout "$secondary" "$width" &&
+    visit "$secondary" "$width" side 'Bookmark Side' &&
+    normal_menu "$secondary" "$width" &&
+    wait_for 8 definite_absent "$secondary" "$width" preview &&
+    definite_absent "$secondary" "$width" review &&
+    no_navigation "$secondary" 'Bookmark Side' "$prior" && key "$secondary" Escape ||
+    fail 'A different owned normal window obtained the startup bookmark grant.'
+  # Focus and pointer are requalified before any injected input.
+  front "$primary" && title "$primary" 'Bookmark Source' && preview "$primary" "$width" &&
+    review "$primary" "$width" && hit "$primary" "$width" open &&
+    point "$primary" "$hit_x" "$hit_y" &&
+    probe "$primary" "$width" pointer "$hit_x" "$hit_y" 0 ||
+    fail 'Could not identify the exact native Open hit.'
+  held=$primary
+  at "$primary" && xdo mousedown 1 &&
+    probe "$primary" "$width" pointer "$hit_x" "$hit_y" 1 &&
+    front "$secondary" && title "$secondary" 'Bookmark Side' &&
+    front "$primary" && wait_for 8 definite_absent "$primary" "$width" open &&
+    point "$primary" "$hit_x" "$hit_y" &&
+    probe "$primary" "$width" pointer "$hit_x" "$hit_y" 1 &&
+    at "$primary" && xdo mouseup 1 ||
+    fail 'The stale held action was not conclusively retired before release.'
+  held=''
+  no_navigation "$primary" 'Bookmark Source' "$prior" &&
+    key "$primary" Escape && wait_for 8 check_closed "$primary" "$width" &&
+    front "$secondary" && key "$secondary" alt+F4 &&
+    wait_for 10 closed_window "$secondary" && front "$primary" ||
+    fail 'A stale release changed a source or prevented normal closure.'
+
+  phase="a fresh explicit Open stays in the exact source tab at ${width}px"
+  preview "$primary" "$width" && review "$primary" "$width" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" ||
+    fail 'The fresh review did not stay read-only.'
+  if (( width == 320 )); then
+    key "$primary" Tab space || fail 'The separately focused compact Open action was not delivered.'
+  else
+    click "$primary" "$width" open || fail 'The independently identified wide Open hit was not delivered.'
+  fi
+  wait_for 12 title "$primary" 'Bookmark Destination' &&
+    requests "$((prior + 1))" && unchanged &&
+    key "$primary" ctrl+1 && wait_for 8 title "$primary" 'Bookmark Destination' &&
+    key "$primary" alt+Left && wait_for 12 title "$primary" 'Bookmark Source' &&
+    no_navigation "$primary" 'Bookmark Source' "$((prior + 1))" && stop_browser ||
+    fail 'Expected one exact root request and existing source-tab Back history.'
+done
+
+phase='ordinary launch without a grant'
+launch 320 absent && visit "$primary" 320 seed 'Bookmark Seed' &&
+  visit "$primary" 320 source 'Bookmark Source' &&
+  normal_menu "$primary" 320 && wait_for 8 definite_absent "$primary" 320 preview &&
+  definite_absent "$primary" 320 review && no_navigation "$primary" 'Bookmark Source' 2 &&
+  key "$primary" Escape && stop_browser ||
+  fail 'Ordinary no-grant launch unexpectedly retained bookmark authority.'
+
+printf '%s\n' 'Synthetic bookmark reopen: exact 320px and wide same-tab witnesses; no writes to the granted store.'
+printf '%s\n' 'Default beforeunload is intentionally not exercised by this fixture.'
