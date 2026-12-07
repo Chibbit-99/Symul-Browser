@@ -193,10 +193,29 @@ class Fixture(BaseHTTPRequestHandler):
         if outcome == "unexpected":
             self.send_error(404)
             return
+        policy = "default-src 'none'; style-src 'unsafe-inline'; img-src data:"
+        witness = ""
+        if outcome == "source":
+            # Only the controlled ordinary source can attest focus; it
+            # doesn't change URL, grant, Chromium options, or page storage.
+            policy += "; script-src 'nonce-CBfByqPKpZK8'"
+            witness = """<body tabindex="0"><script nonce="CBfByqPKpZK8">
+document.addEventListener("keydown", event => {
+    if (!event.isTrusted || event.repeat || event.ctrlKey || event.altKey ||
+        event.shiftKey || event.metaKey || event.target !== document.body ||
+        document.activeElement !== document.body) return;
+    if (event.key === "b" && document.title === "Bookmark Source")
+        document.title = "Bookmark Source Body";
+    if (event.key === "v" && document.title === "Bookmark Source Body")
+        document.title = "Bookmark Source";
+});
+</script>"""
         body = (
             f"<!doctype html><meta charset=utf-8><title>{title}</title>"
-            '<meta http-equiv="Content-Security-Policy" content="default-src \'none\'; style-src \'unsafe-inline\'; img-src data:">'
-            '<link rel="icon" href="data:,"><style>html{background:#17ac79}</style>'
+            f'<meta http-equiv="Content-Security-Policy" content="{policy}">'
+            '<link rel="icon" href="data:,">'
+            '<style>html,body{margin:0;width:100%;height:100%;background:#17ac79}</style>'
+            + witness
         ).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -261,6 +280,16 @@ no_navigation() {
     title "$1" "$2" && requests "$3" && unchanged || return 1
     sleep 0.15
   done
+}
+focus_source_body() {
+  local edge y
+  edge=$(probe "$1" "$2" edge) && [[ $edge =~ ^[0-9]+$ ]] && (( edge < 140 )) || return 1
+  y=$((edge + 92))
+  point "$1" "$(($2 / 2))" "$y" &&
+    probe "$1" "$2" pointer "$(($2 / 2))" "$y" 0 &&
+    at "$1" && xdo click 1 && key "$1" b &&
+    wait_for 8 title "$1" 'Bookmark Source Body' &&
+    key "$1" v && wait_for 8 title "$1" 'Bookmark Source'
 }
 visit() {
   key "$1" ctrl+l ctrl+a && at "$1" &&
@@ -356,38 +385,71 @@ for width in 320 720; do
   no_navigation "$primary" 'Bookmark Source' "$prior" && key "$primary" Escape ||
     fail 'The tab round trip changed the source, request ledger, grant, or owner.'
 
-  phase="secondary owner and stale pressed Open at ${width}px"
-  wait_for 8 check_closed "$primary" "$width" && point "$primary" "$((width / 2))" 585 &&
-    at "$primary" && xdo click 1 && key "$primary" ctrl+n &&
-    wait_for 15 find_start && secondary=$found && [[ $secondary != "$primary" ]] &&
-    front "$secondary" && layout "$secondary" "$width" &&
-    visit "$secondary" "$width" side 'Bookmark Side' &&
-    normal_menu "$secondary" "$width" &&
-    wait_for 8 definite_absent "$secondary" "$width" preview &&
+  primary_request_total=$(wc -l <"$scratch/requests")
+  phase="Trusted noneditable primary page focus before Ctrl+N at ${width}px"
+  wait_for 8 check_closed "$primary" "$width" && focus_source_body "$primary" "$width" &&
+    no_navigation "$primary" 'Bookmark Source' "$prior" &&
+    [[ $(wc -l <"$scratch/requests") == "$primary_request_total" ]] ||
+    fail 'Could not prove focused noneditable source Body with exact restored title.'
+  phase="Stock Ctrl+N opens a distinct owned offline Start at ${width}px"
+  key "$primary" ctrl+n && wait_for 15 find_start ||
+    fail 'One Ctrl+N from the proved page did not create an offline Start window.'
+  secondary=$found
+  [[ $secondary != "$primary" ]] && owned "$primary" &&
+    [[ $(xdo getwindowname "$primary") == 'Symul | Bookmark Source' ]] &&
+    front "$secondary" && title "$secondary" Start && requests "$prior" && unchanged &&
+    [[ $(wc -l <"$scratch/requests") == "$primary_request_total" ]] ||
+    fail 'The secondary or its unchanged primary source could not be independently verified.'
+  phase="Exact secondary committed synthetic page at ${width}px"
+  layout "$secondary" "$width" && visit "$secondary" "$width" side 'Bookmark Side' ||
+    fail 'The independently owned secondary did not commit its synthetic page.'
+  secondary_request_total=$(wc -l <"$scratch/requests")
+  phase="Stock secondary Menu witness at ${width}px"
+  normal_menu "$secondary" "$width" && notice "$secondary" "$width" stock ||
+    fail 'Could not establish a real stock Menu in the exact secondary.'
+  phase="No secondary bookmark disclosure or action at ${width}px"
+  wait_for 8 definite_absent "$secondary" "$width" preview &&
     definite_absent "$secondary" "$width" review &&
-    no_navigation "$secondary" 'Bookmark Side' "$prior" && key "$secondary" Escape ||
-    fail 'A different owned normal window obtained the startup bookmark grant.'
-  # Focus and pointer are requalified before any injected input.
+    definite_absent "$secondary" "$width" open ||
+    fail 'The secondary Menu could not be verified without bookmark controls.'
+  phase="Secondary source and unchanged startup grant at ${width}px"
+  no_navigation "$secondary" 'Bookmark Side' "$prior" &&
+    [[ $(wc -l <"$scratch/requests") == "$secondary_request_total" ]] &&
+    key "$secondary" Escape ||
+    fail 'The secondary Menu test changed its source, ledger, grant, or owner.'
+
+  phase="Fresh exact primary Open hit before physical press at ${width}px"
   front "$primary" && title "$primary" 'Bookmark Source' && preview "$primary" "$width" &&
     review "$primary" "$width" && hit "$primary" "$width" open &&
     point "$primary" "$hit_x" "$hit_y" &&
     probe "$primary" "$width" pointer "$hit_x" "$hit_y" 0 ||
-    fail 'Could not identify the exact native Open hit.'
+    fail 'Could not identify the exact native Open hit while Button1 was released.'
+  phase="Physical Open press held in the exact primary at ${width}px"
   held=$primary
   at "$primary" && xdo mousedown 1 &&
-    probe "$primary" "$width" pointer "$hit_x" "$hit_y" 1 &&
-    front "$secondary" && title "$secondary" 'Bookmark Side' &&
-    front "$primary" && wait_for 8 definite_absent "$primary" "$width" open &&
-    point "$primary" "$hit_x" "$hit_y" &&
+    probe "$primary" "$width" pointer "$hit_x" "$hit_y" 1 ||
+    fail 'Could not witness the genuinely held physical Open press.'
+  phase="Deactivate exact primary while Open is held at ${width}px"
+  front "$secondary" && title "$secondary" 'Bookmark Side' ||
+    fail 'Could not switch ownership to the unchanged secondary while holding.'
+  phase="Retire exact Open before returning the held press at ${width}px"
+  front "$primary" && wait_for 8 definite_absent "$primary" "$width" open ||
+    fail 'Open retirement was not proved in the returned exact primary.'
+  phase="Release only the old held pointer in the exact primary at ${width}px"
+  point "$primary" "$hit_x" "$hit_y" &&
     probe "$primary" "$width" pointer "$hit_x" "$hit_y" 1 &&
     at "$primary" && xdo mouseup 1 ||
-    fail 'The stale held action was not conclusively retired before release.'
+    fail 'The old physical hold could not be requalified before release.'
   held=''
+  phase="No navigation or grant changes after the old release at ${width}px"
   no_navigation "$primary" 'Bookmark Source' "$prior" &&
-    key "$primary" Escape && wait_for 8 check_closed "$primary" "$width" &&
+    [[ $(wc -l <"$scratch/requests") == "$secondary_request_total" ]] ||
+    fail 'A stale release changed the exact source, request ledger, grant, or owner.'
+  phase="Close the exact secondary normally after the owner-switch test at ${width}px"
+  key "$primary" Escape && wait_for 8 check_closed "$primary" "$width" &&
     front "$secondary" && key "$secondary" alt+F4 &&
     wait_for 10 closed_window "$secondary" && front "$primary" ||
-    fail 'A stale release changed a source or prevented normal closure.'
+    fail 'Could not drain the independently owned secondary normally.'
 
   phase="a fresh explicit Open stays in the exact source tab at ${width}px"
   preview "$primary" "$width" && review "$primary" "$width" &&
