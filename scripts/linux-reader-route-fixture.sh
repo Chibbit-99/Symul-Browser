@@ -199,6 +199,32 @@ both_ready() {
   normal=$(one_title 'Reader normal fixture ready') && [[ "$reader" != "$normal" ]]
 }
 article_ready() { [[ $(one_title 'Reader article fixture ready') == "$reader" ]]; }
+initial_reader_focus_stable() {
+  if article_ready && foreground "$reader"; then
+    reader_focus_streak=$((reader_focus_streak + 1))
+    (( reader_focus_streak >= 2 ))
+  else
+    reader_focus_streak=0
+    return 1
+  fi
+}
+focus_role() {
+  case "$1" in
+    "$reader") printf reader ;;
+    "$normal") printf normal ;;
+    *) printf other ;;
+  esac
+}
+report_initial_focus() {
+  local active="unavailable" keyboard="unavailable" wm=0 article=0 ordinary=0
+  owns_wm && wm=1
+  article_ready && article=1
+  [[ $(one_title 'Reader normal fixture ready') == "$normal" ]] && ordinary=1
+  if active=$(xdo getactivewindow 2>/dev/null); then active=$(focus_role "$active"); else active=unavailable; fi
+  if keyboard=$(xdo getwindowfocus 2>/dev/null); then keyboard=$(focus_role "$keyboard"); else keyboard=unavailable; fi
+  printf 'Reader focus witness: wm=%s same_reader=%s same_normal=%s active=%s keyboard=%s\n' \
+    "$wm" "$article" "$ordinary" "$active" "$keyboard" >&2
+}
 marker() { grep -Fxq -- "$1" "$scratch/browser.log"; }
 
 read_paint() {
@@ -295,6 +321,23 @@ phase=article-title
 wait_for 16 article_ready &&
   marker 'Reader fixture: verified article load' ||
   fail 'Native Article title and served-owner receipt did not agree.'
+phase=article-refocus
+# Both native requests were sent by the single original ARM gesture. That
+# competing navigation may legitimately move X11 focus before the article
+# title arrives. Do not repeat or suppress either navigation; re-attest and
+# raise only the same Reader XID after its actual document delivery.
+owns_wm && article_ready &&
+  [[ $(one_title 'Reader normal fixture ready') == "$normal" ]] ||
+  fail 'The two original native Reader windows changed before focus recovery.'
+xdo windowactivate --sync "$reader" || {
+  report_initial_focus
+  fail 'Could not activate the same owned Reader document.'
+}
+reader_focus_streak=0
+wait_for 8 initial_reader_focus_stable || {
+  report_initial_focus
+  fail 'The same Reader document did not acquire stable active and keyboard focus.'
+}
 phase=article-paint
 wait_for 12 read_paint 2>"$scratch/reader-paint.log" ||
   fail 'Could not witness the exact three rendered text roles in the same native article.'
