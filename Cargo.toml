@@ -27,6 +27,7 @@ test = false
 required-features = ["desktop"]
 
 [dev-dependencies]
+symul-content-primitives = { path = "crates/symul-content-primitives" }
 symul-layout = { path = "crates/symul-layout" }
 
 [[test]]
@@ -67,6 +68,13 @@ required-features = ["desktop"]
 [[test]]
 name = "linux-context-cancel-fixture"
 path = "src/linux_context_cancel_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
+
+[[test]]
+name = "linux-reader-route-fixture"
+path = "src/linux_reader_route_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]

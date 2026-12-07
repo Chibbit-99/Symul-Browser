@@ -954,6 +954,7 @@ dependencies = [
  "cef",
  "symul-bookmark-store",
  "symul-chrome",
+ "symul-content-primitives",
  "symul-layout",
  "symul-library-model",
  "symul-portable",
@@ -973,6 +974,10 @@ dependencies = [
 
 [[package]]
 name = "symul-chrome"
+version = "0.1.0"
+
+[[package]]
+name = "symul-content-primitives"
 version = "0.1.0"
 
 [[package]]
