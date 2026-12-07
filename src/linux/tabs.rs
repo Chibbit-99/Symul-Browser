@@ -1541,14 +1541,21 @@ impl Tabs {
         hit: &Button,
         close: bool,
     ) -> Option<RailCloseReceipt> {
-        if currently_on(ThreadId::UI) == 0 || self.destroyed.get() || window.is_valid() == 0
-            || window.is_closed() != 0 || window.is_active() == 0 || !concept_titlebar::fits(window)
+        if currently_on(ThreadId::UI) == 0
+            || self.destroyed.get()
+            || window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || !concept_titlebar::fits(window)
             || self.menu().is_some_and(|menu| menu.is_open())
             || self.shelf().is_some_and(|shelf| shelf.is_open())
         {
             return None;
         }
-        let owner = self.window_owner.get().filter(|owner| owner.is_normal() && owner.owns(window))?;
+        let owner = self
+            .window_owner
+            .get()
+            .filter(|owner| owner.is_normal() && owner.owns(window))?;
         let index = {
             let model = self.model.try_borrow().ok()?;
             if model.switcher_view().is_some() {
@@ -1584,10 +1591,15 @@ impl Tabs {
         let mut browser = view.browser()?;
         let browser_id = browser.identifier();
         let mut native = View::from(&view);
-        if browser.is_valid() == 0 || !owner.has_browser(ticket, browser_id)
+        if browser.is_valid() == 0
+            || !owner.has_browser(ticket, browser_id)
             || browser_view_get_for_browser(Some(&mut browser))?.is_same(Some(&mut native)) == 0
-            || (close && (view.is_drawn() == 0
-                || window.view_for_id(navigation::ACTIVE_VIEW_ID)?.is_same(Some(&mut native)) == 0))
+            || (close
+                && (view.is_drawn() == 0
+                    || window
+                        .view_for_id(navigation::ACTIVE_VIEW_ID)?
+                        .is_same(Some(&mut native))
+                        == 0))
         {
             return None;
         }
@@ -1604,14 +1616,19 @@ impl Tabs {
     }
 
     pub(super) fn activate_rail_control(
-        self: &Rc<Self>, window: &Window, id: TabId, hit: &Button, close: bool,
+        self: &Rc<Self>,
+        window: &Window,
+        id: TabId,
+        hit: &Button,
+        close: bool,
     ) {
         let Some(receipt) = self.rail_control_receipt(window, id, hit, close) else {
             return;
         };
         if !close {
             self.activate(window, id);
-        } else if receipt.document_generation != u64::MAX && !self.rail_close_pending.replace(true) {
+        } else if receipt.document_generation != u64::MAX && !self.rail_close_pending.replace(true)
+        {
             // Removing this native row is never safe inside its own button callback.
             let mut task = CloseRailTab::new(Rc::downgrade(self), id, hit.clone(), receipt);
             if post_task(ThreadId::UI, Some(&mut task)) == 0 {

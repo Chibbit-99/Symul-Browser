@@ -353,17 +353,59 @@ width_is() {
     wait_for 8 probe "$1" "$2" "$3" "${4:-}" >/dev/null
 }
 
-phase='three real pages in one owned 900px client'
+# Diagnostic branch only: owned disposable client, with synthetic loopback data.
+emit_before_exit() {
+  local image="$scratch/diagnostic-native.png"
+  [[ -n "${primary:-}" ]] && at "$primary" || return 1
+  xwd -silent -nobdrs -id "$primary" |
+    convert xwd:- -strip "PNG24:$image"
+  python3 -I -B - "$image" <<'NATIVE_PNG'
+from pathlib import Path
+from hashlib import sha256
+from base64 import b64encode
+from struct import unpack
+import sys
+p = Path(sys.argv[1]).read_bytes()
+assert p[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" and 2048 <= len(p) <= 180000
+w, h = unpack(">II", p[16:24])
+assert 320 <= w <= 1280 and h == 620
+data = b64encode(p).decode("ascii")
+print("SYMUL_RAIL_DIAG_BEGIN", w, h, len(p), sha256(p).hexdigest())
+for i in range(0, len(data), 180):
+    print(f"SYMUL_RAIL_DIAG_PNG {i//180:04d} {data[i:i+180]}")
+print("SYMUL_RAIL_DIAG_END")
+NATIVE_PNG
+}
+diagnostic_failure() {
+  if [[ -n "${primary:-}" ]] && owned "$primary"; then
+    if at "$primary"; then echo "fixture-owned client active"; else echo "fixture-owned client inactive"; fi
+    printf 'synthetic page route counts: '
+    for route in alpha beta cedar; do grep -cFx "/$route" "$scratch/requests" || :; done
+    [[ -s $scratch/paint-class.log ]] && cat -- "$scratch/paint-class.log"
+    emit_before_exit || true
+  fi
+  fail "$*"
+}
+phase='launch and resize exact client'
 wait_for 24 find_title Start || fail 'Could not identify the exact native Start client.'
 primary=$found
-front "$primary" && xdo windowsize "$primary" 900 620 &&
-  visit "$primary" /alpha 'Alpha Page' &&
-  key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
-  visit "$primary" /beta 'Beta Page' &&
-  key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
-  visit "$primary" /cedar 'Cedar Page' &&
+front "$primary" && xdo windowsize "$primary" 900 620 ||
+  diagnostic_failure 'Could not resize the owned native client.'
+phase='first loopback page'
+visit "$primary" /alpha 'Alpha Page' || diagnostic_failure 'First visit/title/no-extra-request gate failed.'
+phase='new tab after first loopback page'
+key "$primary" ctrl+t && wait_for 10 title "$primary" Start ||
+  diagnostic_failure 'Ctrl+T or new Start title failed after Alpha.'
+phase='second loopback page'
+visit "$primary" /beta 'Beta Page' || diagnostic_failure 'Second visit/title/no-extra-request gate failed.'
+phase='new tab after second loopback page'
+key "$primary" ctrl+t && wait_for 10 title "$primary" Start ||
+  diagnostic_failure 'Ctrl+T or new Start title failed after Beta.'
+phase='third loopback page and real paint'
+visit "$primary" /cedar 'Cedar Page' &&
   wait_for 8 probe "$primary" 900 wide cedarpage >/dev/null ||
-  fail 'The real branded card, toolbar and clipped content did not paint at 900.'
+  diagnostic_failure 'Third visit or actual branded card, toolbar and clipped content not observed.'
+emit_before_exit
 for item in '0 alphapage' '1 betapage' '2 cedarpage'; do
   read -r slot label <<<"$item"
   wait_for 8 row_hit "$primary" 900 "$slot" "$label" ||

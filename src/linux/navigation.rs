@@ -82,7 +82,11 @@ impl Density {
 
     fn for_window(window: &Window) -> Self {
         let width = window.client_area_bounds_in_screen().width;
-        let density = Self::for_width(if width > 0 { width } else { window.size().width });
+        let density = Self::for_width(if width > 0 {
+            width
+        } else {
+            window.size().width
+        });
         if density == Self::Concept && !concept_titlebar::is_presented(window) {
             Self::Wide
         } else {
@@ -209,9 +213,18 @@ fn surround_layout(concept: bool) -> BoxLayoutSettings {
 
 pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) {
     let (toolbar, field, text, border) = appearance.map_or((0, 0, None, 0), |colors| {
-        (colors.toolbar, colors.field, Some(colors.text), colors.border)
+        (
+            colors.toolbar,
+            colors.field,
+            Some(colors.text),
+            colors.border,
+        )
     });
-    for (id, color) in [(TOOLBAR, toolbar), (ADDRESS_SURROUND, field), (CONCEPT_RULE, border)] {
+    for (id, color) in [
+        (TOOLBAR, toolbar),
+        (ADDRESS_SURROUND, field),
+        (CONCEPT_RULE, border),
+    ] {
         if let Some(view) = window.view_for_id(id) {
             view.set_background_color(color);
         }
@@ -269,7 +282,9 @@ pub(super) fn window_resized(window: &Window) {
     if mode_changed {
         let (Some(toolbar), Some(surround), Some(mut editor), Some(trailing)) = (
             window.view_for_id(TOOLBAR).and_then(|view| view.as_panel()),
-            window.view_for_id(ADDRESS_SURROUND).and_then(|view| view.as_panel()),
+            window
+                .view_for_id(ADDRESS_SURROUND)
+                .and_then(|view| view.as_panel()),
             window.view_for_id(ADDRESS),
             window.view_for_id(CONCEPT_TRAILING),
         ) else {
@@ -656,7 +671,11 @@ fn sync_buttons(window: &Window, can_back: i32, can_forward: i32, loading: Optio
     for offset in [0, CONCEPT_NAV_OFFSET] {
         if let Some(button) = navigation_button(window, RELOAD + offset) {
             let action = LoadAction::for_loading(loading.unwrap_or(false));
-            let density = if offset == 0 { Density::for_window(window) } else { Density::Concept };
+            let density = if offset == 0 {
+                Density::for_window(window)
+            } else {
+                Density::Concept
+            };
             present_load_button(&button, action, density);
             button.set_enabled(i32::from(loading.is_some()));
         }

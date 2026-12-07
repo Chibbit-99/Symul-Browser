@@ -17,7 +17,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt --component clippy
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils x11-apps imagemagick xvfb
       - name: Report exact formatting differences
         run: |
           if ! cargo +stable fmt --all -- --check; then

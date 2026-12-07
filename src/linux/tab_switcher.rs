@@ -9,7 +9,8 @@ use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
 use super::{
-    appearance::ChromeAppearance, closed_pages::ReopenEntry, concept_titlebar, tab_audio, tabs::Tabs,
+    appearance::ChromeAppearance, closed_pages::ReopenEntry, concept_titlebar, tab_audio,
+    tabs::Tabs,
 };
 
 #[path = "work_tab_picker.rs"]
@@ -174,10 +175,8 @@ impl Picker {
             Some(&CefString::from("Search tabs")),
         )?;
         let mut title_delegate = SummaryButton::new(tabs.clone(), SummaryKind::Title);
-        let concept_summary = label_button_create(
-            Some(&mut title_delegate),
-            Some(&CefString::from("Start")),
-        )?;
+        let concept_summary =
+            label_button_create(Some(&mut title_delegate), Some(&CefString::from("Start")))?;
         concept_summary.set_focusable(1);
         concept_summary.set_horizontal_alignment(HorizontalAlignment::LEFT);
         concept_summary.set_font_list(Some(&CefString::from("Arial, 11px")));

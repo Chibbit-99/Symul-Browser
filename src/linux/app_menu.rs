@@ -390,7 +390,8 @@ impl AppMenu {
         if self.concept_colors.replace(colors) == colors {
             return;
         }
-        self.concept_trigger.set_visible(i32::from(colors.is_some()));
+        self.concept_trigger
+            .set_visible(i32::from(colors.is_some()));
         self.paint();
     }
 
@@ -900,11 +901,12 @@ impl AppMenu {
             button.set_text_color(ButtonState::DISABLED, color);
         }
         if let Some(colors) = self.concept_colors.get() {
-            self.concept_trigger.set_background_color(if self.is_open() {
-                colors.hover
-            } else {
-                colors.toolbar
-            });
+            self.concept_trigger
+                .set_background_color(if self.is_open() {
+                    colors.hover
+                } else {
+                    colors.toolbar
+                });
             self.concept_trigger.set_enabled_text_colors(colors.text);
             self.panel.set_background_color(colors.toolbar);
             for row in &self.rows {

@@ -14,8 +14,6 @@ use symul_chrome::TabId;
 mod address_suggestions;
 mod app_menu;
 mod appearance;
-mod concept_titlebar;
-mod vertical_tab_rail;
 mod blocked_attachment;
 mod bookmark_arguments;
 mod bookmark_create_intent;
@@ -23,6 +21,7 @@ mod bookmark_create_worker;
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod closed_pages;
+mod concept_titlebar;
 mod content_deck;
 mod find_bar;
 mod focus_owner;
@@ -49,6 +48,7 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
+mod vertical_tab_rail;
 #[cfg(test)]
 mod window_fullscreen;
 #[cfg(test)]

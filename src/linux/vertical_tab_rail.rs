@@ -87,8 +87,7 @@ impl Rail {
         layout.set_flex_for_view(Some(&mut select_view), 1);
 
         let mut close_delegate = RailButton::new(self.tabs.clone(), id, true);
-        let close =
-            label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))?;
+        let close = label_button_create(Some(&mut close_delegate), Some(&CefString::from("×")))?;
         close.set_focusable(1);
         close.set_visible(0);
         close.set_enabled(0);
@@ -112,7 +111,12 @@ impl Rail {
     ) {
         let old = self.rows.borrow().clone();
         let refresh = self.refresh.get();
-        if refresh || old.iter().map(|row| row.id).ne(ordered.iter().map(|(id, _)| *id)) {
+        if refresh
+            || old
+                .iter()
+                .map(|row| row.id)
+                .ne(ordered.iter().map(|(id, _)| *id))
+        {
             let Some(rows) = ordered
                 .iter()
                 .map(|(id, _)| {
@@ -138,7 +142,8 @@ impl Rail {
             {
                 retired.select.set_enabled(0);
                 retired.close.set_enabled(0);
-                self.panel.remove_child_view(Some(&mut View::from(&retired.panel)));
+                self.panel
+                    .remove_child_view(Some(&mut View::from(&retired.panel)));
             }
             for (index, row) in rows.iter().enumerate() {
                 let index = index as i32;
@@ -160,10 +165,16 @@ impl Rail {
             } else {
                 format!("Switch to tab: {caption}")
             };
-            let color = if selected { colors.toolbar } else { colors.titlebar };
+            let color = if selected {
+                colors.toolbar
+            } else {
+                colors.titlebar
+            };
             row.panel.set_background_color(color);
-            row.select.set_text(Some(&CefString::from(caption.as_str())));
-            row.select.set_accessible_name(Some(&CefString::from(name.as_str())));
+            row.select
+                .set_text(Some(&CefString::from(caption.as_str())));
+            row.select
+                .set_accessible_name(Some(&CefString::from(name.as_str())));
             row.select.set_background_color(color);
             row.select.set_enabled_text_colors(colors.text);
             row.select.set_enabled(i32::from(attached));
@@ -175,8 +186,12 @@ impl Rail {
     }
 
     fn at_index(&self, index: i32, view: &mut View) -> bool {
-        view.parent_view().is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
-            && self.panel.child_view_at(index).is_some_and(|child| child.is_same(Some(view)) != 0)
+        view.parent_view()
+            .is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
+            && self
+                .panel
+                .child_view_at(index)
+                .is_some_and(|child| child.is_same(Some(view)) != 0)
     }
 
     pub(super) fn owned_hit(
@@ -200,16 +215,19 @@ impl Rail {
         let row = self.rows.try_borrow().ok()?.get(index)?.clone();
         if row.id != id
             || !self.at_index(index as i32, &mut View::from(&row.panel))
-            || !self.panel.window().is_some_and(|actual| {
-                window.is_same(Some(&mut View::from(&actual))) != 0
-            })
+            || !self
+                .panel
+                .window()
+                .is_some_and(|actual| window.is_same(Some(&mut View::from(&actual))) != 0)
         {
             return None;
         }
         let expected = if close { row.close } else { row.select };
         (hit.is_same(Some(&mut View::from(&expected))) != 0
-            && hit.parent_view().is_some_and(|mut parent| row.panel.is_same(Some(&mut parent)) != 0))
-            .then_some(epoch)
+            && hit
+                .parent_view()
+                .is_some_and(|mut parent| row.panel.is_same(Some(&mut parent)) != 0))
+        .then_some(epoch)
     }
 }
 
