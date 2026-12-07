@@ -79,6 +79,7 @@ jobs:
           grep -q 'linux::find_bar::tests::' <<< "$listed"
           env LD_PRELOAD="${libraries[0]}" "$native_test"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-rail-hover-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
+          # Exercise both themes and physical navigation before the broader browser fixtures.
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-glyphs-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --minimum-six-behavior
