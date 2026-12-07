@@ -1,4 +1,4 @@
-name: One-time Symul native screenshot
+name: Diagnose Symul’s exact narrow Start paint
 
 on:
   push:
@@ -16,13 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: b9e0a7607d18b7077ede185ece7d7936329eeee3
+          ref: 29cc27bb67687c9d23e6b855e12d3d272658047f
           persist-credentials: false
       - name: Build the pinned product on the Foundation runner
         shell: bash
         run: |
           set -euo pipefail
-          sha=b9e0a7607d18b7077ede185ece7d7936329eeee3
+          sha=29cc27bb67687c9d23e6b855e12d3d272658047f
           [[ $(git rev-parse HEAD) == "$sha" ]]
           export CEF_PATH="$RUNNER_TEMP/symul-cef"
           rustup toolchain install stable --profile minimal
@@ -104,7 +104,7 @@ jobs:
           wait_for 25 owned_start
           target=$window
           xdo windowactivate --sync "$target"
-          xdo windowsize "$target" 900 620
+          xdo windowsize "$target" 320 620
           ready() {
             owned_start && [[ $window == "$target" ]] &&
               [[ $(xdo getactivewindow) == "$target" && $(xdo getwindowfocus -f) == "$target" ]]
@@ -113,11 +113,15 @@ jobs:
             ready || return 1
             xwd -silent -nobdrs -id "$target" |
               convert xwd:- -strip "PNG24:$work/Symul-Linux.png" || return 1
-            [[ $(identify -format '%m %wx%h' "$work/Symul-Linux.png") == 'PNG 900x620' ]] || return 1
-            # Prove the actual product Start content is present, not just the
-            # native handle or an unpainted page. No OCR text is output.
-            tesseract "$work/Symul-Linux.png" stdout -l eng --psm 11 2>/dev/null |
-              python3 -c 'import re,sys; s=sys.stdin.read(); assert re.search(r"(?im)^\s*Symul\s*$",s) and re.search(r"(?i)\bQuick\s+start\b",s)' || return 1
+            [[ $(identify -format '%m %wx%h' "$work/Symul-Linux.png") == 'PNG 320x620' ]] || return 1
+            # Diagnostics only: require a stable, exact-size raster in the
+            # disposable owned Start client, then inspect the text bands offline.
+            local digest
+            digest=$(sha256sum "$work/Symul-Linux.png" | cut -d ' ' -f1)
+            if [[ "${last_raster:-}" != "$digest" ]]; then
+              last_raster=$digest
+              return 1
+            fi
             ready
           }
           wait_for 18 painted_start
@@ -139,11 +143,11 @@ jobs:
           import struct
           import sys
 
-          sha = "b9e0a7607d18b7077ede185ece7d7936329eeee3"
+          sha = "29cc27bb67687c9d23e6b855e12d3d272658047f"
           png = pathlib.Path(sys.argv[1]).read_bytes()
           assert 2048 <= len(png) <= 150000
           assert png[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
-          assert struct.unpack(">II", png[16:24]) == (900, 620)
+          assert struct.unpack(">II", png[16:24]) == (320, 620)
           encoded = base64.b64encode(png).decode("ascii")
           chunks = [encoded[i:i+180] for i in range(0, len(encoded), 180)]
           print("SYMUL_UI_BEGIN", sha, len(png), hashlib.sha256(png).hexdigest(), len(chunks))
