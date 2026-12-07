@@ -447,24 +447,50 @@ at "$first" && title "$first" 'Choice Source' && edge "$first" "$((base+118))" &
   move_focus "$first" "$base" && requests_are "$baseline" &&
   key "$first" space || fail
 
-phase=keyboard_moved_to_unfiled_status
+phase=keyboard_post_space_owned_shelf
 at "$first" && title "$first" 'Choice Source' &&
-  wait_for 8 words "$first" "$base" 1 'moved to unfiled' || fail
-phase=keyboard_no_requests_after_space
-requests_are "$baseline" || fail
+  wait_for 8 edge "$first" "$((base+118))" &&
+  wait_for 8 words "$first" "$base" 0 'session folders' &&
+  requests_are "$baseline" || fail
 
-phase=keyboard_folder_scope_positively_empty
+# Keep input idle while native feedback settles. Missing status is never
+# a success, but need not prevent proving which scope contains this one row.
+if wait_for 8 words "$first" "$base" 1 'moved to unfiled'; then
+  keyboard_result=moved
+elif move_word "$first" "$base" unfilelink; then
+  keyboard_result=still_armed
+elif words "$first" "$base" 1 'cleared when this window closes'; then
+  keyboard_result=revoked
+else
+  keyboard_result=unreadable
+fi
+
+phase=keyboard_no_requests_after_space
+at "$first" && title "$first" 'Choice Source' &&
+  edge "$first" "$((base+118))" && requests_are "$baseline" || fail
+
+phase=keyboard_folder_scope_positive
 scope_point 140 3 && wait_for 8 edge "$first" "$((base+146))" &&
   wait_for 8 words "$first" "$base" 0 'foldered links' &&
-  wait_for 8 observe_scope && [[ "$scope_result" == empty ]] &&
-  requests_are "$baseline" || fail
-phase=keyboard_unfiled_scope_positively_named
+  wait_for 8 observe_scope && requests_are "$baseline" || fail
+keyboard_folder=$scope_result
+
+phase=keyboard_unfiled_scope_positive
 scope_point 208 0 && wait_for 8 edge "$first" "$((base+118))" &&
   scope_point 50 3 && wait_for 8 edge "$first" "$((base+146))" &&
   wait_for 8 words "$first" "$base" 0 'session links' &&
-  wait_for 8 observe_scope && [[ "$scope_result" == named ]] &&
-  requests_are "$baseline" || fail
-printf 'SESSION_LINK_MOVE_KEYBOARD_SCOPE_CONFIRMED\n'
+  wait_for 8 observe_scope && requests_are "$baseline" || fail
+keyboard_unfiled=$scope_result
+
+case "$keyboard_result:$keyboard_folder:$keyboard_unfiled" in
+  moved:empty:named) printf 'SESSION_LINK_MOVE_KEYBOARD_SCOPE_CONFIRMED\n' ;;
+  *:empty:named) phase=keyboard_relocated_without_verified_status; fail ;;
+  still_armed:named:empty) phase=keyboard_no_move_unfile_still_armed; fail ;;
+  revoked:named:empty) phase=keyboard_no_move_unfile_revoked; fail ;;
+  unreadable:named:empty) phase=keyboard_no_move_status_unreadable; fail ;;
+  moved:named:empty) phase=keyboard_status_conflicts_with_unchanged_scopes; fail ;;
+  *) phase=keyboard_inconsistent_scope_result; fail ;;
+esac
 
 phase=independent_window_remains_unmodified
 front "$other" && links "$other" "$second_base" &&
