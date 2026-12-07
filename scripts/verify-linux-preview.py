@@ -43,15 +43,15 @@ ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 # commit, recompute these hashes from that checkout, and rerun structural and
 # native target checks. Do not learn or accept hashes from a candidate archive.
 HARNESS_SHA256 = {
-    "linux-smoke.sh": "8bb8df7d221e427c1b41660fead8ff99babaf030900217c6f6707b78a16a606f",
+    "linux-smoke.sh": "da9459f30f2c2c633e96d94362de2cd324a9aaca54f0fe7e97be39812b0c36e0",
     "linux-start-guide-fixture.sh": "bb3a697b30609fdc282a5285b461d2ae38a16b9765186abe18f831ef6302a149",
     "run-linux-preview.sh": "d163955074b028f7edb11bd31204b7fbd64bfe533fd4932ea0300e1597034c09",
-    "linux-chrome-colors.py": "0bb1926b651684094264d462778b1c5749c1db0d75817de5982c299226fe13cf",
+    "linux-chrome-colors.py": "7fa47679c3ea0afe16cce70cb51443b57ffc2c05718c872267d7f43ed8bf2a38",
     # Exact synthetic Session Links caption crop, reviewed Git blob 6ba3aa64c2a7247e44cf4043016eee52f07c0a28.
     "linux-session-links-text.py": "dbff68ed00176dbb270c8862a8b51a51358b5a17577e7cb0cd91e7f762998364",
     # Bound-port fixture only, reviewed Git blob 4108ef4f3ab7e10855588eeb45dea669c7c83ea9.
     "linux-session-bulk-smoke.sh": "07a4918b34b64841ed38d54e16790cd582bf5194dfe866a289cb416aeebc3e29",
-    "linux-deck-paint.py": "a5316e10d0d5c6f35d18e6c9352a1c0e77be3779f6650afd3e9740de8d0455dd",
+    "linux-deck-paint.py": "c6363830009933e31c294f700853a66194fc4d43cc548dbe13d6b891cb93b0ae",
     "linux-history-text.py": "45e92351a018ee26ce4faca47bfc2c63b7b863bb1dd8604a0c9aa0c367607227",
 }
 MAX_HARNESS_SCRIPT = 128 * 1024

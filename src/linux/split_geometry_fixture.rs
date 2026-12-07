@@ -220,10 +220,10 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
     {
         return false;
     }
-    let Some(deck) = tabs.split_fixture_deck(window) else {
+    let Some(body) = tabs.split_fixture_body_anchor(window) else {
         return false;
     };
-    let Some(index) = find_child(window, &View::from(&deck)) else {
+    let Some(index) = find_child(window, &body) else {
         return false;
     };
     let mut delegate = ApplyButton::new(Rc::downgrade(tabs));
@@ -237,7 +237,7 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
     let mut view = View::from(&button);
     window.add_child_view_at(Some(&mut view), index);
     if !child_is(window.child_view_at(index), &view)
-        || !child_is(window.child_view_at(index + 1), &View::from(&deck))
+        || !child_is(window.child_view_at(index + 1), &body)
     {
         return false;
     }
@@ -619,6 +619,19 @@ fn reveal_focus_pair(window: &Window, tabs: &Tabs) -> bool {
             return None;
         }
         let members = tabs.split_fixture_members(window)?;
+        let body = tabs.split_fixture_body_anchor(window)?.as_panel()?;
+        let body_view = View::from(&body);
+        let deck_view = View::from(&members.deck);
+        find_child(window, &body_view)?;
+        // Keep exactly the rail and the existing deck in the browser body.
+        // Do not disable the body itself: it now parents both BrowserViews.
+        if body.child_view_count() != 2 || !same(&body.child_view_at(1)?, &deck_view) {
+            return None;
+        }
+        let rail = body.child_view_at(0)?;
+        if same(&rail, &deck_view) || !same(&rail.parent_view()?, &body_view) {
+            return None;
+        }
         let state = PROGRESS.with(|progress| progress.borrow_mut().take())?;
         if state.next != GATES.len()
             || identities(window, &members, phase.port)? != state.identities
@@ -627,16 +640,24 @@ fn reveal_focus_pair(window: &Window, tabs: &Tabs) -> bool {
         }
         apply_projection(&state, &members, GATES[GATES.len() - 1])?;
         PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
-        // Retain existing layout height; ordinary native control rows are
-        // disabled only in this fixture to avoid chrome dispatch.
+        // Disable the ordinary chrome only in this fixture, without hiding
+        // anything or inheriting disabled state into either BrowserView.
         for index in (0..window.child_view_count()).filter_map(|index| i32::try_from(index).ok()) {
             if let Some(view) = window.child_view_at(index)
-                && !same(&view, &View::from(&members.deck))
+                && !same(&view, &body_view)
             {
                 view.set_enabled(0);
             }
         }
-        Some(())
+        rail.set_enabled(0);
+        (same(&tabs.split_fixture_body_anchor(window)?, &body_view)
+            && body.is_enabled() != 0
+            && members.deck.is_enabled() != 0
+            && members
+                .members
+                .iter()
+                .all(|(_, view)| view.is_enabled() != 0))
+        .then_some(())
     })();
     result.is_some()
 }

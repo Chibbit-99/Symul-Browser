@@ -264,10 +264,43 @@ done
 [[ -n "$window" ]] || { echo "No visible Symul fixture window." >&2; exit 1; }
 grep -F '"GET /symul-smoke HTTP/' "$scratch/fixture.log"
 xdotool mousemove --window "$window" 350 170
+width_now() { xdotool getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}'; }
+colors="$(dirname "$0")/linux-chrome-colors.py"
+native_colors() {
+  local live_width
+  local -a layout=()
+  live_width="$(width_now)"
+  [[ "$live_width" =~ ^[0-9]+$ ]] || return 1
+  if (( live_width >= 720 )); then layout=(--concept-rail); fi
+  python3 "$colors" "$window" "$1" "${layout[@]}"
+}
+click_native_toolbar() {
+  local live_width x y
+  live_width="$(width_now)"
+  [[ "$live_width" =~ ^[0-9]+$ ]] && [[ "$(xdotool getactivewindow)" == "$window" ]] || return 1
+  if (( live_width >= 720 )); then
+    y=59
+    case "$1" in
+      back) x=24 ;; forward) x=60 ;; load) x=96 ;; home) x=132 ;;
+      summary) x=190; y=18 ;;
+      *) return 1 ;;
+    esac
+  else
+    y=23
+    case "$1" in
+      back) x=46 ;; forward) x=128 ;; load) x=210 ;; home) x=292 ;;
+      summary) x=100; y=65 ;;
+      *) return 1 ;;
+    esac
+  fi
+  # Keep physical clicks inside the projected native controls. All call
+  # sites retain their exact title, focus, or request acknowledgement.
+  xdotool mousemove --window "$window" "$x" "$y" click 1
+}
 wait_palette() {
   local theme="$1" sample
   for _ in {1..50}; do
-    if sample="$(python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" "$theme" 2>&1)"; then
+    if sample="$(native_colors "$theme" 2>&1)"; then
       printf '%s\n' "$sample"
       return 0
     fi
@@ -297,7 +330,7 @@ done
 [[ "$navigated" == yes ]] || { echo "The address field did not navigate to the redirected local fixture." >&2; exit 1; }
 grep -F '"GET /symul-redirect HTTP/' "$scratch/fixture.log"
 grep -F '"GET /symul-second HTTP/' "$scratch/fixture.log"
-menu_metrics() { python3 "$(dirname "$0")/linux-chrome-colors.py" "$window" menu-metrics; }
+menu_metrics() { native_colors menu-metrics; }
 menu_baseline() {
   local measured previous="" stable=0 ignored_light ignored_dark
   for _ in {1..50}; do
@@ -431,12 +464,12 @@ wait_title() {
   return 1
 }
 # These are window-client coordinates at the smoke display's scale of one.
-xdotool mousemove --window "$window" 46 23 click 1
+click_native_toolbar back
 wait_title 'Local Fixture Ready'
-xdotool mousemove --window "$window" 128 23 click 1
+click_native_toolbar forward
 wait_title 'Local Navigation Ready'
 before_reload="$(grep -cF '"GET /symul-second HTTP/' "$scratch/fixture.log")"
-xdotool mousemove --window "$window" 210 23 click 1
+click_native_toolbar load
 for _ in {1..60}; do
   after_reload="$(grep -cF '"GET /symul-second HTTP/' "$scratch/fixture.log")"
   (( after_reload > before_reload )) && break
@@ -471,13 +504,13 @@ xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Local Navigation Ready'
 after_switch="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
 [[ "$after_switch" == "$before_switch" ]] || { echo "Switching live tabs reloaded a fixture." >&2; exit 1; }
-xdotool mousemove --window "$window" 46 23 click 1
+click_native_toolbar back
 wait_title 'Local Fixture Ready'
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Second Live Tab Ready'
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Local Fixture Ready'
-xdotool mousemove --window "$window" 128 23 click 1
+click_native_toolbar forward
 wait_title 'Local Navigation Ready'
 echo "Two real Symul tabs retained independent page and history state."
 
@@ -492,7 +525,7 @@ xdotool key --clearmodifiers Escape
 wait_title 'Local Navigation Ready'
 
 # The visible summary control also opens the search, on the same native XID.
-xdotool mousemove --window "$window" 100 65 click 1
+click_native_toolbar summary
 xdotool type --clearmodifiers "Second Live Tab Ready"
 wait_title 'Local Navigation Ready'
 xdotool key --clearmodifiers Return
@@ -517,9 +550,9 @@ xdotool key --clearmodifiers ctrl+w
 wait_title 'Local Navigation Ready'
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Local Navigation Ready'
-xdotool mousemove --window "$window" 46 23 click 1
+click_native_toolbar back
 wait_title 'Local Fixture Ready'
-xdotool mousemove --window "$window" 128 23 click 1
+click_native_toolbar forward
 wait_title 'Local Navigation Ready'
 echo "Ctrl+W closed only the active tab; the survivor retained its navigation history."
 closed_page_before="$(grep -cF '"GET /symul-third HTTP/' "$scratch/fixture.log")"
@@ -565,7 +598,6 @@ done
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Local Navigation Ready'
 
-width_now() { xdotool getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}'; }
 xdotool windowsize "$window" 320 590
 for _ in {1..40}; do
   width="$(width_now)"
@@ -677,24 +709,40 @@ wait_order_width() {
       return 0
     sleep 0.15
   done
-  echo "Native chip reorder test failed to reach width $target (actual $measured)." >&2
+  echo "Native tab reorder test failed to reach width $target (actual $measured)." >&2
   return 1
 }
 xdotool windowsize "$window" 1000 590
 wait_order_width 1000
-# Fixed Summary and Menu are followed by the real native chips. The third
-# slot was Extra 3 before the move; click both swapped physical positions.
-xdotool mousemove --window "$window" 571 64 click 1
+# The third and fourth real wide rail rows are the original chip slots.
+# Qualify each painted ordinal in the owned window before a physical click;
+# the title and no-request assertions below still distinguish their targets.
+click_order_row() {
+  local xy x y
+  for _ in {1..40}; do
+    if xy="$(native_colors "rail-row-$1" 2>"$scratch/order-paint.log")"; then
+      read -r x y <<<"$xy"
+      [[ "$x" =~ ^[0-9]+$ && "$y" =~ ^[0-9]+$ ]] &&
+        [[ "$(xdotool getactivewindow)" == "$window" ]] &&
+        xdotool mousemove --window "$window" "$x" "$y" click 1 && return 0
+    fi
+    sleep 0.15
+  done
+  cat "$scratch/order-paint.log" >&2
+  echo "The physical $1 tab rail row did not settle." >&2
+  return 1
+}
+click_order_row third
 wait_title 'Symul Extra Tab 4'
-xdotool mousemove --window "$window" 683 64 click 1
+click_order_row fourth
 wait_title 'Symul Extra Tab 3'
-xdotool mousemove --window "$window" 571 64 click 1
+click_order_row third
 wait_title 'Symul Extra Tab 4'
 xdotool key --clearmodifiers ctrl+shift+Next
 wait_title 'Symul Extra Tab 4'
-xdotool mousemove --window "$window" 571 64 click 1
+click_order_row third
 wait_title 'Symul Extra Tab 3'
-xdotool mousemove --window "$window" 683 64 click 1
+click_order_row fourth
 wait_title 'Symul Extra Tab 4'
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 [[ "$(grep -cF 'GET /symul-' "$scratch/fixture.log")" == "$cycle_requests" ]]
@@ -969,9 +1017,9 @@ echo "Six real Symul tabs cycled both ways without reloading and remained search
 # a seventh tab or contacting the fixture server. A second click on Start is a
 # no-op so Back should reach the pre-Home page directly.
 home_requests="$(grep -cF 'GET /symul-' "$scratch/fixture.log")"
-xdotool mousemove --window "$window" 292 23 click 1
+click_native_toolbar home
 wait_title 'Symul | Start'
-xdotool mousemove --window "$window" 292 23 click 1
+click_native_toolbar home
 wait_title 'Symul | Start'
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Symul Extra Tab 2'
@@ -985,7 +1033,7 @@ wait_title 'Symul | Start'
   echo "Home reloaded an HTTP fixture or disturbed another live tab." >&2
   exit 1
 }
-xdotool mousemove --window "$window" 46 23 click 1
+click_native_toolbar back
 wait_title 'Local Navigation Ready'
 echo "Native Home opened offline Start without adding a tab; Back restored the preceding page."
 # Return to two live tabs, preserving the original native-window close test.
@@ -1092,10 +1140,9 @@ wait_title 'Local Fixture Ready'
 xdotool windowsize "$window" 1000 720
 wait_compact_test_width 1000
 echo "A fresh process painted an empty Recently closed picker at narrow width and made no navigation."
-colors="$(dirname "$0")/linux-chrome-colors.py"
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
-python3 "$colors" "$window" neutral
+native_colors neutral
 refusal="$(cat "$scratch/refused.port")"
 [[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
 xdotool key --clearmodifiers ctrl+l ctrl+a
@@ -1103,7 +1150,7 @@ xdotool type --clearmodifiers "http://127.0.0.1:$refusal/symul-refused"
 xdotool key --clearmodifiers Return
 found_failure=''
 for _ in {1..60}; do
-  if python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1; then
+  if native_colors failure >"$scratch/status-check.log" 2>&1; then
     found_failure=yes
     break
   fi
@@ -1119,7 +1166,7 @@ cat "$scratch/status-check.log"
 # current error should not flicker away when the same request is canceled.
 for _ in {1..28}; do
   sleep 0.25
-  python3 "$colors" "$window" failure >"$scratch/status-check.log" 2>&1 || {
+  native_colors failure >"$scratch/status-check.log" 2>&1 || {
     cat "$scratch/status-check.log" >&2
     echo "The confirmed failure notice vanished during same-page retries." >&2
     exit 1
@@ -1133,7 +1180,7 @@ xdotool key --clearmodifiers Return
 recovered=''
 for _ in {1..60}; do
   requests="$(grep -cF '"GET /symul-smoke HTTP/' "$scratch/fixture.log")"
-  if (( requests > recover_before )) && python3 "$colors" "$window" neutral >"$scratch/status-check.log" 2>&1; then
+  if (( requests > recover_before )) && native_colors neutral >"$scratch/status-check.log" 2>&1; then
     recovered=yes
     break
   fi
@@ -1150,7 +1197,7 @@ wait_title 'Find Fixture Ready'
 last_metrics='no frame sampled'
 sample_find() {
   local metrics
-  if ! metrics="$(python3 "$colors" "$window" find-metrics 2>"$scratch/find-metrics.log")"; then
+  if ! metrics="$(native_colors find-metrics 2>"$scratch/find-metrics.log")"; then
     return 1
   fi
   last_metrics="$metrics"
@@ -1232,7 +1279,7 @@ case_requests() {
 }
 case_sample() {
   local sample
-  sample="$(python3 "$colors" "$window" find-case-metrics 2>"$scratch/find-case-metrics.log")" || return 1
+  sample="$(native_colors find-case-metrics 2>"$scratch/find-case-metrics.log")" || return 1
   read -r case_top case_mask case_chrome <<< "$sample"
 }
 stable_case() {
@@ -1286,7 +1333,7 @@ xdotool windowsize "$window" 1000 720
 wait_compact_test_width 1000
 echo "Native Find at 320px visibly selected Match case and kept the query across explicit mode changes."
 # Observe an actual loading subresource while leaving the main document committed.
-button_pixels() { python3 "$colors" "$window" load-button; }
+button_pixels() { native_colors load-button; }
 reload_pixels="$(button_pixels)"
 wait_button_pixels() {
   local relation="$1" previous="" same=0 sample
@@ -1327,12 +1374,12 @@ wait_button_pixels reload
 xdotool key --clearmodifiers ctrl+Tab
 wait_title 'Held Resource Ready'
 wait_button_pixels stop
-xdotool mousemove --window "$window" 210 23 click 1
+click_native_toolbar load
 xdotool mousemove --window "$window" 350 170
 wait_button_pixels reload
 [[ ! -e "$scratch/release-stop-image" && "$(page_hits)" == 1 ]]
-python3 "$colors" "$window" neutral
-xdotool mousemove --window "$window" 210 23 click 1
+native_colors neutral
+click_native_toolbar load
 xdotool mousemove --window "$window" 350 170
 wait_held_hits 2
 wait_button_pixels stop
@@ -1443,7 +1490,7 @@ for _ in {1..120}; do
 done
 [[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
-python3 "$colors" "$window" attachment-hidden
+native_colors attachment-hidden
 check_alloy_download_artifacts strict
 
 timeout 5 xdotool windowactivate --sync "$window"
@@ -1490,7 +1537,7 @@ done
 check_alloy_download_artifacts strict
 notice=''
 for _ in {1..40}; do
-  if python3 "$colors" "$window" attachment-visible 2>"$scratch/attachment-notice.log"; then
+  if native_colors attachment-visible 2>"$scratch/attachment-notice.log"; then
     notice=yes
     break
   fi
@@ -1510,7 +1557,7 @@ xdotool key --clearmodifiers ctrl+l ctrl+a
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-link-menu-source"
 xdotool key --clearmodifiers Return
 wait_title 'Link Menu Fixture Ready'
-python3 "$colors" "$window" attachment-hidden
+native_colors attachment-hidden
 echo 'The active native attachment notice appeared after cancellation and cleared on real navigation.'
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
@@ -1873,12 +1920,14 @@ done
 timeout 5 xdotool windowactivate --sync "$window"
 xdotool windowsize "$window" 1000 720
 wait_compact_test_width 1000
-xdotool mousemove --window "$window" 155 265
+xdotool mousemove --window "$window" 350 265
 
 deck_paint() {
   local width="$1" fixture="$2" min_top="$3" max_top="$4" sample top span previous="" stable=0
+  local -a layout=()
+  if [[ "$width" == 1000 ]]; then layout=(--concept-rail); fi
   for _ in {1..45}; do
-    if sample="$(python3 "$(dirname "$0")/linux-deck-paint.py" "$window" "$width" "$fixture" 2>"$scratch/deck-paint.log")"; then
+    if sample="$(python3 "$(dirname "$0")/linux-deck-paint.py" "$window" "$width" "$fixture" "${layout[@]}" 2>"$scratch/deck-paint.log")"; then
       read -r top span <<< "$sample"
       if (( top < min_top || top > max_top )); then stable=0
       elif [[ "$sample" == "$previous" ]]; then stable=$((stable + 1))
@@ -2214,7 +2263,9 @@ display = x.XOpenDisplay(None)
 if not display:
     raise SystemExit("could not open the dedicated display")
 
-TOP, BAND, LEFT = 40, 200, 12
+# In the measured concept layout, suggestions follow the true y=83
+# toolbar boundary. Do not count its white chrome as a suggestion row.
+TOP, BAND, LEFT = (83 if width >= 720 else 40), 200, 12
 ROW, SELECTED = {"light": (0xFFFFFF, 0xE7DEF4), "dark": (0x24212F, 0x392E50)}[theme]
 try:
     span = width - 2 * LEFT
