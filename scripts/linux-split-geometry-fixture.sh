@@ -110,23 +110,33 @@ count_fixture_requests() {
 }
 count_fixture_requests
 probe="$(dirname "$0")/linux-split-geometry-paint.py"
+# Contract: keep the native deck widths, not the old pre-rail client widths.
+split_rail=168
+split_client_width() {
+  case "$1" in
+    1000|920) printf '%s\n' "$(($1 + split_rail))" ;;
+    489|488|487|320) printf '%s\n' "$1" ;;
+    *) return 1 ;;
+  esac
+}
 apply_gate() {
-  local width="$1" left="$2" right="$3" measured="" edge="" sample="" prior="" stable=0
+  local width="$1" left="$2" right="$3" client measured="" edge="" sample="" prior="" stable=0
+  client="$(split_client_width "$width")" || return 1
   [[ "$(xdotool getactivewindow)" == "$window" ]]
-  xdotool windowsize "$window" "$width" 650
+  xdotool windowsize "$window" "$client" 650
   for _ in {1..40}; do
     measured="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1=="WIDTH"{print $2}')"
-    [[ "$measured" == "$width" ]] && break
+    [[ "$measured" == "$client" ]] && break
     sleep 0.15
   done
-  [[ "$measured" == "$width" ]] || return 1
+  [[ "$measured" == "$client" ]] || return 1
   for _ in {1..40}; do
     edge="$(python3 "$probe" "$window" edge 2>"$scratch/paint.log")" && break
     sleep 0.15
   done
   [[ "$edge" =~ ^[0-9]+$ ]] || { cat "$scratch/paint.log" >&2; return 1; }
   # This 30px fixture-only button is directly above the existing deck.
-  xdotool mousemove --window "$window" "$((width / 2))" "$((edge - 15))" click 1
+  xdotool mousemove --window "$window" "$((client / 2))" "$((edge - 15))" click 1
   for _ in {1..40}; do
     if sample="$(python3 "$probe" "$window" "$width" "$left" "$right" 2>"$scratch/paint.log")"; then
       if [[ "$sample" == "$prior" ]]; then stable=$((stable + 1))
@@ -152,6 +162,7 @@ apply_gate 488 240 240
 apply_gate 1000 496 496
 edge="$(python3 "$probe" "$window" edge)"
 [[ "$edge" =~ ^[0-9]+$ ]]
+wide_client="$(split_client_width 1000)"
 wait_split_log() {
   for _ in {1..60}; do
     if grep -xFq -- "$1" "$scratch/browser.log"; then return 0; fi
@@ -173,13 +184,13 @@ wait_markers() {
 }
 if [[ "${3:-}" == pointer ]]; then
   wait_markers initial
-  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  xdotool mousemove --window "$window" "$((wide_client / 2))" "$((edge - 15))" click 1
   wait_split_log 'Split pointer: unrelated native peer focus left the toolbar on the left.'
   xdotool key --clearmodifiers ctrl+l
   wait_split_log 'Split pointer: native chrome action fenced while peer focus was unrelated.'
-  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  xdotool mousemove --window "$window" "$((wide_client / 2))" "$((edge - 15))" click 1
   wait_split_log 'Split pointer: left native owner restored for physical click.'
-  xdotool mousemove --window "$window" 752 "$((edge + 130))" mousedown 1
+  xdotool mousemove --window "$window" "$((split_rail + 752))" "$((edge + 130))" mousedown 1
   if ! wait_split_log 'Split pointer: down witnessed while toolbar still belongs to the left.'; then
     xdotool mouseup 1
     exit 1
@@ -196,18 +207,18 @@ if [[ "${3:-}" == pointer ]]; then
   echo 'Dedicated Ubuntu CEF split pointer fixture verified one physical release, toolbar focus and the right-pane key.'
 else
   # A new physical Apply begins the fixture-only stale/cancelled/rearm phase.
-  xdotool mousemove --window "$window" 500 "$((edge - 15))" click 1
+  xdotool mousemove --window "$window" "$((wide_client / 2))" "$((edge - 15))" click 1
   wait_split_log 'Split focus: cancelled barrier rejected without reveal.'
   wait_split_log 'Split focus: posted legacy focus verified before reveal.'
   python3 "$probe" "$window" 1000 496 496 >/dev/null
   edge="$(python3 "$probe" "$window" edge)"
   wait_markers initial
-  xdotool mousemove --window "$window" 752 "$((edge + 130))" click 1
+  xdotool mousemove --window "$window" "$((split_rail + 752))" "$((edge + 130))" click 1
   wait_split_log 'Split focus: right native owner witnessed.'
   xdotool key --clearmodifiers k
   wait_split_log 'Split focus: nonowner native focus blocked.'
   wait_markers right
-  xdotool mousemove --window "$window" 248 "$((edge + 130))" click 1
+  xdotool mousemove --window "$window" "$((split_rail + 248))" "$((edge + 130))" click 1
   wait_split_log 'Split focus: left native owner witnessed again.'
   xdotool key --clearmodifiers j
   wait_split_log 'Split focus: ordered native owner key path verified.'

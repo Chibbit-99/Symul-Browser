@@ -43,14 +43,33 @@ try:
         def pixel_at(xx, yy):
             return x.XGetPixel(image, xx, yy) & 0xffffff
 
-        palette = {pixel_at(xx, yy) for xx in (7, expected_width - 24)
+        deck_left = 168 if expected_width == 900 else 0
+        palette = {pixel_at(xx, yy) for xx in (deck_left + 7, expected_width - 24)
                    for yy in (height.value // 3, height.value // 2, 3 * height.value // 4)}
         if len(palette) != 1 or not palette <= {0xffffff, 0x202124}:
             raise SystemExit("Start canvas did not match the reference light or dark palette.")
         canvas = palette.pop()
         dark = canvas == 0x202124
         crop_top = 74  # Historical scrolled-guide OCR crop.
-        if phase == "blank":
+        if phase == "blank" and deck_left:
+            # The measured native chrome ends at 36 + 47 px. The pale
+            # Start canvas and toolbar can be identical; find the true
+            # boundary where the real 168 px rail begins in this same image.
+            crop_top = 83
+            left_seam = range(deck_left - 8, deck_left)
+            right_seam = range(deck_left, deck_left + 8)
+            rail = {pixel_at(xx, yy) for xx in left_seam
+                    for yy in range(crop_top, crop_top + 8)}
+            if (len(rail) != 1 or not rail <= {0xdee1e6, 0x1f1f23}
+                    or any(pixel_at(xx, yy) in rail for xx in left_seam
+                           for yy in (crop_top - 2, crop_top - 1))
+                    or any(pixel_at(xx, yy) not in rail for xx in left_seam
+                           for yy in range(height.value - 16, height.value - 8))
+                    or any(pixel_at(xx, yy) != canvas for xx in right_seam
+                           for start in (crop_top, height.value - 16)
+                           for yy in range(start, start + 8))):
+                raise SystemExit("The 900px Start viewport did not meet the exact native rail seam.")
+        elif phase == "blank":
             # The Start content has a full 16px left inset. At 320px, a
             # nominal right sample 36–44px from the edge can cross the hint;
             # its last glyph is not a chrome-to-page transition.
@@ -79,7 +98,7 @@ try:
                 gray = (77 * ((pixel >> 16) & 255) + 150 * ((pixel >> 8) & 255)
                         + 29 * (pixel & 255)) >> 8
                 line.extend(bytes((255 - gray if dark else gray,)) * scale)
-                if (phase == "blank" and 12 <= col < expected_width - 22
+                if (phase == "blank" and deck_left + 12 <= col < expected_width - 22
                         and 0 <= row < tall - 12 and pixel != canvas):
                     blank_ink.append((col, row))
             raster.extend(line * scale)
@@ -185,7 +204,7 @@ if phase == "blank":
             or not 14 <= h_bottom - h_top <= 24
             or not 10 <= p_bottom - p_top <= 20
             or h_bottom >= p_top or p_top - h_bottom > 18
-            or any(abs((l + r) / 2 - expected_width / 2) > 11
+            or any(abs((l + r) / 2 - (deck_left + expected_width) / 2) > 11
                    for l, r in ((h_left, h_right), (p_left, p_right)))):
         raise SystemExit(f"Start ink did not occupy the reference band: edge {crop_top}; bands {bands}.")
     title_ok = exact_blank_line(bands[0], "new tab")
@@ -195,7 +214,7 @@ if phase == "blank":
             f"Exact Start reading failed: heading {title_ok}, hint {hint_ok}; "
             f"edge {crop_top}; bands {bands}."
         )
-    print(expected_width, canvas, crop_top)
+    print(expected_width, canvas, crop_top, deck_left)
     raise SystemExit(0)
 
 lines = list(recognize(raster, width_scaled, height_scaled, 11))
@@ -232,6 +251,7 @@ wait_start_guide() {
   local phase="$1" stage="$2" width="${3:-320}" sample='' previous='' attempt
   for attempt in {1..16}; do
     if [[ "$(xdotool getactivewindow)" == "$window" &&
+          "$(xdotool getwindowfocus -f)" == "$window" &&
           "$(xdotool getwindowpid "$window")" == "$browser_pid" &&
           "$(xdotool getwindowname "$window")" == 'Symul | Start' ]] &&
        sample="$(start_guide_paint "$phase" "$width" 2>"$scratch/start-guide-paint.log")"; then

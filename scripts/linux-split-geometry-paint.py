@@ -6,6 +6,39 @@ import os
 import sys
 
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
+RAIL = 168
+RAIL_COLORS = (0xDEE1E6, 0x1F1F23)
+APPLY_RING = 0x0B57D0
+
+
+def solid_rail(pixels):
+    """Require one exact known rail color, never a broadly similar pixel."""
+    color = pixels[0]
+    return color if color in RAIL_COLORS and all(p == color for p in pixels) else None
+
+
+def green_top(stripe, rail_columns):
+    # Only the exact left edge of the active fixture, not a later inset, can
+    # locate the deck. The compact probe retains its original four columns.
+    return next((y for y in range(len(stripe) - 9)
+                 if all(p == GREEN for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
+
+
+def preapply_rail(stripe, top, client_focus):
+    # Wide stripe is x160..175: the final four rail pixels are x164..167.
+    rail_rows = [row[4:8] for row in stripe[top:top + 10]]
+    if solid_rail([pixel for row in rail_rows for pixel in row]) is not None:
+        return True
+    # A focused Apply button can outline the top edge of the rail, as
+    # observed on compact -> wide. Require both measured ring edges within
+    # the same image, exact client focus, and all other rows still neutral.
+    return (
+        client_focus
+        and top >= 33
+        and stripe[top - 33][:4] == [APPLY_RING] * 4
+        and rail_rows[2:4] == [[APPLY_RING] * 4] * 2
+        and all(row == [0xDEE1E6] * 4 for row in rail_rows[:2] + rail_rows[4:])
+    )
 
 
 def main():
@@ -22,6 +55,8 @@ def main():
         c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned), c.POINTER(unsigned),
     ]
     x.XGetGeometry.restype = integer
+    x.XGetInputFocus.argtypes = [pointer, c.POINTER(window), c.POINTER(integer)]
+    x.XGetInputFocus.restype = integer
     x.XGetImage.argtypes = [pointer, window, integer, integer, unsigned, unsigned, window, integer]
     x.XGetImage.restype = pointer
     x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], window
@@ -46,25 +81,46 @@ def main():
                               c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
             raise SystemExit("could not measure split fixture geometry")
         wide, tall = width.value, height.value
-        if wide not in (1000, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
+        if wide not in (1168, 1088, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
             raise SystemExit("unexpected split fixture geometry")
-        stripe = sample(4, 42, 4, 188)
-        edge = next((index + 42 for index in range(len(stripe) - 9)
-                     if all(pixel == GREEN for row in stripe[index:index + 10] for pixel in row)), None)
-        if edge is None:
+        deck_left = RAIL if wide in (1168, 1088) else 0
+        deck_width = wide - deck_left
+        rail_columns = 4 if deck_left else 0
+        stripe = (sample(deck_left - 8, 42, 16, 188)
+                  if deck_left else sample(4, 42, 4, 188))
+        top = green_top(stripe, 8 if deck_left else 0)
+        if top is None:
             raise SystemExit("first fixture page has not painted")
+        edge = top + 42
         if len(sys.argv) == 3:
             if sys.argv[2] != "edge":
                 raise SystemExit("unexpected split edge operation")
+            # Qualify the pre-Apply click from the same sampled stripe as
+            # the first green page. Do not take a second asynchronous image.
+            if deck_left:
+                focused, revert = window(), integer()
+                client_focus = bool(x.XGetInputFocus(display, c.byref(focused), c.byref(revert))
+                                    and focused.value == xid)
+                if not preapply_rail(stripe, top, client_focus):
+                    raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
             print(edge)
             return
         expected_width, left_span, right_span = map(int, sys.argv[2:])
         expected = ([GREEN] * left_span + [GUTTER] * 8 + [BLUE] * right_span
                     if right_span else [GREEN] * left_span)
-        if expected_width != wide or len(expected) != wide:
+        if expected_width != deck_width or len(expected) != deck_width:
             raise SystemExit("split fixture width does not match the expected partition")
+        rail_color = None
         for row in (edge + 16, (edge + tall) // 2, tall - 12):
-            pixels = sample(0, row, wide, 1)[0]
+            # Keep the exact original deck partition. Check its adjacent
+            # rail seam on this very same raster, not a separate XGetImage.
+            pixels = sample(deck_left - rail_columns, row, deck_width + rail_columns, 1)[0]
+            if deck_left:
+                color = solid_rail(pixels[:rail_columns])
+                if color is None or (rail_color is not None and color != rail_color):
+                    raise SystemExit(f"split fixture rail seam did not paint at interior row {row}")
+                rail_color = color
+            pixels = pixels[rail_columns:]
             if pixels != expected:
                 groups = [(f"{color:06x}", sum(1 for _ in span))
                           for color, span in groupby(pixels)]

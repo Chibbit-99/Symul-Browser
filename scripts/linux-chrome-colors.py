@@ -6,8 +6,17 @@ import hashlib
 import os
 import sys
 
-if len(sys.argv) != 3 or not sys.argv[1].isdecimal() or sys.argv[2] not in ("light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics", "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark", "summary-muted", "summary-unmuted", "attachment-visible", "attachment-hidden"):
-    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID light|dark|failure|neutral|find-metrics|find-case-metrics|load-button|menu-metrics|narrow-tab-light|narrow-tab-dark|summary-muted|summary-unmuted|attachment-visible|attachment-hidden")
+CONCEPT_MODES = ("rail-row-third", "rail-row-fourth")
+MODES = (
+    "light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics",
+    "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark",
+    "summary-muted", "summary-unmuted", "attachment-visible", "attachment-hidden",
+    *CONCEPT_MODES,
+)
+concept_requested = len(sys.argv) == 4 and sys.argv[3] == "--concept-rail"
+if ((len(sys.argv) != 3 and not concept_requested) or not sys.argv[1].isdecimal()
+        or sys.argv[2] not in MODES or (sys.argv[2] in CONCEPT_MODES and not concept_requested)):
+    raise SystemExit("usage: linux-chrome-colors.py WINDOW_XID MODE [--concept-rail]")
 if not os.environ.get("DISPLAY"):
     raise SystemExit("this test requires a dedicated Xvfb display")
 window = int(sys.argv[1])
@@ -52,6 +61,12 @@ def counts(left, top, width, height):
         x.XDestroyImage(image)
 
 # Shared with the fixed-layout synthetic fixture in linux-smoke.sh.
+# The first concept layout gives the rail its own page-side boundary.
+CONCEPT_MIN_WIDTH = 720
+CONCEPT_RAIL_WIDTH = 168
+CONCEPT_LIGHT = (0xdee1e6, 0xffffff)
+CONCEPT_DARK = (0x1f1f23, 0x35363a)
+
 FIND_GREEN = 0x17ac79
 FIND_ROW_HEIGHT = 56
 MIN_SPAN = 18
@@ -59,14 +74,14 @@ MIN_SCANLINES = 4
 MIN_FILL_PIXELS = 96
 
 
-def find_row_fill(pixel, top, right):
+def find_row_fill(pixel, top, right, page_left=0):
     """Measure contiguous non-background fill, not the glyph's isolated strokes."""
     fills = collections.Counter()
     widths = {}
     support = collections.Counter()
     for b in range(top + 4, top + FIND_ROW_HEIGHT - 4):
         scanned = set()
-        left = 18
+        left = page_left + 18
         shade = pixel(left, b)
         for a in range(left + 1, right + 1):
             next_shade = pixel(a, b) if a < right else -1
@@ -97,6 +112,17 @@ def color_distance(first, second):
     return max(abs(((first >> bit) & 255) - ((second >> bit) & 255)) for bit in (16, 8, 0))
 
 
+def concept_menu_edge(rail, page, rail_color, page_color):
+    """Use two independent painted surfaces; the white toolbar isn't a page."""
+    if len(rail) != len(page) or page_color not in (0xffffff, FIND_GREEN):
+        return None
+    for top in range(44, len(rail) - 11):
+        if (all(ink == rail_color for row in rail[top:top + 12] for ink in row)
+                and all(ink == page_color for row in page[top:top + 12] for ink in row)):
+            return top
+    return None
+
+
 def classify_find_rows(rows):
     filled = sum(is_filled(row) for row in rows[:3])
     control = int(is_filled(rows[3]))
@@ -120,6 +146,37 @@ try:
     minimum_width = 300 if theme in ("menu-metrics", "find-case-metrics") or theme.startswith(("narrow-tab-", "summary-")) else 420
     if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
+    concept = None
+    if concept_requested:
+        if width.value < CONCEPT_MIN_WIDTH:
+            raise SystemExit("the requested wide concept client has not settled")
+        # The startup fixture may visit this before the chrome paints. Require
+        # the actual title surface and the actual toolbar; no wide old-mode
+        # fallback, and no reliance on a borrowed page color.
+        header = counts(2, 8, 6, 12)
+        toolbar = counts(2, 44, 6, 12)
+        for palette in (CONCEPT_LIGHT, CONCEPT_DARK):
+            if header[palette[0]] == 72 and toolbar[palette[1]] == 72:
+                concept = palette
+                break
+        if concept is None:
+            raise SystemExit("the wide native titlebar and toolbar are not yet painted")
+    if theme in CONCEPT_MODES:
+        # The wide stock reorder test uses an ordinary white loopback page.
+        # Require its left edge beside the painted closed rail and a real
+        # label in this exact ordinal before sending a physical row click.
+        if (counts(4, 83, 4, 14)[concept[0]] != 56
+                or counts(CONCEPT_RAIL_WIDTH + 4, 83, 4, 14)[0xffffff] != 56):
+            raise SystemExit("the closed wide tab rail and live deck edge have not settled")
+        ordinal = CONCEPT_MODES.index(theme) + 2
+        top = 83 + 8 + 36 * ordinal
+        paint = counts(12, top + 6, 116, 20)
+        background, support = paint.most_common(1)[0]
+        ink = sum(total for color, total in paint.items() if color_distance(color, background) >= 55)
+        if background not in concept or support < 1200 or ink < 18:
+            raise SystemExit("the exact native tab rail row has not painted")
+        print(68, top + 16)
+        raise SystemExit(0)
     if theme.startswith("summary-"):
         # Inside the closed native current-tab button, away from the pointer.
         # Only a confirmed CEF mute flag selects this palette when closed.
@@ -154,18 +211,37 @@ try:
             background = rows[stripe_height - 13][0]
             if background not in (0xffffff, FIND_GREEN):
                 raise SystemExit("synthetic Menu fixture has not painted")
-            viewport = next((b for b in range(44, stripe_height - 11)
-                             if all(shade == background for row in rows[b:b+12] for shade in row)), None)
+            if concept is None:
+                viewport = next((b for b in range(44, stripe_height - 11)
+                                 if all(shade == background for row in rows[b:b+12] for shade in row)), None)
+                colors = (0xf3f2f8, 0x181620)
+                mode_rows = rows
+            else:
+                # The native concept toolbar and open Menu can share white
+                # with the fixture, so locate the rail/body independently.
+                rail_image = x.XGetImage(display, window, 4, 0, 4, stripe_height, id_type(-1), 2)
+                if not rail_image:
+                    raise SystemExit("could not read the owned Menu and rail boundary")
+                try:
+                    mode_rows = [[x.XGetPixel(rail_image, a, b) & 0xffffff
+                                  for a in range(4)] for b in range(stripe_height)]
+                finally:
+                    x.XDestroyImage(rail_image)
+                viewport = concept_menu_edge(mode_rows, rows, concept[0], background)
+                colors = (CONCEPT_LIGHT[1], CONCEPT_DARK[1])
             if viewport is None:
                 raise SystemExit("synthetic Menu fixture boundary is not yet visible")
-            sample = collections.Counter(shade for row in rows[viewport - 20:viewport] for shade in row)
-            print(viewport, sample[0xf3f2f8], sample[0x181620])
+            sample = collections.Counter(shade for row in mode_rows[viewport - 20:viewport] for shade in row)
+            print(viewport, sample[colors[0]], sample[colors[1]])
         finally:
             x.XDestroyImage(image)
         raise SystemExit(0)
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
-        print(sorted(counts(184, 14, 52, 18).items()))
+        # The concept toolbar has four 32 DIP controls, with an 8 DIP
+        # inset and 4 DIP gaps; isolate the third (Reload/Stop) alone.
+        box = (82, 46, 26, 24) if concept else (184, 14, 52, 18)
+        print(sorted(counts(*box).items()))
         raise SystemExit(0)
     if theme in ("attachment-visible", "attachment-hidden"):
         ink = counts(width.value - 48, 72, 14, 106)[0x263b59]
@@ -197,7 +273,9 @@ try:
                 raise SystemExit("the green synthetic Find page hasn't painted")
             if origin + 4 * FIND_ROW_HEIGHT > image_height:
                 raise SystemExit("the full fixed-layout Find fixture is not visible")
-            rows = [find_row_fill(pixel, origin + i * FIND_ROW_HEIGHT, 170) for i in range(4)]
+            page_left = CONCEPT_RAIL_WIDTH if concept else 0
+            rows = [find_row_fill(pixel, origin + i * FIND_ROW_HEIGHT,
+                                  page_left + 170, page_left) for i in range(4)]
             if theme == "find-case-metrics":
                 # Case fixture returns a mask of the exact matching rows and
                 # a digest only over the static right portion of native Find.
@@ -215,6 +293,14 @@ try:
             print(origin, filled, marker, control, details)
         finally:
             x.XDestroyImage(image)
+        raise SystemExit(0)
+    if concept is not None:
+        palette = CONCEPT_LIGHT if theme == "light" else CONCEPT_DARK
+        rail = counts(2, 126, 6, 20)
+        page = counts(width.value - 72, 146, 22, 20)
+        if concept != palette or rail[palette[0]] != 120 or page[0xffffff] < 400:
+            raise SystemExit(f"{theme}: native title, separate rail and white fixture did not match")
+        print(f"{theme}: Symul concept title/toolbar/rail palette and unchanged white fixture verified.")
         raise SystemExit(0)
     expected = 0xf3f2f8 if theme == "light" else 0x181620
     strip = counts(width.value - 72, 44, 22, 50)

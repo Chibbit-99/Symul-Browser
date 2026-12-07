@@ -234,18 +234,19 @@ title() { visible_owned "$window" "Reload keys $1 G$2 $3"; }
 requests_are() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 deck_ready() {
   local result
-  result=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one 2>/dev/null) || return 1
+  result=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>/dev/null) || return 1
   [[ "$result" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
+  page_left=168  # Qualified by the actual adjacent rail/deck paint above.
 }
 click() {
   focused && xdo mousemove --window "$window" "$1" "$2" && focused && xdo click 1
 }
 page_focus() {
-  wait_until 7 deck_ready && click 400 "$((page_top + 90))" &&
+  wait_until 7 deck_ready && click "$((page_left + 400))" "$((page_top + 90))" &&
     press j && wait_until 7 title "$1" "$2" Focused
 }
-editor_click() { wait_until 7 deck_ready && click 110 "$((page_top + 45))"; }
+editor_click() { wait_until 7 deck_ready && click "$((page_left + 110))" "$((page_top + 45))"; }
 draft_address() { press ctrl+l && press ctrl+a && fill "$1"; }
 steady() {
   local expected=$1 role=$2 gen=$3 label=$4 end=$((SECONDS + 2))
@@ -285,7 +286,7 @@ editor_click && fill 'retained sample' && wait_until 8 title Source 3 Edited &&
   wait_until 8 title Source 3 DraftRetained &&
   steady "$expected" Source 3 DraftRetained ||
   fail 'A shortcut stole web editor ownership or reloaded its document.'
-wait_until 7 deck_ready && (( page_top >= 70 )) && click 210 23 &&
+wait_until 7 deck_ready && (( page_top >= 70 )) && click 96 59 &&
   wait_until 8 title Source 4 Ready || fail 'Physical native Reload did not fetch.'
 expected+=$'\nsource'
 steady "$expected" Source 4 Ready || fail 'Native Reload did not issue exactly one GET.'

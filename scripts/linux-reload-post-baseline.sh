@@ -132,6 +132,9 @@ page = """<!doctype html><html><meta charset=utf-8>
 <style>
 html{background:#1d7358}
 main{position:fixed;inset:0}
+/* Keep focus visible without painting over the exact rail/deck seam or
+   the two 8px viewport sample strips near each edge. */
+main:focus{outline:2px solid #fff;outline-offset:-24px}
 button,a{position:fixed;left:32px;top:32px;width:245px;height:44px;
   box-sizing:border-box;border:0;color:white;padding:0 0 0 60px;text-align:left;
   font:16px/44px sans-serif}
@@ -245,16 +248,73 @@ raw_focus() {
     $(xdo getactivewindow) == "$window" && $(xdo getwindowfocus -f) == "$window" ]] &&
     owned_visible_count 1
 }
+
+# Report fixed classifications for this fixture's original XID only.
+# This function never sends input, changes focus or initiates navigation.
+post_guard_snapshot() {
+  local reason="$1" owner=unknown active=no focused=no ledger=changed
+  local caption class=other geometry=unavailable
+  if [[ -n ${committed:-} ]] && exact_requests "$committed"; then ledger=exact; fi
+  if [[ "${window:-}" =~ ^[1-9][0-9]{0,9}$ && $(xdo getwindowpid "$window" 2>/dev/null) == "$browser_pid" ]]; then
+    owner=matched
+    [[ $(xdo getactivewindow 2>/dev/null) != "$window" ]] || active=yes
+    [[ $(xdo getwindowfocus -f 2>/dev/null) != "$window" ]] || focused=yes
+    caption=$(xdo getwindowname "$window" 2>/dev/null) || caption=
+    case "$caption" in
+      'Symul | POST guard Form') class=form ;;
+      'Symul | POST guard Committed') class=committed ;;
+      'Symul | POST guard Before') class=before ;;
+      'Symul | POST guard Toolbar') class=toolbar ;;
+      'Symul | POST guard CtrlR') class=ctrl-r ;;
+      'Symul | POST guard F5') class=f5 ;;
+      'Symul | POST guard Recovery') class=recovery ;;
+    esac
+    geometry=$(LC_ALL=C timeout -k 1s 2s xwininfo -id "$window" 2>/dev/null | awk '
+      /^[[:space:]]*Width:/ { w = $NF }
+      /^[[:space:]]*Height:/ { h = $NF }
+      /Map State:/ { m = $NF }
+      END {
+        if (w > 0 && w <= 32768 && h > 0 && h <= 32768 &&
+            m ~ /^Is(Viewable|Unmapped|Unviewable)$/)
+          printf "%dx%d/%s\n", w, h, m
+        else print "unavailable"
+      }') || geometry=unavailable
+  fi
+  printf 'POST_GUARD_OBSERVATION cause=%s owner=%s active=%s raw_focus=%s title=%s geometry=%s ledger=%s\n' \
+    "$reason" "$owner" "$active" "$focused" "$class" "$geometry" "$ledger" >&2
+}
+post_deck_failure() {
+  local readout="$scratch/deck-observation" detail=unclassified
+  if [[ -r "$readout" ]]; then
+    if grep -Fxq 'fixture window geometry is not settled at the requested 24-bit width' "$readout"; then
+      detail=client-geometry
+    elif grep -Fxq 'the same native web fixture is not painted at both viewport edges' "$readout"; then
+      detail=viewport-edges
+    elif grep -Fxq 'fixture paint does not meet the exact native rail boundary' "$readout"; then
+      detail=rail-boundary
+    elif grep -Fxq 'the web fixture does not fill the entire expected viewport' "$readout"; then
+      detail=viewport-coverage
+    fi
+  fi
+  printf 'POST_GUARD_OBSERVATION deck_detail=%s\n' "$detail" >&2
+}
+
 guarded_focus() {
-  if ! raw_focus; then fail 'POST_GUARD_INPUT_BLOCKED_OR_FOCUS_LOST; no confirmation attempted.'; fi
+  if ! raw_focus; then
+    post_guard_snapshot focus
+    fail 'POST_GUARD_INPUT_BLOCKED_OR_FOCUS_LOST; no confirmation attempted.'
+  fi
 }
 title() { visible_owned "$window" "POST guard $1"; }
 exact_requests() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 deck_ready() {
-  local text
-  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one 2>/dev/null) || return 1
-  [[ "$text" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
+  local text stderr=/dev/null
+  if [[ ${1:-} == observation ]]; then stderr="$scratch/deck-observation"; fi
+  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>"$stderr") || return 1
+  [[ "$text" =~ ^([0-9]{2,3})\ ([0-9]{3})$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
+  page_height="${BASH_REMATCH[2]}"
+  page_left=168  # Qualified by the actual adjacent rail/deck paint above.
 }
 press() { guarded_focus && xdo key --clearmodifiers "$1"; }
 click() {
@@ -275,7 +335,7 @@ import sys
 window, x_pos, y_pos = map(int, sys.argv[1:4])
 color = int(sys.argv[4], 16)
 if not 80 <= y_pos <= 270 or (x_pos, color) not in (
-    (60, 0xAF430F), (60, 0x184B96), (430, 0x126574)
+    (168 + 60, 0xAF430F), (168 + 60, 0x184B96), (168 + 430, 0x126574)
 ):
     raise SystemExit("invalid fixture paint coordinates")
 x = c.CDLL("libX11.so.6")
@@ -336,30 +396,87 @@ click_painted() {
     xdo click 1
 }
 button_sample() {
-  guarded_focus && timeout -k 1s 3s python3 "$colors" "$window" load-button
+  guarded_focus && timeout -k 1s 3s python3 "$colors" "$window" load-button --concept-rail
 }
 stable_reload_button() { [[ $(button_sample) == "$ready_reload" ]]; }
 before_submission='get-form'
 committed=$'get-form\npost-commit'
 
 phase='physically submit exactly one direct 200 POST'
-wait_until 8 deck_ready && click 400 "$((page_top + 100))" ||
+wait_until 8 deck_ready && click "$((page_left + 400))" "$((page_top + 100))" ||
   fail 'The source viewport was not ready.'
 ready_reload=$(button_sample)
 [[ -n "$ready_reload" ]] && exact_requests "$before_submission" && title Form &&
-  click_painted 60 "$((page_top + 42))" af430f &&
+  click_painted "$((page_left + 60))" "$((page_top + 42))" af430f &&
   wait_until 8 title Committed && exact_requests "$committed" &&
-  wait_until 8 deck_ready && click_painted 430 "$((page_top + 120))" 126574 &&
+  wait_until 8 deck_ready && click_painted "$((page_left + 430))" "$((page_top + 120))" 126574 &&
   press j && wait_until 8 title Before && wait_until 8 stable_reload_button ||
   fail 'Could not prove a single committed POST and the ordinary Reload presentation.'
+committed_page_top=$page_top
+committed_page_height=$page_height
+
+# The original query must still identify the single, raw-focused X11 client.
+# No ownership, document, geometry or network fault may be retried as paint.
+guard_committed_frame() {
+  local expected_title=$1 geometry
+  guarded_focus
+  if ! exact_requests "$committed" || ! title "$expected_title"; then
+    post_guard_snapshot committed-frame
+    fail 'The action changed the committed document or exact request ledger.'
+  fi
+  geometry=$(xdo getwindowgeometry --shell "$window") ||
+    fail 'The original committed client geometry is unavailable.'
+  if ! grep -Fxq 'WIDTH=1000' <<<"$geometry" || ! grep -Fxq 'HEIGHT=620' <<<"$geometry"; then
+    post_guard_snapshot committed-geometry
+    fail 'The action changed the original committed client geometry.'
+  fi
+}
+
+settled_committed_deck() {
+  local previous_title=$1 deadline=$((SECONDS + 3)) adjacent=0
+  while (( SECONDS < deadline )); do
+    guard_committed_frame "$previous_title"
+    if deck_ready observation; then
+      guard_committed_frame "$previous_title"
+      if [[ "$page_top" != "$committed_page_top" || "$page_height" != "$committed_page_height" ]]; then
+        post_guard_snapshot deck-geometry
+        fail 'The painted committed viewport moved.'
+      fi
+      if (( adjacent == 1 )); then return 0; fi
+      adjacent=1
+    else
+      guard_committed_frame "$previous_title"
+      adjacent=0
+      # Only the exact x167/x168 seam read can settle. No crop, boundary,
+      # ownership, focus, gesture or request criteria are changed.
+      if [[ $(<"$scratch/deck-observation") != 'fixture paint does not meet the exact native rail boundary' ]]; then
+        return 1
+      fi
+    fi
+    sleep 0.12
+  done
+  return 1
+}
 
 # Fail closed if a dialog, foreign focus, untrusted command path, or any
 # possible repost is observed. Never send Enter or any confirmation input.
 witness_no_repost() {
-  local marker=$1 key=$2
-  guarded_focus && exact_requests "$committed" && deck_ready &&
-    click_painted 430 "$((page_top + 120))" 126574 && press "$key" ||
+  local previous_title=$1 marker=$2 key=$3
+  if ! settled_committed_deck "$previous_title"; then
+    post_deck_failure
+    post_guard_snapshot deck
     fail 'Could not address the real committed content.'
+  fi
+  guard_committed_frame "$previous_title"
+  if ! click_painted "$((page_left + 430))" "$((page_top + 120))" 126574; then
+    post_guard_snapshot physical-target
+    fail 'Could not address the real committed content.'
+  fi
+  guard_committed_frame "$previous_title"
+  if ! press "$key"; then
+    post_guard_snapshot physical-key
+    fail 'Could not address the real committed content.'
+  fi
   local deadline=$((SECONDS + 8)) stable=-1
   while (( SECONDS < deadline )); do
     guarded_focus
@@ -376,15 +493,15 @@ witness_no_repost() {
 }
 
 phase='normal native toolbar Reload on committed POST'
-click 210 23 && witness_no_repost Toolbar k
+click 96 59 && witness_no_repost Before Toolbar k
 phase='physical Ctrl+R on exact committed page'
-press ctrl+r && witness_no_repost CtrlR l
+press ctrl+r && witness_no_repost Toolbar CtrlR l
 phase='physical F5 on exact committed page'
-press F5 && witness_no_repost F5 m
+press F5 && witness_no_repost CtrlR F5 m
 
 phase='explicit normal GET recovery, no dialog action'
 guarded_focus && title F5 && exact_requests "$committed" && deck_ready &&
-  click_painted 60 "$((page_top + 42))" 184b96 && wait_until 8 title Recovery &&
+  click_painted "$((page_left + 60))" "$((page_top + 42))" 184b96 && wait_until 8 title Recovery &&
   exact_requests $'get-form\npost-commit\nget-after' ||
   fail 'The explicit unrelated GET did not recover without resubmission.'
 wait_until 8 deck_ready && guarded_focus && press alt+F4 ||

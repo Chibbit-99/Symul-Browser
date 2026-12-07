@@ -8,12 +8,12 @@ import sys
 BASE_A, BASE_B = 0x1D7358, 0x29689D
 KEY_A, KEY_B = 0xF9D65C, 0xEF72A7
 EXPECTED = {"initial": (BASE_A, BASE_B), "right": (BASE_A, KEY_B), "both": (KEY_A, KEY_B)}
-WIDTH, MARK, RIGHT_ORIGIN = 1000, 12, 504
+WIDTH, MARK, DECK_LEFT, RIGHT_ORIGIN = 1168, 12, 168, 504
 
 
 def markers_match(sample, edge, expected):
     return all(
-        all(pixel == color for row in sample(left, edge + 82) for pixel in row)
+        all(pixel == color for row in sample(DECK_LEFT + left, edge + 82) for pixel in row)
         for left, color in zip((24, RIGHT_ORIGIN + 24), expected)
     )
 

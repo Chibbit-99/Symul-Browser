@@ -9,7 +9,7 @@ use cef::*;
 use symul_chrome::{TabId, TabMove};
 
 use super::{
-    appearance::ChromeAppearance,
+    appearance::{ChromeAppearance, ConceptColors},
     bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
     bookmark_startup::BookmarkPreview,
     focus_timer, tab_audio,
@@ -27,6 +27,7 @@ pub(super) const CLOSE_MENU: i32 = 142;
 pub(super) const MENU_WIDTH: i32 = 70;
 const TRIGGER_ID: i32 = 143;
 const PANEL_ID: i32 = 144;
+const CONCEPT_TRIGGER_ID: i32 = 924;
 const NEW_TAB_ID: i32 = 145;
 const FIND_ID: i32 = 146;
 const SWITCHER_ID: i32 = 147;
@@ -108,6 +109,8 @@ struct OpenPageControl {
 #[derive(Clone)]
 pub(super) struct AppMenu {
     trigger: LabelButton,
+    concept_trigger: LabelButton,
+    concept_colors: Rc<Cell<Option<ConceptColors>>>,
     panel: Panel,
     rows: [Panel; 3],
     items: [LabelButton; 4],
@@ -141,6 +144,15 @@ impl AppMenu {
             "Browser menu (Alt+F)",
             MENU_WIDTH,
         )?;
+        let concept_trigger = button(
+            &tabs,
+            Action::Toggle,
+            CONCEPT_TRIGGER_ID,
+            "⋮",
+            "Browser menu (Alt+F)",
+            32,
+        )?;
+        concept_trigger.set_visible(0);
         let panel = panel_create(None)?;
         panel.set_id(PANEL_ID);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -325,6 +337,8 @@ impl AppMenu {
         panel.set_visible(0);
         Some(Self {
             trigger,
+            concept_trigger,
+            concept_colors: Rc::new(Cell::new(None)),
             panel,
             rows: [window_row, action_row, appearance_row],
             items,
@@ -368,8 +382,25 @@ impl AppMenu {
         Button::from(&self.history)
     }
 
+    pub(super) fn concept_trigger(&self) -> &LabelButton {
+        &self.concept_trigger
+    }
+
+    pub(super) fn set_concept(&self, colors: Option<ConceptColors>) {
+        if self.concept_colors.replace(colors) == colors {
+            return;
+        }
+        self.concept_trigger
+            .set_visible(i32::from(colors.is_some()));
+        self.paint();
+    }
+
     pub(super) fn focus_trigger(&self) {
-        self.trigger.request_focus();
+        if self.concept_trigger.is_drawn() != 0 {
+            self.concept_trigger.request_focus();
+        } else {
+            self.trigger.request_focus();
+        }
     }
 
     pub(super) fn is_open(&self) -> bool {
@@ -441,7 +472,7 @@ impl AppMenu {
         self.paint();
         window.layout();
         if restore_focus {
-            self.trigger.request_focus();
+            self.focus_trigger();
         }
         true
     }
@@ -869,6 +900,41 @@ impl AppMenu {
             let color = if light { 0xff6a6374 } else { 0xffaea4bf };
             button.set_text_color(ButtonState::DISABLED, color);
         }
+        if let Some(colors) = self.concept_colors.get() {
+            self.concept_trigger
+                .set_background_color(if self.is_open() {
+                    colors.hover
+                } else {
+                    colors.toolbar
+                });
+            self.concept_trigger.set_enabled_text_colors(colors.text);
+            self.panel.set_background_color(colors.toolbar);
+            for row in &self.rows {
+                row.set_background_color(colors.toolbar);
+            }
+            for control in self
+                .items
+                .iter()
+                .chain([
+                    &self.tab_bar_appearance,
+                    &self.history,
+                    &self.close_tab,
+                    &self.focus_timer,
+                    &self.recent,
+                    &self.tab_suggestions,
+                    &self.new_window,
+                    &self.page_audio,
+                ])
+                .chain(&self.tab_order)
+            {
+                control.set_background_color(colors.toolbar);
+                control.set_enabled_text_colors(colors.text);
+            }
+            if let Some(control) = self.open_page.borrow().as_ref().cloned() {
+                control.view.set_background_color(colors.toolbar);
+                control.view.set_enabled_text_colors(colors.text);
+            }
+        }
         self.about.paint(self.appearance);
         self.paint_bookmark_create();
     }
@@ -1035,6 +1101,7 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
             if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
                 && button.is_enabled() != 0
+                && button.is_drawn() != 0
                 && let Some(window) = button.window()
                 && (self.action == Action::Toggle
                     || window

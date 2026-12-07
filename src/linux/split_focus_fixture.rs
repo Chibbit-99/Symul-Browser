@@ -81,6 +81,7 @@ struct Identity {
     tabs: Weak<Tabs>,
     window: Window,
     button: Button,
+    body: View,
     deck: Panel,
     keys: [ViewKey; 2],
     reveal: Reveal,
@@ -147,7 +148,9 @@ impl Identity {
         {
             return None;
         }
-        let members = tabs.upgrade()?.split_fixture_members(window)?;
+        let owner = tabs.upgrade()?;
+        let members = owner.split_fixture_members(window)?;
+        let body = owner.split_fixture_body_anchor(window)?;
         let [(left_id, left), (right_id, right)] = members.members;
         let a = ViewKey::capture(left_id, &left)?;
         let b = ViewKey::capture(right_id, &right)?;
@@ -158,6 +161,7 @@ impl Identity {
             tabs,
             window: window.clone(),
             button: button.clone(),
+            body,
             deck: members.deck,
             keys: [a, b],
             reveal,
@@ -172,7 +176,9 @@ impl Identity {
         if !active_ui(&self.window) {
             return None;
         }
-        let members = self.tabs.upgrade()?.split_fixture_members(&self.window)?;
+        let tabs = self.tabs.upgrade()?;
+        let members = tabs.split_fixture_members(&self.window)?;
+        let body = tabs.split_fixture_body_anchor(&self.window)?;
         let [(left_id, left), (right_id, right)] = members.members;
         self.keys[0].live(&self.window, left_id, &left)?;
         self.keys[1].live(&self.window, right_id, &right)?;
@@ -183,12 +189,13 @@ impl Identity {
                 &View::from(&left),
             )
             || !same(&View::from(&members.deck), &View::from(&self.deck))
+            || !same(&body, &self.body)
             || !(0..self.window.child_view_count())
                 .filter_map(|index| i32::try_from(index).ok())
                 .any(|index| {
                     self.window
                         .child_view_at(index)
-                        .is_some_and(|child| same(&child, &View::from(&self.deck)))
+                        .is_some_and(|child| same(&child, &self.body))
                 })
             || self.deck.child_view_count() != 3
             || !same(&self.deck.child_view_at(0)?, &View::from(&left))
