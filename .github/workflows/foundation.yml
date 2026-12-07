@@ -48,6 +48,8 @@ jobs:
           cargo +stable build --offline --locked --manifest-path "$manifest" --example stage_moved_bundle
       - name: Check cross-origin fixture server
         run: python3 -m unittest discover -s tests -p test_image_rule_fixture.py -v
+      - name: Verify the bounded compact bookmark Cancel crop
+        run: python3 -m unittest discover -s tests -p test_bookmark_reopen_crop.py -v
       - name: Check preview launcher validation on synthetic files
         run: scripts/test-run-linux-preview.sh
       - name: Install the isolated Linux test dependencies
@@ -79,6 +81,7 @@ jobs:
           grep -q 'linux::find_bar::tests::' <<< "$listed"
           env LD_PRELOAD="${libraries[0]}" "$native_test"
           xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --minimum-six-behavior
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-suggestion-dismissal.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-image-rule-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
