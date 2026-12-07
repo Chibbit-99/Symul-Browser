@@ -119,8 +119,9 @@ split_client_width() {
     *) return 1 ;;
   esac
 }
+wide_observations=0
 apply_gate() {
-  local width="$1" left="$2" right="$3" client measured="" edge="" sample="" prior="" stable=0
+  local width="$1" left="$2" right="$3" client measured="" edge="" sample="" prior="" stable=0 label
   client="$(split_client_width "$width")" || return 1
   [[ "$(xdotool getactivewindow)" == "$window" ]]
   xdotool windowsize "$window" "$client" 650
@@ -134,6 +135,15 @@ apply_gate() {
     edge="$(python3 "$probe" "$window" edge 2>"$scratch/paint.log")" && break
     sleep 0.15
   done
+  if [[ "$width" == 1000 ]]; then
+    wide_observations=$((wide_observations + 1))
+    if (( wide_observations == 1 )); then label=first-wide; else label=rewiden-from-488; fi
+    printf 'Split diagnostic phase=%s strict_edge=%s\n' "$label" "${edge:-rejected}"
+    if [[ "$(xdotool getwindowpid "$window")" == "$browser_pid" &&
+          "$(xdotool getactivewindow)" == "$window" ]]; then
+      python3 "$probe" "$window" observe-wide || printf 'Split diagnostic capture unavailable.\n' >&2
+    fi
+  fi
   [[ "$edge" =~ ^[0-9]+$ ]] || { cat "$scratch/paint.log" >&2; return 1; }
   # This 30px fixture-only button is directly above the existing deck.
   xdotool mousemove --window "$window" "$((client / 2))" "$((edge - 15))" click 1
