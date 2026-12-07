@@ -71,6 +71,30 @@ impl Receipt {
         browser: &Browser,
         accept_root: impl FnOnce(u64, &str) -> Option<T>,
     ) -> Option<T> {
+        self.with_completed_non_post_address(browser, accept_root)
+    }
+
+    /// Supplies one transient address for an explicit fresh navigation.
+    /// A non-POST entry does not prove the destination is side-effect free.
+    pub(super) fn with_plain_page_address<T>(
+        &self,
+        browser: &Browser,
+        accept: impl FnOnce(u64, &str) -> Option<T>,
+    ) -> Option<T> {
+        self.with_completed_non_post_address(browser, |revision, raw| {
+            if plain_page_address(raw) {
+                accept(revision, raw)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn with_completed_non_post_address<T>(
+        &self,
+        browser: &Browser,
+        accept: impl FnOnce(u64, &str) -> Option<T>,
+    ) -> Option<T> {
         if currently_on(ThreadId::UI) == 0 || browser.is_valid() == 0 || browser.is_loading() != 0 {
             return None;
         }
@@ -89,7 +113,7 @@ impl Receipt {
         if checked_string(&visible.url(), MAX_DOCUMENT_BYTES)? != address {
             return None;
         }
-        accept_root(revision, &address)
+        accept(revision, &address)
     }
 
     fn bulk_revision(&self, current: Option<&Token>) -> Option<u64> {
@@ -236,9 +260,46 @@ fn host_only(address: &str) -> Option<String> {
     (host.is_ascii() && host.len() <= 254).then(|| host.to_owned())
 }
 
+fn plain_page_address(raw: &str) -> bool {
+    // Reject rather than rewrite encoded, queried or fragmented addresses.
+    raw.len() <= 2_048
+        && !raw.contains(['%', '\\'])
+        && !raw.chars().any(|ch| ch.is_whitespace() || ch.is_control())
+        && host_only(raw).is_some()
+        && Url::parse(raw).is_ok_and(|url| url.query().is_none() && url.fragment().is_none())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fresh_address_keeps_exact_plain_urls_and_rejects_ambiguous_inputs() {
+        for raw in ["http://localhost:8123/article", "https://example.test/a-b"] {
+            assert!(plain_page_address(raw));
+        }
+        for raw in [
+            "https://example.test/story?",
+            "https://example.test/story?secret=synthetic",
+            "https://example.test/story#",
+            "https://example.test/story#place",
+            "https://example.test/%61",
+            "https://example.test/%0d%0a",
+            "https://example.test/a\\b",
+            "https://example.test/a b",
+            "https://reader@example.test/story",
+            "https://@example.test/story",
+            "https://EXAMPLE.test/story",
+            "https://example.test:443/story",
+            "https://example.test",
+            "file:///tmp/synthetic",
+            "about:blank",
+        ] {
+            assert!(!plain_page_address(raw), "{raw}");
+        }
+        let overlong = format!("https://example.test/{}", "x".repeat(2_049));
+        assert!(!plain_page_address(&overlong));
+    }
 
     fn prior(token: &str) -> Option<Token> {
         Some(token.into())
