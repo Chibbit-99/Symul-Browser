@@ -256,7 +256,13 @@ wrap_panel_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: WIDTH, height: 0 }
+            // CEF discards preferred sizes with either dimension zero.
+            // The parent stretches height; a real row height keeps the
+            // non-flex rail's width independent of its child layout.
+            Size {
+                width: WIDTH,
+                height: ROW_HEIGHT,
+            }
         }
     }
     impl PanelDelegate {}
