@@ -3,32 +3,8 @@
 set -euo pipefail
 scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-smoke.XXXXXX")"
 wm_pid='' fixture_pid='' browser_pid=''
-alloy_diag_pid=''
-alloy_diag_mark() {
-  [[ -n "$alloy_diag_pid" ]] || return 0
-  { printf '%s\n' "$1" >>"$scratch/alloy-diagnostic-stages"; } 2>/dev/null || true
-}
-alloy_diag_finish() {
-  [[ -n "$alloy_diag_pid" ]] || return 0
-  if (( $1 == 0 )); then alloy_diag_mark fixture-exit-ok
-  else alloy_diag_mark fixture-exit-failed; fi
-  # The test verdict is already fixed. Let the opt-in observer see that
-  # boundary before ordinary fixture cleanup; never change the test rc.
-  for _ in {1..20}; do
-    if ! jobs -pr | grep -Fxq -- "$alloy_diag_pid"; then break; fi
-    sleep 0.05
-  done
-  if jobs -pr | grep -Fxq -- "$alloy_diag_pid"; then
-    kill "$alloy_diag_pid" 2>/dev/null || true
-  fi
-  wait "$alloy_diag_pid" 2>/dev/null || true
-  if [[ -s "$scratch/alloy-diagnostic.log" ]]; then cat -- "$scratch/alloy-diagnostic.log" >&2 || true
-  else printf '%s\n' 'Alloy temp observation incomplete=no-observer-receipt' >&2; fi
-}
 cleanup() {
   local rc=$?
-  alloy_diag_finish "$rc"
-
   if (( rc != 0 )); then
     for log in browser.log fixture.log bulk-fixture.log window-manager.log; do
       if [[ -f "$scratch/$log" ]]; then tail -40 "$scratch/$log" >&2; fi
@@ -1442,16 +1418,6 @@ default_page_hits() {
   awk '/"GET \/symul-alloy-default-page HTTP\// { n++ } END { print n+0 }' "$scratch/fixture.log"
 }
 
-if [[ ${SYMUL_ALLOY_TEMP_DIAGNOSTIC:-0} == 1 ]]; then
-  if (umask 077; : >"$scratch/alloy-diagnostic-stages"); then
-    timeout -k 1s 76s python3 -I -B "$(dirname -- "${BASH_SOURCE[0]}")/linux-alloy-temp-diagnostic.py" \
-      "$scratch" >"$scratch/alloy-diagnostic.log" 2>/dev/null &
-    alloy_diag_pid=$!
-    alloy_diag_mark launch
-  else
-    printf '%s\n' 'Alloy temp observation incomplete=stage-control' >&2
-  fi
-fi
 download_browser="$(realpath -- "$1")"
 (
   cd "$download_case/cwd"
@@ -1478,7 +1444,6 @@ done
 [[ -n "$window" ]] || { echo "No visible window for the isolated Alloy attachment fixture." >&2; exit 1; }
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 0 ]]
 python3 "$colors" "$window" attachment-hidden
-alloy_diag_mark source-ready
 check_alloy_download_artifacts strict
 
 timeout 5 xdotool windowactivate --sync "$window"
@@ -1487,14 +1452,12 @@ download_height="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == 
 [[ "$download_height" =~ ^[0-9]+$ ]] && (( download_height >= 300 ))
 # The upper half of the web content is a single large attachment link.
 alloy_staging_deadline=$((SECONDS + 10))
-alloy_diag_mark before-attachment
 xdotool mousemove --window "$window" 200 "$((download_height / 3))" click 1
 confirmed_attachment=''
 for _ in {1..60}; do
   check_alloy_download_artifacts observing
   if grep -qF 'Alloy fixture attachment headers sent.' "$scratch/fixture.log"; then
     confirmed_attachment=yes
-    alloy_diag_mark headers-observed
     break
   fi
   kill -0 "$browser_pid" 2>/dev/null
@@ -1525,7 +1488,6 @@ done
   exit 1
 }
 check_alloy_download_artifacts strict
-alloy_diag_mark destination-cleared
 notice=''
 for _ in {1..40}; do
   if python3 "$colors" "$window" attachment-visible 2>"$scratch/attachment-notice.log"; then
@@ -1535,14 +1497,11 @@ for _ in {1..40}; do
   sleep 0.15
 done
 [[ "$notice" == yes ]] || { cat "$scratch/attachment-notice.log" >&2; exit 1; }
-alloy_diag_mark notice-observed
 # A second real pointer action in the original document proves it still responds.
 [[ "$(xdotool getactivewindow)" == "$window" ]]
-alloy_diag_mark source-button
 xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
 wait_title 'Alloy Source Still Active'
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
-alloy_diag_mark source-confirmed
 check_alloy_download_artifacts strict
 # Native context menu offers one explicit link action without accepting web popups.
 link_target_hits() { awk '/GET \/symul-link-menu-target\?native=1 HTTP\// {n++} END {print n+0}' "$scratch/fixture.log"; }
@@ -1601,13 +1560,10 @@ wait_title 'Script Popup Tried'
 [[ "$(link_target_hits)" == 1 && "$(script_popup_hits)" == 0 ]]
 echo "The native link menu opened one independent tab; web-script popups and dismissal made no target requests."
 check_alloy_download_artifacts strict
-alloy_diag_mark before-normal-close
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 wait_browser_exit 'isolated attached Alloy download fixture'
-alloy_diag_mark browser-drained
 check_alloy_download_artifacts strict
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
-alloy_diag_mark end-of-case
 if [[ "$alloy_observed_staging" == yes ]]; then
   echo "Observed bounded Chromium staging; it cleared while the source browser was alive."
 elif [[ "$alloy_staging_lstat_race" == yes ]]; then
