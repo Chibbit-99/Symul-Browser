@@ -252,9 +252,10 @@ title() { visible_owned "$window" "POST guard $1"; }
 exact_requests() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 deck_ready() {
   local text
-  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one 2>/dev/null) || return 1
+  text=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>/dev/null) || return 1
   [[ "$text" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
+  page_left=168  # Qualified by the actual adjacent rail/deck paint above.
 }
 press() { guarded_focus && xdo key --clearmodifiers "$1"; }
 click() {
@@ -275,7 +276,7 @@ import sys
 window, x_pos, y_pos = map(int, sys.argv[1:4])
 color = int(sys.argv[4], 16)
 if not 80 <= y_pos <= 270 or (x_pos, color) not in (
-    (60, 0xAF430F), (60, 0x184B96), (430, 0x126574)
+    (168 + 60, 0xAF430F), (168 + 60, 0x184B96), (168 + 430, 0x126574)
 ):
     raise SystemExit("invalid fixture paint coordinates")
 x = c.CDLL("libX11.so.6")
@@ -336,20 +337,20 @@ click_painted() {
     xdo click 1
 }
 button_sample() {
-  guarded_focus && timeout -k 1s 3s python3 "$colors" "$window" load-button
+  guarded_focus && timeout -k 1s 3s python3 "$colors" "$window" load-button --concept-rail
 }
 stable_reload_button() { [[ $(button_sample) == "$ready_reload" ]]; }
 before_submission='get-form'
 committed=$'get-form\npost-commit'
 
 phase='physically submit exactly one direct 200 POST'
-wait_until 8 deck_ready && click 400 "$((page_top + 100))" ||
+wait_until 8 deck_ready && click "$((page_left + 400))" "$((page_top + 100))" ||
   fail 'The source viewport was not ready.'
 ready_reload=$(button_sample)
 [[ -n "$ready_reload" ]] && exact_requests "$before_submission" && title Form &&
-  click_painted 60 "$((page_top + 42))" af430f &&
+  click_painted "$((page_left + 60))" "$((page_top + 42))" af430f &&
   wait_until 8 title Committed && exact_requests "$committed" &&
-  wait_until 8 deck_ready && click_painted 430 "$((page_top + 120))" 126574 &&
+  wait_until 8 deck_ready && click_painted "$((page_left + 430))" "$((page_top + 120))" 126574 &&
   press j && wait_until 8 title Before && wait_until 8 stable_reload_button ||
   fail 'Could not prove a single committed POST and the ordinary Reload presentation.'
 
@@ -358,7 +359,7 @@ ready_reload=$(button_sample)
 witness_no_repost() {
   local marker=$1 key=$2
   guarded_focus && exact_requests "$committed" && deck_ready &&
-    click_painted 430 "$((page_top + 120))" 126574 && press "$key" ||
+    click_painted "$((page_left + 430))" "$((page_top + 120))" 126574 && press "$key" ||
     fail 'Could not address the real committed content.'
   local deadline=$((SECONDS + 8)) stable=-1
   while (( SECONDS < deadline )); do
@@ -376,7 +377,7 @@ witness_no_repost() {
 }
 
 phase='normal native toolbar Reload on committed POST'
-click 210 23 && witness_no_repost Toolbar k
+click 96 59 && witness_no_repost Toolbar k
 phase='physical Ctrl+R on exact committed page'
 press ctrl+r && witness_no_repost CtrlR l
 phase='physical F5 on exact committed page'
@@ -384,7 +385,7 @@ press F5 && witness_no_repost F5 m
 
 phase='explicit normal GET recovery, no dialog action'
 guarded_focus && title F5 && exact_requests "$committed" && deck_ready &&
-  click_painted 60 "$((page_top + 42))" 184b96 && wait_until 8 title Recovery &&
+  click_painted "$((page_left + 60))" "$((page_top + 42))" 184b96 && wait_until 8 title Recovery &&
   exact_requests $'get-form\npost-commit\nget-after' ||
   fail 'The explicit unrelated GET did not recover without resubmission.'
 wait_until 8 deck_ready && guarded_focus && press alt+F4 ||

@@ -21,6 +21,7 @@ mod bookmark_create_worker;
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod closed_pages;
+mod concept_titlebar;
 mod content_deck;
 mod find_bar;
 mod focus_owner;
@@ -47,6 +48,7 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
+mod vertical_tab_rail;
 #[cfg(test)]
 mod window_fullscreen;
 #[cfg(test)]
