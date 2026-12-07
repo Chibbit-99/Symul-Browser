@@ -5,6 +5,7 @@ use std::{
     rc::{Rc, Weak},
 };
 
+use cef::sys::cef_event_flags_t as EventFlags;
 use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
@@ -27,6 +28,12 @@ pub(super) const SUMMARY_WIDTH: i32 = 204;
 const KEY_A: i32 = 65;
 const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
+const KEY_PAGE_UP: i32 = 33;
+const KEY_PAGE_DOWN: i32 = 34;
+// Conservative viewport budget, not a row geometry estimate: observed stock
+// chrome up to 88px + 44px picker header/insets + 6 * 32px row slots,
+// with one 28px row of clearance. Still require actual drawn bounds below.
+const LIVE_ENDPOINT_MIN_CLIENT_HEIGHT: i32 = 352;
 const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
@@ -37,6 +44,44 @@ const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
 const ROW_HOST_SEPARATOR: &str = " · ";
 const SHORT_HOST_BYTES: usize = 14;
+
+fn live_search_endpoint_key(event: &KeyEvent) -> Option<SwitcherKey> {
+    const EXCLUDED: u32 = EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0
+        | EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+    if event.type_ != KeyEventType::RAWKEYDOWN
+        || event.is_system_key != 0
+        || event.modifiers & EXCLUDED != 0
+    {
+        return None;
+    }
+    match event.windows_key_code {
+        KEY_PAGE_UP => Some(SwitcherKey::First),
+        KEY_PAGE_DOWN => Some(SwitcherKey::Last),
+        _ => None,
+    }
+}
+
+fn endpoint_search_fits(client: &Rect, search: &Rect) -> bool {
+    client.height >= LIVE_ENDPOINT_MIN_CLIENT_HEIGHT && contains_drawn_rect(client, search)
+}
+
+fn contains_drawn_rect(outer: &Rect, inner: &Rect) -> bool {
+    inner.width > 0
+        && inner.height > 0
+        && outer.width > 0
+        && outer.height > 0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && i64::from(inner.x) + i64::from(inner.width)
+            <= i64::from(outer.x) + i64::from(outer.width)
+        && i64::from(inner.y) + i64::from(inner.height)
+            <= i64::from(outer.y) + i64::from(outer.height)
+}
 
 // Leave the complete short ASCII host ahead of the title, which the
 // underlying Chromium label can elide at the tail. Never show a partial host.
@@ -363,6 +408,67 @@ impl Picker {
         owner.is_same(Some(&mut View::from(window))) != 0
             && self.header.is_same(Some(&mut parent)) != 0
             && self.new_tab.is_same(Some(&mut View::from(button))) != 0
+    }
+
+    pub(super) fn owns_live_search(&self, window: &Window, field: &Textfield) -> bool {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
+            || window.is_active() == 0
+            || window.is_closed() != 0
+            || self.work.shown()
+            || !self.recent.try_borrow().is_ok_and(|mode| mode.is_none())
+            || self.panel.is_drawn() == 0
+            || field.is_valid() == 0
+            || field.is_drawn() == 0
+            || field.is_enabled() == 0
+            || field.has_focus() == 0
+        {
+            return false;
+        }
+        let Some(mut owner) = self.panel.window().map(|owner| View::from(&owner)) else {
+            return false;
+        };
+        let Some(mut panel) = self.header.parent_view() else {
+            return false;
+        };
+        let Some(mut header) = field.parent_view() else {
+            return false;
+        };
+        window.is_same(Some(&mut owner)) != 0
+            && self.panel.is_same(Some(&mut panel)) != 0
+            && self.header.is_same(Some(&mut header)) != 0
+            && self.search.is_same(Some(&mut View::from(field))) != 0
+            && endpoint_search_fits(
+                &window.client_area_bounds_in_screen(),
+                &field.bounds_in_screen(),
+            )
+    }
+
+    pub(super) fn live_endpoint_is_drawn(&self, window: &Window, id: TabId) -> bool {
+        let client = window.client_area_bounds_in_screen();
+        let panel = self.panel.bounds_in_screen();
+        self.results.iter().any(|result| {
+            let is_target = || {
+                result.target.try_borrow().is_ok_and(
+                    |target| matches!(*target, Some(ResultTarget::Open(tab)) if tab == id),
+                )
+            };
+            if !is_target()
+                || result.button.is_valid() == 0
+                || result.button.is_drawn() == 0
+                || result.button.is_enabled() == 0
+            {
+                return false;
+            }
+            let Some(mut parent) = result.button.parent_view() else {
+                return false;
+            };
+            let bounds = result.button.bounds_in_screen();
+            self.panel.is_same(Some(&mut parent)) != 0
+                && contains_drawn_rect(&panel, &bounds)
+                && contains_drawn_rect(&client, &bounds)
+                && is_target()
+        })
     }
 
     pub(super) fn sync_pin(
@@ -836,6 +942,10 @@ wrap_textfield_delegate! {
             {
                 return 0;
             }
+            if let Some(endpoint) = live_search_endpoint_key(event) {
+                let Some(window) = field.window() else { return 0 };
+                return i32::from(tabs.jump_live_search_endpoint(&window, field, endpoint));
+            }
             let key = match event.windows_key_code {
                 KEY_UP => SwitcherKey::Previous,
                 KEY_DOWN => SwitcherKey::Next,
@@ -852,6 +962,161 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn endpoint_keys_require_bare_nonrepeating_raw_press() {
+        for (code, endpoint) in [
+            (KEY_PAGE_UP, SwitcherKey::First),
+            (KEY_PAGE_DOWN, SwitcherKey::Last),
+        ] {
+            let mut event = KeyEvent {
+                type_: KeyEventType::RAWKEYDOWN,
+                windows_key_code: code,
+                ..Default::default()
+            };
+            assert_eq!(live_search_endpoint_key(&event), Some(endpoint));
+            for blocked in [
+                EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+                EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+                EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+                EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
+                EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+                EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+                EventFlags::CEF_EVENTFLAG_IS_REPEAT,
+            ] {
+                event.modifiers = blocked.0;
+                assert_eq!(live_search_endpoint_key(&event), None);
+            }
+            event.modifiers = 0;
+            event.is_system_key = 1;
+            assert_eq!(live_search_endpoint_key(&event), None);
+            event.is_system_key = 0;
+            for phase in [
+                KeyEventType::KEYDOWN,
+                KeyEventType::KEYUP,
+                KeyEventType::CHAR,
+            ] {
+                event.type_ = phase;
+                assert_eq!(live_search_endpoint_key(&event), None);
+            }
+        }
+        for code in [32, 35, 36] {
+            // Space, End, Home stay with the editor.
+            assert_eq!(
+                live_search_endpoint_key(&KeyEvent {
+                    type_: KeyEventType::RAWKEYDOWN,
+                    windows_key_code: code,
+                    ..Default::default()
+                }),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn endpoint_keys_only_change_the_matching_highlight() {
+        let mut model = Chrome::default();
+        let first = model.open_tab("Amber Signal").unwrap();
+        model.open_tab("Boreal").unwrap();
+        let middle = model.open_tab("Cedar Signal").unwrap();
+        model.open_tab("Dahlia").unwrap();
+        let last = model.open_tab("Elm Signal").unwrap();
+        let current = model.open_tab("Fawn").unwrap();
+        model.open_switcher();
+        assert!(model.set_switcher_query("Signal"));
+        let picker = model.switcher_view().unwrap();
+        assert_eq!(
+            picker
+                .results
+                .iter()
+                .map(|row| row.id())
+                .collect::<Vec<_>>(),
+            [first, middle, last]
+        );
+        assert!(model.switcher_key(SwitcherKey::Last));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(last));
+        assert_eq!(model.view(u32::MAX).active, Some(current));
+        assert!(model.switcher_key(SwitcherKey::First));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(first));
+        assert_eq!(model.switcher_view().unwrap().query, "Signal");
+        assert_eq!(model.view(u32::MAX).active, Some(current));
+        assert!(model.set_switcher_query("Fawn"));
+        assert!(model.switcher_key(SwitcherKey::Last));
+        assert_eq!(model.switcher_view().unwrap().selection, Some(current));
+        assert!(model.set_switcher_query("No match"));
+        assert!(!model.switcher_key(SwitcherKey::First));
+        assert_eq!(model.view(u32::MAX).active, Some(current));
+        assert_eq!(model.switcher_view().unwrap().query, "No match");
+    }
+
+    #[test]
+    fn endpoint_search_needs_height_even_when_the_field_fully_fits() {
+        let client = Rect {
+            x: -12,
+            y: 20,
+            width: 720,
+            height: 352,
+        };
+        let search = Rect {
+            x: 8,
+            y: 105,
+            width: 200,
+            height: 34,
+        };
+        for height in [300, 351] {
+            let short = Rect { height, ..client };
+            assert!(contains_drawn_rect(&short, &search));
+            assert!(!endpoint_search_fits(&short, &search));
+        }
+        assert!(endpoint_search_fits(&client, &search));
+        assert!(endpoint_search_fits(
+            &Rect {
+                height: 620,
+                ..client
+            },
+            &search
+        ));
+        assert!(!endpoint_search_fits(&client, &Rect { y: 350, ..search }));
+    }
+
+    #[test]
+    fn endpoint_must_fit_inside_the_entire_picker_and_client() {
+        let client = Rect {
+            x: -12,
+            y: 20,
+            width: 720,
+            height: 300,
+        };
+        let picker = Rect {
+            x: -12,
+            y: 102,
+            width: 720,
+            height: 230,
+        };
+        let full_row = Rect {
+            x: -4,
+            y: 288,
+            width: 704,
+            height: 28,
+        };
+        assert!(contains_drawn_rect(&picker, &full_row));
+        assert!(contains_drawn_rect(&client, &full_row));
+        for clipped in [
+            Rect { y: 304, ..full_row },
+            Rect {
+                width: 713,
+                ..full_row
+            },
+            Rect {
+                height: 0,
+                ..full_row
+            },
+            Rect { x: -15, ..full_row },
+        ] {
+            assert!(!contains_drawn_rect(&client, &clipped));
+        }
+        assert!(!contains_drawn_rect(&picker, &Rect { y: 100, ..full_row }));
+    }
 
     #[test]
     fn summary_is_compact_and_keeps_the_local_tab_count() {

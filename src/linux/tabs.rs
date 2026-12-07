@@ -2024,6 +2024,71 @@ impl Tabs {
         }
     }
 
+    pub(super) fn jump_live_search_endpoint(
+        &self,
+        window: &Window,
+        field: &Textfield,
+        key: SwitcherKey,
+    ) -> bool {
+        let endpoint = |model: &Chrome| {
+            let view = model.switcher_view()?;
+            match key {
+                SwitcherKey::First => view.results.first(),
+                SwitcherKey::Last => view.results.last(),
+                _ => None,
+            }
+            .map(|tab| tab.id())
+        };
+        let Some((owner, browser)) = self.normal_window_request_source(window) else {
+            return false;
+        };
+        if !owner.is_normal() || !owner.owns(window) {
+            return false;
+        }
+        let Some(picker) = self
+            .picker
+            .try_borrow()
+            .ok()
+            .and_then(|picker| picker.clone())
+        else {
+            return false;
+        };
+        let Some(target) = self
+            .model
+            .try_borrow()
+            .ok()
+            .and_then(|model| endpoint(&model))
+        else {
+            return false;
+        };
+        if !picker.owns_live_search(window, field)
+            || !picker.live_endpoint_is_drawn(window, target)
+            || !self
+                .normal_window_request_source(window)
+                .is_some_and(|(_, id)| id == browser)
+            || !picker.owns_live_search(window, field)
+            || !self
+                .browsers
+                .try_borrow()
+                .is_ok_and(|live| live.contains(&target))
+            || !self
+                .tab_closes
+                .try_borrow()
+                .is_ok_and(|closing| closing.is_empty())
+        {
+            return false;
+        }
+        let handled = self
+            .model
+            .try_borrow_mut()
+            .is_ok_and(|mut model| endpoint(&model) == Some(target) && model.switcher_key(key));
+        if handled {
+            // Selection only: keep Search focus and do not present a browser.
+            self.render_switcher(window);
+        }
+        handled
+    }
+
     pub(super) fn switcher_key(&self, window: &Window, key: SwitcherKey) -> bool {
         if !matches!(
             key,
