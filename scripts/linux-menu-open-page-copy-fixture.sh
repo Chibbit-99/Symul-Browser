@@ -504,9 +504,25 @@ wanted+=('POST /posted')
 requests_exact && no_command "$primary" && title "$secondary" 'Side Page' &&
   owners_are && requests_exact || fail 'A non-replayable or secondary entry affected the request ledger.'
 
-phase='close both exact ordinary windows through the normal CEF path'
-front "$secondary" && xdo windowclose "$secondary" && wait_for 12 gone "$secondary" &&
-  front "$primary" && xdo windowclose "$primary" && wait_for 16 browser_gone &&
-  wait "$browser" && requests_exact || fail 'Native close failed or changed the request ledger.'
+# Use the stock Openbox close gesture, not xdotool windowclose, which
+# directly destroys the X window and skips the normal CEF close path.
+phase='send the normal close gesture to the exact secondary'
+front "$secondary" && title "$secondary" 'Side Page' && key "$secondary" alt+F4 ||
+  fail 'Could not send the normal close gesture to the owned secondary.'
+phase='confirm the secondary XID disappeared'
+wait_for 12 gone "$secondary" || fail 'The secondary XID survived the normal close gesture.'
+phase='confirm the exact primary and ledger survived the secondary close'
+front "$primary" && title "$primary" 'Posted Page' ||
+  fail 'The expected surviving primary title, focus or ownership did not match.'
+requests_exact || fail 'Closing the secondary changed the exact request ledger.'
+phase='send the normal close gesture to the exact surviving primary'
+key "$primary" alt+F4 || fail 'Could not send the normal close gesture to the owned primary.'
+phase='confirm the browser exited normally and both exact native windows are gone'
+wait_for 16 browser_gone || fail 'Browser did not terminate after closing the last window.'
+owns_wm && gone "$secondary" && gone "$primary" ||
+  fail 'Could not independently confirm both native windows are gone.'
+wait "$browser" || fail 'The original browser process exited unsuccessfully.'
 browser=''
+phase='confirm the exact request ledger after both normal closes'
+requests_exact || fail 'A normal close changed the exact synthetic request ledger.'
 printf '%s\n' 'Open page in new tab: scoped fresh GET, compact/cap gates, two owners, stale physical owner loss and ineligible sources'
