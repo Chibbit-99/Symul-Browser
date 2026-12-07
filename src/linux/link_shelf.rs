@@ -17,6 +17,10 @@ pub(super) mod bulk_review;
 use bulk_review::{Candidate, Rejection, Review, Scope, WindowKey};
 mod eligible_site;
 
+pub(super) fn eligible_root(raw: &str) -> Option<Url> {
+    eligible_site::parse(raw)
+}
+
 pub(super) const CLOSE_SHELF: i32 = 152;
 const PANEL: i32 = 180;
 const INPUT: i32 = 181;
