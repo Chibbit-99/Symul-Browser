@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 phase='owned fixture startup'
 fail() { printf 'First bookmark save (%s): %s\n' "$phase" "$*" >&2; exit 1; }
-(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+held_mode=0
+if (( $# == 3 )) && [[ $3 == --held-confirm ]]; then
+  held_mode=1
+elif (( $# != 2 )); then
+  fail 'Pass the ordinary Symul executable and exact pinned libcef.so (optional --held-confirm).'
+fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
 [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
@@ -22,9 +27,13 @@ for helper in linux-offline-x11-ready.py; do
   [[ -r $here/$helper ]] || fail 'A declared existing native helper is unavailable.'
 done
 
-python3 -I -B - <<'DISPLAY_CHECK' || fail 'Could not verify the exact private Xvfb owner.'
+python3 -I -B - "$held_mode" <<'DISPLAY_CHECK' || fail 'Could not verify the exact private Xvfb owner.'
 import os
 from pathlib import Path
+import shutil
+import sys
+
+held_mode = sys.argv[1] == "1"
 
 def process(pid):
     path = Path("/proc") / str(pid)
@@ -42,6 +51,11 @@ def parent(pid):
 display = os.environ["DISPLAY"].split(".")[0].encode("ascii")
 auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
 assert auth.is_file() and auth.stat().st_uid == os.geteuid()
+if held_mode:
+    assert (auth.stat().st_mode & 0o077) == 0 or (
+        auth.parent.stat().st_uid == os.geteuid() and auth.parent.stat().st_mode & 0o077 == 0
+    )
+    executable = Path(shutil.which("Xvfb")).resolve(strict=True)
 pid = os.getppid()
 for _ in range(5):
     if pid <= 1:
@@ -56,6 +70,14 @@ for _ in range(5):
             except FileNotFoundError:
                 continue
             flags = tuple(zip(args, args[1:]))
+            if held_mode:
+                try:
+                    if (len(args) < 2 or args[1] != display or b"-ac" in args
+                            or parent(int(child)) != pid
+                            or (process(int(child)) / "exe").resolve(strict=True) != executable):
+                        continue
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
             if (Path(os.fsdecode(args[0])).name == "Xvfb" and display in args
                     and b"-listen" not in args and (b"-nolisten", b"tcp") in flags
                     and [Path(os.fsdecode(b)).resolve(strict=True) for a, b in flags
@@ -72,9 +94,14 @@ DISPLAY_CHECK
 
 scratch=$(mktemp -d /tmp/symul-bookmark-first-save-XXXXXXXX)
 browser='' server='' wm='' watcher=''
+button_held=0 race_state='' race_x=0 race_y=0
 cleanup() {
   local rc=$? pid
   trap - EXIT
+  # Release only the exact still-owned pointer lease in the isolated fixture.
+  if (( button_held )) && pointer_mask down "$race_x" "$race_y"; then
+    xdo mouseup 1 || true
+  fi
   for pid in "$watcher" "$browser" "$server" "$wm"; do
     [[ -n "$pid" ]] || continue
     if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
@@ -497,6 +524,52 @@ def dark_glyph(pixel):
     red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
     return max(red, green, blue) <= 132 and max(red, green, blue)-min(red, green, blue) <= 52
 
+def colored_outline(image, x0, y0, x1, y1, origin):
+    """Require one colored, enclosing native focus ring with two real sides."""
+    def colors(row):
+        spans = []
+        start = 0
+        for col in range(1, len(row) + 1):
+            if col != len(row) and row[col] == row[start]:
+                continue
+            pixel = row[start]
+            red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+            if max(red, green, blue) - min(red, green, blue) >= 38:
+                spans.append((pixel, start, col))
+            start = col
+        return spans
+
+    def horizontal(start, end):
+        result = []
+        for y in range(max(0, start - origin), min(len(image), end - origin)):
+            for pixel, left, right in colors(image[y]):
+                if left <= x0 - 2 and right >= x1 + 2 and right - left <= (x1 - x0) + 44:
+                    result.append((y + origin, pixel, left, right))
+        return result
+
+    matches = set()
+    for top, color, left, right in horizontal(y0 - 15, y0 - 1):
+        for bottom, bottom_color, bleft, bright in horizontal(y1 + 1, y1 + 15):
+            if bottom_color != color or not 14 <= bottom - top <= 42:
+                continue
+            if abs(left - bleft) > 3 or abs(right - bright) > 3:
+                continue
+            middle = range(max(y0, top + 3), min(y1 + 1, bottom - 2))
+            if len(middle) < 5:
+                continue
+            sides = []
+            for lo, hi in ((max(0, left - 10), left), (right, min(320, right + 10))):
+                if lo >= hi:
+                    break
+                side = [col for col in range(lo, hi) if
+                        sum(image[y-origin][col] == color for y in middle) >= len(middle) - 1]
+                if not side:
+                    break
+                sides.append(side)
+            if len(sides) == 2:
+                matches.add((color, min(sides[0]), max(sides[1])))
+    return len(matches) == 1
+
 def bands(image):
     runs = []
     for y, row in enumerate(image):
@@ -534,6 +607,11 @@ try:
     elif operation == "mode" and len(fields) >= 4:
         stock, requested, mark, *expected_rows = fields
         stock, mark = int(stock), int(mark)
+        witness = requested
+        if requested in ("review-rect", "focus-confirm", "focus-cancel"):
+            requested = "review"
+        elif requested == "focus-review":
+            requested = "idle"
         if stock not in (188, 189) or not stock+15 <= edge <= stock+190:
             raise SystemExit(f"unexpected synthetic Menu stage extent: {edge-stock}")
         image = pixels(8, stock, 304, edge-stock)
@@ -567,19 +645,30 @@ try:
                 shape = "blank" if not words else f"other {len(words)} tokens"
                 raise SystemExit(f"synthetic caption {index} in {requested}: {shape}")
             if index == mark:
-                hit_boxes = boxes[:2] if requested == "review" else boxes
+                hit_boxes = (boxes[2:] if witness == "focus-cancel" else boxes[:2]) \
+                    if requested == "review" else boxes
                 x0 = min(box[0] for box in hit_boxes)
                 x1 = max(box[0]+box[2] for box in hit_boxes)
                 y0 = min(box[1] for box in hit_boxes)
                 y1 = max(box[1]+box[3] for box in hit_boxes)
-                if not (12 <= x0 < x1 < (152 if requested == "review" else 308)
-                        and stock < y0 < y1 < edge):
+                left_limit, right_limit = (70, 318) if witness == "focus-cancel" else (
+                    (12, 152) if requested == "review" else (12, 308))
+                if not (left_limit <= x0 < x1 < right_limit and stock < y0 < y1 < edge):
                     raise SystemExit("exact action words are outside the expected side of the owned row")
-                result = ((x0+x1)//2, (y0+y1)//2)
+                if witness.startswith("focus-"):
+                    raster = pixels(0, stock, 320, edge-stock)
+                    if not colored_outline(raster, x0, y0, x1, y1, stock):
+                        raise SystemExit("no unique enclosing native focus ring on the target caption")
+                    result = ()
+                elif witness == "review-rect":
+                    result = (x0, y0, x1, y1)
+                else:
+                    result = ((x0+x1)//2, (y0+y1)//2)
         if mark >= 0:
             if result is None:
                 raise SystemExit("missing exact native action hit")
-            print(*result)
+            if result:
+                print(*result)
     else:
         raise SystemExit("unknown synthetic paint operation")
 finally:
@@ -587,6 +676,43 @@ finally:
 PAINT
 }
 edge() { paint edge; }
+
+pointer_mask() {
+  at "$window" &&
+    timeout -k 1s 3s python3 -I -B - "$window" "$@" <<'POINTER'
+import ctypes as c
+import sys
+
+raw_window, state, raw_x, raw_y = sys.argv[1:]
+window, px, py = map(int, (raw_window, raw_x, raw_y))
+assert 0 < window < 2**32 and 0 <= px < 320 and 0 <= py < 620
+assert state in ("up", "down")
+lib = c.CDLL("libX11.so.6")
+ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+lib.XOpenDisplay.argtypes, lib.XOpenDisplay.restype = [c.c_char_p], ptr
+lib.XCloseDisplay.argtypes = [ptr]
+lib.XQueryPointer.argtypes = (
+    [ptr, wid, c.POINTER(wid), c.POINTER(wid)] + [c.POINTER(ii)] * 4 + [c.POINTER(uu)]
+)
+lib.XQueryPointer.restype = ii
+display = lib.XOpenDisplay(None)
+assert display
+try:
+    root, child, sx, sy, x, y, mask = wid(), wid(), ii(), ii(), ii(), ii(), uu()
+    assert lib.XQueryPointer(display, window, *(c.byref(v) for v in (root, child, sx, sy, x, y, mask)))
+    assert root.value and (x.value, y.value) == (px, py)
+    # Do not clear modifiers: xdotool can release and re-press held buttons.
+    assert mask.value == ((1 << 8) if state == "down" else 0)
+finally:
+    lib.XCloseDisplay(display)
+POINTER
+}
+
+race_pointer() { pointer_mask "$race_state" "$race_x" "$race_y"; }
+race_key() {
+  [[ $1 == Escape || $1 == alt+f || $1 == Tab || $1 == shift+Tab || $1 == space ]] &&
+    race_pointer && xdo key "$1" && race_pointer
+}
 
 
 watch_dir() {
@@ -690,6 +816,94 @@ result_status() {
   return 1
 }
 
+# Optional native regression. Standard invocations never run or need these
+# extra paint/input witnesses. No synthetic fallback on missing focus evidence.
+held_card() {
+  paint mode "$stock" "$1" 3 "site localhost" "http port $port" \
+    'closing early can leave the result unknown' 'create bookmark cancel review'
+}
+held_exact_root() {
+  title 'Bookmark Root' && requests_exact && store_file absent "$save_dir" &&
+    [[ -n "$watcher" && ! -e "$scratch/watch-early.changed" ]] &&
+    kill -0 "$watcher" 2>/dev/null && race_pointer
+}
+held_menu_open() {
+  wait_for 8 closed || return 1
+  base=$closed_edge
+  stock=$((base + 102))
+  race_key alt+f
+}
+held_menu_close() {
+  race_key Escape && wait_for 8 edge_is "$base" && race_pointer
+}
+seek_review_by_keyboard() {
+  local limit=$((SECONDS + 25)) step
+  for step in {1..19}; do
+    (( SECONDS < limit )) && race_pointer || return 1
+    if paint mode "$stock" focus-review 0 'review first bookmark'; then
+      race_pointer || return 1
+      return 0
+    fi
+    race_key Tab || return 1
+  done
+  return 1
+}
+held_keyboard_review() {
+  held_menu_open && seek_review_by_keyboard &&
+    race_key space && wait_for 8 held_card focus-cancel && held_exact_root
+}
+held_confirm_rectangle() {
+  local raw
+  raw=$(held_card review-rect) &&
+    [[ $raw =~ ^[0-9]{1,3}([[:blank:]][0-9]{1,3}){3}$ ]] || return 1
+  read -r rect_l rect_t rect_r rect_b <<<"$raw"
+}
+held_stale_confirm() {
+  phase='held Confirm: calibrate independent native keyboard focus with button up'
+  race_state=up race_x=48 race_y=520
+  park && race_pointer && held_keyboard_review &&
+    race_key shift+Tab && wait_for 8 held_card focus-confirm &&
+    race_key Tab && wait_for 8 held_card focus-cancel && held_exact_root &&
+    held_menu_close && held_exact_root ||
+    fail 'Unsupported native focus witness: positive Review/Confirm/Cancel keyboard traversal was not measured.'
+  printf '%s\n' 'Held Confirm: independently painted keyboard focus in the exact native review.'
+
+  phase='held Confirm: old complete card, interior press and new keyboard-only review'
+  stage_review && wait_for 8 held_card focus-cancel && held_confirm_rectangle && held_exact_root ||
+    fail 'Old complete review and its distinct default focus/action were not proven.'
+  race_x=$(((rect_l + rect_r) / 2))
+  race_y=$(((rect_t + rect_b) / 2))
+  (( rect_l + 1 <= race_x && race_x <= rect_r - 2 && rect_t + 1 <= race_y && race_y <= rect_b - 2 )) ||
+    fail 'The old Create point is not interior to its exact caption.'
+  at "$window" && xdo mousemove --window "$window" "$race_x" "$race_y" && race_pointer ||
+    fail 'No owner-bound unpressed pointer at the old Create point.'
+  button_held=1
+  xdo mousedown 1 || fail 'Could not send the single old physical button-down.'
+  race_state=down
+  race_pointer && wait_for 8 held_card focus-confirm && held_exact_root ||
+    fail 'The old Create view did not show real press focus with Button1 held and no write.'
+  held_menu_close && held_exact_root ||
+    fail 'Escape did not retire the old complete card while preserving the held gesture.'
+  held_keyboard_review && held_confirm_rectangle ||
+    fail 'Could not independently rearm and measure a fresh complete card by keyboard while still held.'
+  (( rect_l + 1 <= race_x && race_x <= rect_r - 2 && rect_t + 1 <= race_y && race_y <= rect_b - 2 )) &&
+    held_exact_root ||
+    fail 'The unchanged held pointer is not interior to the new Create caption.'
+
+  phase='held Confirm: one exact old release over fresh Create, no native action or mutation'
+  race_pointer && xdo mouseup 1 || fail 'Could not release the held old pointer once.'
+  race_state=up
+  race_pointer || fail 'Button1 did not clear at the exact unchanged owner and point.'
+  button_held=0
+  wait_for 8 held_card focus-cancel && held_exact_root &&
+    race_key shift+Tab && wait_for 8 held_card focus-confirm && held_exact_root &&
+    race_key Tab && wait_for 8 held_card focus-cancel && held_exact_root ||
+    fail 'The old release did not leave the fresh review and subsequent native focus transitions intact.'
+  held_menu_close && held_exact_root ||
+    fail 'Post-release absence, owner, request or modification witness failed.'
+  printf '%s\n' 'Held Confirm: old down, rearm without release, fresh hit intersection and one stale up caused no write.'
+}
+
 phase='fresh owned primary review has no write and stale site confirmation must fail'
 store_file absent "$save_dir" && watch_dir early "$save_dir" ||
   fail 'Fresh destination or independent modification witness is not ready.'
@@ -724,6 +938,10 @@ menu_open && wait_for 10 find_button idle 0 'review first bookmark' &&
 
 phase='fresh review and deliberate exact Create publishes at most one store'
 visit '' 'Bookmark Root' root
+if (( held_mode )); then
+  held_stale_confirm
+  phase='fresh review and deliberate exact Create publishes at most one store'
+fi
 stage_review && store_file absent "$save_dir" && requests_exact && watch_unchanged early ||
   fail 'Fresh source review wrote early, changed its requests or lost its complete captions.'
 point "$hit_x" "$hit_y" && result_status 'bookmark created' ||

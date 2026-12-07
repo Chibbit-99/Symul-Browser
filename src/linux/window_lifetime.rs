@@ -277,6 +277,34 @@ impl WindowLifetime {
             == Some(&BrowserPhase::Bound(native_id))
     }
 
+    /// Read-only source proof for a future native two-tab admission. Exact
+    /// tickets follow the requested browser order, not registry storage order.
+    /// The caller must separately verify live mounted views and close intent.
+    /// Recheck both returned tickets: a bare native ID can be reused.
+    #[cfg(test)]
+    pub(crate) fn installed_pair_tickets(
+        &self,
+        owner: WindowId,
+        browser_ids: [i32; 2],
+    ) -> Option<[BrowserTicket; 2]> {
+        let [first, second] = browser_ids.map(positive_id);
+        let (first, second) = (first?, second?);
+        if first == second || self.shutdown_taken {
+            return None;
+        }
+        let window = self.windows.get(&owner)?;
+        if window.phase != WindowPhase::Installed || window.browsers.len() != 2 {
+            return None;
+        }
+        let ticket = |browser_id| {
+            let serial = window.browsers.iter().find_map(|(&serial, &phase)| {
+                (phase == BrowserPhase::Bound(browser_id)).then_some(serial)
+            })?;
+            Some(BrowserTicket { owner, serial })
+        };
+        Some([ticket(first)?, ticket(second)?])
+    }
+
     /// Only the creator can acknowledge that an exact pending browser will
     /// never arrive. A bound browser requires its actual native close instead.
     pub(crate) fn browser_create_aborted(&mut self, ticket: BrowserTicket) -> bool {
@@ -372,6 +400,128 @@ mod tests {
         assert!(registry.window_installed(id));
         assert!(registry.is_usable(id));
         browser
+    }
+
+    #[test]
+    fn installed_pair_observation_returns_exact_tickets_in_request_order() {
+        let mut registry = WindowLifetime::default();
+        let owner = registry.reserve_primary().unwrap();
+        let first = install(&mut registry, owner, 20);
+        let second = registry.reserve_browser(owner).unwrap();
+        assert_eq!(registry.installed_pair_tickets(owner, [20, 10]), None);
+        assert!(registry.browser_created(second, 10));
+        for _ in 0..2 {
+            assert_eq!(
+                registry.installed_pair_tickets(owner, [20, 10]),
+                Some([first, second])
+            );
+            assert_eq!(
+                registry.installed_pair_tickets(owner, [10, 20]),
+                Some([second, first])
+            );
+        }
+        for ids in [[20, 20], [20, 0], [-1, 10], [20, 30]] {
+            assert_eq!(registry.installed_pair_tickets(owner, ids), None);
+        }
+        let third = registry.reserve_browser(owner).unwrap();
+        assert_eq!(registry.installed_pair_tickets(owner, [20, 10]), None);
+        assert!(registry.browser_created(third, 30));
+        assert_eq!(registry.installed_pair_tickets(owner, [20, 10]), None);
+        assert!(registry.browser_closed(third, 30));
+        assert_eq!(
+            registry.installed_pair_tickets(owner, [20, 10]),
+            Some([first, second])
+        );
+    }
+
+    #[test]
+    fn installed_pair_cannot_borrow_a_browser_from_another_or_destroyed_owner() {
+        let mut registry = WindowLifetime::default();
+        let primary = registry.reserve_primary().unwrap();
+        let first = install(&mut registry, primary, 1);
+        let other = registry.reserve_secondary(primary).unwrap();
+        let other_browser = install(&mut registry, other, 2);
+        assert_eq!(registry.installed_pair_tickets(primary, [1, 2]), None);
+        assert_eq!(registry.installed_pair_tickets(other, [1, 2]), None);
+        let second = registry.reserve_browser(primary).unwrap();
+        assert!(!registry.browser_created(second, 2));
+        assert!(registry.browser_created(second, 3));
+        assert_eq!(registry.installed_pair_tickets(primary, [2, 3]), None);
+        assert_eq!(
+            registry.installed_pair_tickets(primary, [1, 3]),
+            Some([first, second])
+        );
+
+        let other_second = registry.reserve_browser(other).unwrap();
+        assert!(registry.browser_created(other_second, 4));
+        assert_eq!(
+            registry.installed_pair_tickets(other, [4, 2]),
+            Some([other_second, other_browser])
+        );
+        assert!(registry.window_destroyed(primary));
+        assert!(registry.browser_is_bound(first, 1));
+        assert!(registry.browser_is_bound(second, 3));
+        assert_eq!(registry.installed_pair_tickets(primary, [1, 3]), None);
+        assert!(registry.browser_closed(first, 1));
+        assert!(registry.browser_closed(second, 3));
+        assert!(!registry.retains_window(primary));
+        assert_eq!(
+            registry.installed_pair_tickets(other, [4, 2]),
+            Some([other_second, other_browser])
+        );
+        assert_eq!(registry.installed_pair_tickets(primary, [1, 3]), None);
+    }
+
+    #[test]
+    fn created_failed_or_draining_windows_never_return_pair_evidence() {
+        let mut registry = WindowLifetime::default();
+        let owner = registry.reserve_primary().unwrap();
+        assert_eq!(registry.installed_pair_tickets(owner, [1, 2]), None);
+        assert!(registry.window_created(owner));
+        let first = registry.reserve_browser(owner).unwrap();
+        let second = registry.reserve_browser(owner).unwrap();
+        assert!(registry.browser_created(first, 1));
+        assert!(registry.browser_created(second, 2));
+        assert_eq!(registry.installed_pair_tickets(owner, [1, 2]), None);
+        assert!(registry.window_install_failed(owner));
+        assert_eq!(registry.installed_pair_tickets(owner, [1, 2]), None);
+
+        let mut registry = WindowLifetime::default();
+        let owner = registry.reserve_primary().unwrap();
+        let first = install(&mut registry, owner, 1);
+        let second = registry.reserve_browser(owner).unwrap();
+        assert!(registry.browser_created(second, 2));
+        assert!(registry.browser_closed(first, 1));
+        assert!(registry.browser_closed(second, 2));
+        assert_eq!(
+            registry.windows.get(&owner).unwrap().phase,
+            WindowPhase::Draining
+        );
+        assert_eq!(registry.installed_pair_tickets(owner, [1, 2]), None);
+    }
+
+    #[test]
+    fn a_reused_native_number_never_restores_an_older_pair_ticket() {
+        let mut registry = WindowLifetime::default();
+        let owner = registry.reserve_primary().unwrap();
+        let first = install(&mut registry, owner, 1);
+        let old = registry.reserve_browser(owner).unwrap();
+        assert!(registry.browser_created(old, 2));
+        let admitted = registry.installed_pair_tickets(owner, [1, 2]).unwrap();
+        assert_eq!(admitted, [first, old]);
+        assert!(registry.browser_closed(old, 2));
+        assert_eq!(registry.installed_pair_tickets(owner, [1, 2]), None);
+        let fresh = registry.reserve_browser(owner).unwrap();
+        assert!(registry.browser_created(fresh, 2));
+        assert!(!registry.browser_is_bound(old, 2));
+        assert_eq!(
+            registry.installed_pair_tickets(owner, [1, 2]),
+            Some([first, fresh])
+        );
+        assert_ne!(
+            registry.installed_pair_tickets(owner, [1, 2]),
+            Some(admitted)
+        );
     }
 
     #[test]
