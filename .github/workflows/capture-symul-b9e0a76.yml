@@ -1,0 +1,153 @@
+name: One-time Symul native screenshot
+
+on:
+  push:
+    branches: [dot/capture-symul-b9e0a76]
+    paths: ['.github/workflows/capture-symul-b9e0a76.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    if: github.ref == 'refs/heads/dot/capture-symul-b9e0a76'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: b9e0a7607d18b7077ede185ece7d7936329eeee3
+          persist-credentials: false
+      - name: Build the pinned product on the Foundation runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          sha=b9e0a7607d18b7077ede185ece7d7936329eeee3
+          [[ $(git rev-parse HEAD) == "$sha" ]]
+          export CEF_PATH="$RUNNER_TEMP/symul-cef"
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool x11-utils x11-apps xvfb imagemagick tesseract-ocr tesseract-ocr-eng
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture the visible offline Start client, then close normally
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CEF_PATH="$RUNNER_TEMP/symul-cef"
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ ${#libraries[@]} == 1 ]]
+          capture="$(mktemp -d "$RUNNER_TEMP/symul-native-png.XXXXXXXX")"
+          trap 'rm -rf -- "$capture"' EXIT
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash -s -- \
+            "$capture" "$PWD/target/debug/symul" "${libraries[0]}" "$PWD/scripts/linux-offline-x11-ready.py" <<'CAPTURE'
+          set -euo pipefail
+          umask 077
+          work=$1 binary=$2 lib=$3 readiness=$4
+          runtime=${lib%/*}
+          [[ $UID != 0 && $UID == "$EUID" && $(id -g) == "$(id -rg)" ]]
+          [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -r ${XAUTHORITY:-} && -O ${XAUTHORITY:-} ]]
+          [[ -x $binary && -r "$runtime/resources.pak" && -d "$runtime/locales" ]]
+          mkdir -m 700 "$work"/{home,tmp,cache,config,data,state,run}
+          browser= wm=
+          cleanup() {
+            local pid
+            for pid in "$browser" "$wm"; do
+              if [[ -n $pid ]] && jobs -pr | grep -Fxq "$pid"; then
+                kill "$pid" 2>/dev/null || true
+              fi
+              if [[ -n $pid ]]; then wait "$pid" 2>/dev/null || true; fi
+            done
+          }
+          trap cleanup EXIT
+          xdo() { timeout -k 1s 4s xdotool "$@"; }
+          live() { jobs -pr | grep -Fxq -- "$1"; }
+          wait_for() {
+            local until=$((SECONDS + $1)); shift
+            while ((SECONDS < until)); do
+              "$@" && return 0
+              sleep 0.2
+            done
+            return 1
+          }
+          # Readiness verifies the exact window manager's EWMH ownership.
+          timeout -k 1s 100s env -i PATH=/usr/bin:/bin HOME="$work/home" \
+            XDG_CONFIG_HOME="$work/config" XDG_DATA_HOME="$work/data" \
+            XDG_CACHE_HOME="$work/cache" XDG_RUNTIME_DIR="$work/run" \
+            DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" LC_ALL=C.UTF-8 \
+            python3 -I -B "$readiness" start "$work/wm.ready" /usr/bin/openbox \
+            >"$work/wm.log" 2>&1 &
+          wm=$!
+          owns_wm() {
+            local pid
+            live "$wm" && [[ -s "$work/wm.ready" ]] || return 1
+            read -r pid < "$work/wm.ready"
+            [[ $pid =~ ^[1-9][0-9]{0,9}$ ]] &&
+              timeout -k 1s 4s python3 -I -B "$readiness" verify "$pid" >/dev/null 2>&1
+          }
+          wait_for 20 owns_wm
+          env -i PATH=/usr/bin:/bin HOME="$work/home" TMPDIR="$work/tmp" \
+            XDG_CACHE_HOME="$work/cache" XDG_CONFIG_HOME="$work/config" \
+            XDG_DATA_HOME="$work/data" XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/run" \
+            DISPLAY="$DISPLAY" XAUTHORITY="$XAUTHORITY" LC_ALL=C.UTF-8 \
+            SYMUL_CHROME_THEME=light SYMUL_CEF_RESOURCES="$runtime" \
+            LD_PRELOAD="$lib" LD_LIBRARY_PATH="$runtime" "$binary" \
+            >"$work/browser.log" 2>&1 &
+          browser=$!
+          owned_start() {
+            local -a matches
+            live "$browser" || return 1
+            mapfile -t matches < <(xdo search --all --onlyvisible --pid "$browser" --name '^Symul \| Start$' || true)
+            [[ ${#matches[@]} == 1 && ${matches[0]} =~ ^[1-9][0-9]*$ ]] || return 1
+            window=${matches[0]}
+            [[ $(xdo getwindowpid "$window") == "$browser" ]]
+          }
+          wait_for 25 owned_start
+          target=$window
+          xdo windowactivate --sync "$target"
+          xdo windowsize "$target" 900 620
+          ready() {
+            owned_start && [[ $window == "$target" ]] &&
+              [[ $(xdo getactivewindow) == "$target" && $(xdo getwindowfocus -f) == "$target" ]]
+          }
+          painted_start() {
+            ready || return 1
+            xwd -silent -nobdrs -id "$target" |
+              convert xwd:- -strip "PNG24:$work/Symul-Linux.png" || return 1
+            [[ $(identify -format '%m %wx%h' "$work/Symul-Linux.png") == 'PNG 900x620' ]] || return 1
+            # Prove the actual product Start content is present, not just the
+            # native handle or an unpainted page. No OCR text is output.
+            tesseract "$work/Symul-Linux.png" stdout -l eng --psm 11 2>/dev/null |
+              python3 -c 'import re,sys; s=sys.stdin.read(); assert re.search(r"(?im)^\s*Symul\s*$",s) and re.search(r"(?i)\bQuick\s+start\b",s)' || return 1
+            ready
+          }
+          wait_for 18 painted_start
+          xdo key --clearmodifiers alt+F4
+          closed() { ! live "$browser"; }
+          wait_for 16 closed
+          owns_wm
+          if xdo getwindowgeometry "$target" >/dev/null 2>&1; then
+            printf '%s\n' 'The old native client remained after normal browser exit.' >&2
+            exit 1
+          fi
+          wait "$browser"
+          browser=
+          CAPTURE
+          python3 - "$capture/Symul-Linux.png" <<'PNG'
+          import base64
+          import hashlib
+          import pathlib
+          import struct
+          import sys
+
+          sha = "b9e0a7607d18b7077ede185ece7d7936329eeee3"
+          png = pathlib.Path(sys.argv[1]).read_bytes()
+          assert 2048 <= len(png) <= 150000
+          assert png[:16] == b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR"
+          assert struct.unpack(">II", png[16:24]) == (900, 620)
+          encoded = base64.b64encode(png).decode("ascii")
+          chunks = [encoded[i:i+180] for i in range(0, len(encoded), 180)]
+          print("SYMUL_UI_BEGIN", sha, len(png), hashlib.sha256(png).hexdigest(), len(chunks))
+          for index, chunk in enumerate(chunks):
+              print(f"SYMUL_UI_PNG {index:04d} {chunk}")
+          print("SYMUL_UI_END")
+          PNG
