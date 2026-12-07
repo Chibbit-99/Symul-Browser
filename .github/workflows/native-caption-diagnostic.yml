@@ -20,7 +20,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
       - name: Check physical controls and ordinary close with test-only mode
         run: |
-          build="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"
+          if ! build="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"; then
+            printf '%s\n' "$build" | python3 -c 'import json,sys; rows=(json.loads(s) for s in sys.stdin); print("".join(o["message"].get("rendered") or "" for o in rows if o.get("reason")=="compiler-message" and o.get("message",{}).get("level")=="error"),end="")'
+            exit 1
+          fi
           testbin="$(printf '%s\n' "$build" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-fullscreen-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
           test "${#libraries[@]}" = 1
