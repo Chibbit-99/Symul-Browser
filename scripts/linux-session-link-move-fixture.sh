@@ -242,7 +242,7 @@ requests_are "$baseline"
 
 
 pointer_on_owner() {
-  at "$1" && timeout -k 1s 3s python3 -I -B - "$1" <<'PY'
+  owned "$1" && timeout -k 1s 3s python3 -I -B - "$1" "$2" "$3" "$4" <<'PY'
 import ctypes as c
 import sys
 
@@ -253,21 +253,27 @@ x.XCloseDisplay.argtypes = [p]
 x.XDefaultRootWindow.argtypes, x.XDefaultRootWindow.restype = [p], w
 x.XQueryPointer.argtypes = [p, w, c.POINTER(w), c.POINTER(w)] + [c.POINTER(i)] * 4 + [c.POINTER(u)]
 x.XQueryPointer.restype = i
-owner = int(sys.argv[1])
+owner, expected_x, expected_y, expected_buttons = map(int, sys.argv[1:])
+assert expected_buttons in (0, 1 << 8)
 d = x.XOpenDisplay(None)
 assert d
 try:
     root = x.XDefaultRootWindow(d)
     xid = root
     for _ in range(12):
-        if xid == owner:
-            break
         out, child, px, py, lx, ly, mask = w(), w(), i(), i(), i(), i(), u()
         assert x.XQueryPointer(d, xid, c.byref(out), c.byref(child), c.byref(px), c.byref(py),
                                c.byref(lx), c.byref(ly), c.byref(mask))
-        assert out.value == root and child.value
+        assert out.value == root
+        if xid == owner:
+            assert (lx.value, ly.value) == (expected_x, expected_y)
+            # Button1 may be held; no other standard button may be down.
+            assert (mask.value & 0x1F00) == expected_buttons
+            break
+        assert child.value
         xid = child.value
-    assert xid == owner
+    else:
+        raise SystemExit("owned pointer ancestry not established")
 finally:
     x.XCloseDisplay(d)
 PY
@@ -305,7 +311,8 @@ focus_move_by_keyboard() {
   move_focus "$1" "$2"
 }
 move_point() {
-  at "$1" && xdo mousemove --window "$1" 263 "$(($2+45))" && pointer_on_owner "$1" && at "$1"
+  at "$1" && xdo mousemove --window "$1" 263 "$(($2+45))" &&
+    pointer_on_owner "$1" 263 "$(($2+45))" 0 && at "$1"
 }
 
 phase=make_and_name_one_owned_link
@@ -323,18 +330,84 @@ slot "$first" 208 "$base" 0 && fill "$first" 'Trips' &&
   slot "$first" 208 "$base" 0 && wait_for 8 edge "$first" "$((base+118))" &&
   wait_for 8 move_word "$first" "$base" filelink && requests_are "$baseline" || fail
 
-phase=held_deactivate_reactivate_no_move
-# This is a deliberate, scoped wrong-activation probe. If it fails, do not
-# compensate with a new move; tear down the isolated X server after this run.
-move_point "$first" "$base" && xdo mousedown 1 &&
-  front "$other" && at "$other" && title "$other" 'Choice Second' &&
-  front "$first" && move_word "$first" "$base" filelink &&
-  move_point "$first" "$base" && xdo mouseup 1 || fail
+# Separate delivery, native result and model scope evidence. Never compensate
+# for a rejected or unobservable gesture with another move.
+move_y=$((base + 45))
+held_point() { pointer_on_owner "$first" 263 "$move_y" 256; }
+scope_point() {
+  local x=$1 y=$((base + 17 + 28 * $2))
+  at "$first" && xdo mousemove --window "$first" "$x" "$y" &&
+    pointer_on_owner "$first" "$x" "$y" 0 && at "$first" && xdo click 1
+}
+observe_held_result() {
+  if words "$first" "$base" 1 'moved to folder'; then
+    held_result=moved
+  elif move_word "$first" "$base" filelink ||
+       words "$first" "$base" 1 'cleared when this window closes'; then
+    held_result=ready
+  else
+    return 1
+  fi
+}
+observe_scope() {
+  local empty=0 named=0
+  words "$first" "$base" 3 'no session links' && empty=1
+  words "$first" "$base" 3 'trip notes 127001' && named=1
+  case "$empty$named" in
+    10) scope_result=empty ;;
+    01) scope_result=named ;;
+    *) return 1 ;;
+  esac
+}
+phase=held_initial_owned_point
+title "$first" 'Choice Source' && at "$first" && edge "$first" "$((base+118))" &&
+  move_point "$first" "$base" && requests_are "$baseline" || fail
+
+phase=held_press_mask
+at "$first" && pointer_on_owner "$first" 263 "$move_y" 0 && at "$first" &&
+  xdo mousedown 1 && held_point && at "$first" || fail
+
+phase=held_sibling_activation
+front "$other" && title "$other" 'Choice Second' && held_point && at "$other" || fail
+
+phase=held_original_reactivation
+front "$first" && title "$first" 'Choice Source' && held_point && at "$first" || fail
+
+phase=held_original_release
+# The second window is no longer active; the original point has not moved
+# since press and Button1 is still genuinely held. Do not send a held motion.
+at "$first" && held_point && at "$first" && xdo mouseup 1 &&
+  pointer_on_owner "$first" 263 "$move_y" 0 && at "$first" || fail
+
+# Allow the ordinary posted CEF action to settle before any scope input can
+# change its target. This is an observation delay, not an input or UI retry.
 sleep 0.65
-move_word "$first" "$base" filelink && requests_are "$baseline" &&
-  slot "$first" 140 "$base" 3 && wait_for 8 words "$first" "$base" 3 'no session links' &&
-  slot "$first" 208 "$base" 0 && slot "$first" 50 "$base" 3 &&
-  wait_for 8 words "$first" "$base" 3 'trip notes 127001' && requests_are "$baseline" || fail
+phase=held_outcome_ledger
+requests_are "$baseline" && edge "$first" "$((base+118))" || fail
+phase=held_outcome_status
+wait_for 8 observe_held_result || fail
+held_first_result=$held_result
+observe_held_result && [[ "$held_result" == "$held_first_result" ]] || fail
+
+phase=held_folder_scope
+scope_point 140 3 && wait_for 8 edge "$first" "$((base+146))" &&
+  wait_for 8 words "$first" "$base" 0 'foldered links' &&
+  wait_for 8 observe_scope || fail
+folder_scope=$scope_result
+
+phase=held_unfiled_scope
+scope_point 208 0 && wait_for 8 edge "$first" "$((base+118))" &&
+  scope_point 50 3 && wait_for 8 edge "$first" "$((base+146))" &&
+  wait_for 8 words "$first" "$base" 0 'session links' &&
+  wait_for 8 observe_scope && requests_are "$baseline" || fail
+unfiled_scope=$scope_result
+
+case "$held_result:$folder_scope:$unfiled_scope" in
+  moved:named:empty) phase=held_stale_move_confirmed; fail ;;
+  ready:named:empty) phase=held_stale_scope_move_without_status; fail ;;
+  ready:empty:named) printf 'SESSION_LINK_MOVE_HELD_PRESERVED\n' ;;
+  *) phase=held_inconsistent_scope_result; fail ;;
+esac
 
 phase=explicit_pointer_files_exact_live_row
 slot "$first" 208 "$base" 0 && wait_for 8 edge "$first" "$((base+118))" &&
