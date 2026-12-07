@@ -10,6 +10,19 @@ RAIL = 168
 RAIL_COLORS = (0xDEE1E6, 0x1F1F23)
 
 
+def solid_rail(pixels):
+    """Require one exact known rail color, never a broadly similar pixel."""
+    color = pixels[0]
+    return color if color in RAIL_COLORS and all(p == color for p in pixels) else None
+
+
+def green_top(stripe, rail_columns):
+    # Only the exact left edge of the active fixture, not a later inset, can
+    # locate the deck. The compact probe retains its original four columns.
+    return next((y for y in range(len(stripe) - 9)
+                 if all(p == GREEN for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
+
+
 def main():
     if (len(sys.argv) not in (3, 5) or not sys.argv[1].isascii()
             or not sys.argv[1].isdecimal() or not os.environ.get("DISPLAY")):
@@ -52,21 +65,21 @@ def main():
             raise SystemExit("unexpected split fixture geometry")
         deck_left = RAIL if wide in (1168, 1088) else 0
         deck_width = wide - deck_left
-        stripe = sample(deck_left + 4, 42, 4, 188)
-        edge = next((index + 42 for index in range(len(stripe) - 9)
-                     if all(pixel == GREEN for row in stripe[index:index + 10] for pixel in row)), None)
-        if edge is None:
+        rail_columns = 4 if deck_left else 0
+        stripe = (sample(deck_left - rail_columns, 42, rail_columns + 8, 188)
+                  if deck_left else sample(4, 42, 4, 188))
+        top = green_top(stripe, rail_columns)
+        if top is None:
             raise SystemExit("first fixture page has not painted")
-        if deck_left:
-            rail_pixels = sample(deck_left - 4, edge, 4, 10)
-            rail_color = rail_pixels[0][0]
-            if (rail_color not in RAIL_COLORS
-                    or any(pixel != rail_color for row in rail_pixels for pixel in row)
-                    or any(pixel != GREEN for row in sample(deck_left, edge, 4, 10) for pixel in row)):
-                raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
+        edge = top + 42
         if len(sys.argv) == 3:
             if sys.argv[2] != "edge":
                 raise SystemExit("unexpected split edge operation")
+            # Qualify the pre-Apply click from the same sampled stripe as
+            # the first green page. Do not take a second asynchronous image.
+            if deck_left and solid_rail([p for row in stripe[top:top + 10]
+                                        for p in row[:rail_columns]]) is None:
+                raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
             print(edge)
             return
         expected_width, left_span, right_span = map(int, sys.argv[2:])
@@ -74,8 +87,17 @@ def main():
                     if right_span else [GREEN] * left_span)
         if expected_width != deck_width or len(expected) != deck_width:
             raise SystemExit("split fixture width does not match the expected partition")
+        rail_color = None
         for row in (edge + 16, (edge + tall) // 2, tall - 12):
-            pixels = sample(deck_left, row, deck_width, 1)[0]
+            # Keep the exact original deck partition. Check its adjacent
+            # rail seam on this very same raster, not a separate XGetImage.
+            pixels = sample(deck_left - rail_columns, row, deck_width + rail_columns, 1)[0]
+            if deck_left:
+                color = solid_rail(pixels[:rail_columns])
+                if color is None or (rail_color is not None and color != rail_color):
+                    raise SystemExit(f"split fixture rail seam did not paint at interior row {row}")
+                rail_color = color
+            pixels = pixels[rail_columns:]
             if pixels != expected:
                 groups = [(f"{color:06x}", sum(1 for _ in span))
                           for color, span in groupby(pixels)]
