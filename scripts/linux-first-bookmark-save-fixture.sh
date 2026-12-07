@@ -4,11 +4,12 @@ set -euo pipefail
 umask 077
 phase='owned fixture startup'
 fail() { printf 'First bookmark save (%s): %s\n' "$phase" "$*" >&2; exit 1; }
-held_mode=0
-if (( $# == 3 )) && [[ $3 == --held-confirm ]]; then
+held_mode=0 audit_focus_mode=0
+if (( $# == 3 )) && [[ $3 == --held-confirm || $3 == --audit-held-focus ]]; then
   held_mode=1
+  if [[ $3 == --audit-held-focus ]]; then audit_focus_mode=1; fi
 elif (( $# != 2 )); then
-  fail 'Pass the ordinary Symul executable and exact pinned libcef.so (optional --held-confirm).'
+  fail 'Pass the ordinary Symul executable and exact pinned libcef.so (optional --held-confirm or --audit-held-focus).'
 fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
@@ -438,6 +439,7 @@ paint() {
     timeout -k 1s 10s python3 -I -B - "$window" "$@" \
       2>"$scratch/paint-class.log" <<'PAINT'
 import ctypes as c
+import hashlib
 import os
 import csv
 import io
@@ -570,6 +572,33 @@ def colored_outline(image, x0, y0, x1, y1, origin):
                 matches.add((color, min(sides[0]), max(sides[1])))
     return len(matches) == 1
 
+def audit_outline(image, x0, y0, x1, y1, origin, legacy):
+    """Fixed metrics of synthetic caption boundary only. Never prove focus."""
+    histogram = {}
+    digest = hashlib.sha256()
+    top = bottom = left = right = 0
+    for y in range(max(y0 - 22, origin), min(y1 + 22, origin + len(image))):
+        for xoff in range(max(x0 - 32, 0), min(x1 + 32, 320)):
+            if x0 - 2 < xoff < x1 + 2 and y0 - 2 < y < y1 + 2:
+                continue  # no actual caption pixels in the fingerprint
+            value = image[y-origin][xoff]
+            digest.update(value.to_bytes(3, "big"))
+            red, green, blue = (value >> 16) & 255, (value >> 8) & 255, value & 255
+            if max(red, green, blue) - min(red, green, blue) < 38:
+                continue
+            histogram[value] = 1 + histogram.get(value, 0)
+            if y < y0 - 2:
+                top += 1
+            elif y > y1 + 2:
+                bottom += 1
+            elif xoff <= x0 - 2:
+                left += 1
+            elif xoff >= x1 + 2:
+                right += 1
+    summary = [int(legacy), top, bottom, left, right, len(histogram)]
+    # Shell retains the digest only for equality; prints the fixed numbers.
+    return " ".join(str(xoff) for xoff in summary), digest.hexdigest()
+
 def bands(image):
     runs = []
     for y, row in enumerate(image):
@@ -608,9 +637,9 @@ try:
         stock, requested, mark, *expected_rows = fields
         stock, mark = int(stock), int(mark)
         witness = requested
-        if requested in ("review-rect", "focus-confirm", "focus-cancel"):
+        if requested in ("review-rect", "focus-confirm", "focus-cancel", "audit-confirm", "audit-cancel"):
             requested = "review"
-        elif requested == "focus-review":
+        elif requested in ("focus-review", "audit-review"):
             requested = "idle"
         if stock not in (188, 189) or not stock+15 <= edge <= stock+190:
             raise SystemExit(f"unexpected synthetic Menu stage extent: {edge-stock}")
@@ -645,13 +674,13 @@ try:
                 shape = "blank" if not words else f"other {len(words)} tokens"
                 raise SystemExit(f"synthetic caption {index} in {requested}: {shape}")
             if index == mark:
-                hit_boxes = (boxes[2:] if witness == "focus-cancel" else boxes[:2]) \
+                hit_boxes = (boxes[2:] if witness in ("focus-cancel", "audit-cancel") else boxes[:2]) \
                     if requested == "review" else boxes
                 x0 = min(box[0] for box in hit_boxes)
                 x1 = max(box[0]+box[2] for box in hit_boxes)
                 y0 = min(box[1] for box in hit_boxes)
                 y1 = max(box[1]+box[3] for box in hit_boxes)
-                left_limit, right_limit = (70, 318) if witness == "focus-cancel" else (
+                left_limit, right_limit = (70, 318) if witness in ("focus-cancel", "audit-cancel") else (
                     (12, 152) if requested == "review" else (12, 308))
                 if not (left_limit <= x0 < x1 < right_limit and stock < y0 < y1 < edge):
                     raise SystemExit("exact action words are outside the expected side of the owned row")
@@ -660,6 +689,12 @@ try:
                     if not colored_outline(raster, x0, y0, x1, y1, stock):
                         raise SystemExit("no unique enclosing native focus ring on the target caption")
                     result = ()
+                elif witness.startswith("audit-"):
+                    ordinary = pixels(0, stock, 320, edge-stock)
+                    origin = max(42, stock-24)
+                    wider = pixels(0, origin, 320, min(408, edge+8)-origin)
+                    result = audit_outline(wider, x0, y0, x1, y1, origin,
+                                           colored_outline(ordinary, x0, y0, x1, y1, stock))
                 elif witness == "review-rect":
                     result = (x0, y0, x1, y1)
                 else:
@@ -904,6 +939,87 @@ held_stale_confirm() {
   printf '%s\n' 'Held Confirm: old down, rearm without release, fresh hit intersection and one stale up caused no write.'
 }
 
+# Observation-only diagnostic: stable, bounded differences from the exact
+# synthetic caption neighborhood. Never authorizes any control on paint alone.
+focus_sample() {
+  local target=$1 raw previous='' attempt
+  for attempt in {1..5}; do
+    race_pointer || return 1
+    if [[ $target == review ]]; then
+      raw=$(paint mode "$stock" audit-review 0 'review first bookmark') || return 1
+    else
+      raw=$(held_card "audit-$target") || return 1
+    fi
+    [[ $raw =~ ^[0-9]{1,5}([[:blank:]][0-9]{1,5}){5}[[:blank:]][0-9a-f]{64}$ ]] || return 1
+    if [[ $raw == "$previous" ]]; then
+      focus_metrics=${raw% *}
+      focus_digest=${raw##* }
+      race_pointer
+      return $?
+    fi
+    previous=$raw
+  done
+  return 1
+}
+
+focus_audit() {
+  local step before old metrics0 metrics1 metrics2 observed=0
+  local confirm0 confirm1 confirm2 cancel0 cancel1 cancel2
+  phase='focus observation only: exact synthetic Review neighborhood under physical Tab'
+  race_state=up race_x=48 race_y=520
+  park && held_menu_open && focus_sample review ||
+    fail 'Could not sample stable native Review caption paint.'
+  before=$focus_digest
+  old=$before
+  printf '%s\n' 'Focus audit fields: strict-outline, saturated top/bottom/left/right, distinct colors.'
+  printf 'Focus audit Review step=0: %s\n' "$focus_metrics"
+  for step in {1..19}; do
+    race_key Tab && focus_sample review && held_exact_root ||
+      fail 'Focus observation lost exact owner, safe browser state or stable Review paint.'
+    if [[ $focus_digest != "$old" ]]; then
+      printf 'Focus audit Review step=%d: %s changed=1 matches-initial=%d\n' \
+        "$step" "$focus_metrics" "$([[ $focus_digest == "$before" ]] && printf 1 || printf 0)"
+      old=$focus_digest
+      observed=$((observed + 1))
+    fi
+  done
+  printf 'Focus audit Review: observed %d changes across 19 exact non-activating Tab inputs.\n' "$observed"
+  held_menu_close && held_exact_root || fail 'Unable to close the observed Menu without a side effect.'
+
+  phase='focus observation only: physical exact Review click then forward/reverse non-activating keys'
+  # This is the existing known pointer hit for Review (never a Confirm input).
+  stage_review && held_exact_root && focus_sample confirm ||
+    fail 'Could not sample stable exact Create caption within the complete Review card.'
+  confirm0=$focus_digest
+  metrics0=$focus_metrics
+  focus_sample cancel || fail 'Could not sample the complete card’s Cancel target.'
+  cancel0=$focus_digest
+  metrics1=$focus_metrics
+  race_key shift+Tab && focus_sample confirm && held_exact_root ||
+    fail 'Could not observe the exact Create neighborhood after reverse Tab.'
+  confirm1=$focus_digest
+  metrics2=$focus_metrics
+  focus_sample cancel || fail 'Could not sample Cancel after reverse Tab.'
+  cancel1=$focus_digest
+  printf 'Focus audit card-1 initial-Create: %s; initial-Cancel: %s; reverse-Create: %s; reverse-Cancel: %s\n' \
+    "$metrics0" "$metrics1" "$metrics2" "$focus_metrics"
+  race_key Tab && focus_sample confirm && held_exact_root ||
+    fail 'Could not observe the exact Create neighborhood after forward Tab.'
+  confirm2=$focus_digest
+  metrics0=$focus_metrics
+  focus_sample cancel || fail 'Could not sample Cancel after forward Tab.'
+  cancel2=$focus_digest
+  printf 'Focus audit card-2 forward-Create: %s; forward-Cancel: %s; Create-change=%d Create-return=%d Cancel-change=%d Cancel-return=%d\n' \
+    "$metrics0" "$focus_metrics" "$([[ $confirm1 != "$confirm0" ]] && printf 1 || printf 0)" \
+    "$([[ $confirm2 == "$confirm0" ]] && printf 1 || printf 0)" \
+    "$([[ $cancel1 != "$cancel0" ]] && printf 1 || printf 0)" \
+    "$([[ $cancel2 == "$cancel0" ]] && printf 1 || printf 0)"
+  held_menu_close && held_exact_root && watch_unchanged early && close_normal &&
+    store_file absent "$save_dir" && requests_exact ||
+    fail 'Observation did not preserve the exact no-create/no-request boundary.'
+  printf '%s\n' 'Focus audit complete; read-only paint observations, no Confirm or held gesture exercised.'
+}
+
 phase='fresh owned primary review has no write and stale site confirmation must fail'
 store_file absent "$save_dir" && watch_dir early "$save_dir" ||
   fail 'Fresh destination or independent modification witness is not ready.'
@@ -918,6 +1034,10 @@ helper_ok() {
 }
 wait_for 8 helper_ok || fail 'Could not prove the exact guarded helper argv boundary.'
 printf '%s\n' 'First bookmark save: exact private option absent from positively owned helper argv.'
+if (( audit_focus_mode )); then
+  focus_audit
+  exit 0
+fi
 stage_review || fail 'Review did not show the full host, transport/port, warning and both actions.'
 stale_x=$hit_x
 stale_y=$hit_y
