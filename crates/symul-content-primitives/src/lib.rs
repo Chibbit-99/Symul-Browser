@@ -9,3 +9,4 @@ pub mod page_coverage;
 pub mod page_zoom;
 pub mod reader_article;
 pub mod reader_preferences;
+pub mod reader_view;
