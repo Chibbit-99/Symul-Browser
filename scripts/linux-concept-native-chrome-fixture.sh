@@ -338,8 +338,10 @@ try:
         if any(c != 0xFFFFFF for row in pixels(expected_width-66, 37, 8, 4) for c in row):
             raise SystemExit("neutral toolbar did not follow the titlebar")
         # Require real template chrome above the deck, not just backgrounds.
-        if mode == "wide":
-            word_box(pixels(35, 5, 103, 26), 35, 5, "symulbrowser")
+        if mode in ("wide", "wide-focused"):
+            # Real brand ink ends at x132; the neighboring card's focus
+            # ring begins at x137. Do not feed that ring into brand OCR.
+            word_box(pixels(35, 5, 100, 26), 35, 5, "symulbrowser")
             title = sys.argv[4]
             if not re.fullmatch("[a-z]{1,24}", title):
                 raise SystemExit("invalid synthetic title")
@@ -351,6 +353,19 @@ try:
             if not 58 <= title_right - title_left <= 76:
                 raise SystemExit("unexpected native fixture title span")
             word_box(pixels(title_left, 5, title_right - title_left, 26), title_left, 5, title)
+            if mode == "wide-focused":
+                # Independently require the native keyboard focus ring after
+                # Escape, instead of erasing it or trusting title text alone.
+                badge_left = 225 + badge_x
+                bands = (
+                    (137, 11, 2, 12),
+                    (badge_left - 2, 11, 2, 12),
+                    (156, 1, badge_left - 172, 2),
+                    (156, 33, badge_left - 172, 2),
+                )
+                if not all(all(c == 0x0B57D0 for row in pixels(*band) for c in row)
+                           for band in bands):
+                    raise SystemExit("the exact native title card focus ring did not return")
         if mode == "count":
             badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
         if mode == "row":
@@ -400,10 +415,13 @@ width_is() {
 
 # Diagnostic branch only: owned disposable client, with synthetic loopback data.
 emit_before_exit() {
-  local image="$scratch/diagnostic-native.png"
+  local image
   [[ -n "${primary:-}" ]] && at "$primary" || return 1
-  xwd -silent -nobdrs -id "$primary" |
-    convert xwd:- -strip "PNG24:$image"
+  image="$(mktemp --suffix=.png "$scratch/diagnostic-native-XXXXXXXX")" || return 1
+  if ! xwd -silent -nobdrs -id "$primary" | convert xwd:- -strip "PNG24:$image"; then
+    return 1
+  fi
+  at "$primary" || return 1
   python3 -I -B - "$image" <<'NATIVE_PNG'
 from pathlib import Path
 from hashlib import sha256
@@ -451,7 +469,7 @@ visit "$primary" /cedar 'Cedar Page' &&
   wait_for 8 probe "$primary" 900 wide cedarpage >/dev/null &&
   wait_for 8 probe "$primary" 900 count 3 >/dev/null ||
   diagnostic_failure 'Third visit or actual branded card, count, toolbar and clipped content not observed.'
-emit_before_exit
+emit_before_exit || printf '%s\n' 'Optional native diagnostic capture unavailable.' >&2
 for item in '0 alphapage' '1 betapage' '2 cedarpage'; do
   read -r slot label <<<"$item"
   wait_for 8 row_hit "$primary" 900 "$slot" "$label" ||
@@ -484,8 +502,8 @@ phase='actual in-window picker after the physical title card press'
 wait_for 8 probe "$primary" 900 picker >/dev/null &&
   title "$primary" 'Alpha Page' && requests_exact ||
   diagnostic_failure 'The picker did not paint its actual Recently closed control or changed the page.'
-phase='Escape closes the in-window picker and restores full Alpha paint'
-key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
+phase='Escape closes the in-window picker and restores Alpha card focus'
+key "$primary" Escape && wait_for 8 probe "$primary" 900 wide-focused alphapage >/dev/null &&
   title "$primary" 'Alpha Page' && requests_exact ||
   diagnostic_failure 'The physical picker did not close cleanly or altered the selected page.'
 
