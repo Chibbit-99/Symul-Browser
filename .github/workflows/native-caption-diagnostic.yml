@@ -1,0 +1,32 @@
+name: Test actual Linux window controls in a private fixture
+on:
+  push:
+    branches: [dot/linux-caption-native-diagnostic]
+permissions:
+  contents: read
+jobs:
+  caption:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Prepare pinned runtime for the owned synthetic fixture
+        run: |
+          rustup toolchain install stable --profile minimal
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Check physical controls and ordinary close with test-only mode
+        run: |
+          build="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"
+          testbin="$(printf '%s\n' "$build" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-fullscreen-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" = 1
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-window-controls-fixture.sh "$testbin" "${libraries[0]}"

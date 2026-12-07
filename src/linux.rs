@@ -21,6 +21,10 @@ mod bookmark_create_worker;
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod closed_pages;
+#[cfg(test)]
+mod concept_window_controls;
+#[cfg(test)]
+mod concept_window_controls_native;
 mod content_deck;
 mod find_bar;
 mod focus_owner;
@@ -81,7 +85,9 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(not(test))]
     let destination = launch::destination(env::args_os().skip(1))?;
     #[cfg(test)]
-    let destination = if let Some(initial) = window_fullscreen_fixture::prepare_primary()? {
+    let destination = if let Some(initial) = concept_window_controls_native::prepare_primary()? {
+        initial
+    } else if let Some(initial) = window_fullscreen_fixture::prepare_primary()? {
         initial
     } else if let Some(initial) = window_lifetime_fixture::prepare_primary()? {
         initial
@@ -300,6 +306,11 @@ wrap_window_delegate! {
 
     impl PanelDelegate {}
     impl WindowDelegate {
+        #[cfg(test)]
+        fn is_frameless(&self, _window: Option<&mut Window>) -> i32 {
+            i32::from(concept_window_controls_native::frameless(&self.owner))
+        }
+
         fn window_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
         }
@@ -318,6 +329,7 @@ wrap_window_delegate! {
                     && offline_save_fixture::attach(window, &self.tabs)
                     && split_geometry_fixture::attach(window, &self.tabs)
                     && window_fullscreen_fixture::attach(window, &self.owner)
+                    && concept_window_controls_native::attach(window, &self.owner)
             });
             if installed.is_none() || !self.owner.installed() {
                 self.owner.install_failed(FIRST_TAB_ERROR);
@@ -330,6 +342,8 @@ wrap_window_delegate! {
             }
             window.show();
             self.tabs.window_resized(window);
+            #[cfg(test)]
+            concept_window_controls_native::refresh(window);
         }
 
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
@@ -337,6 +351,8 @@ wrap_window_delegate! {
                 #[cfg(test)]
                 split_pointer_fixture::note_bounds_changed(window);
                 self.tabs.window_resized(window);
+                #[cfg(test)]
+                concept_window_controls_native::refresh(window);
             }
         }
 
@@ -378,6 +394,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             if let Some(window) = window.as_deref() {
                 split_pointer_fixture::invalidate_pending(window);
+                concept_window_controls_native::clear_drag(window);
             }
             if let Some(window) = window.as_deref() {
                 self.tabs.revoke_bookmark_create(window);
@@ -389,6 +406,10 @@ wrap_window_delegate! {
         }
 
         fn on_window_activation_changed(&self, window: Option<&mut Window>, active: i32) {
+            #[cfg(test)]
+            if let Some(window) = window.as_deref() {
+                concept_window_controls_native::refresh(window);
+            }
             if active == 0 {
                 #[cfg(test)]
                 if let Some(window) = window.as_deref() {
@@ -413,6 +434,7 @@ wrap_window_delegate! {
                 && self.owner.owns(window)
             {
                 window_fullscreen_fixture::cef_transition(window, is_completed != 0);
+                concept_window_controls_native::refresh(window);
             }
         }
 
@@ -430,6 +452,7 @@ wrap_window_delegate! {
                 offline_save_fixture::note_window_destroyed();
                 split_geometry_fixture::note_window_destroyed();
                 window_fullscreen_fixture::detach(window);
+                concept_window_controls_native::detach(window);
             }
             self.tabs.window_destroyed();
             // Tab cleanup can synchronously emit OnBeforeClose. Those callbacks
@@ -461,6 +484,11 @@ wrap_client! {
     impl Client {
         fn life_span_handler(&self) -> Option<LifeSpanHandler> {
             Some(MainViewLifetime::new(self.tabs.clone(), self.id, self.ticket))
+        }
+
+        #[cfg(test)]
+        fn jsdialog_handler(&self) -> Option<JsdialogHandler> {
+            concept_window_controls_native::dialog_handler(self.tabs.clone(), self.id)
         }
 
         fn input_handler(&self) -> Option<InputHandler> {
