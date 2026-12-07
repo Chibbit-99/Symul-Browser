@@ -431,7 +431,7 @@ try:
             elif mode == "about-button":
                 # Native About spans x126..237, y=base+3..base+32.
                 # Only its interior can contain the centered button caption.
-                print(*expect_label(131, base+7, 102, 22, "pageappinfo"))
+                print(*expect_label(131, base+7, 102, 22, "pageinfo"))
             else:
                 site_visible = disclosure >= 160
                 about_caption(pixels(8, edge-31-28*site_visible, 304, 28),

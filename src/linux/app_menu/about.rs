@@ -12,7 +12,8 @@ use crate::linux::{site_receipt::MAX_IDENTITY_LINES, tabs::Tabs};
 
 const ABOUT_BUTTON_ID: i32 = 884;
 const ABOUT_WIDTH: i32 = 112;
-const ABOUT_CAPTION: &str = "Page & app info";
+const ABOUT_CAPTION: &str = "Page info";
+const ABOUT_NAME: &str = "Page and app info";
 const STATUS_HEIGHT: i32 = 28;
 const STATUS_TEXT: &str = concat!(
     "Symul ",
@@ -97,7 +98,7 @@ impl AboutDisclosure {
         )?;
         button.set_id(ABOUT_BUTTON_ID);
         button.set_focusable(1);
-        button.set_accessible_name(Some(&CefString::from(ABOUT_CAPTION)));
+        button.set_accessible_name(Some(&CefString::from(ABOUT_NAME)));
         window_row.add_child_view(Some(&mut View::from(&button)));
         Some(Self {
             button,
@@ -119,7 +120,7 @@ impl AboutDisclosure {
         self.details.set_visible(0);
         self.site.clear();
         self.button
-            .set_accessible_name(Some(&CefString::from(ABOUT_CAPTION)));
+            .set_accessible_name(Some(&CefString::from(ABOUT_NAME)));
     }
 
     pub(super) fn paint(&self, appearance: ChromeAppearance) {
@@ -197,9 +198,13 @@ wrap_button_delegate! {
             let opening = self.details.is_visible() == 0;
             self.site.clear();
             let epoch = self.site.epoch.get();
-            let accessible_name = if opening { STATUS_TEXT } else { ABOUT_CAPTION };
+            let accessible_name = if opening {
+                CefString::from(format!("{ABOUT_NAME}. {STATUS_TEXT}").as_str())
+            } else {
+                CefString::from(ABOUT_NAME)
+            };
             self.details.set_visible(i32::from(opening));
-            button.set_accessible_name(Some(&CefString::from(accessible_name)));
+            button.set_accessible_name(Some(&accessible_name));
             if opening
                 && epoch != u64::MAX
                 && let Some(tabs) = self.tabs.upgrade()

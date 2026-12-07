@@ -23,11 +23,11 @@ DETAIL = "waiting for isolated native witness"
 def known_info_caption(items):
     """Finite synthetic caption classes, never include observed OCR strings."""
     return {
-        ("page", "app", "info"): "exact-three",
+        ("page", "info"): "exact-page-info",
+        ("page", "app", "info"): "prior-three-word-caption",
         ("page", "appinfo"): "joined-tail",
         ("pageapp", "info"): "joined-front",
         ("page", "app"): "missing-final-word",
-        ("page", "info"): "missing-middle-word",
         ("app", "info"): "missing-first-word",
         ("page", "8", "app", "info"): "ampersand-as-eight",
         ("page", "and", "app", "info"): "spelled-connector",
@@ -241,7 +241,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                     stage("stock menu existed; exact owner/title lost before slot paint")
                     return False
                 actual = words(win, 131, base+7, 102, 22)
-                if actual == ["page", "app", "info"]:
+                if actual == ["page", "info"]:
                     return True
                 # Whole slot is exact and still inside the owned row. The
                 # alternate readings explain failure only; they approve nothing.
@@ -259,7 +259,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             return base, menu
 
         def click_info(win, base):
-            stage("pointer press in verified 112px native Page & app info slot")
+            stage("pointer press in verified 112px native Page info slot")
             use(win, "mousemove", "--window", win, 182, base+17)
             use(win, "click", "1")
 
