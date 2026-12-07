@@ -367,9 +367,9 @@ try:
         right = expected_width-12, 8
         witness = ((4, 8), (expected_width//2-4, 8), right)
     else:
-        allowed_colors = (0xF8F7FC, 0x1A1825)
+        allowed_colors = (0xFFFFFF, 0x202124)
         # Unlike the flat HTTP fixture, the exact offline Start page is a
-        # scrollable CSS document (launch.rs). At 432px it has 5vw padding.
+        # scrollable CSS document (launch.rs) with a 1rem content inset.
         # Sample its near-right canvas margin at x=411..414 instead of
         # x=420..427, where a traditional scrollbar can paint.
         # Do not derive this secondary's geometry from the primary window.
