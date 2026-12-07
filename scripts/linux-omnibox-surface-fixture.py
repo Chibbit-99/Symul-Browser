@@ -1,0 +1,327 @@
+#!/usr/bin/env python3
+"""Prospective native omnibox paint and draft witness on an isolated Linux Xvfb."""
+
+import ctypes as c
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+GREEN = 0x17AC79
+TOOLBAR = {"light": 0xFFFFFF, "dark": 0x35363A}
+RAIL = {"light": 0xDEE1E6, "dark": 0x1F1F23}
+FIXTURE_TITLE = "Symul | Omnibox Fixture"
+TIMEOUT = 12
+
+
+def wait(predicate):
+    deadline = time.monotonic() + TIMEOUT
+    while time.monotonic() < deadline:
+        result = predicate()
+        if result:
+            return result
+        time.sleep(0.12)
+    raise RuntimeError("the current native witness did not settle")
+
+
+def proc_args(pid):
+    path = Path("/proc") / str(pid)
+    assert path.stat().st_uid == os.geteuid()
+    raw = (path / "cmdline").read_bytes()
+    assert 0 < len(raw) <= 8192 and raw.endswith(b"\0")
+    return raw[:-1].split(b"\0")
+
+
+def assert_private_display():
+    assert os.getuid() == os.geteuid() != 0 and os.getgid() == os.getegid()
+    display = os.environ["DISPLAY"].split(".")[0]
+    assert re.fullmatch(r":[0-9]{1,6}", display)
+    auth = Path(os.environ["XAUTHORITY"]).resolve(strict=True)
+    assert auth.stat().st_uid == os.geteuid() and stat.S_ISREG(auth.stat().st_mode)
+    pid = os.getppid()
+    for _ in range(5):
+        assert pid > 1
+        if any(Path(os.fsdecode(a)).name == "xvfb-run" for a in proc_args(pid)[:2]):
+            children = (Path("/proc") / str(pid) / "task" / str(pid) / "children").read_text().split()
+            assert len(children) <= 16
+            exact = 0
+            for child in children:
+                try:
+                    args = proc_args(int(child))
+                except FileNotFoundError:
+                    continue
+                pairs = tuple(zip(args, args[1:]))
+                if (Path(os.fsdecode(args[0])).name == "Xvfb"
+                    and display.encode() in args and b"-listen" not in args
+                    and (b"-nolisten", b"tcp") in pairs
+                    and [Path(os.fsdecode(value)).resolve(strict=True)
+                         for key, value in pairs if key == b"-auth"] == [auth]):
+                    exact += 1
+            assert exact == 1
+            return
+        now = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+        pid = int(now[1])
+    raise RuntimeError("not in the exact authenticated private Xvfb")
+
+
+class NativeFrame:
+    def __init__(self):
+        self.x = c.CDLL("libX11.so.6")
+        ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+        for name, args, result in (
+            ("XOpenDisplay", [c.c_char_p], ptr),
+            ("XCloseDisplay", [ptr], i),
+            ("XGetGeometry", [ptr, wid, c.POINTER(wid), c.POINTER(i), c.POINTER(i),
+                              *([c.POINTER(u)] * 4)], i),
+            ("XGetImage", [ptr, wid, i, i, u, u, wid, i], ptr),
+            ("XGetPixel", [ptr, i, i], wid),
+            ("XDestroyImage", [ptr], i),
+        ):
+            fn = getattr(self.x, name)
+            fn.argtypes, fn.restype = args, result
+        self.display = self.x.XOpenDisplay(None)
+        assert self.display
+
+    def close(self):
+        self.x.XCloseDisplay(self.display)
+
+    def bounds(self, xid):
+        root, gx, gy = c.c_ulong(), c.c_int(), c.c_int()
+        width, height, border, depth = (c.c_uint() for _ in range(4))
+        assert self.x.XGetGeometry(self.display, xid, *(c.byref(x) for x in (
+            root, gx, gy, width, height, border, depth)))
+        return width.value, height.value, depth.value
+
+    def capture(self, xid, client, x, y, w, h):
+        assert 0 <= x < x + w <= client and 0 <= y < y + h <= 620
+        img = self.x.XGetImage(self.display, xid, x, y, w, h, c.c_ulong(-1).value, 2)
+        assert img
+        try:
+            return [[self.x.XGetPixel(img, col, row) & 0xFFFFFF
+                     for col in range(w)] for row in range(h)]
+        finally:
+            self.x.XDestroyImage(img)
+
+    def pixel(self, xid, width, x, y):
+        return self.capture(xid, width, x, y, 1, 1)[0][0]
+
+    def chrome(self, xid, width, theme):
+        if self.bounds(xid) != (width, 620, 24):
+            return False
+        if width < 720:
+            return self.pixel(xid, width, 12, 265) == GREEN
+        color = TOOLBAR[theme]
+        return (
+            self.pixel(xid, width, 167, 265) == RAIL[theme]
+            and self.pixel(xid, width, 168, 265) == GREEN
+            and all(self.pixel(xid, width, x, 48) == color
+                    for x in (150, 155, width - 157, width - 152))
+        )
+
+    def ring(self, xid):
+        return self.pixel(xid, 900, 164, 59)
+
+    def draft(self, xid):
+        data = bytearray()
+        for row in self.capture(xid, 900, 168, 47, 240, 24):
+            scan = bytes(channel for px in row for channel
+                         in ((px >> 16) & 255, (px >> 8) & 255, px & 255) * 3)
+            data.extend(scan * 3)
+        ocr = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+            input=b"P6\n720 72\n255\n" + data, capture_output=True, check=True, timeout=4,
+            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
+        ).stdout.decode("utf-8")
+        return re.sub("[^a-z]", "", ocr.lower()) == "paintdraft"
+
+
+def xdo(*args):
+    return subprocess.run(["xdotool", *map(str, args)], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          timeout=4, check=True, text=True).stdout.strip()
+
+
+def owned(xid, pid):
+    return xdo("getwindowpid", xid) == str(pid)
+
+
+def focused(xid, pid):
+    try:
+        return owned(xid, pid) and xdo("getactivewindow") == xdo("getwindowfocus", "-f") == str(xid)
+    except subprocess.SubprocessError:
+        return False
+
+
+def deliver(xid, pid, *args):
+    assert focused(xid, pid)
+    xdo(*args)
+
+
+class Source(BaseHTTPRequestHandler):
+    def log_message(self, *_):
+        return
+
+    def do_GET(self):
+        valid = self.path == "/paint" and self.headers.get("Host") == (
+            f"127.0.0.1:{self.server.server_port}"
+        )
+        with self.server.guard:
+            self.server.ledger.append("paint" if valid else "unexpected")
+        body = (b'<!doctype html><meta charset=utf-8><title>Omnibox Fixture</title>'
+                b'<meta http-equiv="Content-Security-Policy" content="default-src '
+                b"'none'; style-src 'unsafe-inline'; img-src data:\">"
+                b'<link rel="icon" href="data:,"><style>html{background:#17ac79}</style>')
+        self.send_response(200 if valid else 404)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+def close_child(p):
+    if p.poll() is None:
+        p.terminate()
+        try:
+            p.wait(timeout=4)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait(timeout=4)
+
+
+def exercise(binary, lib, base, frame, server, theme, count):
+    profile = base / theme
+    profile.mkdir(mode=0o700)
+    env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
+           "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
+           "LD_LIBRARY_PATH": str(lib.parent), "LD_PRELOAD": str(lib),
+           "SYMUL_CEF_RESOURCES": str(lib.parent), "SYMUL_CHROME_THEME": theme}
+    for var in ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
+                "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
+        path = profile / var
+        path.mkdir(mode=0o700)
+        env[var] = str(path)
+    p = subprocess.Popen([binary], env=env, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL)
+    try:
+        def start():
+            try:
+                ids = xdo("search", "--all", "--onlyvisible", "--pid", p.pid, "--name",
+                          r"^Symul \| Start$").splitlines()
+                if len(ids) == 1:
+                    xid = int(ids[0])
+                    if 0 < xid < 2**32 and owned(xid, p.pid):
+                        return xid
+            except subprocess.SubprocessError:
+                pass
+            return None
+
+        which = wait(start)
+        assert owned(which, p.pid)
+        xdo("windowactivate", "--sync", which)
+        deliver(which, p.pid, "windowsize", which, 900, 620)
+        wait(lambda: frame.bounds(which) == (900, 620, 24))
+        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "ctrl+a")
+        deliver(which, p.pid, "type", "--clearmodifiers",
+                f"http://127.0.0.1:{server.server_port}/paint")
+        deliver(which, p.pid, "key", "--clearmodifiers", "Return")
+        wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == FIXTURE_TITLE)
+
+        def traffic():
+            with server.guard:
+                assert server.ledger == ["paint"] * count
+
+        wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme))
+        idle_ring = frame.ring(which)
+        assert idle_ring not in (0, TOOLBAR[theme])
+        # Exact stock-light samples are backed by the real archived captures.
+        # Do not guess a stock CEF dark ring: its owner can be the OS theme.
+        if theme == "light":
+            assert idle_ring == 0xC7C7C7
+        traffic()
+        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
+
+        def active_ring():
+            if not focused(which, p.pid) or not frame.chrome(which, 900, theme):
+                return 0
+            color = frame.ring(which)
+            if color in (0, idle_ring, TOOLBAR[theme]):
+                return 0
+            return color if theme == "dark" or color == 0x0B57D0 else 0
+
+        on_ring = wait(active_ring)
+        deliver(which, p.pid, "type", "--clearmodifiers", "Paint Draft")
+        wait(lambda: focused(which, p.pid) and frame.draft(which))
+        traffic()
+        for width in (720, 719, 320, 900):
+            deliver(which, p.pid, "windowsize", which, width, 620)
+            wait(lambda: focused(which, p.pid) and frame.chrome(which, width, theme))
+            assert xdo("getwindowname", which) == FIXTURE_TITLE
+            traffic()
+        wait(lambda: focused(which, p.pid) and frame.ring(which) == on_ring
+             and frame.draft(which))
+        deliver(which, p.pid, "key", "--clearmodifiers", "Escape")
+        wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme)
+             and frame.ring(which) == idle_ring)
+        assert xdo("getwindowname", which) == FIXTURE_TITLE
+        traffic()
+        deliver(which, p.pid, "key", "--clearmodifiers", "alt+F4")
+        assert p.wait(timeout=TIMEOUT) == 0
+        traffic()
+    finally:
+        close_child(p)
+
+
+def main(argv):
+    assert_private_display()
+    binary, lib = (Path(s).resolve(strict=True) for s in argv)
+    assert binary.name == "symul" and os.access(binary, os.X_OK)
+    assert lib.name == "libcef.so" and (lib.parent / "resources.pak").is_file()
+    assert (lib.parent / "locales").is_dir()
+    here = Path(__file__).resolve().parent
+    with tempfile.TemporaryDirectory(prefix="symul-omnibox-", dir="/tmp") as tmp:
+        scratch = Path(tmp)
+        ready = scratch / "wm.ready"
+        wm = subprocess.Popen([sys.executable, "-IB", here / "linux-offline-x11-ready.py",
+                               "start", ready, "/usr/bin/openbox"],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              stdin=subprocess.DEVNULL)
+        try:
+            wait(lambda: ready.exists() and ready.stat().st_size > 0)
+            owner = ready.read_text(encoding="ascii").strip()
+            assert re.fullmatch(r"[1-9][0-9]{0,9}", owner)
+            subprocess.run([sys.executable, "-IB", here / "linux-offline-x11-ready.py",
+                            "verify", owner], check=True, timeout=4,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            frame = NativeFrame()
+            try:
+                with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+                    server.ledger, server.guard = [], threading.Lock()
+                    t = threading.Thread(target=server.serve_forever, daemon=True)
+                    t.start()
+                    try:
+                        for count, theme in enumerate(("light", "dark"), 1):
+                            exercise(binary, lib, scratch, frame, server, theme, count)
+                    finally:
+                        server.shutdown()
+                        t.join(timeout=2)
+            finally:
+                frame.close()
+        finally:
+            close_child(wm)
+    print("Native omnibox: matched toolbar insets, stock focus ring, retained draft and rail transitions; no extra requests.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (AssertionError, KeyError, OSError, ValueError, RuntimeError,
+            subprocess.SubprocessError):
+        sys.exit("Native omnibox fixture could not prove its exact isolated paint/input contract.")
