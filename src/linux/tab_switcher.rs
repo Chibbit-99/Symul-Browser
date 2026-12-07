@@ -174,9 +174,9 @@ pub(super) fn project(
                 }
                 let selection_mark = if selected { "› " } else { "" };
                 let caption = match host {
-                    Some(host) => format!(
-                        "\u{200e}{selection_mark}{status}{host}{ROW_HOST_SEPARATOR}{title}"
-                    ),
+                    Some(host) => {
+                        format!("\u{200e}{selection_mark}{status}{host}{ROW_HOST_SEPARATOR}{title}")
+                    }
                     None => format!("{selection_mark}{status}{title}"),
                 };
                 Row {
