@@ -43,7 +43,6 @@ try:
         def pixel_at(xx, yy):
             return x.XGetPixel(image, xx, yy) & 0xffffff
 
-        stripes = (6, 9, 12, expected_width - 44, expected_width - 40, expected_width - 36)
         palette = {pixel_at(xx, yy) for xx in (7, expected_width - 24)
                    for yy in (height.value // 3, height.value // 2, 3 * height.value // 4)}
         if len(palette) != 1 or not palette <= {0xffffff, 0x202124}:
@@ -52,17 +51,24 @@ try:
         dark = canvas == 0x202124
         crop_top = 74  # Historical scrolled-guide OCR crop.
         if phase == "blank":
-            # Start from known-deep page canvas and trace the stable left and
-            # right quiet stripes back toward the chrome. Neither the heading
-            # location nor the expected native toolbar height defines this edge.
+            # The Start content has a full 16px left inset. At 320px, a
+            # nominal right sample 36–44px from the edge can cross the hint;
+            # its last glyph is not a chrome-to-page transition.
+            stripes = (6, 9, 12)
             crop_top = 180
             while crop_top > 45 and all(pixel_at(xx, crop_top - 1) == canvas for xx in stripes):
                 crop_top -= 1
-            if not 46 <= crop_top <= 150 or any(
-                pixel_at(xx, yy) != canvas for xx in stripes
-                for yy in range(crop_top, min(crop_top + 70, height.value))
-            ):
-                raise SystemExit("The native chrome-to-page canvas edge was not independently visible.")
+            # Require the existing native tab-strip palette immediately above
+            # and the Start canvas below, without assuming either one's theme.
+            preceding = {pixel_at(xx, yy) for xx in stripes
+                         for yy in range(crop_top - 2, crop_top)}
+            if (not 46 <= crop_top <= 150 or len(preceding) != 1
+                    or not preceding <= {0xf3f2f8, 0x181620}
+                    or any(pixel_at(xx, yy) != canvas for xx in stripes
+                           for yy in range(crop_top, min(crop_top + 70, height.value)))):
+                raise SystemExit(
+                    f"The native chrome-to-page canvas edge was not independently visible: {crop_top}."
+                )
         tall = height.value - crop_top
         raster = bytearray()
         blank_ink = []
