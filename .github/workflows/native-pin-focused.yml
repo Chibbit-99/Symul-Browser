@@ -46,4 +46,4 @@ jobs:
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
           ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
-          xvfb-run -a -s '-screen 0 2304x900x24 -nolisten tcp -dpi 96' bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s '-screen 0 2304x900x24 -nolisten tcp -dpi 96' bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --stale-resize

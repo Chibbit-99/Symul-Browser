@@ -4,7 +4,12 @@ set -euo pipefail
 umask 077
 phase='owned fixture startup'
 fail() { printf 'Tab pin (%s): %s\n' "$phase" "$*" >&2; exit 1; }
-(( $# == 2 )) || fail 'Pass the ordinary Symul executable and exact pinned libcef.so.'
+fixture_mode=positive
+if (( $# == 3 )) && [[ $3 == --stale-resize ]]; then
+  fixture_mode=stale-resize
+elif (( $# != 2 )); then
+  fail 'Pass the ordinary Symul executable, exact pinned libcef.so and optional --stale-resize.'
+fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
 [[ ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.0)?$ && -f ${XAUTHORITY:-} ]] ||
@@ -371,12 +376,15 @@ try:
             or not x.XGetInputFocus(d,c.byref(focus),c.byref(revert)) or focus.value != xid):
         raise SystemExit("owned native client geometry or focus changed")
     if mode == "pointer":
-        qx,qy = map(int,args)
+        if len(args) not in (2,3) or (len(args)==3 and args[2] not in ("0","1")):
+            raise SystemExit("invalid physical pointer mask witness")
+        qx,qy = map(int,args[:2])
+        button1 = 0x100 if args[2:] == ["1"] else 0
         actual_root, child = wid(), wid()
         rx,ry,lx,ly,mask = ii(),ii(),ii(),ii(),uu()
         if (not x.XQueryPointer(d,xid,*(c.byref(v) for v in (actual_root,child,rx,ry,lx,ly,mask)))
-                or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,0)):
-            raise SystemExit("physical pointer is not at the owned native hit point")
+                or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,button1)):
+            raise SystemExit("physical pointer or Button1 changed at the owned native point")
         ancestor = xid
         for _ in range(6):
             tree_root, parent, children, count = wid(), wid(), ptr(), uu()
@@ -434,9 +442,10 @@ try:
         if width != 900 or count or not all(
                 all(px == 0x0B57D0 for row in sample(*band) for px in row) for band in bands):
             raise SystemExit("native summary focus was not restored")
-    elif mode == "search":
-        if width not in (320,719) or count != 1:
-            raise SystemExit("not the tested compact picker")
+    elif mode in ("search","revoked-search"):
+        expected_widths = (320,719) if mode == "search" else (719,900)
+        if width not in expected_widths or count != 1:
+            raise SystemExit("not the tested compact or revoked picker")
         caption(8,base+8,136,26,"fourth")
     elif mode != "open":
         raise SystemExit("invalid native Pin probe")
@@ -501,6 +510,63 @@ cap_stays() {
     wait_for 8 closed "$primary" 900 sixth && requests_exact
 }
 
+revoked_compact_search() {
+  local observed
+  observed=$(paint "$primary" 719 edited edge) &&
+    [[ $observed =~ ^(161|162|163|164)$ ]] &&
+    paint "$primary" 719 edited revoked-search "$((observed-76))" 1
+}
+
+run_stale_resize() {
+  local old_x old_y
+  phase='held/start: prove exact ordinary Pin target over the filtered current draft'
+  front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 &&
+    at "$primary" && xdo type --clearmodifiers Fourth &&
+    wait_for 8 stable_hit "$primary" 900 edited pin "$base" 1 'pin current tab' &&
+    at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
+    paint "$primary" 900 edited pointer "$hit_x" "$hit_y" && requests_exact ||
+    fail 'No unambiguous owned live Pin target; no press sent.'
+  old_x=$hit_x old_y=$hit_y
+
+  phase='held/down: one authentic Button1 press on that old Pin target'
+  # On failure while held there is no mouseup fallback: cleanup stops the
+  # fixture application and xvfb-run tears down its dedicated X server.
+  xdo mousedown 1 && paint "$primary" 900 edited pointer "$old_x" "$old_y" 1 ||
+    fail 'Could not independently witness physical Button1 down on the old target.'
+  echo 'PIN_HELD_WITNESS original-down'
+
+  phase='held/revoke: same typed Search repaints the old Pin band at 719'
+  resize "$primary" 719 && wait_for 8 revoked_compact_search &&
+    paint "$primary" 719 edited pointer "$old_x" "$old_y" 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'The held compact Search/owner did not prove old Pin revocation; no release sent.'
+  echo 'PIN_HELD_WITNESS compact-search-replaces-pin'
+
+  phase='held/regrow: old Pin stays revoked without reopening the same 900px picker'
+  resize "$primary" 900 &&
+    wait_for 8 paint "$primary" 900 edited revoked-search 83 1 &&
+    paint "$primary" 900 edited pointer "$old_x" "$old_y" 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'Regrown Search or exact held old point was not independently verified; no release sent.'
+  echo 'PIN_HELD_WITNESS regrown-search-replaces-pin'
+
+  phase='held/release: once at the original point after proved absence'
+  xdo mouseup 1 &&
+    paint "$primary" 900 edited pointer "$old_x" "$old_y" 0 &&
+    wait_for 8 paint "$primary" 900 edited revoked-search 83 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'Physical release did not leave the exact revoked picker/owner/draft and ledger.'
+  echo 'PIN_HELD_WITNESS release-ignored'
+  phase='held/outcome: original order/cap and fresh unpinned caption'
+  close_picker "$primary" 900 edited && check_draft 1 &&
+    order_is 0 1 2 3 4 5 && cap_stays && select_slot 3 "$draft_title" edited &&
+    open_picker "$primary" 900 edited 6 &&
+    wait_for 8 stable_hit "$primary" 900 edited pin "$base" 6 'pin current tab' &&
+    close_picker "$primary" 900 edited && requests_exact ||
+    fail 'Held release changed the exact original order, pin state, draft, cap or ledger.'
+  echo 'PIN_HELD_WITNESS original-unpinned-order-and-draft'
+}
+
 phase='six distinct committed tabs and a non-last current live draft'
 wait_for 24 find_start || fail 'Ordinary primary Start client not found.'
 primary=$found
@@ -522,6 +588,9 @@ point "$primary" 218 "$((observed_base+179))" &&
   fail 'Trusted form draft and physical same-document history were not established.'
 draft_title='Draft Held'
 
+if [[ $fixture_mode == stale-resize ]]; then
+  run_stale_resize
+else
 phase='pin/open original six-row live picker'
 front "$primary" && title "$primary" "$draft_title" && open_picker "$primary" 900 edited 6 ||
   fail 'The exact owned original draft picker did not open with six rows.'
@@ -596,6 +665,8 @@ order_is 2 0 1 3 4 5 && cap_stays && select_slot 1 "$draft_title" edited &&
   close_picker "$primary" 900 edited ||
   fail 'Unpin did not clear actual pin state while keeping the exact strip and cap.'
 
+fi
+
 phase='real native Back to previously painted same-document section, no cache or refetch'
 page_key "$primary" alt+Left &&
   wait_for 10 title "$primary" 'Draft Back Retained' &&
@@ -610,5 +681,10 @@ front "$primary" && one_owner && title "$primary" 'Draft Back Retained' &&
 wait "$browser" || fail 'Exact ordinary browser process failed to exit cleanly.'
 browser=''
 ledger_exact || fail 'The exact six requests changed through normal close.'
-echo 'Single-window native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, retained form and same-document Back, stock 719/320 Search, and no extra GETs.'
-echo 'Separate acceptance pending: second-window isolation and stale held-button release.'
+if [[ $fixture_mode == stale-resize ]]; then
+  echo 'Tab Pin stale resize: an authentic held release was ignored at its old native point after 719 and regrown 900 revocation; exact original order, form, Back and six requests preserved.'
+  echo 'Separate acceptance pending: second-window isolation.'
+else
+  echo 'Single-window native Tab Pin/Unpin: pointer and focused keyboard, exact order and six cap, retained form and same-document Back, stock 719/320 Search, and no extra GETs.'
+  echo 'Separate acceptance pending: second-window isolation and stale held-button release.'
+fi
