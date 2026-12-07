@@ -326,19 +326,26 @@ def sample(left, top, wide, height):
 def solid(rgb):
     return all(pixel == expected for line in rgb for pixel in line)
 
+def luminance(pixel):
+    return (77*(pixel >> 16)+150*((pixel >> 8)&255)+29*(pixel&255)) >> 8
+
 def caption(left, top, wide, high, want):
-    rgb = sample(left, top, wide, high)
-    scale, pad = 4, 16
-    gray = [[(77*(p >> 16)+150*((p >> 8)&255)+29*(p&255)) >> 8 for p in line] for line in rgb]
-    levels = sorted(v for row in gray for v in row)
+    gray = [[luminance(pixel) for pixel in line] for line in sample(left,top,wide,high)]
+    levels = sorted(value for row in gray for value in row)
     lo, hi = levels[len(levels)//200], levels[len(levels)*3//4]
     if hi-lo < 24:
         raise SystemExit("captured caption had no exact dark/light contrast")
+    normalized = [[max(0,min(255,(v-lo)*255//(hi-lo))) for v in line] for line in gray]
+    return exact_caption_raster(left,top,normalized,want)
+
+def exact_caption_raster(left, top, gray, want):
+    high, wide = len(gray), len(gray[0])
+    scale, pad = 4, 16
     out_width = wide*scale+2*pad
     white = b"\xff"*out_width
     rows = [white]*pad
     for line in gray:
-        row = b"".join(bytes([max(0,min(255,(v-lo)*255//(hi-lo)))])*scale for v in line)
+        row = b"".join(bytes([v])*scale for v in line)
         rows.extend([b"\xff"*pad+row+b"\xff"*pad]*scale)
     rows.extend([white]*pad)
     reply = subprocess.run(["tesseract","stdin","stdout","-l","eng","--psm","7","--dpi","300","tsv"],
@@ -367,6 +374,85 @@ def caption(left, top, wide, high, want):
                          f"required-each={scale}")
     return left+((x0+x1)//2-pad)//scale, top+((y0+y1)//2-pad)//scale
  
+
+
+def verified_revoked_search(base):
+    # Distinctly positive geometry for the same focused native input: its
+    # exact-blue horizontal rails cross the old Pin position into Search's
+    # flex area; Search's left rail sits well left of any old Pin legend.
+    frame = sample(4,base,288,41)
+    blue = 0x0B57D0
+    if not (any(all(pixel==blue for pixel in frame[y][16:277]) for y in (3,4))
+            and any(all(pixel==blue for pixel in frame[y][16:277]) for y in (37,38))
+            and any(sum(frame[y][x]==blue for y in range(9,32)) >= 19 for x in (3,4))):
+        raise SystemExit("focused Search rails did not independently replace the old Pin geometry")
+
+    content = sample(12,base+9,80,25)
+
+    def rgb(pixel):
+        return (pixel >> 16,(pixel >> 8)&255,pixel&255)
+
+    def tinted(pixel):
+        r,g,b = rgb(pixel)
+        return b >= r+16 and g >= r+8
+
+    tint = [(x,y,value) for y,row in enumerate(content) for x,value in enumerate(row)
+            if tinted(value)]
+    if not tint:
+        # Separate ordinary-text topology: dark ink limited to the native
+        # query's measured left area and enough 2-D stroke structure.
+        dark = [(x,y) for y,row in enumerate(content) for x,value in enumerate(row)
+                if max(rgb(value)) < 176]
+        if not (12 <= len(dark) <= 350 and len({x for x,_ in dark}) >= 14
+                and len({y for _,y in dark}) >= 6
+                and all(14 <= x+12 <= 69 and 10 <= y+9 <= 32 for x,y in dark)):
+            raise SystemExit("ordinary Search has no bounded dark query glyph")
+        hit_x, hit_y = caption(8,base+8,136,26,"fourth")
+        if not (24 <= hit_x <= 57 and base+14 <= hit_y <= base+30):
+            raise SystemExit("ordinary Fourth did not occupy the exact Search glyph band")
+        return "ordinary"
+
+    left,right = min(x for x,_,_ in tint),max(x for x,_,_ in tint)+1
+    upper,lower = min(y for _,y,_ in tint),max(y for _,y,_ in tint)+1
+    if not (17 <= left+12 <= 19 and 12 <= upper+9 <= 14
+            and 41 <= right-left <= 43 and 16 <= lower-upper <= 18):
+        raise SystemExit("selected Search does not match the bounded native tint rectangle")
+    backing = content[upper][left]
+    r0,g0,b0 = rgb(backing)
+    floor = luminance(backing)
+    if not tinted(backing) or floor > 205:
+        raise SystemExit("selected Search native fill did not have known light-on-tint polarity")
+    selection = [row[left:right] for row in content[upper:lower]]
+    if not (all(pixel==backing for pixel in selection[0]+selection[-1])
+            and all(row[0]==backing and row[-1]==backing for row in selection)
+            and sum(pixel==backing for row in selection for pixel in row)
+                >= (right-left)*(lower-upper)//2):
+        raise SystemExit("selected Search rectangle lacks an exact uniform native fill boundary")
+
+    normalized = []
+    ink = []
+    for y,row in enumerate(selection):
+        normalized_row = []
+        for x,pixel in enumerate(row):
+            channels = rgb(pixel)
+            coverage = (luminance(pixel)-floor)/(255-floor)
+            # A pixel can only move from backing toward the known light
+            # foreground. Permit antialias variation but not foreign paint.
+            if coverage < -0.02 or any(
+                    got < start-3 or abs(got-(start+coverage*(255-start))) > 42
+                    for got,start in zip(channels,(r0,g0,b0))):
+                raise SystemExit("selected Search contains unexpected pixel polarity")
+            value = 255-round(255*max(0,min(1,coverage)))
+            normalized_row.append(value)
+            if value <= 127:
+                ink.append((x,y))
+        normalized.append(normalized_row)
+    if not (12 <= len(ink) <= 190 and len({x for x,_ in ink}) >= 14
+            and len({y for _,y in ink}) >= 6):
+        raise SystemExit("selected Search did not contain bounded bright glyph strokes")
+    exact_caption_raster(left+12,base+9+upper,normalized,"fourth")
+    return "selected"
+
 
 try:
     root, gx, gy, w, h, border, depth = wid(), ii(), ii(), uu(), uu(), uu(), uu()
@@ -518,11 +604,15 @@ try:
             return f"{label}={classified}/ink={len(ink_x)}@{run}/focus-blue={blue}"
 
         print("held-header", describe("old",8,136), describe("shifted",150,136))
-    elif mode in ("search","revoked-search"):
-        expected_widths = (320,719) if mode == "search" else (719,900)
-        if width not in expected_widths or count != 1:
-            raise SystemExit("not the tested compact or revoked picker")
+    elif mode == "search":
+        if width not in (320,719) or count != 1:
+            raise SystemExit("not the tested compact picker")
         caption(8,base+8,136,26,"fourth")
+    elif mode == "revoked-search":
+        if width not in (719,900) or count != 1:
+            raise SystemExit("not the exact held one-row picker")
+        caption(11,base+44,230,24,"fourth page")
+        print(f"PIN_REVOKED_QUERY exact-fourth mode={verified_revoked_search(base)}")
     elif mode != "open":
         raise SystemExit("invalid native Pin probe")
 finally:
