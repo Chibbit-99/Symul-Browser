@@ -97,6 +97,97 @@ read_windows() {
   visible_owned "$primary_window" 'Multiwindow Primary Ready' &&
     visible_owned "$secondary_window" 'Multiwindow Secondary Ready'
 }
+
+# Snapshot only owned candidates, without activating them or accepting any
+# different title. IsViewable is map state, not lack of overlap.
+report_startup_discovery() {
+  local active focused wid caption class geometry gx gy gw gh mapped inspected=0 overlap=unclassified
+  local -a candidates=() left=() top=() width=() height=()
+  active=$(xdo getactivewindow 2>/dev/null) || active=
+  focused=$(xdo getwindowfocus -f 2>/dev/null) || focused=
+  # Search options must precede the pattern. Shell output explicitly reports
+  # an empty search with success. Parse its format, never evaluate it.
+  local result payload rc
+  if result=$(xdo search --all --pid "$browser_pid" --limit 5 --shell --name '.*' \
+      2>"$scratch/discovery-search.err"); then
+    if [[ -s "$scratch/discovery-search.err" || "$result" != 'WINDOWS=('*')' ]]; then
+      printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+      return 0
+    fi
+  else
+    rc=$?
+    printf 'MULTIWINDOW_DISCOVERY search=failed status=%d\n' "$rc" >&2
+    return 0
+  fi
+  payload=${result#'WINDOWS=('}
+  payload=${payload%')'}
+  payload=${payload//$'\n'/ }
+  IFS=$' \t' read -r -a candidates <<<"$payload"
+  for wid in "${candidates[@]}"; do
+    if [[ ! "$wid" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+      return 0
+    fi
+  done
+  if (( ${#candidates[@]} > 5 )); then
+    printf 'MULTIWINDOW_DISCOVERY search=invalid-result\n' >&2
+    return 0
+  fi
+  if (( ${#candidates[@]} == 0 )); then
+    printf 'MULTIWINDOW_DISCOVERY search=empty\n' >&2
+  else
+    printf 'MULTIWINDOW_DISCOVERY search=ok\n' >&2
+  fi
+  printf 'MULTIWINDOW_DISCOVERY candidates_capped=%d\n' "${#candidates[@]}" >&2
+  for wid in "${candidates[@]:0:4}"; do
+    [[ "$wid" =~ ^[1-9][0-9]{0,9}$ ]] || continue
+    [[ $(xdo getwindowpid "$wid" 2>/dev/null) == "$browser_pid" ]] || continue
+    caption=$(xdo getwindowname "$wid" 2>/dev/null) || caption=
+    case "$caption" in
+      'Symul | Multiwindow Primary Ready') class=primary-ready ;;
+      'Symul | Multiwindow Secondary Ready') class=secondary-ready ;;
+      'Symul | Multiwindow Loading') class=loading ;;
+      'Symul') class=shell ;;
+      *) class=other ;;
+    esac
+    inspected=$((inspected + 1))
+    local is_active=no has_focus=no
+    [[ "$wid" != "$active" ]] || is_active=yes
+    [[ "$wid" != "$focused" ]] || has_focus=yes
+    geometry=$(LC_ALL=C timeout -k 1s 2s xwininfo -id "$wid" 2>/dev/null | awk '
+      /Absolute upper-left X:/ { x = $NF }
+      /Absolute upper-left Y:/ { y = $NF }
+      /^[[:space:]]*Width:/ { w = $NF }
+      /^[[:space:]]*Height:/ { h = $NF }
+      /Map State:/ { m = $NF }
+      END {
+        if (x ~ /^-?[0-9]+$/ && y ~ /^-?[0-9]+$/ &&
+            w > 0 && w <= 32768 && h > 0 && h <= 32768 &&
+            m ~ /^Is(Viewable|Unmapped|Unviewable)$/)
+          printf "%d %d %d %d %s\n", x, y, w, h, m
+      }') || geometry=
+    if [[ -n "$geometry" ]]; then
+      read -r gx gy gw gh mapped <<<"$geometry"
+      printf 'MULTIWINDOW_DISCOVERY title=%s active=%s raw_focus=%s map=%s x=%s y=%s width=%s height=%s\n' \
+        "$class" "$is_active" "$has_focus" "$mapped" "$gx" "$gy" "$gw" "$gh" >&2
+      if [[ "$mapped" == IsViewable ]]; then
+        left+=("$gx") top+=("$gy") width+=("$gw") height+=("$gh")
+      fi
+    else
+      printf 'MULTIWINDOW_DISCOVERY title=%s active=%s raw_focus=%s map=unavailable\n' \
+        "$class" "$is_active" "$has_focus" >&2
+    fi
+  done
+  if (( ${#candidates[@]} == 2 && inspected == 2 && ${#left[@]} == 2 )); then
+    overlap=no
+    if (( left[0] < left[1] + width[1] && left[1] < left[0] + width[0] &&
+          top[0] < top[1] + height[1] && top[1] < top[0] + height[0] )); then
+      overlap=yes
+    fi
+  fi
+  printf 'MULTIWINDOW_DISCOVERY positively_owned=%d client_overlap=%s\n' "$inspected" "$overlap" >&2
+}
+
 foreground() {
   [[ $(xdo getwindowpid "$1" 2>/dev/null) == "$browser_pid" ]] &&
     xdo windowactivate --sync "$1" &&
@@ -120,8 +211,9 @@ guarded_key() {
   xdo key --clearmodifiers "$2"
 }
 focus_page() {
+  # Keep the page-focus click to the right of the native concept rail.
   foreground "$1" &&
-    xdo mousemove --window "$1" 150 220 click 1 &&
+    xdo mousemove --window "$1" 240 220 click 1 &&
     [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus) == "$1" ]]
 }
 input_on_page() {
@@ -250,7 +342,10 @@ PY
     LD_PRELOAD="$runtime_lib" "$fixture_bin" >"$case_dir/browser.log" 2>&1 &
   browser_pid=$!
   wait_until 25 marker 'Symul multiwindow fixture: both installed' || fail 'Both native host receipts were not observed.'
-  wait_until 25 read_windows || fail 'Two distinct visible, owned CEF windows did not settle.'
+  if ! wait_until 25 read_windows; then
+    report_startup_discovery
+    fail 'Two distinct visible, owned CEF windows did not settle.'
+  fi
   owned_visible_count 2 || fail 'The browser did not expose exactly two fixture hosts.'
   requests_are $'primary\nsecondary' || fail 'Expected only the exact two initial document GETs.'
 

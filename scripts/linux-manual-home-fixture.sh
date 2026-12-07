@@ -86,6 +86,15 @@ class Page(BaseHTTPRequestHandler):
         document = f'''<!doctype html><meta charset=utf-8><title>{route[1]}</title>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <style>html{{background:#1d7358;color:white}}</style><h1>{route[1]}</h1>'''
+        if route[0] == "seed":
+            document += """<script>
+addEventListener("keydown", event => {
+  if (event.isTrusted && event.key === "v" && !event.repeat
+      && !event.ctrlKey && !event.altKey && !event.shiftKey && !event.metaKey) {
+    document.title = "Seed Page Focused";
+  }
+});
+</script>"""
         data = document.encode("ascii")
         self.send_response(200)
         self.send_header("Cache-Control", "no-store")
@@ -139,11 +148,29 @@ go() {
   foreground "$1" && key "$1" ctrl+l && key "$1" ctrl+a &&
     xdo type --clearmodifiers "$origin/$2" && key "$1" Return
 }
+deck_geometry() {
+  local width="${2:-320}"
+  local -a rail=()
+  owned "$1" || return 1
+  case "$width" in
+    320) ;;
+    1000) rail=(--concept-rail) ;;
+    *) return 1 ;;
+  esac
+  timeout -k 1s 2s python3 "$dir/linux-deck-paint.py" "$1" "$width" one "${rail[@]}" 2>/dev/null
+}
 view_top() {
   local result
-  result=$(timeout -k 1s 2s python3 "$dir/linux-deck-paint.py" "$1" 320 one 2>/dev/null) || return 1
+  result=$(deck_geometry "$1") || return 1
   [[ "$result" =~ ^([0-9]{2,3})\ [0-9]{2,4}$ ]] || return 1
   printf '%s\n' "${BASH_REMATCH[1]}"
+}
+capture_wide_seed() {
+  local result
+  result=$(deck_geometry "$1" 1000) || return 1
+  [[ "$result" =~ ^([0-9]{2,3})\ ([0-9]{2,4})$ ]] || return 1
+  seed_top="${BASH_REMATCH[1]}"
+  seed_height="${BASH_REMATCH[2]}"
 }
 record_closed() { closed_top=$(view_top "$1"); }
 menu_painted() {
@@ -215,8 +242,17 @@ wait_for 25 find_title 'Seed Ready'
 primary=$found_window
 foreground "$primary"
 requests_are seed
-# A physical page click gives the non-editable BrowserView its normal focus.
-point "$primary" 150 280 && key "$primary" alt+Home
+phase='both flags: measured wide seed deck and real page focus'
+# The wide deck helper proves both painted edges, the 168px rail boundary,
+# and full deck paint before we target an interior non-editable point.
+xdo windowsize "$primary" 1000 620 &&
+  wait_for 8 capture_wide_seed "$primary" &&
+  point "$primary" "$((168 + 150))" "$((seed_top + seed_height / 2))" &&
+  key "$primary" v && wait_for 8 has_title "$primary" 'Seed Page Focused' ||
+  fail 'The owned wide seed page did not receive a real focus key.'
+requests_are seed
+phase='both flags: guarded Alt+Home from the focused seed page'
+key "$primary" alt+Home
 wait_for 12 has_title "$primary" 'Configured Home Ready'
 requests_are $'seed\nhome'
 close_window "$primary" && wait_normal_exit

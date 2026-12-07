@@ -127,7 +127,19 @@ at() { owned "$1" && [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus) 
 front() { owns_wm && owned "$1" && xdo windowactivate --sync "$1" && at "$1"; }
 key() { at "$1" && xdo key --clearmodifiers "$2"; }
 point() { at "$1" && xdo mousemove --window "$1" "$2" "$3" && at "$1" && xdo click 1; }
-page_key() { front "$1" && point "$1" 150 510 && key "$1" "$2"; }
+fixture_width() {
+  local width
+  width=$(xdo getwindowgeometry --shell "$1" | awk -F= '$1 == "WIDTH" {print $2}') || return 1
+  [[ "$width" == 320 || "$width" == 900 ]] || return 1
+  printf '%s\n' "$width"
+}
+page_key() {
+  local width page_x=150
+  front "$1" && width=$(fixture_width "$1") || return 1
+  # Same document-local click. The native rail is not a page key target.
+  if [[ "$width" == 900 ]]; then page_x=$((168 + page_x)); fi
+  point "$1" "$page_x" 510 && key "$1" "$2"
+}
 title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }
 find_title() {
   local -a hits
@@ -147,8 +159,11 @@ width_ok() {
 }
 resize() { front "$1" && xdo windowsize "$1" "$2" 620 && wait_for 8 width_ok "$1" "$2"; }
 metrics() {
-  local sample
-  at "$1" && sample=$(python3 "$here/linux-chrome-colors.py" "$1" find-case-metrics \
+  local sample width
+  local -a layout=()
+  at "$1" && width=$(fixture_width "$1") || return 1
+  if [[ "$width" == 900 ]]; then layout=(--concept-rail); fi
+  sample=$(python3 "$here/linux-chrome-colors.py" "$1" find-case-metrics "${layout[@]}" \
     2>"$scratch/metric.log") || return 1
   [[ "$sample" =~ ^[0-9]+\ [0-9]+\ [a-f0-9]+$ ]] || return 1
   read -r edge mask status <<<"$sample"
@@ -226,6 +241,18 @@ case_label() {
   [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   read -r case_x case_y <<<"$sample"
 }
+click_case() {
+  local width
+  at "$1" && width=$(fixture_width "$1") || return 1
+  click_case_x=$case_x click_case_y=$case_y
+  if [[ "$width" == 900 ]]; then
+    # The open native control is 24px tall from base. Its top interior
+    # overlaps only the rail's 8px padding once closed, not a live tab row.
+    # The changed painted mask must still positively prove this real hit.
+    click_case_y=$((base + 4))
+  fi
+  point "$1" "$click_case_x" "$click_case_y"
+}
 opened() { metrics "$1" && [[ "$mask" == 0 ]] && (( edge >= base + 43 && edge <= base + 70 )); }
 open_find() {
   front "$1" && wait_for 8 closed "$1" || return 1
@@ -265,29 +292,31 @@ for width in 320 900; do
   resize "$first" "$width" && open_find "$first" || fail 'Missing exact open Find case control.'
   at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 7 ||
     fail 'Case-insensitive search did not paint exactly three matching rows.'
-  point "$first" "$case_x" "$case_y" && fresh_mask "$first" 2 &&
+  click_case "$first" && fresh_mask "$first" 2 &&
     wait_for 8 case_label "$first" on ||
     fail 'The physical case click did not retain the query and paint only the uppercase row.'
-  opened_x=$case_x opened_y=$case_y
+  opened_x=$click_case_x opened_y=$click_case_y
   key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 7 &&
     wait_for 8 case_label "$first" off ||
     fail 'Keyboard could not activate the same focusable case control.'
   key "$first" Escape && wait_for 8 reverted "$first" ||
     fail 'Escape did not clear the real highlights and close both Find rows.'
-  point "$first" "$opened_x" "$opened_y" && wait_for 8 reverted "$first" ||
+  point "$first" "$opened_x" "$opened_y" && wait_for 8 reverted "$first" &&
+    title "$first" 'Case Fixture A draft ready' ||
     fail 'Stale case coordinates affected the closed view.'
   requests_are "$baseline" || fail 'The case action caused an HTTP document request.'
 done
 
 phase='hidden tab-handoff target and independent window'
 open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
-  fresh_mask "$first" 7 && point "$first" "$case_x" "$case_y" &&
+  fresh_mask "$first" 7 && click_case "$first" &&
   fresh_mask "$first" 2 && wait_for 8 case_label "$first" on ||
   fail 'Could not arm the original case session for the handoff.'
-old_x=$case_x old_y=$case_y
+old_x=$click_case_x old_y=$click_case_y
 page_key "$first" ctrl+2 && wait_for 8 title "$first" 'Case Fixture B' &&
   wait_for 8 reverted "$first" && point "$first" "$old_x" "$old_y" &&
-  wait_for 8 reverted "$first" || fail 'Old case controls acted in the second tab.'
+  wait_for 8 reverted "$first" && title "$first" 'Case Fixture B' ||
+  fail 'Old case controls acted in the second tab.'
 open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
   fresh_mask "$first" 7 && key "$first" Escape && wait_for 8 reverted "$first" ||
   fail 'The second tab inherited the original case mode or query.'
