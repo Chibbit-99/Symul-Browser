@@ -204,7 +204,10 @@ fn only_original_exact_main_request_can_take_the_body_once() {
             3 => wrong.ticket.viewer.document = id(24),
             _ => wrong.ticket.request = id(25),
         }
-        assert!(matches!(grant.take(&wrong), Err(ReaderRefusal::NotThisRequest)));
+        assert!(matches!(
+            grant.take(&wrong),
+            Err(ReaderRefusal::NotThisRequest)
+        ));
     }
     let response = grant.take(&exact).unwrap();
     assert!(

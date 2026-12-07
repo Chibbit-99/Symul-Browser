@@ -21,7 +21,8 @@ use crate::{
 pub const READER_ROUTE: &str = "symul-reader://view/document";
 
 const MAX_HTML_BYTES: usize = 200 * 1024;
-const CSP: &str = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+const CSP: &str =
+    "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
 const RESPONSE_CSP: &str = concat!(
     "sandbox; default-src 'none'; style-src 'unsafe-inline'; ",
     "base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
