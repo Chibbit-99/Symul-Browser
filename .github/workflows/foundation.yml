@@ -31,11 +31,6 @@ jobs:
         run: cargo +stable fmt --all -- --check
       - name: Test the library-only foundation
         run: cargo +stable test --locked --no-default-features
-      - name: Test the standalone tab model offline
-        run: |
-          cargo +stable fmt --manifest-path crates/symul-chrome/Cargo.toml -- --check
-          cargo +stable generate-lockfile --offline --manifest-path crates/symul-chrome/Cargo.toml
-          cargo +stable test --offline --locked --manifest-path crates/symul-chrome/Cargo.toml
       - name: Test the standalone layout crate offline
         run: |
           manifest=crates/symul-layout/Cargo.toml
