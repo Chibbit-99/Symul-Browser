@@ -127,9 +127,9 @@ def cancel_crop(region, open_point, recognize=read_words):
 
 def observed_control(region, output, expected, mode, recognize=read_words):
     width, edge = len(region[0]), len(region)
-    if mode == "present" and width == 320 and expected == LABELS["cancel"]:
-        # The focused compact label is specifically witnessed in the 28px
-        # sibling row above the exact Open label in the same native image.
+    if mode == "present" and width in (320, 720) and expected == LABELS["cancel"]:
+        # Both exact fixture widths use the verified 28px sibling row
+        # above the exact Open label in the same native image.
         stock = matching_control(output, LABELS["stock"], width, edge)
         anchor = matching_control(output, LABELS["open"], width, edge)
         if stock is None or anchor is None:
@@ -170,26 +170,11 @@ def probe(x, d, xid, width, mode, fields):
     if mode == "edge" and not fields:
         print(edge)
         return
-    wide_diagnostic = mode == "wide-cancel-diagnostic"
-    if wide_diagnostic:
-        if width != 720 or fields:
-            raise ValueError("diagnostic requires exact 720px and no label input")
-        expected = LABELS["cancel"]
-    elif mode in ("present", "absent") and len(fields) == 1:
-        expected = LABELS[fields[0]]
-    else:
+    if mode not in ("present", "absent") or len(fields) != 1:
         raise ValueError("unknown probe")
+    expected = LABELS[fields[0]]
     region = pixels(x, d, xid, 0, 0, width, edge)
     output = read_words(region, 11)
-    if wide_diagnostic:
-        stock = matching_control(output, LABELS["stock"], width, edge)
-        anchor = matching_control(output, LABELS["open"], width, edge)
-        if stock is None or anchor is None:
-            print("BOOKMARK_WIDE_CANCEL anchor-unproven")
-        else:
-            status, _, ink = cancel_crop(region, anchor)
-            print(f"BOOKMARK_WIDE_CANCEL anchored-stock-and-open {status} ink={ink}")
-        return
     result = observed_control(region, output, expected, mode)
     if mode == "absent" and matching_control(output, LABELS["stock"], width, edge) is None:
         # An optical acquisition that cannot independently see the

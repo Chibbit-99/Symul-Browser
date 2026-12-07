@@ -1,4 +1,4 @@
-"""Pure tests for the exact compact bookmark Cancel optical witness."""
+"""Pure tests for the exact bookmark Cancel optical witness."""
 
 from pathlib import Path
 import runpy
@@ -58,9 +58,11 @@ class CancelCropTests(unittest.TestCase):
                          "misaligned")
 
 
-    def test_compact_presence_requires_both_exact_same_frame_anchors(self):
+    def test_positive_cancel_at_both_exact_widths_needs_same_frame_anchors(self):
         def read(*_):
             return HEADER + tsv(("Cancel", "bookmark", "review"))
+        def wrong(*_):
+            return HEADER + tsv(("Close", "bookmark", "review"))
         stock = (
             "5\t1\t2\t1\t1\t1\t30\t80\t48\t20\t99\tNew\n"
             "5\t1\t2\t1\t1\t2\t84\t80\t60\t20\t99\twindow\n"
@@ -68,27 +70,39 @@ class CancelCropTests(unittest.TestCase):
         open_words = ("Open", "saved", "bookmark", "in", "this", "tab")
         positions = (80, 152, 223, 342, 399, 487)
         widths = (64, 64, 110, 23, 54, 73)
-        opened = "".join(
-            f"5\t1\t3\t1\t1\t{i}\t{x}\t448\t{w}\t24\t99\t{word}\n"
-            for i, (word, x, w) in enumerate(zip(open_words, positions, widths), 1)
-        )
         label = "cancelbookmarkreview"
-        for incomplete in (stock, opened, tsv(("Cancel", "bookmark", "review"))):
-            self.assertIsNone(OBSERVE(self.region, HEADER + incomplete, label, "present", read))
-        self.assertEqual(OBSERVE(self.region, HEADER + stock + opened, label, "present", read),
-                         (159, 202))
-        # A foreground mark cut by the exact crop boundary is not a witness.
-        self.region[192][100] = 0x252138
-        self.assertIsNone(OBSERVE(self.region, HEADER + stock + opened, label, "present", read))
+        for width in (320, 720):
+            with self.subTest(width=width):
+                padding = (width - 320) // 2
+                frame = [[0xffffff] * padding + row + [0xffffff] * padding
+                         for row in self.region]
+                opened = "".join(
+                    f"5\t1\t3\t1\t1\t{i}\t{x + 2 * padding}\t448\t{w}\t24\t99\t{word}\n"
+                    for i, (word, x, w) in enumerate(zip(open_words, positions, widths), 1)
+                )
+                for incomplete in (stock, opened, tsv(("Cancel", "bookmark", "review"))):
+                    self.assertIsNone(OBSERVE(frame, HEADER + incomplete, label, "present", read))
+                self.assertEqual(OBSERVE(frame, HEADER + stock + opened, label, "present", read),
+                                 (159 + padding, 202))
+                self.assertIsNone(OBSERVE(frame, HEADER + stock + opened, label, "present", wrong))
+                # A foreground mark cut by the exact crop boundary is not a witness.
+                frame[192][100 + padding] = 0x252138
+                self.assertIsNone(OBSERVE(frame, HEADER + stock + opened, label, "present", read))
 
-    def test_wide_and_absence_keep_the_existing_exact_full_frame_classifier(self):
+    def test_absence_other_widths_and_other_controls_keep_full_frame_classifier(self):
         def no_crop(*_):
-            self.fail("The compact positive crop must not be used")
+            self.fail("The positive Cancel crop must not be used here")
         full = HEADER + tsv(("Cancel", "bookmark", "review"))
         label = "cancelbookmarkreview"
-        self.assertEqual(OBSERVE(self.region, full, label, "absent", no_crop), (127, 10))
-        wide = [row + [0xffffff] * 400 for row in self.region]
-        self.assertEqual(OBSERVE(wide, full, label, "present", no_crop), (127, 10))
+        for width in (320, 720):
+            with self.subTest(width=width):
+                frame = [row + [0xffffff] * (width - 320) for row in self.region]
+                self.assertEqual(OBSERVE(frame, full, label, "absent", no_crop), (127, 10))
+                self.assertIsNone(OBSERVE(frame, HEADER, label, "absent", no_crop))
+                self.assertIsNone(OBSERVE(frame, full, "opensavedbookmarkinthistab", "present",
+                                          no_crop))
+        other = [row + [0xffffff] * 80 for row in self.region]
+        self.assertEqual(OBSERVE(other, full, label, "present", no_crop), (127, 10))
 
 
 if __name__ == "__main__":

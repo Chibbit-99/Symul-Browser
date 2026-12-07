@@ -343,12 +343,7 @@ for width in 320 720; do
   phase="Review pointer delivery at ${width}px"
   click "$primary" "$width" review || fail 'Could not deliver the verified native Review click.'
   phase="Review Cancel text at ${width}px"
-  if ! notice "$primary" "$width" cancel; then
-    if (( width == 720 )); then
-      probe "$primary" "$width" wide-cancel-diagnostic >&2 || true
-    fi
-    fail 'The exact Cancel control was never witnessed.'
-  fi
+  notice "$primary" "$width" cancel || fail 'The exact Cancel control was never witnessed.'
   phase="Review Open text at ${width}px"
   notice "$primary" "$width" open || fail 'The exact Open control was never witnessed.'
   phase="Review stays inert at ${width}px"
