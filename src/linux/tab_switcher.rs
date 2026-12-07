@@ -9,8 +9,10 @@ use cef::*;
 use symul_chrome::{Chrome, SwitcherKey, Tab, TabId};
 
 use super::{
-    appearance::ChromeAppearance, closed_pages::ReopenEntry, concept_titlebar, tab_audio,
-    tabs::Tabs,
+    appearance::ChromeAppearance,
+    closed_pages::ReopenEntry,
+    concept_titlebar, tab_audio,
+    tabs::{PinPickerTarget, Tabs},
 };
 
 #[path = "work_tab_picker.rs"]
@@ -29,6 +31,7 @@ const KEY_UP: i32 = 38;
 const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
+const PIN_WIDTH: i32 = 136;
 const COUNT_BADGE_SIZE: i32 = 20;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
@@ -59,7 +62,7 @@ pub(super) struct Projection {
     summary_name: String,
     concept_title: String,
     tab_count: usize,
-    expanded: bool,
+    pub(super) expanded: bool,
     muted: bool,
     rows: Vec<Row>,
 }
@@ -107,6 +110,9 @@ pub(super) fn project(
                 if muted {
                     accessible_name.push_str(", sound muted");
                 }
+                if tab.is_pinned() {
+                    accessible_name.push_str(", pinned");
+                }
                 if selected {
                     accessible_name.push_str(", selected");
                 }
@@ -137,6 +143,14 @@ pub(super) fn project(
     }
 }
 
+// Capture only on the first live paint of a picker session. A change
+// while open cannot retarget an already rendered control.
+enum PinState {
+    Closed,
+    Armed(Rc<PinPickerTarget>),
+    Revoked,
+}
+
 #[derive(Clone)]
 pub(super) struct Picker {
     summary: LabelButton,
@@ -147,6 +161,8 @@ pub(super) struct Picker {
     header: Panel,
     search: Textfield,
     recent_status: LabelButton,
+    pin: LabelButton,
+    pin_state: Rc<RefCell<PinState>>,
     new_tab: LabelButton,
     mode: LabelButton,
     // A visible row never changes URLs as new closes arrive. Tabs rechecks
@@ -210,6 +226,19 @@ impl Picker {
             ..BoxLayoutSettings::default()
         }))?;
         panel.add_child_view(Some(&mut View::from(&header)));
+
+        // Add before the search field so the existing forward order from
+        // its programmatic focus and the rightmost Recent control stay put.
+        let mut pin_delegate = PickerPinButton::new(tabs.clone());
+        let pin = label_button_create(
+            Some(&mut pin_delegate),
+            Some(&CefString::from("Pin current tab")),
+        )?;
+        pin.set_focusable(1);
+        pin.set_enabled(0);
+        pin.set_visible(0);
+        header.add_child_view(Some(&mut View::from(&pin)));
+        let pin_state = Rc::new(RefCell::new(PinState::Closed));
 
         let mut search_delegate = SearchEditor::new(tabs.clone());
         let search = textfield_create(Some(&mut search_delegate))?;
@@ -280,6 +309,8 @@ impl Picker {
             header,
             search,
             recent_status,
+            pin,
+            pin_state,
             new_tab,
             mode,
             recent: Rc::new(RefCell::new(None)),
@@ -332,6 +363,115 @@ impl Picker {
         owner.is_same(Some(&mut View::from(window))) != 0
             && self.header.is_same(Some(&mut parent)) != 0
             && self.new_tab.is_same(Some(&mut View::from(button))) != 0
+    }
+
+    pub(super) fn sync_pin(
+        &self,
+        window: &Window,
+        tabs: &Tabs,
+        expanded: bool,
+        work_context: Option<&WorkContext>,
+        appearance: ChromeAppearance,
+    ) {
+        let qualified = expanded && !self.recent_mode() && !self.work.shown();
+        let old = self.pin_state.replace(PinState::Revoked);
+        let target = match (qualified, old) {
+            (true, PinState::Armed(target)) => work_context
+                .filter(|context| tabs.pin_picker_target_current(window, context, &target))
+                .map(|_| target),
+            (true, PinState::Closed) => work_context
+                .and_then(|context| tabs.prepare_pin_picker_target(window, context))
+                .map(Rc::new),
+            _ => None,
+        };
+        let state = if expanded {
+            target.clone().map_or(PinState::Revoked, PinState::Armed)
+        } else {
+            PinState::Closed
+        };
+        *self.pin_state.borrow_mut() = state;
+        if let Some(target) = &target {
+            let label = if target.pin {
+                "Pin current tab"
+            } else {
+                "Unpin current tab"
+            };
+            let label = CefString::from(label);
+            self.pin.set_text(Some(&label));
+            self.pin.set_accessible_name(Some(&label));
+            appearance.apply_tab(&self.pin, false);
+        }
+        let show = target.is_some();
+        if (self.pin.is_visible() != 0) != show {
+            self.pin.set_enabled(i32::from(show));
+            self.pin.set_visible(i32::from(show));
+            window.layout();
+        }
+    }
+
+    pub(super) fn revoke_pin_resized(&self, window: &Window) {
+        let target = match &*self.pin_state.borrow() {
+            PinState::Armed(target) => Rc::clone(target),
+            _ => return,
+        };
+        if !target.same_client_size(window) {
+            *self.pin_state.borrow_mut() = PinState::Revoked;
+            self.pin.set_enabled(0);
+            self.pin.set_visible(0);
+            window.layout();
+        }
+    }
+
+    pub(super) fn owns_pin_button(&self, window: &Window, button: &Button) -> bool {
+        if self.recent_mode()
+            || self.work.shown()
+            || self.panel.is_drawn() == 0
+            || self.pin.is_drawn() == 0
+            || self.pin.is_enabled() == 0
+            || button.is_valid() == 0
+        {
+            return false;
+        }
+        let Some(owner) = self.panel.window() else {
+            return false;
+        };
+        let Some(mut parent) = button.parent_view() else {
+            return false;
+        };
+        if owner.is_same(Some(&mut View::from(window))) == 0
+            || self.header.is_same(Some(&mut parent)) == 0
+            || self.pin.is_same(Some(&mut View::from(button))) == 0
+        {
+            return false;
+        }
+        // X11 pointer activation may leave focus in Search; no action can
+        // arrive from the page, address bar, another window, or an overlay.
+        let mut focus = window.focused_view();
+        for _ in 0..4 {
+            let Some(mut view) = focus else { return false };
+            if self.panel.is_same(Some(&mut view)) != 0 {
+                return true;
+            }
+            focus = view.parent_view();
+        }
+        false
+    }
+
+    pub(super) fn take_pin_target(
+        &self,
+        window: &Window,
+        button: &Button,
+    ) -> Option<Rc<PinPickerTarget>> {
+        if !self.owns_pin_button(window, button) {
+            return None;
+        }
+        let mut state = self.pin_state.borrow_mut();
+        let PinState::Armed(target) = &*state else {
+            return None;
+        };
+        let target = Rc::clone(target);
+        *state = PinState::Revoked;
+        Some(target)
     }
 
     pub(super) fn focus_mode(&self) {
@@ -572,6 +712,31 @@ wrap_button_delegate! {
 }
 
 wrap_button_delegate! {
+    struct PickerPinButton {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: PIN_WIDTH, height: 34 }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.pin_from_live_picker(&window, button);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
     struct PickerModeButton {
         tabs: Weak<Tabs>,
     }
@@ -753,6 +918,27 @@ mod tests {
         assert!(!none.rows[0].caption.contains("verylong"));
         assert!(!none.rows[0].accessible_name.contains("site "));
         assert!(!none.rows[1].caption.contains("localhost"));
+    }
+
+    #[test]
+    fn pinned_row_reports_state_without_changing_its_visible_title() {
+        let mut model = Chrome::default();
+        let other = model.open_tab("Other tab").unwrap();
+        let current = model.open_tab("Current tab").unwrap();
+        let owner = std::num::NonZeroU64::new(1).unwrap();
+        let plan = model.plan_active_pin(owner, true).unwrap().unwrap();
+        assert!(model.commit_active_pin(owner, &plan));
+        model.open_switcher();
+
+        let view = project(&model, None, &[]);
+        assert_eq!(view.rows[0].id, current);
+        assert_eq!(view.rows[0].caption, "› Current tab");
+        assert_eq!(
+            view.rows[0].accessible_name,
+            "Current tab, pinned, selected"
+        );
+        assert_eq!(view.rows[1].id, other);
+        assert_eq!(view.rows[1].accessible_name, "Other tab");
     }
 
     #[test]
