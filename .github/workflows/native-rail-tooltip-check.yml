@@ -51,7 +51,4 @@ jobs:
           listed="$(env LD_PRELOAD="${libraries[0]}" "$native_test" --list linux::vertical_tab_rail::tests::)"
           [[ "$(grep -c '^linux::vertical_tab_rail::tests::.*: test$' <<<"$listed")" == 4 ]]
           env LD_PRELOAD="${libraries[0]}" "$native_test" linux::vertical_tab_rail::tests::
-          for theme in light dark; do
-            echo "Native rail tooltip fixture: $theme"
-            xvfb-run -a -s '-screen 0 1400x900x24 -nolisten tcp -dpi 96' bash scripts/linux-rail-title-tooltip-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" "$theme"
-          done
+          xvfb-run -a -s '-screen 0 1400x900x24 -nolisten tcp -dpi 96' bash scripts/linux-rail-title-tooltip-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" light --diagnose

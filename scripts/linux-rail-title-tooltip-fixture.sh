@@ -7,7 +7,13 @@ umask 077
 phase=prerequisites
 fail() { printf 'RAIL_TOOLTIP_NO_GO_%s\n' "$phase"; exit 1; }
 exec 2>/dev/null
+diagnostic=0
+if (( $# == 4 )) && [[ $4 == --diagnose ]]; then
+  diagnostic=1
+  set -- "$1" "$2" "$3"
+fi
 (( $# == 2 || $# == 3 )) || fail
+(( ! diagnostic )) || command -v xprop >/dev/null || fail
 theme=${3:-light}
 [[ $theme == light || $theme == dark ]] || fail
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
@@ -280,6 +286,151 @@ stable_no_tip() {
   now=$(snap) || return 1
   [[ $baseline == "$now" ]] && words=$(ocr) && [[ $words != *witness* ]] && ledger_exact
 }
+# One read-only measurement pass on each of the two stock controls. Keep
+# this diagnostic separate from the existing full native acceptance path.
+diag_ocr() {
+  local wid=$1 bounds=$2 normalized psm
+  for psm in 7 11; do
+    normalized=$(timeout 3s import -window "$wid" -crop "$bounds" -resize 300% png:- |
+      timeout 4s tesseract stdin stdout --psm "$psm" 2>/dev/null |
+      tr '[:upper:]' '[:lower:]' | tr -cd 'a-z0-9') || continue
+    printf '%s\n' "$normalized"
+  done
+}
+typed_popup() {
+  timeout 5s python3 -I -B - "$browser" <<'PY'
+import re
+import subprocess
+import sys
+
+def read(tool, *args):
+    return subprocess.run(["/usr/bin/" + tool, *args], capture_output=True,
+                          timeout=0.45, check=True).stdout.decode("ascii", "replace")
+
+pid = int(sys.argv[1])
+tree = read("xwininfo", "-root", "-tree")
+if len(tree) > 32768:
+    raise ValueError("unexpected fixture tree size")
+ids = tuple(set(re.findall(r"(?m)^\s+(0x[0-9a-fA-F]+)\b", tree)))
+if len(ids) > 48:
+    raise ValueError("unexpected fixture window count")
+found = []
+for xid in ids:
+    try:
+        props = read("xprop", "-id", xid, "_NET_WM_WINDOW_TYPE", "_NET_WM_PID")
+        if "_NET_WM_WINDOW_TYPE_TOOLTIP" not in props:
+            continue
+        info = read("xwininfo", "-id", xid)
+    except subprocess.CalledProcessError:
+        # A compositor may remove an unrelated transient between reads.
+        continue
+    if "Map State: IsViewable" not in info:
+        continue
+    if ("Override Redirect State: yes" not in info or
+        not re.search(r"(?m)^_NET_WM_PID\(CARDINAL\) = " + str(pid) + r"$", props) or
+        not re.search(r"(?m)^_NET_WM_WINDOW_TYPE\(ATOM\) = _NET_WM_WINDOW_TYPE_TOOLTIP$", props)):
+        raise ValueError("ambiguous typed tooltip")
+    keys = ("Absolute upper-left X", "Absolute upper-left Y", "Width", "Height")
+    x, y, w, h = (int(re.search(r"(?m)^\s*" + k + r":\s*(-?\d+)$", info)[1]) for k in keys)
+    found.append((x, y, w, h))
+if len(found) > 1:
+    raise ValueError("multiple typed tooltips")
+if found:
+    print(*found[0])
+PY
+}
+point_info() {
+  local loc client geom_x geom_y
+  at && pointer_on_owner && loc=$(xdo getmouselocation --shell) &&
+    client=$(timeout 3s xwininfo -id "$win") || return 1
+  global_x=$(sed -n 's/^X=//p' <<<"$loc")
+  global_y=$(sed -n 's/^Y=//p' <<<"$loc")
+  geom_x=$(sed -n 's/^[[:space:]]*Absolute upper-left X:[[:space:]]*//p' <<<"$client")
+  geom_y=$(sed -n 's/^[[:space:]]*Absolute upper-left Y:[[:space:]]*//p' <<<"$client")
+  [[ $global_x =~ ^[0-9]{1,4}$ && $global_y =~ ^[0-9]{1,4}$ &&
+     $geom_x =~ ^[0-9]{1,4}$ && $geom_y =~ ^[0-9]{1,4}$ &&
+     $(xdo getactivewindow) == "$win" ]] &&
+    (( global_x == geom_x+$1 && global_y == geom_y+$2 ))
+}
+diag_target() {
+  local which=$1 tx=$2 ty=$3 needle=$4 marker=$5 row=$6
+  local before after typ rect payload x y w h root_crop baseline
+  # Read the actual row caption, not just the colored rail/page seam.
+  move 260 460 && sleep 0.3 && at || return 1
+  if [[ $row == alpha ]]; then
+    payload=$(diag_ocr "$win" "116x28+9+$((ty-14))")
+    if [[ $payload != *alpha* ]]; then
+      printf 'TIP_%s_ROW_CAPTION_NOT_PROVED\n' "$which"; return 1
+    fi
+  fi
+  typ=$(typed_popup) || { printf 'TIP_%s_BASE_POPUP_PROBE_FAILED\n' "$which"; return 1; }
+  if [[ -n $typ ]]; then printf 'TIP_%s_BASE_ALREADY_HAS_POPUP\n' "$which"; return 1; fi
+
+  move "$tx" "$ty" && point_info "$tx" "$ty" ||
+    { printf 'TIP_%s_POINTER_NOT_PROVED\n' "$which"; return 1; }
+  # Use the actual cursor anchor rather than inferring y+16, which clips
+  # the pinned y+15 top. The fallback also covers an Aura-in-client surface.
+  if (( global_x < 30 || global_x+740 > 1400 || global_y+110 > 900 )); then
+    printf 'TIP_%s_POINTER_CROP_OUTSIDE\n' "$which"; return 1
+  fi
+  root_crop="750x105+$((global_x-20))+$((global_y+4))"
+  move 260 460 && sleep 0.4 || return 1
+  crop=$root_crop
+  before=$(snap) || { printf 'TIP_%s_BASE_CROP_FAILED\n' "$which"; return 1; }
+  baseline=$(diag_ocr root "$root_crop")
+  if [[ $baseline == *"$needle"* ]]; then
+    printf 'TIP_%s_BASE_NOT_INERT\n' "$which"; return 1
+  fi
+
+  move "$tx" "$ty" && point_info "$tx" "$ty" ||
+    { printf 'TIP_%s_POINTER_NOT_PROVED\n' "$which"; return 1; }
+  sleep 1
+  at && ledger_exact && point_info "$tx" "$ty" ||
+    { printf 'TIP_%s_OWNER_CHANGED\n' "$which"; return 1; }
+  typ=$(typed_popup) || { printf 'TIP_%s_POPUP_PROBE_FAILED\n' "$which"; return 1; }
+  if [[ -n $typ ]]; then
+    read -r x y w h <<<"$typ"
+    if ! (( w >= 20 && w <= 720 && h >= 12 && h <= 120 &&
+         x >= global_x-20 && x <= global_x+45 &&
+         y >= global_y-10 && y <= global_y+45 &&
+         x+w <= 1400 && y+h <= 900 )); then
+      printf 'TIP_%s_TYPED_POPUP_OUTSIDE_EXPECTED_BOUNDS\n' "$which"; return 1
+    fi
+    rect="${w}x${h}+$x+$y"
+    payload=$(diag_ocr root "$rect")
+    if ! at || [[ $(typed_popup) != "$typ" ]]; then
+      printf 'TIP_%s_TYPED_POPUP_UNSTABLE\n' "$which"; return 1
+    fi
+    if [[ $payload == *"$needle"* ]]; then
+      printf 'TIP_%s_TYPED_POPUP_EXPECTED_TEXT\n' "$which"; return 0
+    elif [[ $payload == *"$marker"* ]]; then
+      printf 'TIP_%s_TYPED_POPUP_PREFIX_ONLY\n' "$which"; return 1
+    else
+      printf 'TIP_%s_TYPED_POPUP_UNREADABLE\n' "$which"; return 1
+    fi
+  fi
+  after=$(snap) || { printf 'TIP_%s_AFTER_CROP_FAILED\n' "$which"; return 1; }
+  payload=$(diag_ocr root "$root_crop")
+  if [[ $after == "$before" ]]; then
+    printf 'TIP_%s_NO_TYPED_POPUP_OR_PAINT_DELTA\n' "$which"; return 1
+  elif [[ $payload == *"$needle"* ]]; then
+    printf 'TIP_%s_ROOT_PAINT_EXPECTED_TEXT_WITHOUT_TYPED_POPUP\n' "$which"; return 0
+  elif [[ $payload == *"$marker"* && $baseline != *"$marker"* ]]; then
+    printf 'TIP_%s_ROOT_PAINT_PREFIX_ONLY\n' "$which"; return 1
+  else
+    printf 'TIP_%s_ROOT_PAINT_CHANGED_UNCLASSIFIED\n' "$which"; return 1
+  fi
+}
+
+if (( diagnostic )); then
+  status=0
+  # Stock fixture proves its selected Close hit at x147 on the second row.
+  # No hover diagnostic sends a click or attempts focus activation.
+  diag_target CLOSE 147 "$row_b" closecurrenttab closecurrent close || status=1
+  diag_target BACKGROUND "$row_x" "$row_a" alphawitness alphanotebook alpha || status=1
+  exit "$status"
+fi
+
 phase=background_title
 hover "$row_a" alphawitness && title "$beta" || fail
 phase=selected_title
