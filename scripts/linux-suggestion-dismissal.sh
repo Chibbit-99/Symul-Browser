@@ -9,6 +9,7 @@ if [[ $# != 2 || ! -x "${1:-}" || "${2:-}" != /*/libcef.so || ! -f "${2:-}" || -
   echo "Requires a built Symul binary, an absolute libcef.so path, and an X11 DISPLAY." >&2
   exit 2
 fi
+command -v tesseract >/dev/null || { echo 'Needs the local synthetic Menu label OCR tool.' >&2; exit 2; }
 scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-dismissal.XXXXXX")"
 browser_pid='' fixture_pid='' wm_pid='' last_state='not sampled'
 report() {
@@ -90,6 +91,7 @@ for _ in {1..100}; do
 done
 [[ -n "$window" && "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]
 timeout 5 xdotool windowactivate --sync "$window"
+xdotool windowsize "$window" 1000 620
 
 title_now() { xdotool getwindowname "$window" 2>/dev/null || true; }
 wait_title() {
@@ -136,13 +138,16 @@ expect_requests() {
 # One X11 sample of the band between the toolbar and the green web page.
 # Prints: page_top list_rows canvas_rows highlighted map=...
 #   list rows   = longest run of full-width light suggestion-row lines
-#   canvas rows = lines painted mostly in the light tab-bar canvas, which the
-#                 tab strip and the open native Menu share
-#   page_top    = first line that is almost entirely the green fixture page
+#   menu height = full native Menu height only after both captions match
+#   page_top    = first sustained green row after the separate native rail
 band_state() {
+  [[ "$(xdotool getwindowpid "$window" 2>/dev/null)" == "$browser_pid" &&
+     "$(xdotool getactivewindow)" == "$window" ]] || return 1
   python3 - "$window" <<'PY'
 import ctypes
 import os
+import re
+import subprocess
 import sys
 
 window = int(sys.argv[1])
@@ -163,8 +168,75 @@ x.XGetImage.restype = pointer
 x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], xid
 x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
 
-ROW, SELECTED, CANVAS, PAGE = 0xFFFFFF, 0xE7DEF4, 0xF3F2F8, 0x17AC79
-TOP, LEFT = 40, 12
+ROW, SELECTED, RAIL_COLOR, PAGE = 0xFFFFFF, 0xE7DEF4, 0xDEE1E6, 0x17AC79
+TOP, LEFT, RAIL, MENU_HEIGHT = 83, 12, 168, 102
+
+
+def menu_label(pixel, box, expected):
+    # OCR only an inset of a known native Menu control, not the web page.
+    left, top, width, height = box
+    gray = []
+    for y in range(top, top + height):
+        row = [pixel(x, y) for x in range(left, left + width)]
+        gray.append([(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row])
+    levels = sorted(p for row in gray for p in row)
+    dark, light = levels[len(levels) // 200], levels[len(levels) * 3 // 4]
+    if light - dark < 35:
+        return False
+    scale, margin = 4, 12
+    stride = width * scale + 2 * margin
+    blank = b"\xff" * margin
+    rows = []
+    for row in gray:
+        values = b"".join(bytes([max(0, min(255, (p-dark)*255//(light-dark)))]) * scale
+                          for p in row)
+        rows.extend([blank + values + blank] * scale)
+    border = b"\xff" * (stride * margin)
+    header = f"P5\n{stride} {len(rows) + 2*margin}\n255\n".encode("ascii")
+    result = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+        input=header + border + b"".join(rows) + border, capture_output=True,
+        timeout=2, check=True, env=dict(os.environ, OMP_THREAD_LIMIT="1"),
+    )
+    return re.sub(r"[^a-z]", "", result.stdout.decode("ascii", "ignore").lower()) == expected
+
+
+def measure_wide(pixel, width, bottom):
+    if (not all(pixel(x, y) == RAIL_COLOR for x in range(2, 8) for y in range(8, 20))
+            or not all(pixel(x, y) == ROW for x in range(2, 8) for y in range(44, 56))):
+        raise SystemExit("the exact wide titlebar and toolbar have not painted")
+
+    def green(y):
+        if not all(pixel(x, y) == PAGE
+                   for x in (*range(RAIL + 4, RAIL + 12), *range(width - 12, width - 4))):
+            return False
+        row = [pixel(x, y) for x in range(RAIL + 4, width - 4, 2)]
+        return row.count(PAGE) >= 0.9 * len(row)
+
+    page = next((y for y in range(TOP, bottom - 9)
+                 if all(green(n) for n in range(y, y + 10))), None)
+    if page is None or not all(pixel(x, y) == RAIL_COLOR
+                               for x in range(4, 8) for y in range(page, page + 10)):
+        raise SystemExit("the green fixture page and separate native rail have not painted")
+    menu = 0
+    # The existing three Menu rows take 33 + 36 + 33 px. The last row
+    # contains these two controls even if a suggestion strip precedes it.
+    if (page >= TOP + MENU_HEIGHT
+            and menu_label(pixel, (142, page - 31, 66, 26), "history")
+            and menu_label(pixel, (223, page - 31, 64, 26), "closetab")):
+        menu = MENU_HEIGHT
+    rows = []
+    for y in range(TOP, page - menu):
+        row = [pixel(x, y) for x in range(LEFT, width - LEFT, 2)]
+        if row.count(ROW) >= 0.55 * len(row):
+            rows.append("W")
+        elif row.count(SELECTED) >= 0.55 * len(row):
+            rows.append("S")
+        else:
+            rows.append("-")
+    return page, menu, rows
+
+
 display = x.XOpenDisplay(None)
 if not display:
     raise SystemExit("could not open the dedicated display")
@@ -175,34 +247,22 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not measure the owned Symul window")
-    if width.value < 500 or height.value < 400 or depth.value != 24:
-        raise SystemExit("needs a visible 24-bit window at least 500x400")
-    span, band = width.value - 2 * LEFT, min(height.value - TOP - 8, 420)
-    image = x.XGetImage(display, window, LEFT, TOP, span, band, xid(-1), 2)
+    if (width.value, height.value, depth.value) != (1000, 620, 24):
+        raise SystemExit("the exact owned 1000x620 wide client has not settled")
+    tall = min(height.value - 8, TOP + 420)
+    image = x.XGetImage(display, window, 0, 0, width.value, tall, xid(-1), 2)
     if not image:
         raise SystemExit("could not read the owned Symul window")
     try:
-        lines = []
-        for row in range(band):
-            pixels = [x.XGetPixel(image, column, row) & 0xFFFFFF for column in range(0, span, 2)]
-            share = lambda color: sum(pixel == color for pixel in pixels) / len(pixels)
-            if share(PAGE) >= 0.9:
-                lines.append("G")
-            elif share(ROW) >= 0.55:
-                lines.append("W")
-            elif share(SELECTED) >= 0.55:
-                lines.append("S")
-            elif share(CANVAS) >= 0.4:
-                lines.append("C")
-            else:
-                lines.append("-")
+        page_top, menu_height, above = measure_wide(
+            lambda col, row: x.XGetPixel(image, col, row) & 0xFFFFFF,
+            width.value, tall,
+        )
     finally:
         x.XDestroyImage(image)
 finally:
     x.XCloseDisplay(display)
 
-page = next((index for index, kind in enumerate(lines) if kind == "G"), None)
-above = lines[:page] if page is not None else lines
 longest, run, highlighted, best = 0, 0, 0, (0, 0)
 for index, kind in enumerate(above + ["-"]):
     if kind in "WS":
@@ -220,8 +280,7 @@ for kind in above + [None]:
     if previous is not None:
         runs.append(f"{count}{previous}")
     previous, count = kind, 1
-page_top = TOP + page if page is not None else -1
-print(page_top, longest, above.count("C"), highlighted, "map=" + ",".join(runs[:30]))
+print(page_top, longest, menu_height, highlighted, "map=" + ",".join(runs[:30]))
 PY
 }
 
@@ -248,11 +307,11 @@ wait_state() {
   printf 'Suggestion/menu paint did not reach %s: %s\n' "$condition" "$last_state" >&2
   return 1
 }
-# The toolbar's own white lines can form a short run; real rows are 28 px.
+# Retain the original maximum paint residue and two-row length bounds.
 list_hidden() { (( state_list <= 12 )); }
 two_rows() { (( state_list >= 56 && state_list <= 68 )); }
-menu_closed() { (( state_canvas >= base_canvas - 4 && state_canvas <= base_canvas + 6 )); }
-menu_open() { (( state_canvas >= base_canvas + 24 )); }
+menu_closed() { (( state_canvas == 0 )); }
+menu_open() { (( state_canvas == 102 )); }
 settled_closed() { list_hidden && menu_closed; }
 closed_with_two_rows() { two_rows && menu_closed; }
 menu_open_and_list_hidden() { list_hidden && menu_open; }
@@ -282,11 +341,11 @@ for _ in {1..50}; do
 done
 list_hidden
 base_canvas="$state_canvas" base_page="$state_page"
-(( base_canvas >= 12 && base_page > 0 )) || {
-  printf 'The closed tab strip or page did not paint as expected: %s\n' "$last_state" >&2
+(( base_canvas == 0 && base_page == 83 )) || {
+  printf 'The closed native rail or page did not paint as expected: %s\n' "$last_state" >&2
   exit 1
 }
-report "Baseline: page_top=$base_page tab-strip canvas lines=$base_canvas."
+report "Baseline: page_top=$base_page native Menu lines=$base_canvas."
 
 # 1. Alt+F with suggestions open opens the Menu and hides the suggestions.
 quiet="$(settled_requests)"
