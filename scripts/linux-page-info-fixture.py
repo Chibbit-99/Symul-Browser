@@ -276,8 +276,10 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 if not (focused(win, proc.pid) and exact_title(win, title)):
                     stage("stock menu existed; exact owner/title lost before slot paint")
                     return False
+                stage("exact stock menu; begin OCR of the original bounded Page info slot")
                 actual = words(win, 131, base+7, 102, 22)
                 if actual == ["page", "info"]:
+                    stage("exact native Page info caption in the original owned slot")
                     return True
                 # Whole slot is exact and still inside the owned row. The
                 # alternate readings explain failure only; they approve nothing.
@@ -302,16 +304,31 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         def keyboard_info(win, base):
             # A real stock focus ring has complete blue top and side runs
             # inside the exact 112px About slot; do not press Return blindly.
-            def ring():
-                rows = frame.capture(win, width, 123, base, 119, 35)
-                return (any(r.count(BLUE) >= 88 for r in rows[:6]) and
-                        any(sum(rows[y][x] == BLUE for y in range(8, 26)) >= 12
-                            for x in (*range(2, 8), *range(109, 117))))
-            for _ in range(16):
-                if focused(win, proc.pid) and ring():
-                    keys(win, "Return")
-                    return
+            peak_top = peak_side = 0
+            top_hits = side_hits = 0
+            for index in range(16):
+                attempt = f"keyboard focus sample {index+1}/16"
+                if focused(win, proc.pid):
+                    stage(f"{attempt}: capture the unchanged 119x35 native ring crop")
+                    rows = frame.capture(win, width, 123, base, 119, 35)
+                    top = max(r.count(BLUE) for r in rows[:6])
+                    side = max(sum(rows[y][x] == BLUE for y in range(8, 26))
+                               for x in (*range(2, 8), *range(109, 117)))
+                    peak_top, peak_side = max(top, peak_top), max(side, peak_side)
+                    top_hits += top >= 88
+                    side_hits += side >= 12
+                    if top >= 88 and side >= 12:
+                        stage(f"{attempt}: exact stock ring; sending physical Return")
+                        keys(win, "Return")
+                        stage(f"{attempt}: physical Return issued from exact stock ring")
+                        return
+                    stage(f"{attempt}: no full slot ring; sending physical Tab")
+                else:
+                    stage(f"{attempt}: foreground/focus lost before physical Tab")
                 keys(win, "Tab")
+            stage(f"no exact ring after 16 stock samples; blue top max {peak_top}/88 "
+                  f"({top_hits} meeting threshold), side max {peak_side}/12 "
+                  f"({side_hits} meeting threshold); no Return sent")
             raise AssertionError("the exact info button never received stock focus")
 
         def info(win, title, menu, port=None):
@@ -389,7 +406,12 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         PHASE = f"primary exact disclosed port and no path/query/fragment at {width}px"
         activate(main)
         base, menu = open_menu(main, "Amber")
-        (click_info if width == 320 else keyboard_info)(main, base)
+        PHASE = f"primary physical Page info activation from exact stock Menu at {width}px"
+        if width == 320:
+            click_info(main, base)
+        else:
+            keyboard_info(main, base)
+        PHASE = f"primary post-input owned disclosure paint and ledger at {width}px"
         info(main, "Amber", menu, amber.server_port)
 
         PHASE = f"secondary exact distinct disclosed port at {width}px"
@@ -472,5 +494,5 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (AssertionError, OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError):
-        sys.exit(f"Page & app info fixture did not prove: {PHASE}; {DETAIL}")
+    except (AssertionError, OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        sys.exit(f"Page & app info fixture did not prove: {PHASE}; {DETAIL}; {type(error).__name__}")
