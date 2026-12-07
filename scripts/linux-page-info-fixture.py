@@ -77,6 +77,39 @@ def slot_ink(crop):
     return f"ink x={min(xs)}..{max(xs)} y={min(ys)}..{max(ys)} guards={','.join(sorted(guards)) or 'none'}"
 
 
+def wide_start_edge(frame, win):
+    # Measured native 900px Start: y=82 toolbar rule, 168px opaque
+    # light rail below native menu/disclosure, and independent Start
+    # canvas in the deck away from rail seam and scroll bar. The light
+    # Menu panel and Start canvas can both be white, so a white
+    # transition alone is not evidence of the wide deck boundary.
+    width, rule, rail = 900, 0xDADCE0, 0xDEE1E6
+    rails, deck = (4, 160), (256, 879)
+
+    def flat(x, y, h, color):
+        return all(p == color for row in frame.capture(win, width, x, y, 4, h) for p in row)
+
+    if not all(flat(x, 82, 1, rule) for x in (4, *deck)):
+        return None, "wide native y=82 toolbar rule not witnessed across rail and deck"
+    edges, floors = [], []
+    for x in rails:
+        rows = frame.capture(win, width, x, 83, 4, 260)
+        solid = [all(p == rail for p in row) for row in rows]
+        edges.append(next((83+i for i in range(251) if all(solid[i:i+10])), None))
+        floors.append(flat(x, 608, 8, rail))
+    if edges[0] is None or edges[0] != edges[1] or not all(floors):
+        return None, f"wide native rail boundaries {edges}; lower rail strips {floors}"
+    edge = edges[0]
+    canvas = frame.pixel(win, width, deck[0], 608)
+    if canvas not in (0xFFFFFF, 0x202124):
+        return None, "wide Start canvas is neither its known light nor known dark color"
+    paint = [flat(x, edge, 10, canvas) and flat(x, 608, 8, canvas) for x in deck]
+    if not all(paint):
+        return None, f"wide rail boundary {edge}; distinct Start canvas strips {paint}"
+    return edge, f"wide matching rail onset {edge} with independent Start canvas"
+
+
+
 class Source(BaseHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -198,12 +231,15 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 value = P["green_edge"](frame, win, width)
                 stage(f"HTTP client dual-stripe boundary {value}")
                 return value
-            # Existing offline Start canvas; use two margin stripes, never
-            # derive its geometry from the other window or the HTTP color.
             if frame.bounds(win) != (width, 620, 24):
                 stage("offline Start client native geometry changed")
                 return None
-            positions = (172 if width >= 720 else 4, width - 21)
+            if width == 900:
+                value, detail = wide_start_edge(frame, win)
+                stage(detail)
+                return value
+            # The already witnessed compact offline canvas margin path.
+            positions = (4, width - 21)
             color = frame.pixel(win, width, positions[0], 608)
             if color not in (0xFFFFFF, 0x202124):
                 stage("offline Start baseline is neither known light nor known dark canvas")
@@ -331,7 +367,14 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         resize(other)
         traffic()
         PHASE = f"closed offline Start deck paint before opening menu at {width}px"
-        base = wait(lambda: edge(other, "Start"))
+        def closed_start():
+            value = edge(other, "Start")
+            if width == 900 and value is not None and value != 83:
+                stage(f"wide closed Start requires rail directly below y=82 rule; got y={value}")
+                return None
+            return value
+
+        base = wait(closed_start)
         PHASE = f"offline Start exact stock menu and native info trigger at {width}px"
         base, menu = open_menu(other, "Start", base)
         traffic()
