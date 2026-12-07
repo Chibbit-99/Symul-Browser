@@ -346,6 +346,7 @@ enum Kind {
 }
 
 /// A fragile UI receipt, not authorization or permission to reserve a tab.
+#[derive(Clone)]
 pub(in crate::linux) struct BookmarkActivation {
     owner: Weak<ReopenControls>,
     view: Button,
