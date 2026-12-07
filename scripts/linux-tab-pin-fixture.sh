@@ -415,7 +415,10 @@ try:
         want = args[2]
         if width != 900 or not count or want not in ("pin current tab","unpin current tab"):
             raise SystemExit("invalid live Pin caption target")
-        hit = caption(15,base+8,124,26,want)
+        # The first native header child spans [8,144); ordinary CEF
+        # LabelButton starts text after 6px of left padding. Keep 3px of
+        # outer space on the left and the original right edge x139.
+        hit = caption(11,base+8,128,26,want)
         if mode == "focus":
             blue = 0x0B57D0
             roof = sample(15,base,121,5)
