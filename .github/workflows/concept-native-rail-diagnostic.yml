@@ -1,0 +1,46 @@
+name: Native concept rail diagnostic
+on:
+  push:
+    branches: [dot/concept-native-rail-check]
+permissions:
+  contents: read
+jobs:
+  native:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install Rust and Linux fixture tools
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Report exact formatting differences
+        run: |
+          if ! cargo +stable fmt --all -- --check; then
+            touch "$RUNNER_TEMP/symul-format-failed"
+          fi
+      - name: Build the pinned browser
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Check warnings
+        run: |
+          if ! cargo +stable clippy --locked --all-targets --all-features -- -D warnings; then
+            touch "$RUNNER_TEMP/symul-clippy-failed"
+          fi
+      - name: Inspect real native concept rail
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" = 1
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+      - name: Enforce formatting and lint
+        run: |
+          test ! -e "$RUNNER_TEMP/symul-format-failed"
+          test ! -e "$RUNNER_TEMP/symul-clippy-failed"
