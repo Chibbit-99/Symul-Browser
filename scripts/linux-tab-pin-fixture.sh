@@ -384,7 +384,9 @@ try:
         rx,ry,lx,ly,mask = ii(),ii(),ii(),ii(),uu()
         if (not x.XQueryPointer(d,xid,*(c.byref(v) for v in (actual_root,child,rx,ry,lx,ly,mask)))
                 or (lx.value,ly.value,mask.value & 0x100) != (qx,qy,button1)):
-            raise SystemExit("physical pointer or Button1 changed at the owned native point")
+            raise SystemExit(f"physical pointer or Button1 changed at exact owner: "
+                             f"local={lx.value},{ly.value}/{bool(mask.value & 0x100):d} "
+                             f"expected={qx},{qy}/{bool(button1):d}")
         ancestor = xid
         for _ in range(6):
             tree_root, parent, children, count = wid(), wid(), ptr(), uu()
@@ -442,6 +444,34 @@ try:
         if width != 900 or count or not all(
                 all(px == 0x0B57D0 for row in sample(*band) for px in row) for band in bands):
             raise SystemExit("native summary focus was not restored")
+    elif mode == "held-header-diagnostic":
+        if width not in (719,900) or count != 1:
+            raise SystemExit("diagnostic header is not the exact held one-row picker")
+
+        def describe(label, left, span):
+            pixels = sample(left,base+6,span,30)
+            ink_x = [left+i for row in pixels for i,value in enumerate(row)
+                     if max((value >> n) & 255 for n in (0,8,16)) < 176]
+            blue = sum(value == 0x0B57D0 for row in pixels for value in row)
+            # Exact Fourth is diagnostic here, never authorization outside
+            # the original left-band release gate. No raw OCR text or pixels.
+            try:
+                hit = caption(left,base+8,span,26,"fourth")
+                classified = f"fourth@{hit[0]},{hit[1]}"
+            except SystemExit as failure:
+                result = str(failure)
+                if result == "exact known caption did not match (0 tokens, expected 1)":
+                    classified = "zero-tokens"
+                elif "independently bounded native crop" in result:
+                    classified = "exact-at-crop-edge"
+                elif "no exact dark/light contrast" in result:
+                    classified = "no-contrast"
+                else:
+                    classified = "not-exact"
+            run = f"{min(ink_x)}:{max(ink_x)}" if ink_x else "none"
+            return f"{label}={classified}/ink={len(ink_x)}@{run}/focus-blue={blue}"
+
+        print("held-header", describe("old",8,136), describe("shifted",150,136))
     elif mode in ("search","revoked-search"):
         expected_widths = (320,719) if mode == "search" else (719,900)
         if width not in expected_widths or count != 1:
@@ -510,11 +540,60 @@ cap_stays() {
     wait_for 8 closed "$primary" 900 sixth && requests_exact
 }
 
-revoked_compact_search() {
-  local observed
-  observed=$(paint "$primary" 719 edited edge) &&
-    [[ $observed =~ ^(161|162|163|164)$ ]] &&
-    paint "$primary" 719 edited revoked-search "$((observed-76))" 1
+held_client_geometry() {
+  local shell mw mh
+  owned "$primary" && shell=$(xdo getwindowgeometry --shell "$primary" 2>/dev/null) || return 1
+  mw=$(sed -n 's/^WIDTH=\([0-9]\{1,4\}\)$/\1/p' <<<"$shell")
+  mh=$(sed -n 's/^HEIGHT=\([0-9]\{1,4\}\)$/\1/p' <<<"$shell")
+  [[ $mw =~ ^[0-9]{1,4}$ && $mh =~ ^[0-9]{1,4}$ ]] || return 1
+  printf '%sx%s\n' "$mw" "$mh"
+}
+
+held_expected_geometry() { [[ $(held_client_geometry) == "$1"x620 ]]; }
+
+observe_held_resize() {
+  local width=$1 old_x=$2 old_y=$3 geometry observed layout_base
+  phase="held/$width: settle actual client dimensions; no new activation"
+  wait_for 8 held_expected_geometry "$width" || {
+    geometry=$(held_client_geometry) || geometry=unavailable
+    fail "Expected ${width}x620; actual $geometry; no release sent."
+  }
+  phase="held/$width: exact original XID, raw client focus, title and ledger"
+  at "$primary" && title "$primary" "$draft_title" && requests_exact ||
+    fail 'Original live owner/focus/title or exact ledger did not survive resize; no release sent.'
+  printf 'PIN_HELD_DIAG width=%sx620 owned-xid=%s current=draft-known active-and-raw-focus=owned\n' "$width" "$primary"
+
+  phase="held/$width: original physical pointer location and Button1"
+  paint "$primary" "$width" edited pointer "$old_x" "$old_y" 1 ||
+    fail 'The original root pointer/physical Button1 witness changed; no release sent.'
+  printf 'PIN_HELD_DIAG width=%s original-root-pointer=%s,%s button1=down\n' "$width" "$old_x" "$old_y"
+
+  phase="held/$width: independently confirm actual picker versus known closed deck"
+  observed=$(paint "$primary" "$width" edited edge) ||
+    fail 'No exact live viewport/geometry witness; no release sent.'
+  if [[ $width == 719 && $observed =~ ^(161|162|163|164)$ ]]; then
+    layout_base=$((observed-76))
+  elif [[ $width == 900 && $observed == 159 ]]; then
+    layout_base=83
+  else
+    if [[ $width == 719 && $observed =~ ^(85|86|87|88)$ ]] ||
+       [[ $width == 900 && $observed == 83 ]]; then
+      printf 'PIN_HELD_DIAG width=%s exact-deck-edge=%s known-closed-shape\n' "$width" "$observed"
+    else
+      printf 'PIN_HELD_DIAG width=%s exact-deck-edge=%s unexpected-shape\n' "$width" "$observed"
+    fi
+    fail 'The original open one-row picker was not proved; this diagnostic does not authorize any release.'
+  fi
+  printf 'PIN_HELD_DIAG width=%s exact-deck-edge=%s one-row-picker base=%s\n' "$width" "$observed" "$layout_base"
+  phase="held/$width: classify old and shifted header paint without moving focus"
+  paint "$primary" "$width" edited held-header-diagnostic "$layout_base" 1 ||
+    fail 'The exact header diagnostic could not be classified; no release sent.'
+
+  phase="held/$width: original strict left Search replaces Pin"
+  wait_for 8 paint "$primary" "$width" edited revoked-search "$layout_base" 1 &&
+    paint "$primary" "$width" edited pointer "$old_x" "$old_y" 1 &&
+    title "$primary" "$draft_title" && requests_exact ||
+    fail 'The original strict Search/owner proof failed; no release sent.'
 }
 
 run_stale_resize() {
@@ -535,19 +614,14 @@ run_stale_resize() {
     fail 'Could not independently witness physical Button1 down on the old target.'
   echo 'PIN_HELD_WITNESS original-down'
 
-  phase='held/revoke: same typed Search repaints the old Pin band at 719'
-  resize "$primary" 719 && wait_for 8 revoked_compact_search &&
-    paint "$primary" 719 edited pointer "$old_x" "$old_y" 1 &&
-    title "$primary" "$draft_title" && requests_exact ||
-    fail 'The held compact Search/owner did not prove old Pin revocation; no release sent.'
+  phase='held/revoke: request the same exact 719 resize'
+  resize "$primary" 719 || fail 'Could not send the stock 719 resize; no release sent.'
+  observe_held_resize 719 "$old_x" "$old_y"
   echo 'PIN_HELD_WITNESS compact-search-replaces-pin'
 
-  phase='held/regrow: old Pin stays revoked without reopening the same 900px picker'
-  resize "$primary" 900 &&
-    wait_for 8 paint "$primary" 900 edited revoked-search 83 1 &&
-    paint "$primary" 900 edited pointer "$old_x" "$old_y" 1 &&
-    title "$primary" "$draft_title" && requests_exact ||
-    fail 'Regrown Search or exact held old point was not independently verified; no release sent.'
+  phase='held/regrow: request the same exact 900 resize without reopening'
+  resize "$primary" 900 || fail 'Could not send the stock 900 resize; no release sent.'
+  observe_held_resize 900 "$old_x" "$old_y"
   echo 'PIN_HELD_WITNESS regrown-search-replaces-pin'
 
   phase='held/release: once at the original point after proved absence'
