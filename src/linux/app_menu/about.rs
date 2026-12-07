@@ -1,11 +1,18 @@
 //! A local disclosure inside the owning browser menu, not page content.
 
+use std::{
+    cell::Cell,
+    rc::{Rc, Weak},
+};
+
 use cef::*;
 
 use super::{BUTTON_HEIGHT, ChromeAppearance, PANEL_ID};
+use crate::linux::{site_receipt::MAX_IDENTITY_LINES, tabs::Tabs};
 
 const ABOUT_BUTTON_ID: i32 = 884;
 const ABOUT_WIDTH: i32 = 112;
+const ABOUT_CAPTION: &str = "Page & app info";
 const STATUS_HEIGHT: i32 = 28;
 const STATUS_TEXT: &str = concat!(
     "Symul ",
@@ -18,13 +25,35 @@ pub(super) struct AboutDisclosure {
     button: LabelButton,
     details: Panel,
     summary: LabelButton,
+    site: Rc<SiteRows>,
+}
+
+// These Labels own no browser handles or document lease. Clearing them also
+// retires any still-unpublished snapshot in a reentrant Views callback.
+struct SiteRows {
+    epoch: Cell<u64>,
+    labels: [LabelButton; MAX_IDENTITY_LINES],
+}
+
+impl SiteRows {
+    fn clear(&self) -> bool {
+        self.epoch.set(self.epoch.get().saturating_add(1));
+        let mut changed = false;
+        for label in &self.labels {
+            changed |= label.is_visible() != 0;
+            label.set_visible(0);
+            label.set_text(Some(&CefString::from("")));
+            label.set_accessible_name(Some(&CefString::from("")));
+        }
+        changed
+    }
 }
 
 impl AboutDisclosure {
-    pub(super) fn build(window_row: &Panel) -> Option<Self> {
+    pub(super) fn build(window_row: &Panel, tabs: Weak<Tabs>) -> Option<Self> {
         let details = panel_create(None)?;
-        let layout = details.set_to_box_layout(Some(&BoxLayoutSettings {
-            horizontal: 1,
+        details.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 0,
             inside_border_insets: Insets {
                 top: 2,
                 left: 8,
@@ -42,24 +71,39 @@ impl AboutDisclosure {
         summary.set_enabled(0);
         summary.set_focusable(0);
         summary.set_horizontal_alignment(HorizontalAlignment::LEFT);
-        let mut summary_view = View::from(&summary);
-        details.add_child_view(Some(&mut summary_view));
-        layout.set_flex_for_view(Some(&mut summary_view), 1);
+        details.add_child_view(Some(&mut View::from(&summary)));
+        let mut labels = Vec::with_capacity(MAX_IDENTITY_LINES);
+        for _ in 0..MAX_IDENTITY_LINES {
+            let mut delegate = AboutText::new();
+            let label = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
+            label.set_enabled(0);
+            label.set_focusable(0);
+            label.set_horizontal_alignment(HorizontalAlignment::LEFT);
+            label.set_font_list(Some(&CefString::from("Arial, 11px")));
+            label.set_visible(0);
+            details.add_child_view(Some(&mut View::from(&label)));
+            labels.push(label);
+        }
+        let site = Rc::new(SiteRows {
+            epoch: Cell::new(0),
+            labels: labels.try_into().ok()?,
+        });
         details.set_visible(0);
 
-        let mut button_delegate = AboutButton::new(details.clone());
+        let mut button_delegate = AboutButton::new(details.clone(), Rc::clone(&site), tabs);
         let button = label_button_create(
             Some(&mut button_delegate),
-            Some(&CefString::from("About Symul")),
+            Some(&CefString::from(ABOUT_CAPTION)),
         )?;
         button.set_id(ABOUT_BUTTON_ID);
         button.set_focusable(1);
-        button.set_accessible_name(Some(&CefString::from("About Symul")));
+        button.set_accessible_name(Some(&CefString::from(ABOUT_CAPTION)));
         window_row.add_child_view(Some(&mut View::from(&button)));
         Some(Self {
             button,
             details,
             summary,
+            site,
         })
     }
 
@@ -67,10 +111,15 @@ impl AboutDisclosure {
         menu.add_child_view(Some(&mut View::from(&self.details)));
     }
 
+    pub(super) fn clear_site_identity(&self) -> bool {
+        self.details.is_visible() != 0 && self.site.clear()
+    }
+
     pub(super) fn reset(&self) {
         self.details.set_visible(0);
+        self.site.clear();
         self.button
-            .set_accessible_name(Some(&CefString::from("About Symul")));
+            .set_accessible_name(Some(&CefString::from(ABOUT_CAPTION)));
     }
 
     pub(super) fn paint(&self, appearance: ChromeAppearance) {
@@ -87,6 +136,10 @@ impl AboutDisclosure {
             0xfff3effe
         };
         self.summary.set_text_color(ButtonState::DISABLED, text);
+        for label in &self.site.labels {
+            appearance.apply_tab(label, false);
+            label.set_text_color(ButtonState::DISABLED, text);
+        }
     }
 }
 
@@ -106,6 +159,8 @@ wrap_button_delegate! {
     struct AboutButton {
         // This sibling does not retain a Button, Window, or menu delegate.
         details: Panel,
+        site: Rc<SiteRows>,
+        tabs: Weak<Tabs>,
     }
 
     impl ViewDelegate {
@@ -140,9 +195,43 @@ wrap_button_delegate! {
             }
 
             let opening = self.details.is_visible() == 0;
-            let accessible_name = if opening { STATUS_TEXT } else { "About Symul" };
+            self.site.clear();
+            let epoch = self.site.epoch.get();
+            let accessible_name = if opening { STATUS_TEXT } else { ABOUT_CAPTION };
             self.details.set_visible(i32::from(opening));
             button.set_accessible_name(Some(&CefString::from(accessible_name)));
+            if opening
+                && epoch != u64::MAX
+                && let Some(tabs) = self.tabs.upgrade()
+                && let Some(snapshot) = tabs.page_info(&window)
+            {
+                // Prepare hidden labels, then check the same exact receipt and
+                // presentation again before showing anything. A navigation,
+                // tab switch, menu close or active-window change retires epoch.
+                let lines = snapshot.identity.lines();
+                let mut count = 0;
+                for (label, line) in self.site.labels.iter().zip(lines) {
+                    let line = CefString::from(line.as_str());
+                    label.set_text(Some(&line));
+                    label.set_accessible_name(Some(&line));
+                    count += 1;
+                }
+                if self.site.epoch.get() == epoch
+                    && menu.is_drawn() != 0
+                    && self.details.is_drawn() != 0
+                    && tabs.page_info(&window).as_ref() == Some(&snapshot)
+                    && self.site.epoch.get() == epoch
+                {
+                    for label in &self.site.labels[..count] {
+                        if self.site.epoch.get() != epoch {
+                            break;
+                        }
+                        label.set_visible(1);
+                    }
+                } else {
+                    self.site.clear();
+                }
+            }
             window.layout();
         }
     }

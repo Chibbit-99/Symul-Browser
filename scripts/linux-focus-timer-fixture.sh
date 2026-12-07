@@ -207,14 +207,14 @@ probe() {
   else
     return 1
   fi
-  timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
+  timeout -k 1s 6s python3 - "$@" "$version" "$surface" "$port" 2>"$scratch/paint.log" <<'PROBE'
 from collections import Counter
 import ctypes as c
 import re
 import subprocess
 import sys
 
-surface, version = sys.argv.pop(), sys.argv.pop()
+port, surface, version = sys.argv.pop(), sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
 if expected_width not in (320, 431, 432) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
@@ -321,7 +321,7 @@ def expect_label(left, top, wide, tall, label):
         )
     return hit
 
-def about_caption(crop):
+def about_caption(crop, expected):
     # The stock disclosure is a disabled, left-aligned full-row label. Use its
     # existing full-row contrast witness instead of a centered button ink box.
     gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
@@ -344,7 +344,7 @@ def about_caption(crop):
         input=header + b"".join(raster), stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL, check=True, timeout=3)
     words = lambda value: re.findall(r"[a-z0-9]+", value.casefold())
-    expected = words(f"Symul {version} Linux developer preview")
+    expected = words(expected)
     actual = words(completed.stdout.decode("utf-8"))
     if actual != expected:
         raise SystemExit(
@@ -410,7 +410,8 @@ try:
             raise SystemExit("invalid exact compact baseline")
         if mode in ("entry", "no-entry", "about-button", "about-open"):
             if mode == "about-open":
-                if not 132 <= edge-base <= 136 or expected_width not in (320, 431):
+                disclosure = edge-base
+                if not (132 <= disclosure <= 136 or 160 <= disclosure <= 164) or expected_width not in (320, 431):
                     raise SystemExit("stock About disclosure has wrong compact height")
             elif edge != base+102:
                 raise SystemExit(f"stock Menu edge mismatch at exact width {expected_width}: {edge-base}")
@@ -430,9 +431,13 @@ try:
             elif mode == "about-button":
                 # Native About spans x126..237, y=base+3..base+32.
                 # Only its interior can contain the centered button caption.
-                print(*expect_label(131, base+7, 102, 22, "aboutsymul"))
+                print(*expect_label(131, base+7, 102, 22, "pageappinfo"))
             else:
-                about_caption(pixels(8, edge-31, 304, 28))
+                site_visible = disclosure >= 160
+                about_caption(pixels(8, edge-31-28*site_visible, 304, 28),
+                              f"Symul {version} Linux developer preview")
+                if site_visible:
+                    about_caption(pixels(8, edge-31, 304, 28), f"HTTP address: 127.0.0.1:{port}")
         else:
             if expected_width != 432 or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")

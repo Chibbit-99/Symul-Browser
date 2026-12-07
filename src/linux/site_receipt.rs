@@ -6,6 +6,69 @@ use url::Url;
 
 const MAX_TOKEN_BYTES: usize = 256;
 const MAX_DOCUMENT_BYTES: usize = 8 * 1024;
+const FIRST_AUTHORITY_COLUMNS: usize = 18;
+const LATER_AUTHORITY_COLUMNS: usize = 24;
+pub(super) const MAX_IDENTITY_LINES: usize = 4;
+const MAX_AUTHORITY_BYTES: usize =
+    FIRST_AUTHORITY_COLUMNS + (MAX_IDENTITY_LINES - 1) * LATER_AUTHORITY_COLUMNS;
+
+/// Read-only browser chrome projection. No full URL, credentials or TLS verdict.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PageIdentity {
+    protocol: &'static str,
+    authority: String,
+}
+
+impl PageIdentity {
+    pub(super) fn lines(&self) -> impl Iterator<Item = String> + '_ {
+        let split = self.authority.len().min(FIRST_AUTHORITY_COLUMNS);
+        let (first, rest) = self.authority.split_at(split);
+        std::iter::once(format!("{} address: {first}", self.protocol)).chain(
+            rest.as_bytes().chunks(LATER_AUTHORITY_COLUMNS).map(|line| {
+                // Only a bounded ASCII authority can construct this projection.
+                std::str::from_utf8(line)
+                    .expect("ASCII authority")
+                    .to_owned()
+            }),
+        )
+    }
+}
+
+fn page_identity(raw: &str) -> Option<PageIdentity> {
+    if raw.len() > MAX_DOCUMENT_BYTES || raw.chars().any(char::is_control) || raw.contains('\\') {
+        return None;
+    }
+    // Examine the original authority; the URL serializer can drop an empty
+    // userinfo marker. Percent-encoded authorities are not admitted either.
+    let (_, after_scheme) = raw.split_once("://")?;
+    let raw_authority = after_scheme.split(['/', '?', '#']).next()?;
+    if raw_authority.is_empty() || raw_authority.contains(['@', '%']) {
+        return None;
+    }
+    let url = Url::parse(raw).ok()?;
+    let protocol = match url.scheme() {
+        "http" => "HTTP",
+        "https" => "HTTPS",
+        _ => return None,
+    };
+    if !url.username().is_empty() || url.password().is_some() {
+        return None;
+    }
+    let host = url.host_str()?;
+    // Keep the complete canonical ASCII hostname (IDNA is not decoded for UI).
+    let authority = url
+        .port()
+        .map_or_else(|| host.to_owned(), |port| format!("{host}:{port}"));
+    (!authority.is_empty()
+        && authority.len() <= MAX_AUTHORITY_BYTES
+        && authority.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'_' | b':' | b'[' | b']')
+        }))
+    .then_some(PageIdentity {
+        protocol,
+        authority,
+    })
+}
 
 type Token = String;
 
@@ -87,6 +150,19 @@ impl Receipt {
             } else {
                 None
             }
+        })
+    }
+
+    /// Exposes only formatted identity for this settled, non-POST live entry.
+    /// The same receipt also governs cases where navigation replay is allowed,
+    /// but this path has no navigation, fetch, permissions or TLS assertion.
+    pub(super) fn with_page_identity<T>(
+        &self,
+        browser: &Browser,
+        accept: impl FnOnce(u64, PageIdentity) -> Option<T>,
+    ) -> Option<T> {
+        self.with_completed_non_post_address(browser, |revision, uri| {
+            accept(revision, page_identity(uri)?)
         })
     }
 
@@ -457,5 +533,75 @@ mod tests {
             assert!(!successful_status(status));
         }
         assert!(successful_status(200));
+    }
+}
+
+// Projection tests operate on caller-supplied representations, not browser state.
+#[cfg(test)]
+mod page_identity_tests {
+    use super::*;
+
+    #[test]
+    fn reports_only_protocol_canonical_host_and_nondefault_port() {
+        for (url, line) in [
+            (
+                "http://Example.test:80/path?secret=x#hidden",
+                "HTTP address: example.test",
+            ),
+            (
+                "https://EXAMPLE.test:443/path?secret=x#hidden",
+                "HTTPS address: example.test",
+            ),
+            (
+                "https://example.test:8443/path",
+                "HTTPS address: example.test:8443",
+            ),
+            ("http://[::1]:8000/ignored", "HTTP address: [::1]:8000"),
+        ] {
+            let identity = page_identity(url).unwrap();
+            assert_eq!(identity.lines().collect::<Vec<_>>(), [line]);
+        }
+    }
+
+    #[test]
+    fn rejects_undeclared_and_encoded_authorities() {
+        for url in [
+            "http://name:secret@example.test/",
+            "https://@example.test/",
+            "https://%61@example.test/",
+            "https://%65xample.test/",
+            "https://example.test\\@other.test/",
+            "https:///example.test/",
+            "https://example.test/\nsecret",
+            "chrome-error://chromewebdata/",
+            "data:text/html,hi",
+            "file:///tmp/local",
+        ] {
+            assert!(page_identity(url).is_none(), "{url}");
+        }
+    }
+
+    #[test]
+    fn wraps_without_dropping_or_revealing_any_extra_address_bytes() {
+        let host = format!("{}.{}.example.test", "a".repeat(38), "b".repeat(27));
+        let info = page_identity(&format!("https://{host}:8443/hidden")).unwrap();
+        let lines = info.lines().collect::<Vec<_>>();
+        assert_eq!(lines.len(), MAX_IDENTITY_LINES);
+        assert_eq!(
+            lines[0].strip_prefix("HTTPS address: ").unwrap().len(),
+            FIRST_AUTHORITY_COLUMNS
+        );
+        assert!(
+            lines[1..]
+                .iter()
+                .all(|line| line.len() <= LATER_AUTHORITY_COLUMNS)
+        );
+        assert_eq!(lines.join(""), format!("HTTPS address: {host}:8443"));
+        let too_long = format!(
+            "https://{}.{}.example.test/",
+            "a".repeat(55),
+            "b".repeat(55)
+        );
+        assert!(page_identity(&too_long).is_none());
     }
 }

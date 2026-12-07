@@ -301,7 +301,7 @@ impl AppMenu {
         )?;
         new_window.set_enabled(0);
         window_row.add_child_view(Some(&mut View::from(&new_window)));
-        let about = AboutDisclosure::build(&window_row)?;
+        let about = AboutDisclosure::build(&window_row, tabs.clone())?;
         let audio_target = Rc::new(Cell::new(None));
         let mut audio_delegate = PageAudioButton::new(tabs.clone(), Rc::clone(&audio_target));
         let page_audio =
@@ -400,6 +400,12 @@ impl AppMenu {
             self.concept_trigger.request_focus();
         } else {
             self.trigger.request_focus();
+        }
+    }
+
+    pub(super) fn clear_site_identity(&self, window: &Window) {
+        if self.about.clear_site_identity() {
+            window.layout();
         }
     }
 

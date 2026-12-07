@@ -143,14 +143,15 @@ only_browser_window() {
 
 probe() {
   owned "$1" || return 1
-  timeout -k 1s 5s python3 - "$1" "$2" "${3:-edge}" "$version" <<'PROBE'
+  timeout -k 1s 5s python3 - "$1" "$2" "${3:-edge}" "$version" "${menu_top:-0}" "$port" <<'PROBE'
 import ctypes as ct
 import re
 import subprocess
 import sys
 
 xid, wide = map(int, sys.argv[1:3])
-mode, version = sys.argv[3:5]
+mode, version, menu_edge, port = sys.argv[3:7]
+menu_edge = int(menu_edge)
 x = ct.CDLL("libX11.so.6")
 ptr, wid, num, unsigned = ct.c_void_p, ct.c_ulong, ct.c_int, ct.c_uint
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [ct.c_char_p], ptr
@@ -222,32 +223,45 @@ try:
     if mode != "version" or edge < 160:
         raise SystemExit(1)
 
-    # Sample only the extra native row above the measured web-content edge.
-    crop = pixels(8, edge - 31, 304, 28)
+    # Keep the exact old 28px About crop; a verified site adds one 28px
+    # row after it. Neither startup receipt fallback nor an extra row may
+    # hide or alter the package-version assertion.
+    disclosure = edge - menu_edge
+    if not (30 <= disclosure <= 34 or 58 <= disclosure <= 62):
+        raise SystemExit(1)
+    site_visible = disclosure >= 58
+    crop = pixels(8, edge - 31 - 28 * site_visible, 304, 28)
+    identity = pixels(8, edge - 31, 304, 28) if site_visible else None
 finally:
     x.XCloseDisplay(display)
 
-gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
-        for row in crop]
-values = sorted(value for row in gray for value in row)
-low, high = values[len(values) // 200], values[len(values) * 3 // 4]
-if high - low < 32:
+def caption(crop):
+    gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
+            for row in crop]
+    values = sorted(value for row in gray for value in row)
+    low, high = values[len(values) // 200], values[len(values) * 3 // 4]
+    if high - low < 32:
+        raise SystemExit(1)
+    scale, pad = 4, 16
+    out_width = len(gray[0]) * scale + 2 * pad
+    raster = [b"\xff" * out_width] * pad
+    for row in gray:
+        samples = bytes(max(0, min(255, (value-low)*255//(high-low))) for value in row)
+        expanded = b"\xff" * pad + b"".join(bytes([value]) * scale for value in samples) + b"\xff" * pad
+        raster.extend([expanded] * scale)
+    raster.extend([b"\xff" * out_width] * pad)
+    header = f"P5\n{out_width} {len(raster)}\n255\n".encode("ascii")
+    completed = subprocess.run(
+        ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+        input=header + b"".join(raster), stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, check=True, timeout=3)
+    words = lambda value: re.findall(r"[a-z0-9]+", value.casefold())
+    return words(completed.stdout.decode("utf-8"))
+
+expected = re.findall(r"[a-z0-9]+", f"Symul {version} Linux developer preview".casefold())
+if caption(crop) != expected:
     raise SystemExit(1)
-scale, pad = 4, 16
-out_width = len(gray[0]) * scale + 2 * pad
-raster = [b"\xff" * out_width] * pad
-for row in gray:
-    samples = bytes(max(0, min(255, (value-low)*255//(high-low))) for value in row)
-    expanded = b"\xff" * pad + b"".join(bytes([value]) * scale for value in samples) + b"\xff" * pad
-    raster.extend([expanded] * scale)
-raster.extend([b"\xff" * out_width] * pad)
-header = f"P5\n{out_width} {len(raster)}\n255\n".encode("ascii")
-completed = subprocess.run(
-    ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
-    input=header + b"".join(raster), stdout=subprocess.PIPE,
-    stderr=subprocess.DEVNULL, check=True, timeout=3)
-words = lambda value: re.findall(r"[a-z0-9]+", value.casefold())
-if words(completed.stdout.decode("utf-8")) != words(f"Symul {version} Linux developer preview"):
+if identity is not None and caption(identity) != ["http", "address", "127", "0", "0", "1", port]:
     raise SystemExit(1)
 print(edge)
 PROBE
@@ -267,7 +281,8 @@ stock_menu() {
 }
 about_now() {
   about_top=$(probe "$wid" "$width" version 2>/dev/null) &&
-    (( about_top - menu_top >= 30 && about_top - menu_top <= 34 ))
+    (( (about_top - menu_top >= 30 && about_top - menu_top <= 34) ||
+       (about_top - menu_top >= 58 && about_top - menu_top <= 62) ))
 }
 new_window_gone() { ! xdo getwindowgeometry "$new_window" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
