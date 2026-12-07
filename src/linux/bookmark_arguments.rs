@@ -443,8 +443,7 @@ mod tests {
             ),
         ] {
             let mut launch = LaunchArguments::split(
-                strings(&["symul", "--type=renderer"])
-                    .chain(strings(arguments)),
+                strings(&["symul", "--type=renderer"]).chain(strings(arguments)),
             )
             .unwrap();
             assert_eq!(launch.take_bookmark_create(), Err(error));
