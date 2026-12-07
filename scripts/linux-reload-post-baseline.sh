@@ -455,6 +455,94 @@ settled_committed_deck() {
   return 1
 }
 
+# Temporary native seam diagnosis only. Scan two bounded strips in the
+# exact fixture XID; never report pixels, text, arbitrary colors or captures.
+post_rail_trace() {
+  local label=$1 previous_title=$2
+  [[ "$label" == before-toolbar || "$label" == after-toolbar ]] ||
+    fail 'Unrecognized POST rail diagnostic phase.'
+  guard_committed_frame "$previous_title"
+  if ! timeout -k 1s 3s python3 - "$window" "$committed_page_top" "$label" <<'PY'
+import ctypes as c
+import sys
+
+xid_value, edge = map(int, sys.argv[1:3])
+phase = sys.argv[3]
+if not 38 <= edge <= 210 or phase not in ("before-toolbar", "after-toolbar"):
+    raise SystemExit("invalid POST seam bounds")
+x = c.CDLL("libX11.so.6")
+p, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], p
+x.XCloseDisplay.argtypes = [p]
+x.XGetInputFocus.argtypes = [p, c.POINTER(wid), c.POINTER(i)]
+x.XGetGeometry.argtypes = [
+    p, wid, c.POINTER(wid), c.POINTER(i), c.POINTER(i),
+    c.POINTER(u), c.POINTER(u), c.POINTER(u), c.POINTER(u),
+]
+x.XQueryPointer.argtypes = [
+    p, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(i), c.POINTER(i),
+    c.POINTER(i), c.POINTER(i), c.POINTER(u),
+]
+x.XGetImage.argtypes, x.XGetImage.restype = [p, wid, i, i, u, u, wid, i], p
+x.XGetPixel.argtypes, x.XGetPixel.restype = [p, i, i], wid
+x.XDestroyImage.argtypes = [p]
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("private POST display unavailable")
+try:
+    root, gx, gy, w, h, border, depth = wid(), i(), i(), u(), u(), u(), u()
+    if (not x.XGetGeometry(display, xid_value,
+                           *(c.byref(v) for v in (root, gx, gy, w, h, border, depth)))
+            or (w.value, h.value, depth.value) != (1000, 620, 24)):
+        raise SystemExit("the exact POST client geometry changed")
+
+    def same_focus():
+        focused, revert = wid(), i()
+        return (x.XGetInputFocus(display, c.byref(focused), c.byref(revert))
+                and focused.value == xid_value)
+
+    if not same_focus():
+        raise SystemExit("POST seam scan requires the original raw focus")
+    child, rx, ry, wx, wy, mask = wid(), i(), i(), i(), i(), u()
+    pointed = x.XQueryPointer(display, xid_value, c.byref(root), c.byref(child),
+                              *(c.byref(v) for v in (rx, ry, wx, wy, mask)))
+    target = "other"
+    if pointed and child.value == 0:
+        if (wx.value, wy.value) == (96, 59):
+            target = "reload-hit"
+        elif (wx.value, wy.value) == (598, edge + 120):
+            target = "committed-focus-patch"
+    columns = (4, 160, 164, 166, 167, 168, 169, 172)
+    classes = {0xdee1e6: "L", 0x1f1f23: "D", 0x1d7358: "P",
+               0x0b57d0: "F", 0xffffff: "W"}
+    stripes = []
+    for top in (edge + 12, h.value - 12):
+        # Exact left reference and both sides of the seam on one X image.
+        image = x.XGetImage(display, xid_value, 4, top, 169, 8, wid(-1), 2)
+        if not image:
+            raise SystemExit("owned POST seam paint unavailable")
+        try:
+            stripes.append(",".join(
+                "".join(classes.get(x.XGetPixel(image, xx - 4, yy) & 0xffffff, "?")
+                        for yy in range(8))
+                for xx in columns
+            ))
+        finally:
+            x.XDestroyImage(image)
+    if not same_focus():
+        raise SystemExit("POST seam scan lost the original raw focus")
+    print(f"POST_RAIL_TRACE phase={phase} edge={edge} pointer={target} "
+          f"columns=4,160,164,166,167,168,169,172 top={stripes[0]} bottom={stripes[1]} "
+          "legend=L:light-rail,D:dark-rail,P:fixture-page,F:focus,W:white,?:other")
+finally:
+    x.XCloseDisplay(display)
+PY
+  then
+    fail 'Could not inspect the exact owned POST seam.'
+  fi
+  guard_committed_frame "$previous_title"
+}
+
 # Fail closed if a dialog, foreign focus, untrusted command path, or any
 # possible repost is observed. Never send Enter or any confirmation input.
 witness_no_repost() {
@@ -462,6 +550,9 @@ witness_no_repost() {
   if ! settled_committed_deck "$previous_title"; then
     post_deck_failure
     post_guard_snapshot deck
+    if [[ "$marker" == Toolbar ]]; then
+      post_rail_trace after-toolbar "$previous_title"
+    fi
     fail 'Could not address the real committed content.'
   fi
   guard_committed_frame "$previous_title"
@@ -488,6 +579,17 @@ witness_no_repost() {
   done
   fail 'POST_GUARD_NO_STABLE_DOCUMENT_RECEIPT; no dialog confirmation attempted.'
 }
+
+phase='native POST seam before toolbar Reload'
+post_rail_trace before-toolbar Before
+if ! deck_ready observation; then
+  post_deck_failure
+  post_guard_snapshot before-toolbar
+  fail 'The exact committed seam was already unavailable before Reload.'
+fi
+guard_committed_frame Before
+[[ "$page_top" == "$committed_page_top" && "$page_height" == "$committed_page_height" ]] ||
+  fail 'The committed viewport moved before toolbar Reload.'
 
 phase='normal native toolbar Reload on committed POST'
 click 96 59 && witness_no_repost Before Toolbar k
