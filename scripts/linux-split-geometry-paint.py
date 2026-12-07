@@ -59,11 +59,27 @@ def main():
             raise SystemExit("first fixture page has not painted")
         if deck_left:
             rail_pixels = sample(deck_left - 4, edge, 4, 10)
+            page_pixels = sample(deck_left, edge, 4, 10)
             rail_color = rail_pixels[0][0]
-            if (rail_color not in RAIL_COLORS
-                    or any(pixel != rail_color for row in rail_pixels for pixel in row)
-                    or any(pixel != GREEN for row in sample(deck_left, edge, 4, 10) for pixel in row)):
-                raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
+            rail_ok = (rail_color in RAIL_COLORS
+                       and all(pixel == rail_color for row in rail_pixels for pixel in row))
+            page_ok = all(pixel == GREEN for row in page_pixels for pixel in row)
+            if not (rail_ok and page_ok):
+                # Bounded synthetic pixels only. Distinguish a rail-edge
+                # paint failure from a plausible one-pixel page border.
+                def spans(row):
+                    return [(f"{color:06x}", sum(1 for _ in run))
+                            for color, run in groupby(row)][:8]
+
+                seam = [(row, spans(sample(deck_left - 8, row, 16, 1)[0]))
+                        for row in (edge, edge + 4, edge + 9, edge + 16, tall - 12)]
+                deck = spans(sample(deck_left, edge + 16, deck_width, 1)[0])
+                raise SystemExit(
+                    f"split fixture rail and live deck do not meet at the exact seam; "
+                    f"client={wide}x{tall} deck_left={deck_left} edge={edge} "
+                    f"rail_ok={rail_ok} page_ok={page_ok} seam_from_x{deck_left - 8}={seam} "
+                    f"interior_deck={deck}"
+                )
         if len(sys.argv) == 3:
             if sys.argv[2] != "edge":
                 raise SystemExit("unexpected split edge operation")
