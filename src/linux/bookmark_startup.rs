@@ -4,7 +4,8 @@ use std::path::Path;
 
 use symul_bookmark_store::{Record, Snapshot, linux_read::OwnedBookmarkDirectory};
 
-const MAX_VISIBLE_TITLES: usize = 8;
+// Keep a fixed sanitized sample, not a full bookmark-library index.
+const MAX_PREVIEW_TITLES: usize = 32;
 const MAX_TITLE_CHARS: usize = 72;
 const UNTITLED: &str = "Untitled bookmark";
 
@@ -26,13 +27,13 @@ pub(super) fn load_preview(directory: Option<&Path>) -> Option<BookmarkPreview> 
 
 fn project(snapshot: &Snapshot) -> BookmarkPreview {
     let mut total = 0;
-    let mut titles = Vec::with_capacity(MAX_VISIBLE_TITLES);
+    let mut titles = Vec::with_capacity(MAX_PREVIEW_TITLES);
     for record in snapshot.records() {
         let Record::Link { title, .. } = record else {
             continue;
         };
         total += 1;
-        if titles.len() < MAX_VISIBLE_TITLES {
+        if titles.len() < MAX_PREVIEW_TITLES {
             titles.push(display_title(title));
         }
     }
@@ -123,7 +124,7 @@ mod tests {
             order: 0,
             title: "Folder must not appear".into(),
         };
-        let rows = (0..12).rev().map(|order| Record::Link {
+        let rows = (0..40).rev().map(|order| Record::Link {
             id: u64::from(order) + 1,
             parent: Some(50),
             order,
@@ -140,10 +141,10 @@ mod tests {
         let BookmarkPreview::Ready { titles, total } = preview else {
             panic!("the synthetic bookmark store was not available");
         };
-        assert_eq!(total, 12);
+        assert_eq!(total, 40);
         assert_eq!(
             titles,
-            (0..8)
+            (0..32)
                 .map(|order| format!("Étiquette {order}"))
                 .collect::<Vec<_>>()
         );

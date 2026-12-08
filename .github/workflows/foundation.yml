@@ -80,7 +80,10 @@ jobs:
           env LD_PRELOAD="${libraries[0]}" "$native_test"
           # Check the scoped audio shortcut against two real browser windows.
           xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-picker-background-audio-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-rail-hover-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-rail-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --toolbar
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-extensions-viewport-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 132 59
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-downloads-panel-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 96 59
           # Exercise both themes and physical navigation before the broader browser fixtures.
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-glyphs-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-menu-glyph-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
@@ -119,6 +122,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-picker-new-tab-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-picker-endpoints-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-about-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-about-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           fullscreen_json="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"
           fullscreen_test="$(printf '%s\n' "$fullscreen_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-fullscreen-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-window-fullscreen-fixture.sh "$fullscreen_test" "${libraries[0]}"
@@ -146,7 +150,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-close-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-new-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-replace-query-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --paging
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-first-bookmark-save-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --held-confirm
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-calculator-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"

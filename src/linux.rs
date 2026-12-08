@@ -20,9 +20,11 @@ mod bookmark_create_intent;
 mod bookmark_create_worker;
 mod bookmark_save_panel;
 mod bookmark_startup;
+mod built_in_extensions;
 mod closed_pages;
 mod concept_titlebar;
 mod content_deck;
+mod downloads_panel;
 mod find_bar;
 mod focus_owner;
 mod focus_timer;
@@ -253,9 +255,17 @@ wrap_browser_process_handler! {
 
 #[cfg(not(test))]
 wrap_browser_view_delegate! {
-    struct PageViewStyle {}
+    struct PageViewStyle {
+        tabs: Weak<Tabs>,
+    }
 
-    impl ViewDelegate {}
+    impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, _new_bounds: Option<&Rect>) {
+            if let (Some(tabs), Some(view)) = (self.tabs.upgrade(), view) {
+                tabs.toolbar_content_layout(view);
+            }
+        }
+    }
     impl BrowserViewDelegate {
         fn browser_runtime_style(&self) -> RuntimeStyle {
             RuntimeStyle::ALLOY
@@ -265,9 +275,17 @@ wrap_browser_view_delegate! {
 
 #[cfg(test)]
 wrap_browser_view_delegate! {
-    struct PageViewStyle {}
+    struct PageViewStyle {
+        tabs: Weak<Tabs>,
+    }
 
     impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, _new_bounds: Option<&Rect>) {
+            if let (Some(tabs), Some(view)) = (self.tabs.upgrade(), view) {
+                tabs.toolbar_content_layout(view);
+            }
+        }
+
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             split_geometry_fixture::page_preferred_size().unwrap_or_default()
         }
@@ -355,6 +373,7 @@ wrap_window_delegate! {
                 return 1;
             }
             i32::from(if command == navigation::FOCUS_ADDRESS {
+                self.tabs.dismiss_toolbar_panels(window);
                 self.tabs.dismiss_focus_timer(window);
                 self.tabs.dismiss_history(false);
                 self.tabs.dismiss_menu(window);
@@ -400,12 +419,17 @@ wrap_window_delegate! {
                 self.tabs.dismiss_history(false);
                 if let Some(window) = window.as_deref() {
                     self.tabs.revoke_open_page_copy(window);
+                    self.tabs.dismiss_toolbar_panels(window);
+                    self.tabs.dismiss_toolbar_bookmark(window);
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
                     self.tabs.dismiss_bookmark_create_review(window);
                     self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);
                 }
+            }
+            if let Some(window) = window {
+                self.tabs.sync_toolbar(window);
             }
         }
 

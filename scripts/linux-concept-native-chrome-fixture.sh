@@ -485,7 +485,8 @@ try:
                 raise SystemExit(f"minimum row {ordinal+1} lacks its visible caption interior: {tall}")
             # A complete, contained glyph defines the physical hit; don't
             # capture pixels below the actual 300px client.
-            print(*word_box(pixels(10, top+2, 122, tall), 10, top+2, label))
+            # Keep the same right edge; exclude the neutral mark at x16..31.
+            print(*word_box(pixels(34, top+2, 98, tall), 34, top+2, label))
         if mode == "minimum-focus-trace":
             action = sys.argv[4]
             if action not in ("select", "close"):
@@ -516,7 +517,7 @@ try:
             if not 0 <= ordinal < 3 or not re.fullmatch("[a-z]{1,24}", label):
                 raise SystemExit("invalid synthetic row")
             top = edge+8+36*ordinal
-            print(*word_box(pixels(10, top+2, 122, 28), 10, top+2, label))
+            print(*word_box(pixels(34, top+2, 98, 28), 34, top+2, label))
         if mode == "menu" and not 178 <= edge <= 196:
             raise SystemExit(f"right toolbar Menu did not reach its painted bound: edge={edge}")
         if mode == "picker":
@@ -644,7 +645,7 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
   done
 
   phase='measured sixth pointer selection without a reload'
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
+  key "$primary" ctrl+l Tab Tab Tab Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
     requests_exact && wait_for 8 minimum_row 5 foxpage ||
     diagnostic_failure 'Could not focus a different tab and read its sixth mounted neighbor.'
   at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
@@ -656,7 +657,7 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
 
   phase='keyboard baseline switches from Fox to Alpha'
   minimum_title 'Fox Page' && requests_exact &&
-    key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
+    key "$primary" ctrl+l Tab Tab Tab Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
     diagnostic_failure 'The trusted baseline shortcut did not establish Alpha and the exact ledger.'
   phase='physical keyboard traversal to sixth select without activating'
   minimum_tab_until_focus select 'Alpha Page' ||
@@ -724,7 +725,7 @@ done
 phase='actual rail click and keyboard select existing views without a reload'
 wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_y" &&
   wait_for 8 title "$primary" 'Beta Page' && requests_exact &&
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 title "$primary" 'Alpha Page' &&
+  key "$primary" ctrl+l Tab Tab Tab Tab Tab space && wait_for 8 title "$primary" 'Alpha Page' &&
   requests_exact || fail 'Native vertical row keyboard/pointer selection changed the request ledger or owner.'
 
 phase='wide Alpha paint before physical Menu press'
