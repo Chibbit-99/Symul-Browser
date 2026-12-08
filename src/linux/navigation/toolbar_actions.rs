@@ -614,12 +614,13 @@ fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Opt
 }
 
 fn blend_color(base: u32, ink: u32, mix: u32) -> u32 {
-    let channel = |shift| {
+    let channel = |shift: u32| -> u32 {
         let from = (base >> shift) & 255_u32;
         let toward = (ink >> shift) & 255_u32;
-        ((from * (100 - mix) + toward * mix + 50) / 100) << shift
+        let weighted = from * (100_u32 - mix) + toward * mix + 50_u32;
+        (weighted / 100_u32) << shift
     };
-    0xff00_0000 | channel(16) | channel(8) | channel(0)
+    0xff00_0000_u32 | channel(16) | channel(8) | channel(0)
 }
 
 fn glyph(action: Action, point: (f32, f32)) -> bool {
