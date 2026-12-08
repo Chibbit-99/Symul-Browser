@@ -73,6 +73,19 @@ impl AboutDisclosure {
             .set_accessible_name(Some(&CefString::from("About Symul")));
     }
 
+    pub(super) fn show_from_toolbar(&self, window: &Window) -> bool {
+        let button = Button::from(&self.button);
+        if !owns(window, &button, &self.details) {
+            return false;
+        }
+        present(window, &button, &self.details, true);
+        if !owns(window, &button, &self.details) {
+            return false;
+        }
+        button.request_focus();
+        button.has_focus() != 0 && owns(window, &button, &self.details)
+    }
+
     pub(super) fn paint(&self, appearance: ChromeAppearance) {
         appearance.apply_tab(&self.button, false);
         appearance.apply_tab_strip(&self.details);
@@ -88,6 +101,47 @@ impl AboutDisclosure {
         };
         self.summary.set_text_color(ButtonState::DISABLED, text);
     }
+}
+
+fn owns(window: &Window, button: &Button, details: &Panel) -> bool {
+    if currently_on(ThreadId::UI) == 0
+        || window.is_valid() == 0
+        || window.is_closed() != 0
+        || window.is_active() == 0
+        || button.is_valid() == 0
+        || button.is_enabled() == 0
+        || button.is_drawn() == 0
+    {
+        return false;
+    }
+    let mut own_window = View::from(window);
+    let Some(projected) = window.view_for_id(ABOUT_BUTTON_ID) else {
+        return false;
+    };
+    let Some(menu) = window.view_for_id(PANEL_ID) else {
+        return false;
+    };
+    let Some(mut details_parent) = details.parent_view() else {
+        return false;
+    };
+    let Some(mut row_parent) = button.parent_view().and_then(|row| row.parent_view()) else {
+        return false;
+    };
+    menu.is_visible() != 0
+        && menu.is_drawn() != 0
+        && button
+            .window()
+            .is_some_and(|actual| actual.is_same(Some(&mut own_window)) != 0)
+        && projected.is_same(Some(&mut View::from(button))) != 0
+        && menu.is_same(Some(&mut details_parent)) != 0
+        && menu.is_same(Some(&mut row_parent)) != 0
+}
+
+fn present(window: &Window, button: &Button, details: &Panel, opening: bool) {
+    let accessible_name = if opening { STATUS_TEXT } else { "About Symul" };
+    details.set_visible(i32::from(opening));
+    button.set_accessible_name(Some(&CefString::from(accessible_name)));
+    window.layout();
 }
 
 wrap_button_delegate! {
@@ -116,34 +170,17 @@ wrap_button_delegate! {
 
     impl ButtonDelegate {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
-            let Some(button) = button else { return };
-            if currently_on(ThreadId::UI) == 0 || button.is_valid() == 0 || button.is_enabled() == 0 {
-                return;
-            }
-            let Some(window) = button.window() else { return };
-            if window.is_valid() == 0 || window.is_closed() != 0 || window.is_active() == 0 {
-                return;
-            }
-            let Some(projected) = window.view_for_id(ABOUT_BUTTON_ID) else { return };
-            let Some(menu) = window.view_for_id(PANEL_ID) else { return };
-            let Some(mut details_parent) = self.details.parent_view() else { return };
-            let Some(mut row_parent) = button.parent_view().and_then(|row| row.parent_view()) else {
-                return;
-            };
-            if menu.is_visible() == 0
-                || menu.is_drawn() == 0
-                || projected.is_same(Some(&mut View::from(&*button))) == 0
-                || menu.is_same(Some(&mut details_parent)) == 0
-                || menu.is_same(Some(&mut row_parent)) == 0
+            if let Some(button) = button
+                && let Some(window) = button.window()
+                && owns(&window, button, &self.details)
             {
-                return;
+                present(
+                    &window,
+                    button,
+                    &self.details,
+                    self.details.is_visible() == 0,
+                );
             }
-
-            let opening = self.details.is_visible() == 0;
-            let accessible_name = if opening { STATUS_TEXT } else { "About Symul" };
-            self.details.set_visible(i32::from(opening));
-            button.set_accessible_name(Some(&CefString::from(accessible_name)));
-            window.layout();
         }
     }
 }

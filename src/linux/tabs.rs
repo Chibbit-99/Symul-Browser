@@ -640,6 +640,37 @@ impl Tabs {
         }
     }
 
+    pub(super) fn open_about_from_toolbar(self: &Rc<Self>, window: &Window, source: &Button) {
+        let Some((owner, browser)) = self.normal_window_request_source(window) else {
+            return;
+        };
+        let owns_source = || {
+            navigation::owns_about_toolbar(window, source)
+                && self
+                    .normal_window_request_source(window)
+                    .is_some_and(|(current, id)| {
+                        owner.is_normal()
+                            && owner.owns(window)
+                            && Rc::ptr_eq(owner, current)
+                            && id == browser
+                    })
+        };
+        let Some(menu) = self.menu().filter(|_| owns_source()) else {
+            return;
+        };
+        let was_open = menu.is_open();
+        if !was_open {
+            // Use the existing narrow menu path for overlay cleanup.
+            self.app_menu_action(window, MenuAction::Toggle);
+        }
+        if owns_source() && menu.show_about_from_toolbar(window) {
+            return;
+        }
+        if !was_open {
+            menu.close(window, false);
+        }
+    }
+
     pub(super) fn bookmark_create_available(&self, window: &Window) -> bool {
         self.normal_window_request_source(window)
             .and_then(|(owner, _)| owner.bookmark_create_for(window))
@@ -3425,6 +3456,9 @@ impl Tabs {
             self.update_labels(window);
         }
         navigation::window_resized(window);
+        if let Some(menu) = self.menu() {
+            menu.dismiss_toolbar_about_below_breakpoint(window);
+        }
     }
 
     fn update_labels(&self, window: &Window) {

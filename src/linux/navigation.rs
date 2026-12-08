@@ -13,6 +13,8 @@ use symul_chrome::{TabId, TabMove};
 use symul_portable::calculator::{Calculation, MAX_INPUT_BYTES, calculate, claims_input};
 use url::Url;
 
+mod session_button;
+
 use super::{
     address_suggestions::Key as SuggestionKey,
     appearance::ConceptColors,
@@ -176,8 +178,12 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
         horizontal: 1,
         main_axis_alignment: AxisAlignment::END,
         cross_axis_alignment: AxisAlignment::CENTER,
+        between_child_spacing: 4,
         ..BoxLayoutSettings::default()
     }))?;
+    if let Some(about) = session_button::build(tabs.clone()) {
+        trailing.add_child_view(Some(&mut View::from(&about)));
+    }
     trailing.add_child_view(Some(&mut View::from(menu)));
     trailing.set_visible(0);
     toolbar.add_child_view(Some(&mut View::from(&trailing)));
@@ -190,6 +196,18 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
 
     window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
     Some(outer)
+}
+
+pub(super) fn owns_about_toolbar(window: &Window, source: &Button) -> bool {
+    session_button::owns(window, source)
+}
+
+pub(super) fn focus_about_toolbar(window: &Window) -> bool {
+    session_button::focus(window)
+}
+
+pub(super) fn fits_about_toolbar(window: &Window) -> bool {
+    Density::for_window(window) == Density::Concept
 }
 
 fn toolbar_layout(concept: bool) -> BoxLayoutSettings {

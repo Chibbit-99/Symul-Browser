@@ -725,7 +725,7 @@ done
 phase='actual rail click and keyboard select existing views without a reload'
 wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_y" &&
   wait_for 8 title "$primary" 'Beta Page' && requests_exact &&
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 title "$primary" 'Alpha Page' &&
+  key "$primary" ctrl+l Tab Tab Tab space && wait_for 8 title "$primary" 'Alpha Page' &&
   requests_exact || fail 'Native vertical row keyboard/pointer selection changed the request ledger or owner.'
 
 phase='wide Alpha paint before physical Menu press'

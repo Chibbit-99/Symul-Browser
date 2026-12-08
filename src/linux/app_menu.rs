@@ -12,7 +12,7 @@ use super::{
     appearance::{ChromeAppearance, ConceptColors},
     bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
     bookmark_startup::BookmarkPreview,
-    focus_timer, tab_audio,
+    focus_timer, navigation, tab_audio,
     tabs::{OpenPageTarget, Tabs},
 };
 
@@ -125,6 +125,7 @@ pub(super) struct AppMenu {
     tab_suggestions: LabelButton,
     new_window: LabelButton,
     about: AboutDisclosure,
+    about_toolbar_origin: Rc<Cell<bool>>,
     bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
     page_audio: LabelButton,
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
@@ -359,6 +360,7 @@ impl AppMenu {
             tab_suggestions,
             new_window,
             about,
+            about_toolbar_origin: Rc::default(),
             bookmarks: Rc::new(RefCell::new(None)),
             page_audio,
             audio_target,
@@ -425,6 +427,7 @@ impl AppMenu {
         };
         self.new_window
             .set_tooltip_text(Some(&CefString::from(hint)));
+        self.about_toolbar_origin.set(false);
         self.about.reset();
         let target = self
             .tabs
@@ -453,7 +456,22 @@ impl AppMenu {
         self.items[usize::from(!can_open_tab)].request_focus();
     }
 
+    pub(super) fn show_about_from_toolbar(&self, window: &Window) -> bool {
+        if !self.is_open() || !self.about.show_from_toolbar(window) {
+            return false;
+        }
+        self.about_toolbar_origin.set(true);
+        true
+    }
+
+    pub(super) fn dismiss_toolbar_about_below_breakpoint(&self, window: &Window) {
+        if self.about_toolbar_origin.get() && !navigation::fits_about_toolbar(window) {
+            self.close(window, true);
+        }
+    }
+
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        let from_about_toolbar = self.about_toolbar_origin.replace(false);
         // Also revoke any stale registration when the panel is already hidden.
         self.revoke_open_page_copy();
         window.remove_accelerator(CLOSE_MENU);
@@ -479,7 +497,7 @@ impl AppMenu {
         self.about.reset();
         self.paint();
         window.layout();
-        if restore_focus {
+        if restore_focus && (!from_about_toolbar || !navigation::focus_about_toolbar(window)) {
             self.focus_trigger();
         }
         true
