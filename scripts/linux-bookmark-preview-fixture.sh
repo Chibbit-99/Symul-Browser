@@ -719,14 +719,15 @@ show_labels() {
 
 show_pages() {
   local width base collapsed_edge page_edge control_y saved_stock="$stock_delta"
+  witness_width=320
+  witness_limit=510
   for width in 320 900; do
-    witness_width="$width"
-    witness_limit=510
     if (( width == 900 )); then
-      # Escape restores the actual closed client before the resize. The
-      # wide stock Menu has a different base height from the compact one.
+      # Keep the compact witness until Escape restores the closed client.
+      # The wide stock Menu has a different base height from the compact one.
       key_owned Escape
       settled_edge "$closed" "$closed" >/dev/null || fail 'Menu did not close before the wider view.'
+      witness_width="$width"
       owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
         fail 'Could not resize the exact owner for wide bookmark paging.'
       stock_delta="$stock_delta_wide"
