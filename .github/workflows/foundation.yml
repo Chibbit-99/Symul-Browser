@@ -88,6 +88,7 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-glyphs-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-menu-glyph-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --long-title-tooltip
           xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --minimum-six-behavior
           xvfb-run -a -s "-screen 0 2304x900x24 -nolisten tcp -dpi 96" bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 2304x900x24 -nolisten tcp -dpi 96" bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --stale-sibling

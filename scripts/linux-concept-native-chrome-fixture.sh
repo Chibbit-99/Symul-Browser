@@ -7,8 +7,10 @@ fail() { printf 'Concept chrome (%s): %s\n' "$phase" "$*" >&2; exit 1; }
 fixture_mode=wide
 if (( $# == 3 )) && [[ $3 == --minimum-six-behavior ]]; then
   fixture_mode=minimum-six-behavior
+elif (( $# == 3 )) && [[ $3 == --long-title-tooltip ]]; then
+  fixture_mode=long-title-tooltip
 elif (( $# != 2 )); then
-  fail 'Pass the ordinary Symul executable, exact pinned libcef.so, and optional --minimum-six-behavior.'
+  fail 'Pass Symul, exact libcef.so, and optional --minimum-six-behavior or --long-title-tooltip.'
 fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
@@ -169,6 +171,12 @@ lock = Lock()
 routes = {"/alpha": "Alpha Page", "/beta": "Beta Page", "/cedar": "Cedar Page"}
 if sys.argv[2] == "minimum-six-behavior":
     routes.update({"/delta": "Delta Page", "/echo": "Echo Page", "/fox": "Fox Page"})
+elif sys.argv[2] == "long-title-tooltip":
+    routes.clear()
+    routes.update({
+        "/alpha": "Local browser fixture with a very long title Amber",
+        "/beta": "Local browser fixture with a very long title Green",
+    })
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -187,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
 document.addEventListener("keydown", event => {{
     if (event.isTrusted && event.key === "k" && document.title === "Beta Page")
         document.title = "Beta Focus";
+    if (event.isTrusted && event.key === "k" &&
+        document.title === "Local browser fixture with a very long title Green")
+        document.title = "Local browser fixture with a very long title Violet";
 }});
 </script></body>""".encode("ascii")
         self.send_response(200 if title else 409)
@@ -246,8 +257,8 @@ d = x.XOpenDisplay(None)
 if not d:
     raise SystemExit("no dedicated display")
 
-def pixels(left, top, width, height):
-    img = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
+def pixels(left, top, width, height, window=xid):
+    img = x.XGetImage(d, window, left, top, width, height, wid(-1), 2)
     if not img:
         raise SystemExit("could not read exact synthetic pixels")
     try:
@@ -284,6 +295,54 @@ def word_box(rows, left, top, label):
             f"glyphs4x={lx},{ty},{rx},{by}"
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
+
+def tooltip_words(root, aim_x, aim_y):
+    # Linux tooltips may paint their own surface. Only on the authenticated
+    # fixture display, read a small root crop anchored to the owned control.
+    x.XTranslateCoordinates.argtypes = [
+        ptr, wid, wid, ii, ii, c.POINTER(ii), c.POINTER(ii), c.POINTER(wid)
+    ]
+    x.XTranslateCoordinates.restype = ii
+    rx, ry, child = ii(), ii(), wid()
+    if not x.XTranslateCoordinates(d, xid, root, aim_x, aim_y,
+                                    c.byref(rx), c.byref(ry), c.byref(child)):
+        raise SystemExit("missing tooltip anchor")
+    ww, hh, border, depth = uu(), uu(), uu(), uu()
+    gx, gy, unused = ii(), ii(), wid()
+    if not x.XGetGeometry(d, root, *(c.byref(v) for v in (unused, gx, gy, ww, hh, border, depth))):
+        raise SystemExit("missing fixture display bounds")
+    # Leave room for the complete title. Clicks and foreign-window fallbacks
+    # are never used by the classifier. OCR output and images are not logged.
+    left, top, width, height = rx.value, ry.value + 4, 482, 36
+    if not (0 <= left <= ww.value-width and 0 <= top <= hh.value-height and depth.value == 24):
+        raise SystemExit("tooltip crop outside fixture display")
+    rows = pixels(left, top, width, height, root)
+    scale = 4
+    ppm = f"P6\n{width*scale} {height*scale}\n255\n".encode("ascii") + b"".join(
+        bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
+        for row in rows
+    )
+    result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                            input=ppm, capture_output=True, timeout=3, check=True)
+    lines = {}
+    for line in result.stdout.decode().splitlines():
+        if len(fields := line.split("\t")) != 12 or fields[0] != "5":
+            continue
+        word = fields[11].strip().casefold()
+        if word:
+            lines.setdefault(tuple(fields[1:5]), []).append((word, int(fields[6]), int(fields[7])))
+    prefix = "local browser fixture with a very long title "
+    hits = set()
+    for words in lines.values():
+        phrase = " ".join(word for word, _, _ in words)
+        lx, ty = words[0][1:]
+        if (2*scale <= lx <= 36*scale and 3*scale <= ty <= 28*scale and
+                phrase in (prefix+"amber", prefix+"green", prefix+"violet")):
+            hits.add(phrase.removeprefix(prefix))
+    if len(hits) > 1:
+        raise SystemExit("ambiguous fixture tooltip")
+    return next(iter(hits), "none")
+
 
 BADGE_SIZE = 20
 BADGE_INSETS = (5, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 5)
@@ -553,9 +612,15 @@ try:
             word_box(pixels(right, 88, 116, 32), right, 88, "recentlyclosed")
         if mode not in ("menu", "picker") and not 78 <= edge <= 96:
             raise SystemExit(f"unexpected closed wide deck boundary: {edge}")
-    elif mode != "compact" or not 85 <= edge <= 88:
+    elif mode not in ("compact", "tooltip") or not 85 <= edge <= 88:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
-    if mode not in ("row", "minimum-row", "minimum-focus-trace"):
+    if mode == "tooltip":
+        aim_x, aim_y = map(int, sys.argv[4:6])
+        if not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
+                expected_width == 320 and aim_x == 76 and aim_y == edge-18):
+            raise SystemExit("invalid tooltip control bounds")
+        print(tooltip_words(root.value, aim_x, aim_y))
+    elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
     x.XCloseDisplay(d)
@@ -727,6 +792,58 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
 fi
 front "$primary" && xdo windowsize "$primary" 900 620 ||
   diagnostic_failure 'Could not resize the owned native client.'
+if [[ "$fixture_mode" == long-title-tooltip ]]; then
+  phase='owned two-tab tooltip baseline'
+  amber='Local browser fixture with a very long title Amber'
+  green='Local browser fixture with a very long title Green'
+  violet='Local browser fixture with a very long title Violet'
+  visit "$primary" /alpha "$amber" &&
+    key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
+    visit "$primary" /beta "$green" &&
+    wait_for 8 probe "$primary" 900 plain >/dev/null ||
+    diagnostic_failure 'The two mounted native tabs or closed chrome did not settle.'
+  edge=$(probe "$primary" 900 plain)
+  x=76
+  first=$((edge+24))
+  second=$((edge+60))
+  tooltip_is() {
+    local got
+    got=$(probe "$primary" "$1" tooltip "$x" "$2") && [[ $got == "$3" ]] &&
+      at "$primary" && title "$primary" "$4" && requests_exact
+  }
+  move_to() { at "$primary" && xdo mousemove --window "$primary" "$x" "$1" && at "$primary"; }
+  away() { at "$primary" && xdo mousemove --window "$primary" 290 410 && at "$primary"; }
+
+  phase='different unelided suffixes on both exact wide rows'
+  away && tooltip_is 900 "$first" none "$green" &&
+    move_to "$first" && wait_for 8 tooltip_is 900 "$first" amber "$green" &&
+    away && wait_for 8 tooltip_is 900 "$first" none "$green" &&
+    move_to "$second" && wait_for 8 tooltip_is 900 "$second" green "$green" ||
+    diagnostic_failure 'Wide row tooltip, pointer-leave, active source or request check failed.'
+
+  phase='same active document renames and compact summary shows the new suffix'
+  point "$primary" 310 360 && key "$primary" k && wait_for 8 title "$primary" "$violet" &&
+    width_is "$primary" 320 compact ||
+    diagnostic_failure 'The running synthetic tab did not rename or enter compact mode.'
+  edge=$(probe "$primary" 320 compact)
+  summary=$((edge-18))
+  away && tooltip_is 320 "$summary" none "$violet" &&
+    move_to "$summary" && wait_for 8 tooltip_is 320 "$summary" violet "$violet" &&
+    away && wait_for 8 tooltip_is 320 "$summary" none "$violet" &&
+    key "$primary" ctrl+shift+a && xdo type --clearmodifiers amber &&
+    key "$primary" Down Return && wait_for 8 title "$primary" "$amber" &&
+    wait_for 8 probe "$primary" 320 compact >/dev/null && requests_exact ||
+    diagnostic_failure 'Compact title disclosure or keyboard-only tab search did not settle.'
+
+  phase='normal tooltip fixture close'
+  front "$primary" && key "$primary" alt+F4 && wait_for 16 browser_gone &&
+    owns_wm && gone "$primary" && wait "$browser" ||
+    fail 'The isolated native browser did not close cleanly.'
+  browser=''
+  requests_exact || fail 'Tooltip fixture changed the request ledger.'
+  printf '%s\n' 'Native long titles: two wide rows and the live compact title disclose the correct suffix without navigation.'
+  exit 0
+fi
 phase='first loopback page'
 visit "$primary" /alpha 'Alpha Page' || diagnostic_failure 'First visit/title/no-extra-request gate failed.'
 phase='new tab after first loopback page'
