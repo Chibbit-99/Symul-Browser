@@ -194,7 +194,7 @@ jobs:
               throw 'Declarations-only witness emitted relocations, code or a CRT initializer.'
             }
           }
-          $typesDump = & (Join-Path $env:SYMUL_ABI_MSVC_BIN 'dumpbin.exe') /directives /symbols $typesObj
+          $typesDump = & (Join-Path (Split-Path -Parent $cl.Source) 'dumpbin.exe') /directives /symbols $typesObj
           if ($LASTEXITCODE -ne 0 -or ($typesDump -match '\bUNDEF\b.*\bExternal\s+\||__imp_|[-/](?:DEFAULTLIB|EXPORT|INCLUDE|DELAYLOAD):')) {
             throw 'Declarations-only witness references a linker import, default library or exported code.'
           }
