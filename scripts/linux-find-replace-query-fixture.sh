@@ -118,6 +118,10 @@ def step_page(label, word):
         'document.addEventListener("keydown", e => {'
         'if (e.isTrusted && e.target === document.body && e.key === "j")'
         'document.title = "Find Step ' + label + ' Body " + ++bodyPress;'
+        'if (e.isTrusted && e.target === document.body && !e.repeat &&'
+        ' e.key === "F3" && e.code === "F3" && e.shiftKey &&'
+        ' !e.ctrlKey && !e.altKey && !e.metaKey)'
+        'document.title = "Find Step ' + label + ' Observed Shift F3";'
         '});'
         'editor.addEventListener("input", e => {'
         'if (e.isTrusted && editor.value === "qr")'
@@ -342,20 +346,34 @@ step_sample() {
 }
 step_ready() {
   local want="$1" stable=0 previous="" current=""
+  local sampled=0 last_observed='none' trusted_shift='not-checked'
   for _ in {1..60}; do
     owned_focus
-    if step_sample && (( painted == 3 && control == 0 && top >= base_top + 18 )) &&
-      { [[ "$want" == any ]] || [[ "$want" == "$marker" ]]; }; then
-      current="$top:$marker:$details"
-      if [[ "$current" == "$previous" ]]; then stable=$((stable + 1))
-      else stable=1; previous="$current"; fi
-      (( stable >= 4 )) && return 0
+    if step_sample; then
+      sampled=$((sampled + 1))
+      last_observed="$top/$painted/$marker/$control"
+      if (( painted == 3 && control == 0 && top >= base_top + 18 )) &&
+        { [[ "$want" == any ]] || [[ "$want" == "$marker" ]]; }; then
+        current="$top:$marker:$details"
+        if [[ "$current" == "$previous" ]]; then stable=$((stable + 1))
+        else stable=1; previous="$current"; fi
+        (( stable >= 4 )) && return 0
+      else
+        stable=0
+      fi
     else
       stable=0
     fi
     sleep 0.15
   done
-  fail "The physical Find step did not produce the exact three rows and active marker ($want); last=$previous"
+  if [[ "$phase" == 'physical-shift-f3-reverse-marker' ]]; then
+    trusted_shift='not-witnessed'
+    if owned_focus &&
+      [[ "$(xdotool getwindowname "$window")" == 'Symul | Find Step Primary Observed Shift F3' ]]; then
+      trusted_shift='witnessed'
+    fi
+  fi
+  fail "Find marker expected=$want, samples=$sampled, last(top/rows/marker/control)=$last_observed, exact trusted Shift+F3 reached synthetic body=$trusted_shift"
 }
 start_step() {
   local word="$1" ready=''
@@ -418,13 +436,16 @@ next=$((first % 3 + 1))
 keys F3
 step_ready "$next"
 
-phase='physical-shift-f3-from-the-same-noneditable-document'
+phase='physical-step-body-click-and-delivery'
 click_owned 565 377
 keys j
 wait_title 'Find Step Primary Body 2'
+phase='physical-step-before-shift-f3-marker'
 step_ready "$next"
+phase='physical-shift-f3-reverse-marker'
 keys shift+F3
 step_ready "$first"
+phase='physical-ctrl-f3-inert-marker'
 keys ctrl+F3
 step_ready "$first"
 
