@@ -131,7 +131,7 @@ impl SessionBookmarks {
     }
 }
 
-fn checked_address(raw: &str) -> Result<Url, BookmarkRefusal> {
+pub(crate) fn checked_address(raw: &str) -> Result<Url, BookmarkRefusal> {
     if raw.len() > MAX_BOOKMARK_URL_BYTES {
         return Err(BookmarkRefusal::AddressTooLong);
     }
