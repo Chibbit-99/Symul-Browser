@@ -166,7 +166,8 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
         traffic()
 
         PHASE = "one real attachment is canceled and appears in the toolbar panel"
-        action(xid, "mousemove", "--window", xid, 380, 280)
+        # Preserve the original deck-local hit with the 252px rail.
+        action(xid, "mousemove", "--window", xid, 464, 280)
         action(xid, "click", "1")
         expected.append("/attachment")
         def got_attachment():
