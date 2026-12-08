@@ -1426,7 +1426,7 @@ impl Tabs {
     pub(super) fn step_live_find(
         &self,
         window: &Window,
-        source: find_bar::StepSource<'_>,
+        field: &Textfield,
         forward: bool,
     ) -> bool {
         let step = || -> Option<()> {
@@ -1453,10 +1453,6 @@ impl Tabs {
                 }
                 model.view(u32::MAX).active?
             };
-            if matches!(&source, find_bar::StepSource::Page { tab: reported, .. } if *reported != tab)
-            {
-                return None;
-            }
             let (view, ticket, receipt) = {
                 let views = self.views.try_borrow().ok()?;
                 let live = views.iter().find(|live| live.id == tab)?;
@@ -1472,7 +1468,7 @@ impl Tabs {
             // The existing completion witness rejects pending, failed or
             // ambiguous documents. No address is passed on or saved.
             receipt.with_bulk_address(&browser, |_, _| {
-                bar.step_from_shortcut(window, &view, &browser, source, forward)
+                bar.step_from_shortcut(window, &browser, field, forward)
             })
         };
         step().is_some()

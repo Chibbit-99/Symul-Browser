@@ -8,8 +8,6 @@ use std::{
 
 use cef::*;
 
-use symul_chrome::TabId;
-
 use super::{navigation::ACTIVE_VIEW_ID, tabs::Tabs};
 
 pub(super) const OPEN_FIND: i32 = 131;
@@ -27,12 +25,7 @@ const CASE_WIDTH: i32 = 144;
 const CASE_HEIGHT: i32 = 24;
 const MAX_QUERY_CHARS: usize = 256;
 
-pub(super) enum StepSource<'a> {
-    Page { tab: TabId, browser: &'a Browser },
-    Field(&'a Textfield),
-}
-
-pub(super) fn live_step_key(
+fn live_step_key(
     kind: KeyEventType,
     key: i32,
     modifiers: u32,
@@ -44,8 +37,7 @@ pub(super) fn live_step_key(
         | Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
         | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
         | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
-    // Reject releases, repeats, and other chords. DOM events do not enter
-    // the native BrowserView or Views textfield key delegates.
+    // The native Find textfield accepts one press, not releases or repeats.
     (kind == KeyEventType::RAWKEYDOWN && key == KEY_F3 && system == 0 && modifiers & !ALLOWED == 0)
         .then_some(modifiers & SHIFT == 0)
 }
@@ -550,9 +542,8 @@ impl FindBar {
     pub(super) fn step_from_shortcut(
         &self,
         window: &Window,
-        view: &BrowserView,
         browser: &Browser,
-        source: StepSource<'_>,
+        emitter: &Textfield,
         forward: bool,
     ) -> Option<()> {
         let mut panel = window.view_for_id(PANEL_ID)?;
@@ -565,25 +556,10 @@ impl FindBar {
             || field.is_valid() == 0
             || field.is_drawn() == 0
             || field.is_enabled() == 0
+            || field.has_focus() == 0
+            || field.is_same(Some(&mut focused)) == 0
+            || field.is_same(Some(&mut View::from(emitter))) == 0
         {
-            return None;
-        }
-        let focus_matches = match source {
-            StepSource::Page {
-                browser: emitter, ..
-            } => {
-                let mut emitter = emitter.clone();
-                view.has_focus() != 0
-                    && view.is_same(Some(&mut focused)) != 0
-                    && browser.is_same(Some(&mut emitter)) != 0
-            }
-            StepSource::Field(emitter) => {
-                field.has_focus() != 0
-                    && field.is_same(Some(&mut focused)) != 0
-                    && field.is_same(Some(&mut View::from(emitter))) != 0
-            }
-        };
-        if !focus_matches {
             return None;
         }
         let displayed = CefString::from(&field.text()).to_string();
@@ -799,7 +775,7 @@ wrap_textfield_delegate! {
             let Some(window) = field.window() else { return 0 };
             if let Some(forward) = live_step_key(event.type_, event.windows_key_code, event.modifiers, event.is_system_key) {
                 return i32::from(self.tabs.upgrade().is_some_and(|tabs| {
-                    tabs.step_live_find(&window, StepSource::Field(field), forward)
+                    tabs.step_live_find(&window, field, forward)
                 }));
             }
             use sys::cef_event_flags_t as Flag;

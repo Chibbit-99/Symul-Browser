@@ -118,10 +118,6 @@ def step_page(label, word):
         'document.addEventListener("keydown", e => {'
         'if (e.isTrusted && e.target === document.body && e.key === "j")'
         'document.title = "Find Step ' + label + ' Body " + ++bodyPress;'
-        'if (e.isTrusted && e.target === document.body && !e.repeat &&'
-        ' e.key === "F3" && e.code === "F3" && e.shiftKey &&'
-        ' !e.ctrlKey && !e.altKey && !e.metaKey)'
-        'document.title = "Find Step ' + label + ' Observed Shift F3";'
         '});'
         'editor.addEventListener("input", e => {'
         'if (e.isTrusted && editor.value === "qr")'
@@ -346,7 +342,7 @@ step_sample() {
 }
 step_ready() {
   local want="$1" stable=0 previous="" current=""
-  local sampled=0 last_observed='none' trusted_shift='not-checked'
+  local sampled=0 last_observed='none'
   for _ in {1..60}; do
     owned_focus
     if step_sample; then
@@ -366,14 +362,7 @@ step_ready() {
     fi
     sleep 0.15
   done
-  if [[ "$phase" == 'physical-shift-f3-reverse-marker' ]]; then
-    trusted_shift='not-witnessed'
-    if owned_focus &&
-      [[ "$(xdotool getwindowname "$window")" == 'Symul | Find Step Primary Observed Shift F3' ]]; then
-      trusted_shift='witnessed'
-    fi
-  fi
-  fail "Find marker expected=$want, samples=$sampled, last(top/rows/marker/control)=$last_observed, exact trusted Shift+F3 reached synthetic body=$trusted_shift"
+  fail "Find marker expected=$want, samples=$sampled, last(top/rows/marker/control)=$last_observed"
 }
 start_step() {
   local word="$1" ready=''
@@ -436,24 +425,23 @@ next=$((first % 3 + 1))
 keys F3
 step_ready "$next"
 
-phase='physical-step-body-click-and-delivery'
-click_owned 565 377
-keys j
-wait_title 'Find Step Primary Body 2'
-phase='physical-step-before-shift-f3-marker'
-step_ready "$next"
-phase='physical-shift-f3-reverse-marker'
+phase='physical-shift-f3-from-the-same-exact-find-field'
+# Nothing has moved focus from the successful physical F3 above.
 keys shift+F3
 step_ready "$first"
-phase='physical-ctrl-f3-inert-marker'
+phase='physical-modified-f3-is-inert-in-the-find-field'
 keys ctrl+F3
 step_ready "$first"
+phase='stock-find-enter-keys-still-step'
+keys Return
+step_ready "$next"
+keys shift+Return
+step_ready "$first"
 
-phase='physical-f3-is-inert-in-the-web-editor'
-# The inert click above is in the document margin. This targets the known
-# separate synthetic editor, below all four measured 56px rows.
+phase='physical-find-keys-preserve-the-web-editor-draft'
+# This is the separate synthetic editor, below all four measured 56px rows.
 click_owned 278 "$((top + 250))"
-keys q F3 r
+keys q F3 shift+F3 r
 wait_title 'Find Step Primary Draft'
 step_ready "$first"
 cmp -s "$scratch/expected" "$scratch/ledger"
@@ -466,6 +454,11 @@ step_ready "$other_marker"
 # Explicitly click the actual wide Find field inside the known open panel.
 # Its vertical midpoint is 17px above the green document; it starts at x8.
 click_owned 92 "$((top - 17))"
+keys F3
+step_ready "$((other_marker % 3 + 1))"
+keys shift+F3
+step_ready "$other_marker"
+# Leave this window on a different marker before checking the first owner's.
 keys F3
 step_ready "$((other_marker % 3 + 1))"
 window="$primary"
@@ -502,4 +495,4 @@ if kill -0 -- "-$browser_group" 2>/dev/null; then fail 'The isolated browser gro
 browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
-echo 'Physical F3/Shift+F3 stepped exact live Find matches with field/page ownership at 900 px.'
+echo 'Physical F3/Shift+F3 stepped exact live Find matches from each owned Find field at 900 px.'
