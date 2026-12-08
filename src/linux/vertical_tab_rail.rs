@@ -85,6 +85,17 @@ impl Plate {
         }
     }
 
+    fn restore_bounds(&self) {
+        for (band, bounds) in &self.bands {
+            let actual = band.bounds();
+            if (actual.x, actual.y, actual.width, actual.height)
+                != (bounds.x, bounds.y, bounds.width, bounds.height)
+            {
+                band.set_bounds(Some(bounds));
+            }
+        }
+    }
+
     fn fill(&self, color: u32) {
         for (band, _) in &self.bands {
             if band.background_color() != color {
@@ -502,6 +513,16 @@ wrap_panel_delegate! {
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: ROW_WIDTH, height: ROW_HEIGHT }
+        }
+
+        fn on_layout_changed(&self, _view: Option<&mut View>, new_bounds: Option<&Rect>) {
+            if new_bounds.is_some_and(|b| b.width == ROW_WIDTH && b.height == ROW_HEIGHT) {
+                // CEF's default FillLayout first expands all children to the
+                // slot. Restore only the passive paint bands after that pass.
+                // The real input panel remains full-width and native.
+                self.paint.face.restore_bounds();
+                self.paint.close_pill.restore_bounds();
+            }
         }
 
         fn on_theme_changed(&self, view: Option<&mut View>) {
