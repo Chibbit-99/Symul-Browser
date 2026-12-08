@@ -6,6 +6,7 @@ on:
       - '.github/workflows/windows-views-compile-witness.yml'
       - 'scripts/stage-windows-views-witness.py'
       - 'diagnostics/windows/cef_first_window.rs'
+      - 'diagnostics/windows/cef_export_table_abi.cc'
 permissions:
   contents: read
 jobs:
@@ -42,6 +43,7 @@ jobs:
             /scripts/test-windows-delay-link-probe.py
             /scripts/stage-windows-views-witness.py
             /diagnostics/windows/cef_first_window.rs
+            /diagnostics/windows/cef_export_table_abi.cc
             /src/linux/content_deck.rs
             /src/linux/window_lifetime.rs
             /crates/symul-chrome/
@@ -164,6 +166,38 @@ jobs:
           if (Test-Path -LiteralPath $out) { throw 'ABI output path must be new.' }
           New-Item -ItemType Directory -Path $out | Out-Null
           $cpp = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_loader_bridge_contract.cc'
+          # This translation unit contributes no code or CEF import to the Views DLL.
+          # Compare stable SDK declarations without linking or executing the object.
+          $types = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_export_table_abi.cc'
+          $typesObj = Join-Path $out 'stable-cef-layout.obj'
+          if ((git hash-object -- $types) -cne 'bbfa413fadf4e85c1fcbaa8a84af307249319cc2') {
+            throw 'Stable CEF declarations witness source pin differs.'
+          }
+          & $cl.Source /nologo /std:c++20 /permissive- /Zc:preprocessor /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
+          if ($LASTEXITCODE -ne 0) { throw 'Stable CEF declarations witness did not compile.' }
+          $coff = [System.IO.File]::ReadAllBytes($typesObj)
+          if ($coff.Length -lt 20 -or [BitConverter]::ToUInt16($coff, 0) -ne 0x8664 -or [BitConverter]::ToUInt16($coff, 16) -ne 0) {
+            throw 'Expected an x64 COFF object, not a PE image.'
+          }
+          $sectionCount = [BitConverter]::ToUInt16($coff, 2)
+          if ($sectionCount -eq 0 -or 20 + 40 * $sectionCount -gt $coff.Length) {
+            throw 'Invalid COFF section table.'
+          }
+          for ($i = 0; $i -lt $sectionCount; $i++) {
+            $s = 20 + 40 * $i
+            $name = [Text.Encoding]::ASCII.GetString($coff, $s, 8).TrimEnd([char]0)
+            $size = [BitConverter]::ToUInt32($coff, $s + 16)
+            $relocations = [BitConverter]::ToUInt16($coff, $s + 32)
+            $flags = [BitConverter]::ToUInt32($coff, $s + 36)
+            if ($relocations -or ($size -and (($flags -band 0x20000000) -or $name -match '^\.CRT'))) {
+              throw 'Declarations-only witness emitted relocations, code or a CRT initializer.'
+            }
+          }
+          $typesDump = & (Join-Path $env:SYMUL_ABI_MSVC_BIN 'dumpbin.exe') /directives /symbols $typesObj
+          if ($LASTEXITCODE -ne 0 -or ($typesDump -match '\bUNDEF\b.*\bExternal\s+\||__imp_|[-/](?:DEFAULTLIB|EXPORT|INCLUDE|DELAYLOAD):')) {
+            throw 'Declarations-only witness references a linker import, default library or exported code.'
+          }
+          Write-Host 'Verified stable CEF 15800 declarations and eight incoming callback layouts in an inert x64 COFF object.'
           $decl = Join-Path $out 'typecheck.obj'
           $obj = Join-Path $out 'contract.obj'
           $map = Join-Path $out 'link.map'
