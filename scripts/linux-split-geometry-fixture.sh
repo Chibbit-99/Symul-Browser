@@ -237,7 +237,7 @@ count_fixture_requests() {
     [[ "$(grep -cF "\"GET /symul-split-fixture-$suffix HTTP/" "$scratch/fixture.log")" == 1 ]] || return 1
   done
   if [[ -n "$native_mode" ]]; then
-    [[ "$(grep -cF '\"GET ' "$scratch/fixture.log")" == 2 ]] || return 1
+    [[ "$(grep -cF '"GET ' "$scratch/fixture.log")" == 2 ]] || return 1
   fi
 }
 count_fixture_requests
