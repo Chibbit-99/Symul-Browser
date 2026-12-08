@@ -2,6 +2,17 @@
 
 Ship a signed **`Symul-Setup.exe`** for Windows and a verified **`install.sh`** for Debian and Ubuntu. Both install the same launcher product, built for each platform. The launcher installs the first browser bundle, opens Symul, checks for updates, and handles rollback. Routine updates run with the current user’s permissions.
 
+## What needs to be implemented before work on the installer can begin
+
+Installer scaffolding can start now with local test bundles. Before wiring either installer to the actual browser, agree on how the shared launcher selects the browser and its bundled CEF runtime, passes the profile location, and knows the browser and its subprocesses have fully exited. Each platform needs a real bundle that supports that handoff:
+
+- **Windows x64:** Implement a runnable native desktop client and connect it to the approved signed CEF bootstrap and runtime. Verify that a standard user can open the browser, navigate with a sandboxed renderer, and shut it down normally. The current desktop entry point is Linux-only. [Windows first-boot acceptance](docs/windows-first-boot-acceptance.md)
+- **Debian and Ubuntu:** Stage the real browser and pinned CEF runtime as a relocatable tarball. Verify that the extracted bundle starts and shuts down as an ordinary user with the sandbox enabled on each initial target. Record the system libraries each target actually needs. [Linux packaging](docs/linux-distribution.md) · [Linux target acceptance](docs/linux-target-acceptance.md)
+
+Before testing updates or rollback against real profiles, implement persistent per-user profiles in the browser. Make the profile location independent of the installed version, enforce exclusive access to each profile, and provide a reliable point after shutdown when the launcher can take a consistent snapshot. Keep disposable profiles available for tests. [Current Linux profile initialization](src/linux.rs)
+
+The setup wizard, Linux bootstrap, launcher update flow, and release workflow can be developed in parallel with these browser changes. Public release still depends on production signature verification, the signing setup, and the end-to-end checks below. [Existing update policy prototype](crates/symul-update-policy/README.md)
+
 ## 1. First install and shortcuts
 
 | Platform | First install | Where it lives |
