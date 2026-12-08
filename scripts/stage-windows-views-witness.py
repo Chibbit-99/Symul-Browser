@@ -6,7 +6,7 @@ import sys
 import tomllib
 
 PIN = {
-    "diagnostics/windows/cef_first_window.rs": "27aefcba7cd1a121cb5fa8b42cb5f3e22a792867",
+    "diagnostics/windows/cef_first_window.rs": "33cbdc3dbeddd9852175659c4219ec98fb40f2ea",
     "src/linux/content_deck.rs": "a71da4b4b6c01b510d0c672cb6fe56acdd6c0c86",
     "src/linux/window_lifetime.rs": "b219666c9308a2e5d7d386b39f0cb306a4d38322",
     "crates/symul-chrome/Cargo.toml": "0e354e5bddcfd6864581e2724771b59ead5808e8",
