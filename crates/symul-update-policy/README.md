@@ -101,6 +101,37 @@ shipped a checkpoint codec or store, so this change adds no state-file migration
    HTTPS alone do not replace authenticated update metadata. Do not enable an updater until
    those gates pass and the owner approves it.
 
+### Restart activation and profile rollback gate (not implemented)
+
+Even when a reviewed updater has authenticated the metadata and verified the
+exact candidate bytes, staging is not proof it can replace the working
+installation. Retain the last verified payload and its
+readable normal profile generation as a pair. If the candidate needs an
+incompatible profile-format change, trial it without changing that profile:
+use an isolated disposable or separately staged generation. Do not select the
+new payload/profile pair until the exact candidate reports native readiness
+and the matching new profile is verified readable. A successful spawn, file
+copy or notice is not readiness. An interrupted or ambiguous handoff must
+never select a mixed pair. Fall back only to the independently verified last
+working pair, or stop for recovery if no verified pair remains.
+
+Keep the authenticated metadata high-water checkpoint separate from both
+profile generations and installed versions. Falling back may select the
+previous payload and readable profile, but must not restore an earlier
+checkpoint or let already accepted metadata become fresh again.
+
+On ordinary-user Linux and standard-user Windows, separately exercise both
+directions with the approved native install and synthetic disposable normal
+profiles. First, witness the candidate's exact owned native window render a
+fixed local fixture, the matching new profile read its fixture records, and
+normal close. Relaunch and confirm the new pair. Then repeat from the previous
+pair, interrupt that same trial after spawn but before readiness, and
+on restart verify the last working payload opens the unchanged previous
+profile. In both cases verify the metadata checkpoint does not move backward;
+after fallback, replay must remain rejected. A planned fixture is not
+evidence: there is no restart activation/staging selector, native acceptance
+test, real profile migration, signer or release supplied by this crate.
+
 ## Suggested local verification
 
 From the repository root, on a machine with Rust 1.85 or newer:
