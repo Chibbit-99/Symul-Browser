@@ -115,7 +115,9 @@ CHECK_LAYOUT(sizeof(RefCounted) == 40 && _Alignof(RefCounted) == 8 &&
 // Asserting the declaration shape here does not mean the named export may be
 // imported or called by the future adapter without an admitted runtime.
 CHECK_EXPORT(cef_api_hash, const char*, int, int);
-CHECK_EXPORT(cef_api_version, int, void);
+// Unlike generated C API entries, cef_api_hash.h declares this with an
+// empty C parameter list. Match that declaration; this object never calls it.
+CHECK_TYPE(&cef_api_version, int(__cdecl*)(), "cef_api_version");
 CHECK_EXPORT(cef_execute_process, int, const Args*, cef_app_t*, void*);
 CHECK_EXPORT(cef_initialize, int, const Args*, const Settings*, cef_app_t*,
              void*);

@@ -170,7 +170,7 @@ jobs:
           # Compare stable SDK declarations without linking or executing the object.
           $types = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_export_table_abi.cc'
           $typesObj = Join-Path $out 'stable-cef-layout.obj'
-          if ((git hash-object -- $types) -cne '8a8efbc749a303bd0f8adf1f33033d950fc8c4c9') {
+          if ((git hash-object -- $types) -cne 'c3300cd2b0a2bd4f80154615c83719228b3023d0') {
             throw 'Stable CEF declarations witness source pin differs.'
           }
           & $cl.Source /nologo /TC /std:c11 /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
