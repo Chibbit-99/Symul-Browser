@@ -8,7 +8,10 @@ use std::{
 };
 
 use cef::*;
-use symul::launch;
+use symul::{
+    desktop_runtime::{self, Dispatch, DispatchPolicy, SessionError},
+    launch,
+};
 use symul_chrome::TabId;
 
 mod address_suggestions;
@@ -16,8 +19,11 @@ mod app_menu;
 mod appearance;
 mod blocked_attachment;
 mod bookmark_arguments;
+#[cfg(target_os = "linux")]
 mod bookmark_create_intent;
+#[cfg(target_os = "linux")]
 mod bookmark_create_worker;
+#[cfg(target_os = "linux")]
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod built_in_extensions;
@@ -73,13 +79,15 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
 
     // Strip private app data before either CEF call. Its other helper
     // arguments remain unchanged; only the browser sentinel permits I/O.
-    match arguments.with_cef_argv(|argc, argv| {
+    let dispatched = arguments.with_cef_argv(|argc, argv| {
         let main_args = MainArgs { argc, argv };
         execute_process(Some(&main_args), None, ptr::null_mut())
-    })? {
-        code if code >= 0 => return Ok(code),
-        -1 => {}
-        _ => return Err(io::Error::other("CEF subprocess dispatch failed").into()),
+    })?;
+    if let Dispatch::HelperExited(code) =
+        desktop_runtime::route_dispatch(DispatchPolicy::CefDisambiguates, dispatched)
+            .map_err(|_| io::Error::other("CEF subprocess dispatch failed"))?
+    {
+        return Ok(code);
     }
 
     #[cfg(not(test))]
@@ -127,7 +135,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         ..Settings::default()
     };
     let owners = Rc::new(OwnedWindows::default());
-    let timer_routing = focus_timer::install_routing(&owners);
+    let mut timer_routing = Some(focus_timer::install_routing(&owners));
     let lifetime = Rc::new(ProcessLifetime::new(
         &owners,
         primary_home,
@@ -135,7 +143,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         primary_bookmark_create,
     ));
     let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
-    if arguments.with_cef_argv(|argc, argv| {
+    let initialized = arguments.with_cef_argv(|argc, argv| {
         let main_args = MainArgs { argc, argv };
         initialize(
             Some(&main_args),
@@ -143,19 +151,26 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
             Some(&mut app),
             ptr::null_mut(),
         )
-    })? != 1
-    {
-        return Err(io::Error::other("Could not initialize CEF with the sandbox enabled").into());
+    })?;
+    match desktop_runtime::run_initialized(
+        initialized,
+        || lifetime.finished(),
+        run_message_loop,
+        || {
+            drop(timer_routing.take());
+            shutdown();
+        },
+    ) {
+        Err(SessionError::InitializeRefused) => {
+            return Err(
+                io::Error::other("Could not initialize CEF with the sandbox enabled").into(),
+            );
+        }
+        Err(SessionError::LoopEndedBeforeDrain) => {
+            inconsistent("the CEF loop stopped before the application drained");
+        }
+        Ok(()) => {}
     }
-
-    if !lifetime.finished() {
-        run_message_loop();
-    }
-    if !lifetime.finished() {
-        inconsistent("the CEF loop stopped before the application drained");
-    }
-    drop(timer_routing);
-    shutdown();
     drop(app);
     drop(owners);
     if let Some(error) = lifetime.error() {
@@ -401,6 +416,7 @@ wrap_window_delegate! {
                 split_pointer_fixture::invalidate_pending(window);
             }
             if let Some(window) = window.as_deref() {
+                #[cfg(target_os = "linux")]
                 self.tabs.revoke_bookmark_create(window);
                 self.tabs.dismiss_work_picker(window);
             }
@@ -423,6 +439,7 @@ wrap_window_delegate! {
                     self.tabs.dismiss_toolbar_bookmark(window);
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
+                    #[cfg(target_os = "linux")]
                     self.tabs.dismiss_bookmark_create_review(window);
                     self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);

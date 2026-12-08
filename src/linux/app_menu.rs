@@ -8,9 +8,10 @@ use std::{
 use cef::*;
 use symul_chrome::{TabId, TabMove};
 
+#[cfg(target_os = "linux")]
+use super::bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel};
 use super::{
     appearance::{ChromeAppearance, ConceptColors},
-    bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel},
     bookmark_startup::BookmarkPreview,
     focus_timer, navigation, tab_audio,
     tabs::{OpenPageTarget, Tabs},
@@ -97,6 +98,7 @@ pub(super) enum Action {
 
 enum BookmarkSlot {
     Preview(BookmarkListing),
+    #[cfg(target_os = "linux")]
     Create(SavePanel),
 }
 
@@ -450,6 +452,7 @@ impl AppMenu {
         self.sync_tab_order(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
+        #[cfg(target_os = "linux")]
         self.open_bookmark_create(window);
         self.attach_open_page_copy(window);
         window.set_accelerator(CLOSE_MENU, KEY_ESCAPE, 0, 0, 0, 1);
@@ -490,6 +493,7 @@ impl AppMenu {
         self.order_targets.set([None; 2]);
         self.recent_browser.set(None);
         self.clear_bookmark_preview(window);
+        #[cfg(target_os = "linux")]
         self.clear_bookmark_create(window, true);
         if !self.is_open() {
             return false;
@@ -635,6 +639,7 @@ impl AppMenu {
                 .is_some_and(|closed| self.open_page_epoch.get() == closed)
     }
 
+    #[cfg(target_os = "linux")]
     fn create_panel(&self) -> Option<SavePanel> {
         match self.bookmarks.try_borrow().ok()?.as_ref()? {
             BookmarkSlot::Create(panel) => Some(panel.clone()),
@@ -645,10 +650,12 @@ impl AppMenu {
     fn preview_panel(&self) -> Option<BookmarkListing> {
         match self.bookmarks.try_borrow().ok()?.as_ref()? {
             BookmarkSlot::Preview(listing) => Some(listing.clone()),
+            #[cfg(target_os = "linux")]
             BookmarkSlot::Create(_) => None,
         }
     }
 
+    #[cfg(target_os = "linux")]
     fn open_bookmark_create(&self, window: &Window) {
         let Some(tabs) = self.tabs.upgrade() else {
             return;
@@ -674,6 +681,7 @@ impl AppMenu {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn bookmark_create_control(
         &self,
         window: &Window,
@@ -684,12 +692,14 @@ impl AppMenu {
         (self.is_open() && panel.accepts(window, &self.panel, source, action)).then_some(panel)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn paint_bookmark_create(&self) {
         if let Some(panel) = self.create_panel() {
             panel.paint(self.appearance);
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn clear_bookmark_create(&self, window: &Window, hide: bool) {
         if let Some(tabs) = self.tabs.upgrade() {
             tabs.revoke_bookmark_create(window);
@@ -1020,6 +1030,7 @@ impl AppMenu {
             }
         }
         self.about.paint(self.appearance);
+        #[cfg(target_os = "linux")]
         self.paint_bookmark_create();
     }
 }
