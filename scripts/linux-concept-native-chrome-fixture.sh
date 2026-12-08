@@ -485,7 +485,8 @@ try:
                 raise SystemExit(f"minimum row {ordinal+1} lacks its visible caption interior: {tall}")
             # A complete, contained glyph defines the physical hit; don't
             # capture pixels below the actual 300px client.
-            print(*word_box(pixels(10, top+2, 122, tall), 10, top+2, label))
+            # Keep the same right edge; exclude the neutral mark at x16..31.
+            print(*word_box(pixels(34, top+2, 98, tall), 34, top+2, label))
         if mode == "minimum-focus-trace":
             action = sys.argv[4]
             if action not in ("select", "close"):
@@ -516,7 +517,7 @@ try:
             if not 0 <= ordinal < 3 or not re.fullmatch("[a-z]{1,24}", label):
                 raise SystemExit("invalid synthetic row")
             top = edge+8+36*ordinal
-            print(*word_box(pixels(10, top+2, 122, 28), 10, top+2, label))
+            print(*word_box(pixels(34, top+2, 98, 28), 34, top+2, label))
         if mode == "menu" and not 178 <= edge <= 196:
             raise SystemExit(f"right toolbar Menu did not reach its painted bound: edge={edge}")
         if mode == "picker":
