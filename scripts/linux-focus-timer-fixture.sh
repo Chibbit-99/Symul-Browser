@@ -502,6 +502,211 @@ hit_label() {
   raw=$(probe "$1" "$2" "$base" "$3") && [[ "$raw" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   read -r target_x target_y <<<"$raw"
 }
+pause_sample() {
+  # A failed ownership check before Python must not leave a prior probe's receipt.
+  : >"$scratch/paint.log"
+  hit_label "$@"
+}
+pause_caption() {
+  if wait_for 8 pause_sample "$1" 432 pause; then return 0; fi
+  local report='root-crop=unknown attribution=unknown' observed
+  if owns_wm && at "$1" &&
+    observed=$(timeout -k 1s 2s python3 - "$1" "$base" "$scratch/paint.log" 2>/dev/null <<'ROOT_CAPTURE'
+import ctypes as c
+import sys
+
+
+def authority(ancestry, watch, snapshot, quiet, crop, rect):
+    chain = ancestry()
+    if not chain:
+        return "unknown", "unknown"
+    watch(chain)
+    before = snapshot(chain, rect)
+    if before is None or not quiet():
+        return "unknown", "unknown"
+    pixels = crop(chain[0], *before)
+    after = snapshot(chain, rect)
+    if not quiet():
+        return "unknown", "unknown"
+    if before != after:
+        return "unknown", "changed"
+    if pixels is None:
+        return "unknown", "stable"
+    if all(p == 0x1D7358 for p in pixels):
+        return "exact-green", "stable"
+    if all(p == 0 for p in pixels):
+        return "black", "stable"
+    return "other", "stable"
+
+
+def failed_center(log, base):
+    # Keep this narrowly tied to the original, final owned-client rejection.
+    # In particular, do not diagnose an OCR, ownership, edge or bottom failure.
+    with open(log, encoding="ascii", errors="replace") as record:
+        line = record.readline(4096)
+    point = (212, base + 46)
+    prefix = ("solid-primary paint did not reach the full measured viewport: "
+              f"width=432, edge={base + 38}, crop={point[0]},{point[1]},8,8, colors=")
+    if base in (86, 87) and line.startswith(prefix):
+        return point
+    return None
+
+
+def owned_crop(chain, left, top, rect, translate):
+    # Checking only the outer frame or corners could miss a sibling
+    # overlapping the middle. Translate identifies the mapped top child.
+    root, client = chain[0], chain[-1]
+    parents = tuple(zip(chain, chain[1:]))
+    for b in range(8):
+        for a in range(8):
+            for parent, child in parents:
+                at = translate(root, parent, left + a, top + b)
+                if at is None or at[2] != child:
+                    return False
+            # An overlapping mapped descendant is not certified by the
+            # top-level window's PID. Refuse even if it might be ours.
+            if translate(root, client, left + a, top + b) != (rect[0] + a, rect[1] + b, 0):
+                return False
+    return True
+
+
+def compare(client, rect):
+    x = c.CDLL("libX11.so.6")
+    ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+    pw, pi, pu = c.POINTER(wid), c.POINTER(ii), c.POINTER(uu)
+    declare = {
+        "XOpenDisplay": ([c.c_char_p], ptr),
+        "XCloseDisplay": ([ptr], ii),
+        "XFree": ([ptr], ii),
+        "XGetGeometry": ([ptr, wid, pw, pi, pi, pu, pu, pu, pu], ii),
+        "XQueryTree": ([ptr, wid, pw, pw, c.POINTER(pw), pu], ii),
+        "XGetInputFocus": ([ptr, pw, pi], ii),
+        "XTranslateCoordinates": ([ptr, wid, wid, ii, ii, pi, pi, pw], ii),
+        "XSelectInput": ([ptr, wid, c.c_long], ii),
+        "XSync": ([ptr, ii], ii),
+        "XPending": ([ptr], ii),
+        "XSetErrorHandler": ([ptr], ptr),
+        "XGetImage": ([ptr, wid, ii, ii, uu, uu, wid, ii], ptr),
+        "XGetPixel": ([ptr, ii, ii], wid),
+        "XDestroyImage": ([ptr], ii),
+    }
+    for name, (args, result) in declare.items():
+        function = getattr(x, name)
+        function.argtypes, function.restype = args, result
+    d = x.XOpenDisplay(None)
+    if not d:
+        return "unknown", "unknown"
+    errored = False
+
+    @c.CFUNCTYPE(ii, ptr, ptr)
+    def note_error(_display, _event):
+        nonlocal errored
+        errored = True
+        return 0
+
+    saved = x.XSetErrorHandler(c.cast(note_error, ptr))
+
+    def geometry(w):
+        root, z1, z2, width, height, border, depth = wid(), ii(), ii(), uu(), uu(), uu(), uu()
+        if x.XGetGeometry(d, w, *(c.byref(v) for v in (root, z1, z2, width, height, border, depth))):
+            return root.value, width.value, height.value, depth.value
+        return (0, 0, 0, 0)
+
+    def ancestry():
+        root, width, height, depth = geometry(client)
+        if not root or (width, height, depth) != (432, 620, 24):
+            return None
+        path = [client]
+        for _ in range(8):
+            seen_root, parent, count = wid(), wid(), uu()
+            children = pw()
+            try:
+                ok = x.XQueryTree(d, path[-1], c.byref(seen_root), c.byref(parent),
+                                  c.byref(children), c.byref(count))
+                if not ok or seen_root.value != root or not parent.value or parent.value in path:
+                    return None
+            finally:
+                if children:
+                    x.XFree(c.cast(children, ptr))
+            path.append(parent.value)
+            if parent.value == root:
+                return tuple(reversed(path))
+        return None
+
+    def watch(chain):
+        # StructureNotify, SubstructureNotify and FocusChange; none redirects
+        # input or interferes with the fixture's sole window manager.
+        for w in chain:
+            x.XSelectInput(d, w, (1 << 17) | (1 << 19) | (1 << 21))
+        x.XSync(d, 0)
+
+    def quiet():
+        x.XSync(d, 0)
+        return not errored and not x.XPending(d)
+
+    def translate(source, destination, left, top):
+        a, b, branch = ii(), ii(), wid()
+        if x.XTranslateCoordinates(d, source, destination, left, top,
+                                    c.byref(a), c.byref(b), c.byref(branch)):
+            return a.value, b.value, branch.value
+        return None
+
+    def snapshot(chain, rect):
+        focus, revert = wid(), ii()
+        if (not x.XGetInputFocus(d, c.byref(focus), c.byref(revert)) or
+                focus.value != client or ancestry() != chain):
+            return None
+        root = chain[0]
+        same_root, width, height, depth = geometry(root)
+        translated = translate(client, root, *rect)
+        if translated is None:
+            return None
+        left, top, branch = translated
+        if branch != chain[1] or same_root != root or depth != 24 or not (
+            0 <= left <= width - 8 and 0 <= top <= height - 8
+        ):
+            return None
+        return (left, top) if owned_crop(chain, left, top, rect, translate) else None
+
+    def crop(root, left, top):
+        img = x.XGetImage(d, root, left, top, 8, 8, wid(-1), 2)
+        if not img:
+            return None
+        try:
+            return [x.XGetPixel(img, a, b) & 0xFFFFFF for b in range(8) for a in range(8)]
+        finally:
+            x.XDestroyImage(img)
+
+    try:
+        return authority(ancestry, watch, snapshot, quiet, crop, rect)
+    finally:
+        x.XSync(d, 0)
+        x.XSetErrorHandler(saved)
+        x.XCloseDisplay(d)
+
+
+def main():
+    client, base = map(int, sys.argv[1:3])
+    rect = failed_center(sys.argv[3], base)
+    result = "unknown", "unknown"
+    if rect is not None and 0 < client < 2**32:
+        result = compare(client, rect)
+    print(f"root-crop={result[0]} attribution={result[1]}")
+
+
+if __name__ == "__main__":
+    main()
+ROOT_CAPTURE
+    ) && at "$1"; then
+    case "$observed" in
+      'root-crop=exact-green attribution=stable'|'root-crop=black attribution=stable'|\
+      'root-crop=other attribution=stable'|'root-crop=unknown attribution=stable'|\
+      'root-crop=unknown attribution=changed') report="$observed" ;;
+    esac
+  fi
+  printf 'Focus post-failure comparator: %s\n' "$report" >&2
+  return 1
+}
 open_timer() {
   open_menu "$1" 432 && wait_for 8 hit_label "$1" 432 entry &&
     point "$1" "$target_x" "$target_y" && wait_for 8 edge_is "$1" 432 "$((base+38))"
@@ -595,7 +800,7 @@ phase='painted Pause freezes the owned timer and repeated activation is inert'
 # The existing reopen focuses Stop. Go back across distinct fixed Resume
 # and Pause controls; confirm the initial action via its own painted caption.
 clock_close_enough "$primary" "$before_resize" &&
-  wait_for 8 hit_label "$primary" 432 pause &&
+  pause_caption "$primary" &&
   key "$primary" shift+Tab && key "$primary" shift+Tab &&
   repeat_return "$primary" && wait_for 8 paused_at "$primary" "$clock_seconds" &&
   wait_for 8 hit_label "$primary" 432 resume ||

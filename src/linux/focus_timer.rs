@@ -8,7 +8,7 @@ use std::{
 };
 
 use cef::*;
-use symul_portable::focus_timer::{FocusTimer, Receipt, State};
+use symul_portable::focus_timer::{FocusTimer, Observation, Receipt, State, View as TimerView};
 
 use super::{
     appearance::ChromeAppearance,
@@ -131,6 +131,7 @@ pub(super) struct FocusPanel {
     panel: Panel,
     status: LabelButton,
     status_width: Rc<Cell<i32>>,
+    theme_dirty: Rc<Cell<bool>>,
     start: LabelButton,
     pause: LabelButton,
     resume: LabelButton,
@@ -147,7 +148,9 @@ impl FocusPanel {
     ) -> Option<Self> {
         let id = u64::try_from(owner.native_view_id()?).ok()?;
         let model = FocusTimer::new(NonZeroU64::new(id)?);
-        let panel = panel_create(None)?;
+        let theme_dirty = Rc::new(Cell::new(true));
+        let mut theme = FocusTheme::new(Rc::clone(&theme_dirty));
+        let panel = panel_create(Some(&mut theme))?;
         panel.set_id(PANEL);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
@@ -226,6 +229,7 @@ impl FocusPanel {
             panel,
             status,
             status_width,
+            theme_dirty,
             start,
             pause,
             resume,
@@ -286,7 +290,7 @@ impl FocusPanel {
         };
         self.presentation.set(presentation);
         self.panel.set_visible(1);
-        if !self.sample_and_paint(window) {
+        if !self.sample_and_paint(window, false) {
             self.hide(window);
             return false;
         }
@@ -387,19 +391,59 @@ impl FocusPanel {
         false
     }
 
-    fn sample_and_paint(&self, window: &Window) -> bool {
-        {
+    fn sample_and_paint(&self, window: &Window, from_live_tick: bool) -> bool {
+        let (observation, view) = {
             let mut timer = self.model.borrow_mut();
             let receipt = timer.view().receipt;
-            if timer.observe(receipt, self.origin.elapsed()).is_err() {
+            let Ok(observation) = timer.observe(receipt, self.origin.elapsed()) else {
                 return false;
-            }
+            };
+            (observation, timer.view())
+        };
+        // The tick dispatcher already checked ownership, the running model
+        // receipt, and the exact presentation before sampling. A display
+        // update must not restyle or refocus those registered controls.
+        if from_live_tick
+            && same_running_sample(observation, self.shown.get(), view)
+            && !self.theme_dirty.get()
+            && self.layout_matches(true)
+        {
+            self.paint_status(view.state, true);
+        } else {
+            self.paint(window);
         }
-        self.paint(window);
         true
     }
 
+    fn layout_matches(&self, active: bool) -> bool {
+        let width = if active {
+            ACTIVE_STATUS_WIDTH
+        } else {
+            STATUS_WIDTH
+        };
+        self.status_width.get() == width
+            && (self.start.is_visible() == 0) == active
+            && (self.pause.is_visible() != 0) == active
+            && (self.resume.is_visible() != 0) == active
+    }
+
+    fn paint_status(&self, state: State, active_layout: bool) {
+        let caption = caption(state, active_layout);
+        self.status
+            .set_text(Some(&CefString::from(caption.as_str())));
+        let name = if active_layout {
+            format!("Focus timer: {caption}")
+        } else {
+            caption
+        };
+        self.status
+            .set_accessible_name(Some(&CefString::from(name.as_str())));
+    }
+
     fn paint(&self, window: &Window) {
+        // A native theme notification during the pass must stay dirty for
+        // the next owned update; don't clear the signal after native calls.
+        self.theme_dirty.set(false);
         let view = self.model.borrow().view();
         let running = matches!(view.state, State::Running { .. });
         let paused = matches!(view.state, State::Paused { .. });
@@ -417,7 +461,7 @@ impl FocusPanel {
                 active_layout = true;
             }
         }
-        let layout_changed = (self.pause.is_visible() != 0) != active_layout;
+        let layout_changed = !self.layout_matches(active_layout);
         if layout_changed {
             self.status_width.set(if active_layout {
                 ACTIVE_STATUS_WIDTH
@@ -429,16 +473,7 @@ impl FocusPanel {
             self.pause.set_visible(i32::from(active_layout));
             self.resume.set_visible(i32::from(active_layout));
         }
-        let caption = caption(view.state, active_layout);
-        self.status
-            .set_text(Some(&CefString::from(caption.as_str())));
-        let name = if active_layout {
-            format!("Focus timer: {caption}")
-        } else {
-            caption
-        };
-        self.status
-            .set_accessible_name(Some(&CefString::from(name.as_str())));
+        self.paint_status(view.state, active_layout);
         self.start.set_enabled(i32::from(!active_layout));
         self.stop.set_enabled(i32::from(view.state != State::Ready));
         self.appearance.apply_tab_strip(&self.panel);
@@ -516,7 +551,7 @@ impl FocusPanel {
         let state = self.model.borrow().view().receipt;
         if pulse.presentation == self.presentation.get()
             && pulse.state == state
-            && !self.sample_and_paint(&window)
+            && !self.sample_and_paint(&window, true)
         {
             self.hide(&window);
             return;
@@ -527,6 +562,12 @@ impl FocusPanel {
             self.arm();
         }
     }
+}
+
+fn same_running_sample(observation: Observation, shown: Option<Receipt>, view: TimerView) -> bool {
+    observation == Observation::Sampled
+        && shown == Some(view.receipt)
+        && matches!(view.state, State::Running { .. })
 }
 
 fn caption(state: State, active_layout: bool) -> String {
@@ -617,6 +658,21 @@ fn control(
     button.set_accessible_name(Some(&name));
     button.set_tooltip_text(Some(&name));
     Some(button)
+}
+
+wrap_panel_delegate! {
+    struct FocusTheme {
+        dirty: Rc<Cell<bool>>,
+    }
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, _view: Option<&mut View>) {
+            // CEF can reset customized colors when applying the window
+            // theme. Leave the full repaint to the owned sample/show path.
+            self.dirty.set(true);
+        }
+    }
+    impl PanelDelegate {}
 }
 
 wrap_button_delegate! {
@@ -726,6 +782,44 @@ mod tests {
             "24:59 paused"
         );
         assert_eq!(caption(State::Finished, false), "Focus timer: Finished");
+    }
+
+    #[test]
+    fn clock_only_requires_a_sample_of_the_shown_running_receipt() {
+        let second = std::time::Duration::from_secs;
+        let mut timer = FocusTimer::new(NonZeroU64::MIN);
+        let ready = timer.view();
+        let sampled = Observation::Sampled;
+        assert!(!same_running_sample(sampled, Some(ready.receipt), ready));
+        timer.start(ready.receipt, second(0)).unwrap();
+        let running = timer.view().receipt;
+        let observation = timer.observe(running, second(1)).unwrap();
+        let later = timer.view();
+        assert!(same_running_sample(observation, Some(running), later));
+        assert_eq!(caption(later.state, true), "24:59 left");
+        let other = FocusTimer::new(NonZeroU64::new(2).unwrap());
+        for shown in [None, Some(ready.receipt), Some(other.view().receipt)] {
+            assert!(!same_running_sample(observation, shown, later));
+        }
+        assert!(!same_running_sample(
+            Observation::Expired,
+            Some(running),
+            later
+        ));
+
+        timer.pause(running, second(2)).unwrap();
+        let paused = timer.view();
+        assert!(!same_running_sample(sampled, Some(paused.receipt), paused));
+        timer.resume(paused.receipt, second(3)).unwrap();
+        let resumed = timer.view();
+        // Same mode re-entered by a transition, but the visible action is old.
+        assert!(!same_running_sample(sampled, Some(running), resumed));
+        let expiry = timer.observe(resumed.receipt, second(1501)).unwrap();
+        let finished = timer.view();
+        assert_eq!(expiry, Observation::Expired);
+        for shown in [resumed.receipt, finished.receipt] {
+            assert!(!same_running_sample(expiry, Some(shown), finished));
+        }
     }
 
     #[test]
