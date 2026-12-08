@@ -43,3 +43,39 @@ channel must leave the other channel's files, registration and state intact.
 Origin approval and notices, production launcher implementation and release
 authorization are separate. Do not weaken the sandbox or infer co-installation
 from these in-memory checks.
+
+## Separate per-user menu entry (unshipped)
+
+If approved, give the per-user installer a flat
+`org.symul.BrowserUser.desktop` entry in the user's
+`$XDG_DATA_HOME/applications`, separate from both Debian IDs above. Use
+`$HOME/.local/share` when the data-home setting is absent or empty; a relative
+XDG value is invalid and must not be interpreted against the working directory.
+The [XDG Base Directory Specification](https://specifications.freedesktop.org/basedir/latest/index.html)
+puts user data before system data; reusing a Debian ID could hide that entry.
+This is a proposed name, not a registered desktop ID.
+
+Use a fixed absolute, percent-free path to the owned `symul-user` launcher as
+`Exec`, with no arguments, shell, PATH lookup, or reference to a versioned
+payload. If that exact path is unavailable or cannot be represented for the
+supported launchers, leave the menu step unavailable. Only update or remove
+the installer-owned entry and launcher after verifying their expected
+ownership and identity. Do not change either Debian entry, default browser or
+MIME handlers, profile state, or D-Bus activation.
+
+In a Debian 13 synthetic test (ordinary UID 1000, GLib/GIO 2.84.4), only
+private XDG directories and inert stubs were used. GIO gave the user copy of
+the same ID precedence, but the distinct per-user ID coexisted with both
+Debian IDs. Its unchanged entry used the same absolute command after a
+synthetic launcher replacement; removing that entry left both Debian
+entries and separate fixture state intact. A quoted executable path with
+spaces worked. With a literal percent in the actual executable path, GIO
+refused to resolve the desktop entry even with `%%` escaping. Separately,
+`%%` in a later quoted synthetic argument arrived as a literal percent;
+that is not evidence for percent-bearing executable paths or expansion of
+file/URL field codes in quotes. See the
+[Desktop Entry Exec rules](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html)
+and [GLib 2.84.4 executable prevalidation](https://github.com/GNOME/glib/blob/2.84.4/gio/gdesktopappinfo.c#L1920-L1952).
+
+This observes one GIO implementation, not a live desktop menu, browser
+launch, installed upgrade, other desktop environments, or a release.

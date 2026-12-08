@@ -493,6 +493,116 @@ fn failed_or_uncertain_storage_never_exposes_a_new_decision() {
 }
 
 #[test]
+fn lost_acknowledgement_after_commit_preserves_high_water_on_reload() {
+    use std::cell::Cell;
+
+    struct Shared<'a>(&'a Cell<(Option<Checkpoint>, usize)>);
+
+    impl CheckpointStore for Shared<'_> {
+        fn compare_and_store(
+            &mut self,
+            expected: Option<Checkpoint>,
+            next: Checkpoint,
+        ) -> Result<(), CheckpointWriteError> {
+            let (observed, attempts) = self.0.get();
+            let attempts = attempts + 1;
+            self.0.set((observed, attempts));
+            if observed != expected {
+                return Err(CheckpointWriteError::Conflict);
+            }
+            // Update shared synthetic storage before losing the acknowledgement.
+            self.0.set((Some(next), attempts));
+            if next.sequence == 11 {
+                return Err(CheckpointWriteError::Unavailable);
+            }
+            Ok(())
+        }
+    }
+
+    let first = manifest(10, LATER);
+    let changed = ArtifactMeasurement {
+        bytes: ARTIFACT.bytes + 1,
+        sha256: [0x6b; 32],
+    };
+    let mut second = manifest(11, FUTURE_VERSION);
+    put_word(&mut second, 42, changed.bytes);
+    second[50..].copy_from_slice(&changed.sha256);
+    let mut fresh = second;
+    put_word(&mut fresh, 18, 12);
+
+    let shared = Cell::new((None, 0));
+    let open = || {
+        Policy::new(
+            TARGET,
+            Stable(INSTALLED),
+            shared.get().0,
+            FixtureOnly::from_payloads([first, second, fresh]),
+            Shared(&shared),
+        )
+        .unwrap()
+    };
+
+    let mut interrupted = open();
+    let old_offer = available(interrupted.evaluate(&first, SIGNATURE, NOW));
+    let old_record = interrupted.checkpoint().unwrap();
+    assert_eq!(shared.get(), (Some(old_record), 1));
+
+    assert_eq!(
+        interrupted.evaluate(&second, SIGNATURE, NOW + 1),
+        Err(Reject::CheckpointWrite(CheckpointWriteError::Unavailable))
+    );
+    let retained = Checkpoint {
+        target: TARGET,
+        sequence: 11,
+        version: Stable(FUTURE_VERSION),
+        artifact: changed,
+        checked_at: NOW + 1,
+    };
+    assert_eq!(shared.get(), (Some(retained), 2));
+    assert_eq!(interrupted.checkpoint(), Some(old_record));
+    assert_eq!(
+        interrupted.match_artifact_measurement(&old_offer, ARTIFACT, NOW + 2),
+        Err(Reject::ReloadRequired)
+    );
+    assert_eq!(
+        interrupted.evaluate(&fresh, SIGNATURE, NOW + 2),
+        Err(Reject::ReloadRequired)
+    );
+    assert_eq!(shared.get(), (Some(retained), 2));
+    drop(interrupted);
+
+    let mut restarted = open();
+    assert_eq!(restarted.checkpoint(), Some(retained));
+    assert_eq!(
+        restarted.evaluate(&second, SIGNATURE, NOW + 2),
+        Err(Reject::Replay)
+    );
+    assert_eq!(
+        restarted.evaluate(&first, SIGNATURE, NOW + 2),
+        Err(Reject::SequenceRollback)
+    );
+    assert_eq!(
+        restarted.match_artifact_measurement(&old_offer, ARTIFACT, NOW + 2),
+        Err(Reject::StaleOffer)
+    );
+    assert_eq!(shared.get(), (Some(retained), 2));
+
+    let fresh_offer = available(restarted.evaluate(&fresh, SIGNATURE, NOW + 3));
+    let next = Checkpoint {
+        sequence: 12,
+        checked_at: NOW + 3,
+        ..retained
+    };
+    assert_eq!(restarted.checkpoint(), Some(next));
+    assert_eq!(shared.get(), (Some(next), 3));
+    assert_eq!(
+        restarted.match_artifact_measurement(&fresh_offer, changed, NOW + 3),
+        Ok(())
+    );
+    assert_eq!(shared.get(), (Some(next), 3));
+}
+
+#[test]
 fn concurrent_winner_cannot_be_overwritten_and_must_be_reloaded() {
     use std::{cell::Cell, rc::Rc};
 
