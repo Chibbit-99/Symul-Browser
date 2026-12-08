@@ -2,7 +2,7 @@
 //!
 //! The host supplies elapsed time from a monotonic origin that stays fixed
 //! for this owner. No timer is scheduled here. Time away from the UI does
-//! not pause the deadline and overdue observations never replay lost ticks.
+//! not pause the deadline; only an explicit Pause freezes the exact remainder.
 
 use std::{num::NonZeroU64, time::Duration};
 
@@ -19,6 +19,7 @@ pub struct Receipt {
 pub enum State {
     Ready,
     Running { remaining_seconds: u64 },
+    Paused { remaining_seconds: u64 },
     Finished,
 }
 
@@ -42,12 +43,16 @@ pub enum Rejection {
     RevisionExhausted,
     NotReadyToStart,
     AlreadyReady,
+    NotRunning,
+    NotPaused,
+    DeadlineReached,
 }
 
 #[derive(Clone, Copy)]
 enum Phase {
     Ready,
     Running { deadline: Duration },
+    Paused { remaining: Duration },
     Finished,
 }
 
@@ -72,10 +77,13 @@ impl FocusTimer {
             Phase::Ready => State::Ready,
             Phase::Running { deadline } => {
                 let remaining = deadline.saturating_sub(self.last_sample.unwrap_or(Duration::ZERO));
-                let remaining_seconds =
-                    remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
-                State::Running { remaining_seconds }
+                State::Running {
+                    remaining_seconds: ceiling_seconds(remaining),
+                }
             }
+            Phase::Paused { remaining } => State::Paused {
+                remaining_seconds: ceiling_seconds(remaining),
+            },
             Phase::Finished => State::Finished,
         };
         View {
@@ -84,11 +92,10 @@ impl FocusTimer {
         }
     }
 
-    /// Start a fresh 25-minute period; a running timer cannot be restarted
-    /// with Start. Stop is the explicit cancel/reset action.
+    /// Start a fresh 25-minute period. Only Stop resets a running or paused timer.
     pub fn start(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
         self.check(receipt, now)?;
-        if matches!(self.phase, Phase::Running { .. }) {
+        if !matches!(self.phase, Phase::Ready | Phase::Finished) {
             return Err(Rejection::NotReadyToStart);
         }
         let deadline = now
@@ -101,6 +108,36 @@ impl FocusTimer {
             .revision
             .checked_add(3)
             .ok_or(Rejection::RevisionExhausted)?;
+        self.transition(Phase::Running { deadline }, now)
+    }
+
+    /// Freeze time at the press, not at the last painted sample.
+    pub fn pause(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
+        self.check(receipt, now)?;
+        let Phase::Running { deadline } = self.phase else {
+            return Err(Rejection::NotRunning);
+        };
+        let Some(remaining) = deadline.checked_sub(now).filter(|time| !time.is_zero()) else {
+            // Leave the real expiry to observation; never create a 00:00 pause.
+            return Err(Rejection::DeadlineReached);
+        };
+        // A pause must leave enough revisions to resume, expire, and reset.
+        self.receipt
+            .revision
+            .checked_add(4)
+            .ok_or(Rejection::RevisionExhausted)?;
+        self.transition(Phase::Paused { remaining }, now)
+    }
+
+    /// Resume the same countdown, without rounding the original remainder.
+    pub fn resume(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
+        self.check(receipt, now)?;
+        let Phase::Paused { remaining } = self.phase else {
+            return Err(Rejection::NotPaused);
+        };
+        let deadline = now
+            .checked_add(remaining)
+            .ok_or(Rejection::DeadlineOverflow)?;
         self.transition(Phase::Running { deadline }, now)
     }
 
@@ -147,9 +184,136 @@ impl FocusTimer {
     }
 }
 
+fn ceiling_seconds(time: Duration) -> u64 {
+    time.as_secs() + u64::from(time.subsec_nanos() != 0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pause_freezes_the_exact_press_remainder_and_resume_reuses_it() {
+        let mut timer = FocusTimer::new(NonZeroU64::MIN);
+        timer.start(timer.view().receipt, Duration::ZERO).unwrap();
+        let running = timer.view().receipt;
+        timer.observe(running, Duration::from_secs(10)).unwrap();
+        timer.pause(running, Duration::from_millis(11_500)).unwrap();
+        let paused = timer.view();
+        assert_eq!(
+            paused.state,
+            State::Paused {
+                remaining_seconds: 1489,
+            }
+        );
+        assert_eq!(
+            timer.observe(running, Duration::from_secs(20)),
+            Err(Rejection::StaleReceipt)
+        );
+        assert_eq!(
+            timer.pause(paused.receipt, Duration::from_secs(20)),
+            Err(Rejection::NotRunning)
+        );
+        assert_eq!(
+            timer.start(paused.receipt, Duration::from_secs(20)),
+            Err(Rejection::NotReadyToStart)
+        );
+        let later = Duration::from_secs(9000);
+        assert_eq!(
+            timer.observe(paused.receipt, later),
+            Ok(Observation::Sampled)
+        );
+        assert_eq!(timer.view(), paused);
+        assert_eq!(
+            timer.resume(paused.receipt, later - Duration::from_nanos(1)),
+            Err(Rejection::ClockWentBackwards)
+        );
+        timer.resume(paused.receipt, later).unwrap();
+        let resumed = timer.view();
+        assert_eq!(
+            resumed.state,
+            State::Running {
+                remaining_seconds: 1489,
+            }
+        );
+        assert_eq!(
+            timer.resume(resumed.receipt, later),
+            Err(Rejection::NotPaused)
+        );
+        let deadline = later + Duration::from_millis(1_488_500);
+        assert_eq!(
+            timer.observe(resumed.receipt, deadline - Duration::from_nanos(1)),
+            Ok(Observation::Sampled)
+        );
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 1
+            }
+        );
+        assert_eq!(
+            timer.observe(resumed.receipt, deadline),
+            Ok(Observation::Expired)
+        );
+        assert_eq!(timer.view().state, State::Finished);
+    }
+
+    #[test]
+    fn late_pause_and_overflow_do_not_mutate_state_or_reset_the_timer() {
+        let mut timer = FocusTimer::new(NonZeroU64::MIN);
+        timer.start(timer.view().receipt, Duration::ZERO).unwrap();
+        let running = timer.view();
+        assert_eq!(
+            timer.pause(running.receipt, FOCUS_DURATION),
+            Err(Rejection::DeadlineReached)
+        );
+        assert_eq!(running, timer.view());
+        timer
+            .pause(running.receipt, Duration::from_secs(1))
+            .unwrap();
+        let paused = timer.view();
+        assert_eq!(
+            timer.resume(paused.receipt, Duration::MAX),
+            Err(Rejection::DeadlineOverflow)
+        );
+        assert_eq!(timer.view(), paused);
+        assert_eq!(
+            timer.resume(
+                FocusTimer::new(NonZeroU64::new(2).unwrap()).view().receipt,
+                Duration::from_secs(2)
+            ),
+            Err(Rejection::StaleReceipt)
+        );
+        timer.stop(paused.receipt, Duration::from_secs(2)).unwrap();
+        assert_eq!(timer.view().state, State::Ready);
+    }
+
+    #[test]
+    fn pause_reserves_transitions_for_resume_expiry_and_reset() {
+        let mut timer = FocusTimer::new(NonZeroU64::MIN);
+        timer.receipt.revision = u64::MAX - 4;
+        timer.start(timer.view().receipt, Duration::ZERO).unwrap();
+        let running = timer.view();
+        assert_eq!(
+            timer.pause(running.receipt, Duration::from_secs(1)),
+            Err(Rejection::RevisionExhausted),
+        );
+        assert_eq!(timer.view(), running);
+        timer.receipt.revision -= 1;
+        timer
+            .pause(timer.view().receipt, Duration::from_secs(1))
+            .unwrap();
+        timer
+            .resume(timer.view().receipt, Duration::from_secs(2))
+            .unwrap();
+        let deadline = FOCUS_DURATION + Duration::from_secs(1);
+        assert_eq!(
+            timer.observe(timer.view().receipt, deadline),
+            Ok(Observation::Expired)
+        );
+        timer.stop(timer.view().receipt, deadline).unwrap();
+        assert_eq!(timer.view().state, State::Ready);
+    }
 
     #[test]
     fn final_admitted_start_has_room_to_expire_and_reset() {
