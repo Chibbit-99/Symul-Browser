@@ -17,6 +17,8 @@ const ROW_INSET: i32 = 8;
 const ROW_WIDTH: i32 = WIDTH - 2 * ROW_INSET;
 const CLOSE_WIDTH: i32 = 26;
 const PAGE_MARK_EDGE: usize = 16;
+const DARK_RAIL: u32 = 0xff1f_1f23;
+const LIGHT_SELECTED_CENTER: u32 = 0xffe6_e8ec;
 
 // Rows hold an inset card instead of tinting the entire native button. These
 // bands are painted behind the original 32px hit controls; no band is a button.
@@ -29,6 +31,17 @@ const ROUNDED_ROW: [(i32, i32, i32); 7] = [
     (30, 1, 3),
     (31, 1, 5),
 ];
+// One-pixel erosion of the outside silhouette. The remaining rim is
+// continuous at the corners without borrowing space from the hit targets.
+const CARD_CENTER: [(i32, i32, i32); 7] = [
+    (1, 1, 5),
+    (2, 1, 3),
+    (3, 1, 2),
+    (4, 24, 1),
+    (28, 1, 2),
+    (29, 1, 3),
+    (30, 1, 5),
+];
 const CLOSE_PILL: [(i32, i32, i32); 3] = [(2, 2, 2), (4, 24, 0), (28, 2, 2)];
 
 #[derive(Clone, Copy)]
@@ -37,17 +50,44 @@ struct RowPaint {
     selected: bool,
 }
 
+fn hot(state: ButtonState) -> bool {
+    matches!(state, ButtonState::HOVERED | ButtonState::PRESSED)
+}
+
 impl RowPaint {
-    fn background(self, state: ButtonState, close: bool) -> u32 {
-        let hot = matches!(state, ButtonState::HOVERED | ButtonState::PRESSED);
-        if close && self.selected && hot {
-            self.colors.border
-        } else if self.selected {
-            self.colors.toolbar
-        } else if !close && hot {
+    fn center(self, state: ButtonState) -> u32 {
+        if hot(state) {
             self.colors.hover
+        } else if self.selected && self.colors.titlebar != DARK_RAIL {
+            LIGHT_SELECTED_CENTER
         } else {
             self.colors.titlebar
+        }
+    }
+
+    fn rim(self, state: ButtonState) -> u32 {
+        if self.selected {
+            self.colors.border
+        } else {
+            self.center(state)
+        }
+    }
+
+    fn close_fill(self, state: ButtonState) -> u32 {
+        if self.selected && hot(state) {
+            self.colors.border
+        } else {
+            0
+        }
+    }
+
+    fn close_text(self, state: ButtonState) -> u32 {
+        if hot(state) {
+            self.colors.text
+        } else if self.colors.titlebar == DARK_RAIL {
+            0xff9a_a0a6
+        } else {
+            0xff5f_6368
         }
     }
 }
@@ -106,23 +146,25 @@ impl Plate {
 }
 
 struct RowChrome {
-    face: Plate,
+    rim: Plate,
+    center: Plate,
     close_pill: Plate,
     current: Cell<Option<RowPaint>>,
     select_state: Cell<ButtonState>,
     close_state: Cell<ButtonState>,
-    icon_tone: Cell<Option<u32>>,
+    icon_key: Cell<Option<(u32, bool)>>,
 }
 
 impl RowChrome {
     fn new() -> Option<Self> {
         Some(Self {
-            face: Plate::new(0, ROW_WIDTH, &ROUNDED_ROW)?,
+            rim: Plate::new(0, ROW_WIDTH, &ROUNDED_ROW)?,
+            center: Plate::new(0, ROW_WIDTH, &CARD_CENTER)?,
             close_pill: Plate::new(ROW_WIDTH - CLOSE_WIDTH, CLOSE_WIDTH, &CLOSE_PILL)?,
             current: Cell::new(None),
             select_state: Cell::new(ButtonState::NORMAL),
             close_state: Cell::new(ButtonState::DISABLED),
-            icon_tone: Cell::new(None),
+            icon_key: Cell::new(None),
         })
     }
 
@@ -130,15 +172,10 @@ impl RowChrome {
         let Some(style) = self.current.get() else {
             return;
         };
-        self.face
-            .fill(style.background(self.select_state.get(), false));
-        let close = self.close_state.get();
-        let close_hot = matches!(close, ButtonState::HOVERED | ButtonState::PRESSED);
-        self.close_pill.fill(if style.selected && close_hot {
-            style.colors.border
-        } else {
-            0
-        });
+        let select = self.select_state.get();
+        self.rim.fill(style.rim(select));
+        self.center.fill(style.center(select));
+        self.close_pill.fill(style.close_fill(self.close_state.get()));
     }
 }
 
@@ -152,12 +189,19 @@ struct Row {
     paint: Rc<RowChrome>,
 }
 
+#[derive(Clone)]
+struct RailIcons {
+    ordinary: Image,
+    active: Image,
+    disabled: Image,
+}
+
 pub(super) struct Rail {
     panel: Panel,
     rows: RefCell<Vec<Row>>,
     epoch: Cell<u64>,
     refresh: Cell<bool>,
-    icons: RefCell<Option<(u32, Image, Image)>>,
+    icons: RefCell<Option<(u32, RailIcons)>>,
     tabs: Weak<Tabs>,
 }
 
@@ -207,7 +251,8 @@ impl Rail {
         let paint = Rc::new(RowChrome::new()?);
         let mut slot_delegate = RailRowSlot::new(paint.clone());
         let slot = panel_create(Some(&mut slot_delegate))?;
-        paint.face.attach(&slot);
+        paint.rim.attach(&slot);
+        paint.center.attach(&slot);
         paint.close_pill.attach(&slot);
 
         let mut controls_delegate = TransparentRailControls::new();
@@ -324,30 +369,39 @@ impl Rail {
             } else {
                 format!("Switch to tab: {caption}")
             };
-            row.paint.current.set(Some(RowPaint { colors, selected }));
+            let paint = RowPaint { colors, selected };
+            row.paint.current.set(Some(paint));
             row.slot.set_background_color(colors.titlebar);
             row.select
                 .set_text(Some(&CefString::from(caption.as_str())));
-            if row.paint.icon_tone.get() != Some(colors.text)
+            let icon_key = (colors.text, selected);
+            if row.paint.icon_key.get() != Some(icon_key)
                 || row.select.image(ButtonState::NORMAL).is_none()
             {
-                if let Some((mut normal, mut disabled)) = icons.clone() {
-                    row.select.set_image(ButtonState::NORMAL, Some(&mut normal));
+                if let Some(icons) = &icons {
+                    let mut mark = if selected {
+                        icons.active.clone()
+                    } else {
+                        icons.ordinary.clone()
+                    };
+                    let mut disabled = icons.disabled.clone();
+                    row.select.set_image(ButtonState::NORMAL, Some(&mut mark));
                     row.select
                         .set_image(ButtonState::DISABLED, Some(&mut disabled));
-                    row.paint.icon_tone.set(Some(colors.text));
+                    row.paint.icon_key.set(Some(icon_key));
                 } else {
                     // A failed optional glyph must leave the real title legible.
                     row.select.set_image(ButtonState::NORMAL, None);
                     row.select.set_image(ButtonState::DISABLED, None);
-                    row.paint.icon_tone.set(None);
+                    row.paint.icon_key.set(None);
                 }
             }
             row.select
                 .set_accessible_name(Some(&CefString::from(name.as_str())));
             row.select.set_enabled_text_colors(colors.text);
             row.select.set_enabled(i32::from(attached));
-            row.close.set_enabled_text_colors(colors.text);
+            row.close
+                .set_enabled_text_colors(paint.close_text(row.close.state()));
             row.close.set_enabled(i32::from(selected));
             row.close.set_visible(i32::from(selected));
             row.paint.select_state.set(row.select.state());
@@ -356,17 +410,21 @@ impl Rail {
         }
     }
 
-    fn row_icons(&self, tone: u32) -> Option<(Image, Image)> {
-        if let Some((current, normal, disabled)) = self.icons.borrow().as_ref()
+    fn row_icons(&self, tone: u32) -> Option<RailIcons> {
+        if let Some((current, icons)) = self.icons.borrow().as_ref()
             && *current == tone
         {
-            return Some((normal.clone(), disabled.clone()));
+            return Some(icons.clone());
         }
         // One neutral local mark per palette and state, shared by every row.
-        let normal = page_mark(tone, 188)?;
-        let disabled = page_mark(tone, 89)?;
-        *self.icons.borrow_mut() = Some((tone, normal.clone(), disabled.clone()));
-        Some((normal, disabled))
+        // Active contrast is independent of the deliberately quiet outline.
+        let icons = RailIcons {
+            ordinary: page_mark(tone, 128)?,
+            active: page_mark(tone, 232)?,
+            disabled: page_mark(tone, 89)?,
+        };
+        *self.icons.borrow_mut() = Some((tone, icons.clone()));
+        Some(icons)
     }
 
     fn row_at(&self, index: i32, row: &Row) -> bool {
@@ -520,7 +578,8 @@ wrap_panel_delegate! {
                 // CEF's default FillLayout first expands all children to the
                 // slot. Restore only the passive paint bands after that pass.
                 // The real input panel remains full-width and native.
-                self.paint.face.restore_bounds();
+                self.paint.rim.restore_bounds();
+                self.paint.center.restore_bounds();
                 self.paint.close_pill.restore_bounds();
             }
         }
@@ -573,7 +632,12 @@ wrap_button_delegate! {
                 if let (Some(label), Some(paint)) =
                     (button.as_label_button(), self.paint.current.get())
                 {
-                    label.set_enabled_text_colors(paint.colors.text);
+                    let text = if self.close {
+                        paint.close_text(button.state())
+                    } else {
+                        paint.colors.text
+                    };
+                    label.set_enabled_text_colors(text);
                 }
             }
         }
@@ -588,6 +652,12 @@ wrap_button_delegate! {
                     &self.paint.select_state
                 };
                 state.set(button.state());
+                if self.close
+                    && let (Some(label), Some(paint)) =
+                        (button.as_label_button(), self.paint.current.get())
+                {
+                    label.set_enabled_text_colors(paint.close_text(state.get()));
+                }
                 self.paint.paint();
             }
         }
@@ -607,7 +677,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hover_and_press_dont_erase_selection_or_tint_disabled_controls() {
+    fn the_outlined_selection_is_distinct_from_hover_and_preserves_the_rail() {
         let appearance = super::super::appearance::ChromeAppearance::default();
         for colors in [appearance.concept(), appearance.toggled().concept()] {
             let ordinary = RowPaint {
@@ -620,16 +690,27 @@ mod tests {
             };
 
             for state in [ButtonState::HOVERED, ButtonState::PRESSED] {
-                assert_eq!(ordinary.background(state, false), colors.hover);
-                assert_eq!(ordinary.background(state, true), colors.titlebar);
-                assert_eq!(selected.background(state, false), colors.toolbar);
-                assert_eq!(selected.background(state, true), colors.border);
+                assert_eq!(ordinary.center(state), colors.hover);
+                assert_eq!(ordinary.rim(state), colors.hover);
+                assert_eq!(ordinary.close_fill(state), 0);
+                assert_eq!(selected.center(state), colors.hover);
+                assert_eq!(selected.rim(state), colors.border);
+                assert_eq!(selected.close_fill(state), colors.border);
+                assert_eq!(selected.close_text(state), colors.text);
             }
             for state in [ButtonState::NORMAL, ButtonState::DISABLED] {
-                for close in [false, true] {
-                    assert_eq!(ordinary.background(state, close), colors.titlebar);
-                    assert_eq!(selected.background(state, close), colors.toolbar);
+                assert_eq!(ordinary.center(state), colors.titlebar);
+                assert_eq!(ordinary.rim(state), colors.titlebar);
+                assert_eq!(selected.rim(state), colors.border);
+                assert_eq!(selected.close_fill(state), 0);
+                assert_ne!(selected.close_text(state), colors.text);
+                if colors.titlebar == DARK_RAIL {
+                    assert_eq!(selected.center(state), DARK_RAIL);
+                    assert_eq!(selected.rim(state), 0xff3c_4043);
+                } else {
+                    assert_eq!(selected.center(state), LIGHT_SELECTED_CENTER);
                 }
+                assert_ne!(selected.center(state), colors.toolbar);
             }
         }
     }
@@ -650,6 +731,24 @@ mod tests {
         assert_eq!(ROUNDED_ROW[0].2, ROUNDED_ROW[6].2);
         assert!(ROUNDED_ROW[0].2 > ROUNDED_ROW[1].2);
         assert_eq!(ROUNDED_ROW[3].2, 0);
+        let coverage = |bands: &[(i32, i32, i32)], x, y| {
+            bands.iter().any(|&(top, height, inset)| {
+                y >= top && y < top + height && x >= inset && x < ROW_WIDTH - inset
+            })
+        };
+        let outer = |x, y| coverage(&ROUNDED_ROW, x, y);
+        for y in 0..ROW_HEIGHT {
+            for x in 0..ROW_WIDTH {
+                assert_eq!(
+                    coverage(&CARD_CENTER, x, y),
+                    outer(x, y)
+                        && outer(x - 1, y)
+                        && outer(x + 1, y)
+                        && outer(x, y - 1)
+                        && outer(x, y + 1)
+                );
+            }
+        }
         for (top, height, inset) in CLOSE_PILL {
             assert!(top >= 2 && top + height <= ROW_HEIGHT - 2);
             assert!(inset >= 0 && 2 * inset < CLOSE_WIDTH);
