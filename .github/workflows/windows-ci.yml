@@ -71,5 +71,9 @@ jobs:
       - name: Check all ten standalone crates
         shell: bash
         run: bash scripts/ci-portable-rust.sh
+      - name: Check Windows first-boot token and window receipt policy with synthetic inputs
+        run: python -IBS scripts/windows-native-window-preflight.py --self-test
+      - name: Check the shared native smoke fixture without launching a browser
+        run: python -I scripts/test-native-browser-smoke-server.py
       - name: Check the PE audit against inert synthetic fixtures
         run: python -I scripts/test-windows-pe-import-audit.py

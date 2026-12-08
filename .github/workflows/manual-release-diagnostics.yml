@@ -11,6 +11,7 @@ on:
           - windows-delay-imports
           - windows-loader-abi
           - windows-release-imports
+          - windows-interactive-preflight
 
 permissions:
   contents: read
@@ -902,3 +903,15 @@ jobs:
           Get-FileHash -LiteralPath $dll -Algorithm SHA256
           python pe-audit/scripts/windows-pe-import-audit.py $dll
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-interactive-preflight:
+    name: Inspect an inert hosted Windows window (not CEF or ordinary first boot)
+    if: github.ref == 'refs/heads/main' && inputs.audit == 'windows-interactive-preflight'
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Run only the owned inert window in hosted diagnostic mode
+        run: python -IBS scripts/windows-native-window-preflight.py --run hosted
