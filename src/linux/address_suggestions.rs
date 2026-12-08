@@ -99,7 +99,7 @@ fn project(state: &AddressSuggestions) -> Vec<RowText> {
 }
 
 pub(super) struct SuggestionList {
-    appearance: ChromeAppearance,
+    appearance: Rc<Cell<ChromeAppearance>>,
     panel: Panel,
     tabs: Weak<Tabs>,
     rows: RefCell<RowButtons>,
@@ -110,11 +110,12 @@ pub(super) struct SuggestionList {
 }
 
 impl SuggestionList {
-    pub(super) fn build(tabs: Weak<Tabs>) -> Option<Rc<Self>> {
-        // The window seed that the tab strip, Menu and Session Links start
-        // from. Like the Menu, the list keeps it when only the tab bar toggles.
-        let appearance = ChromeAppearance::default();
-        let mut theme = SuggestionPanelTheme::new(appearance);
+    pub(super) fn build(
+        tabs: Weak<Tabs>,
+        initial_appearance: ChromeAppearance,
+    ) -> Option<Rc<Self>> {
+        let appearance = Rc::new(Cell::new(initial_appearance));
+        let mut theme = SuggestionPanelTheme::new(Rc::clone(&appearance));
         let panel = panel_create(Some(&mut theme))?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -128,12 +129,12 @@ impl SuggestionList {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
-        appearance.apply_suggestion_list(&panel);
+        initial_appearance.apply_suggestion_list(&panel);
         let rows = Self::new_rows(&tabs)?;
         for button in &rows {
             panel.add_child_view(Some(&mut View::from(button)));
         }
-        let mut delegate = CalculatorRow::new(appearance);
+        let mut delegate = CalculatorRow::new(Rc::clone(&appearance));
         let calculator_row = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
         calculator_row.set_focusable(0);
         calculator_row.set_enabled(0);
@@ -219,6 +220,18 @@ impl SuggestionList {
     /// Install directly below the navigation toolbar in the window column.
     pub(super) fn attach(&self, window: &Window) {
         window.add_child_view(Some(&mut View::from(&self.panel)));
+    }
+
+    /// Repaint this window only. Never rebase the address draft, change the
+    /// highlighted tab, or rematch candidates to apply a palette.
+    pub(super) fn set_appearance(&self, window: &Window, appearance: ChromeAppearance) {
+        if !self.belongs_to_window(window) {
+            return;
+        }
+        self.appearance.set(appearance);
+        if self.panel.is_visible() != 0 {
+            self.render(window);
+        }
     }
 
     /// Adopt the field's text when focus arrives; that is not typing.
@@ -369,6 +382,7 @@ impl SuggestionList {
     }
 
     fn render(&self, window: &Window) {
+        let appearance = self.appearance.get();
         let rows = if self.live_rows_enabled.get() {
             project(&self.state.borrow())
         } else {
@@ -379,7 +393,7 @@ impl SuggestionList {
             if let Some(row) = rows.get(index) {
                 button.set_text(Some(&CefString::from(row.caption.as_str())));
                 button.set_accessible_name(Some(&CefString::from(row.accessible_name.as_str())));
-                self.appearance.apply_suggestion_row(button, row.selected);
+                appearance.apply_suggestion_row(button, row.selected);
                 button.set_visible(1);
             } else {
                 button.set_text(Some(&CefString::from("")));
@@ -389,12 +403,12 @@ impl SuggestionList {
         }
         let calculator_visible = self.calculator_row.is_visible() != 0;
         if calculator_visible {
-            paint_calculator_row(self.appearance, &self.calculator_row);
+            paint_calculator_row(appearance, &self.calculator_row);
         }
         let visible = calculator_visible || !rows.is_empty();
         let changed = (self.panel.is_visible() != 0) != visible;
         if visible {
-            self.appearance.apply_suggestion_list(&self.panel);
+            appearance.apply_suggestion_list(&self.panel);
         }
         self.panel.set_visible(i32::from(visible));
         if changed || visible {
@@ -405,7 +419,7 @@ impl SuggestionList {
 
 wrap_panel_delegate! {
     struct SuggestionPanelTheme {
-        appearance: ChromeAppearance,
+        appearance: Rc<Cell<ChromeAppearance>>,
     }
 
     impl ViewDelegate {
@@ -413,7 +427,7 @@ wrap_panel_delegate! {
             // CEF clears pre-attach backgrounds when it applies the window's
             // theme; restore the list color after that and later changes.
             if let Some(view) = view.and_then(|view| view.as_panel()) {
-                self.appearance.apply_suggestion_list(&view);
+                self.appearance.get().apply_suggestion_list(&view);
             }
         }
     }
@@ -436,7 +450,7 @@ fn paint_calculator_row(appearance: ChromeAppearance, row: &LabelButton) {
 
 wrap_button_delegate! {
     struct CalculatorRow {
-        appearance: ChromeAppearance,
+        appearance: Rc<Cell<ChromeAppearance>>,
     }
 
     impl ViewDelegate {
@@ -453,7 +467,7 @@ wrap_button_delegate! {
                 .and_then(|view| view.as_button())
                 .and_then(|button| button.as_label_button())
             {
-                paint_calculator_row(self.appearance, &row);
+                paint_calculator_row(self.appearance.get(), &row);
             }
         }
     }

@@ -330,7 +330,7 @@ impl Tabs {
     pub(super) fn install(self: &Rc<Self>, window: &Window, initial_address: &str) -> Option<()> {
         let menu = AppMenu::build(Rc::downgrade(self), self.appearance.get())?;
         let navigation = navigation::toolbar(window, Rc::downgrade(self), menu.concept_trigger())?;
-        let suggestions = SuggestionList::build(Rc::downgrade(self))?;
+        let suggestions = SuggestionList::build(Rc::downgrade(self), self.appearance.get())?;
         let strip = panel_create(None)?;
         strip.set_id(TAB_STRIP);
         strip.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -1346,6 +1346,9 @@ impl Tabs {
             if menu.is_open() {
                 let next = self.appearance.get().toggled();
                 self.appearance.set(next);
+                if let Some(suggestions) = self.suggestions() {
+                    suggestions.set_appearance(window, next);
+                }
                 menu.set_tab_bar_appearance(next);
                 self.update_labels(window);
                 self.sync_toolbar(window);
