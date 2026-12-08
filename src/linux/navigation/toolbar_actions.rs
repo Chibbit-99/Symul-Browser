@@ -252,7 +252,7 @@ fn build(
     set_name(&button, route.name);
     let mut view = View::from(&button);
     let index = match action {
-        Action::Bookmark => parent.child_view_count(),
+        Action::Bookmark => i32::try_from(parent.child_view_count()).ok()?,
         Action::Extensions => 0,
         Action::Downloads => i32::from(
             parent
