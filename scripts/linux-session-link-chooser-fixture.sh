@@ -389,8 +389,15 @@ phase='sole exact explicit Open retains query and fragment'
 front "$first" && links "$first" "$base" &&
   wait_for 8 same_selection "$first" "$base" "$fourth_paint" &&
   chooser "$first" "$base" 4 && wait_for 8 shown_row "$first" "$base" 1 a &&
-  point "$first" "$found_x" "$found_y" && read_selection "$first" "$base" "$fourth_paint" &&
+  point "$first" "$found_x" "$found_y" && read_selection "$first" "$base" "$fourth_paint" ||
+  fail 'The original owner did not explicitly select the exact first link.'
+first_paint=$current_paint
+# The ordinary selected-record controls must redraw Open for the new selection
+# without fetching. Return to the first record before deliberately opening it.
+slot "$first" 285 "$base" 3 && read_selection "$first" "$base" "$first_paint" &&
   requests_are "$baseline" &&
+  slot "$first" 32 "$base" 3 && wait_for 8 same_selection "$first" "$base" "$first_paint" &&
+  requests_are "$baseline" && title "$other" 'Choice Second' &&
   slot "$first" 75 "$base" 4 && wait_for 12 title "$first" 'Choice First Link exact fragment' &&
   requests_are "$baseline"$'\n/a?mark=first' && title "$other" 'Choice Second' ||
   fail 'Only the existing explicit Open action may fetch the exact selected address.'

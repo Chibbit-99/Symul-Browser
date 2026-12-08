@@ -62,6 +62,7 @@ const NAME_FORM: i32 = 223;
 const NAME_INPUT: i32 = 224;
 const NAME_APPLY: i32 = 225;
 const NAME_CANCEL: i32 = 226;
+const OPEN_EMPTY: i32 = 227;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
 const ROOT_LINE_BYTES: usize = 24;
@@ -515,6 +516,62 @@ fn choice_caption(ordinal: usize, address: &Url) -> String {
     format!("{ordinal}. {}", display_address(address))
 }
 
+#[derive(Eq, PartialEq)]
+struct OpenTarget {
+    scope: Scope,
+    id: BookmarkId,
+    address: Url,
+}
+
+impl OpenTarget {
+    fn selected(owner: &WindowKey, links: &SessionLinks) -> Option<Self> {
+        let rows = links.scoped();
+        let row = rows.get(links.selected)?;
+        Some(Self {
+            scope: Scope::new(owner, links.parent),
+            id: row.id,
+            address: row.address.clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct OpenMount {
+    // Each fresh registration gets its own identity, even for the same record.
+    target: Rc<OpenTarget>,
+    control: LabelButton,
+}
+
+#[derive(Default)]
+struct PendingOpen(RefCell<Option<Rc<OpenTarget>>>);
+
+impl PendingOpen {
+    fn offer(&self, target: &Rc<OpenTarget>) -> bool {
+        let mut pending = self.0.borrow_mut();
+        if pending.is_some() {
+            return false;
+        }
+        *pending = Some(Rc::clone(target));
+        true
+    }
+
+    fn consume(&self, target: &Rc<OpenTarget>) -> bool {
+        let mut pending = self.0.borrow_mut();
+        if !pending
+            .as_ref()
+            .is_some_and(|current| Rc::ptr_eq(current, target))
+        {
+            return false;
+        }
+        pending.take();
+        true
+    }
+
+    fn cancel(&self) {
+        self.0.borrow_mut().take();
+    }
+}
+
 type OpenLink = dyn Fn(&Window, &str) -> bool;
 type CaptureSite = dyn Fn(&Window) -> Option<String>;
 type CaptureBulk = dyn Fn(&Window) -> Option<Vec<Candidate>>;
@@ -586,6 +643,9 @@ impl ReviewView {
 
 struct Driver {
     links: RefCell<SessionLinks>,
+    open_mount: RefCell<Option<OpenMount>>,
+    pending_open: PendingOpen,
+    weak_self: Weak<Driver>,
     choice: RefCell<Option<ChoiceView>>,
     choice_epoch: Cell<u64>,
     pending_choice: PendingChoice,
@@ -624,7 +684,6 @@ enum Action {
     ChooseLink,
     Previous,
     Next,
-    Open,
     Remove,
     Close,
     Display,
@@ -649,8 +708,11 @@ impl LinkShelf {
         capture_bulk: impl Fn(&Window) -> Option<Vec<Candidate>> + 'static,
         restore_menu_focus: impl Fn(&Window) + 'static,
     ) -> Option<Self> {
-        let driver = Rc::new(Driver {
+        let driver = Rc::new_cyclic(|weak_self| Driver {
             links: RefCell::new(SessionLinks::default()),
+            open_mount: RefCell::new(None),
+            pending_open: PendingOpen::default(),
+            weak_self: weak_self.clone(),
             choice: RefCell::new(None),
             choice_epoch: Cell::new(0),
             pending_choice: PendingChoice::default(),
@@ -762,7 +824,14 @@ impl LinkShelf {
 
         let (actions, _) = row()?;
         actions.set_id(LINK_ACTIONS);
-        let open = control(&driver, appearance, Action::Open, OPEN, "Open tab", 94)?;
+        let open = control(
+            &driver,
+            appearance,
+            Action::Display,
+            OPEN_EMPTY,
+            "Open tab",
+            94,
+        )?;
         let open_name = CefString::from("Open in new tab");
         open.set_accessible_name(Some(&open_name));
         open.set_tooltip_text(Some(&open_name));
@@ -1038,6 +1107,7 @@ fn clear_review(window: &Window, driver: &Driver) {
 }
 
 fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
+    retire_open(window, driver);
     window.remove_accelerator(CLOSE_SHELF);
     clear_choice(window, driver);
     clear_review(window, driver);
@@ -1066,7 +1136,7 @@ fn set_enabled(window: &Window, id: i32, enabled: bool) {
 
 fn render(window: &Window, driver: &Driver) {
     if driver.choice.borrow().is_some() {
-        render_choice(window);
+        render_choice(window, driver);
         return;
     }
     if driver.review_visible.get() {
@@ -1157,20 +1227,11 @@ fn render(window: &Window, driver: &Driver) {
             entry.set_accessible_name(Some(&CefString::from(name.as_str())));
         }
     }
-    if let Some(open) = button(window, OPEN) {
-        let name = hint.map_or_else(
-            || "Open in new tab".to_owned(),
-            |hint| format!("Open in new tab. {hint}"),
-        );
-        let name = CefString::from(name.as_str());
-        open.set_accessible_name(Some(&name));
-        open.set_tooltip_text(Some(&name));
-    }
+    sync_open(window, driver, hint.as_deref());
     set_label(window, STATUS, status.label());
     for (id, enabled) in [
         (PREVIOUS, previous && !naming),
         (NEXT, next && !naming),
-        (OPEN, can_act && !naming),
         (REMOVE, can_act && !naming),
         (NAME, can_act && !naming),
         (ADD_SITE, !naming),
@@ -1186,7 +1247,8 @@ fn choice_panel(window: &Window) -> Option<Panel> {
     window.view_for_id(CHOICE_PANEL)?.as_panel()
 }
 
-fn render_choice(window: &Window) {
+fn render_choice(window: &Window, driver: &Driver) {
+    retire_open(window, driver);
     set_label(window, HEADING, "Choose link");
     set_label(window, MODE, "Back");
     for id in [CHOOSE_LINK, LINK_FORM, STATUS, LINK_LIST, LINK_ACTIONS] {
@@ -1286,7 +1348,7 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
             return;
         }
     }
-    render_choice(window);
+    render_choice(window, driver);
     window.layout();
     if still_current() && controls[selected].is_drawn() != 0 {
         controls[selected].request_focus();
@@ -1356,6 +1418,7 @@ fn focus_button(window: &Window, id: i32) {
 }
 
 fn render_review(window: &Window, driver: &Driver) {
+    retire_open(window, driver);
     let (progress, lines, previous, next, save, count) = {
         let borrowed = driver.review.borrow();
         let Some(state) = borrowed.as_ref() else {
@@ -1594,6 +1657,162 @@ fn switch_mode(window: &Window, driver: &Driver, folders: bool) {
     } else if let Some(input) = input_for(window, if folders { FOLDER_INPUT } else { INPUT }) {
         input.request_focus();
     }
+}
+
+fn links_mode(driver: &Driver) -> bool {
+    !driver.folders_visible.get()
+        && !driver.renaming_folder.get()
+        && !driver.review_visible.get()
+        && !driver.review_busy.get()
+        && driver.choice.try_borrow().is_ok_and(|slot| slot.is_none())
+        && driver
+            .name_edit
+            .try_borrow()
+            .is_ok_and(|slot| slot.is_none())
+}
+
+fn selected_open(driver: &Driver) -> Option<OpenTarget> {
+    if !links_mode(driver) {
+        return None;
+    }
+    let links = driver.links.try_borrow().ok()?;
+    OpenTarget::selected(&driver.window_key, &links)
+}
+
+fn retire_open(window: &Window, driver: &Driver) {
+    driver.pending_open.cancel();
+    let retired = driver.open_mount.borrow_mut().take();
+    let Some(mount) = retired else { return };
+    // Revoke registration before touching potentially reentrant native Views.
+    mount.control.set_enabled(0);
+    mount.control.set_visible(0);
+    if let Some(actions) = window
+        .view_for_id(LINK_ACTIONS)
+        .and_then(|view| view.as_panel())
+        && mount
+            .control
+            .parent_view()
+            .is_some_and(|mut parent| actions.is_same(Some(&mut parent)) != 0)
+    {
+        actions.remove_child_view(Some(&mut View::from(&mount.control)));
+    }
+    if driver.open_mount.borrow().is_none() {
+        set_visible(window, OPEN_EMPTY, true);
+    }
+}
+
+fn sync_open(window: &Window, driver: &Driver, hint: Option<&str>) {
+    let current = selected_open(driver);
+    {
+        let mounted = driver.open_mount.borrow();
+        if mounted.as_ref().map(|mount| mount.target.as_ref()) == current.as_ref() {
+            return;
+        }
+    }
+    retire_open(window, driver);
+    let Some(current) = current else {
+        if window.is_valid() != 0 && window.is_closed() == 0 {
+            window.layout();
+        }
+        return;
+    };
+    let Some(actions) = window
+        .view_for_id(LINK_ACTIONS)
+        .and_then(|view| view.as_panel())
+    else {
+        return;
+    };
+    let target = Rc::new(current);
+    let mut delegate = OpenButton::new(driver.weak_self.clone(), Rc::clone(&target));
+    let Some(control) =
+        label_button_create(Some(&mut delegate), Some(&CefString::from("Open tab")))
+    else {
+        return;
+    };
+    let name = hint.map_or_else(
+        || "Open in new tab".to_owned(),
+        |hint| format!("Open in new tab. {hint}"),
+    );
+    let name = CefString::from(name.as_str());
+    control.set_accessible_name(Some(&name));
+    control.set_tooltip_text(Some(&name));
+    control.set_focusable(1);
+    control.set_enabled(0);
+    control.set_id(OPEN);
+    driver.appearance.apply_tab(&control, false);
+    if window.is_active() == 0
+        || window.is_closed() != 0
+        || visible_panel(window).is_none()
+        || selected_open(driver).as_ref() != Some(target.as_ref())
+        || driver.open_mount.borrow().is_some()
+    {
+        return;
+    }
+    driver.open_mount.replace(Some(OpenMount {
+        target: Rc::clone(&target),
+        control: control.clone(),
+    }));
+    actions.add_child_view_at(Some(&mut View::from(&control)), 0);
+    // The attachment, visibility or painting may have changed the owner.
+    // Never enabled until the current registered button still represents it.
+    let source = View::from(&control);
+    if open_is_current(window, driver, &source, &target, false) {
+        set_visible(window, OPEN_EMPTY, false);
+        if open_is_current(window, driver, &source, &target, false) {
+            control.set_enabled(1);
+            if window.is_valid() != 0 && window.is_closed() == 0 {
+                window.layout();
+            }
+            return;
+        }
+    }
+    if owns_open_mount(driver, &target) {
+        retire_open(window, driver);
+    }
+}
+
+fn owns_open_mount(driver: &Driver, target: &Rc<OpenTarget>) -> bool {
+    driver.open_mount.try_borrow().ok().is_some_and(|slot| {
+        slot.as_ref()
+            .is_some_and(|mount| Rc::ptr_eq(&mount.target, target))
+    })
+}
+
+fn open_is_current(
+    window: &Window,
+    driver: &Driver,
+    source: &View,
+    target: &Rc<OpenTarget>,
+    enabled_and_drawn: bool,
+) -> bool {
+    if currently_on(ThreadId::UI) == 0
+        || window.is_valid() == 0
+        || window.is_closed() != 0
+        || window.is_active() == 0
+        || source.is_valid() == 0
+        || source.id() != OPEN
+        || !attached_to(source, window)
+        || (enabled_and_drawn && (source.is_enabled() == 0 || source.is_drawn() == 0))
+    {
+        return false;
+    }
+    let (Some(panel), Some(actions), Some(registered), Some(mut parent)) = (
+        visible_panel(window),
+        window.view_for_id(LINK_ACTIONS),
+        window.view_for_id(OPEN),
+        source.parent_view(),
+    ) else {
+        return false;
+    };
+    if actions.is_same(Some(&mut parent)) == 0
+        || registered.is_same(Some(&mut source.clone())) == 0
+        || !parent
+            .parent_view()
+            .is_some_and(|mut root| panel.is_same(Some(&mut root)) != 0)
+    {
+        return false;
+    }
+    owns_open_mount(driver, target) && selected_open(driver).as_ref() == Some(target.as_ref())
 }
 
 fn name_form(window: &Window) -> Option<Panel> {
@@ -1864,21 +2083,6 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
                 .borrow_mut()
                 .step(matches!(action, Action::Next));
         }
-        Action::Open => {
-            let destination = driver
-                .links
-                .borrow()
-                .current()
-                .map(|url| url.as_str().to_owned());
-            let Some(destination) = destination else {
-                return;
-            };
-            if (driver.open_link)(window, &destination) {
-                hide(window, driver, false);
-                return;
-            }
-            driver.links.borrow_mut().status = Status::NoRoom;
-        }
         Action::Remove => {
             driver.links.borrow_mut().remove();
             if driver.links.borrow().current().is_none()
@@ -1986,6 +2190,83 @@ wrap_button_delegate! {
                 } else {
                     dispatch(&window, &self.driver, self.action);
                 }
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct OpenButton {
+        driver: Weak<Driver>,
+        target: Rc<OpenTarget>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 94, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some((button, driver)) = button.zip(self.driver.upgrade()) else { return };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            if !open_is_current(&window, &driver, &source, &self.target, true) {
+                return;
+            }
+            let Some((page, browser_id)) = current_choice_page(&window) else { return };
+            if browser_id <= 0 || !driver.pending_open.offer(&self.target) {
+                return;
+            }
+            let mut task = CommitOpen::new(
+                Rc::downgrade(&driver), Rc::clone(&self.target), window, source, page, browser_id,
+            );
+            // CEF can still be dispatching on this button; commit only later.
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                driver.pending_open.consume(&self.target);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitOpen {
+        driver: Weak<Driver>,
+        target: Rc<OpenTarget>,
+        window: Window,
+        source: View,
+        page: View,
+        browser_id: i32,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some(driver) = self.driver.upgrade() else { return };
+            if !driver.pending_open.consume(&self.target)
+                || !open_is_current(&self.window, &driver, &self.source, &self.target, true)
+            {
+                return;
+            }
+            let Some((page, browser_id)) = current_choice_page(&self.window) else { return };
+            if browser_id != self.browser_id || page.is_same(Some(&mut self.page.clone())) == 0 {
+                return;
+            }
+            if (driver.open_link)(&self.window, self.target.address.as_str()) {
+                // Opening can synchronously retire this shelf. Do not hide a
+                // fresh registration created while the host attached the tab.
+                if owns_open_mount(&driver, &self.target) {
+                    hide(&self.window, &driver, false);
+                }
+            } else if open_is_current(&self.window, &driver, &self.source, &self.target, true) {
+                driver.links.borrow_mut().status = Status::NoRoom;
+                render(&self.window, &driver);
             }
         }
     }
@@ -2226,6 +2507,52 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_targets_bind_current_record_scope_and_owner_not_an_ordinal() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert!(OpenTarget::selected(&owner, &links).is_none());
+        let first_address = "http://127.0.0.1:8123/one?fixture=first#section";
+        let second_address = "http://127.0.0.1:8123/two";
+        assert_eq!(links.add(first_address), Status::Added);
+        let first = OpenTarget::selected(&owner, &links).unwrap();
+        assert_eq!(first.address.as_str(), first_address);
+        assert!(OpenTarget::selected(&other, &links).as_ref() != Some(&first));
+        assert_eq!(links.add(second_address), Status::Added);
+        assert!(OpenTarget::selected(&owner, &links).as_ref() != Some(&first));
+        links.step(false);
+        assert!(OpenTarget::selected(&owner, &links).as_ref() == Some(&first));
+        links.remove();
+        assert!(OpenTarget::selected(&owner, &links).as_ref() != Some(&first));
+        assert_eq!(links.add(first_address), Status::Added);
+        assert_ne!(OpenTarget::selected(&owner, &links).unwrap().id, first.id);
+        assert_eq!(links.create_folder("Fixture"), Status::FolderCreated);
+        assert!(links.choose_scope(true));
+        assert!(OpenTarget::selected(&owner, &links).is_none());
+    }
+
+    #[test]
+    fn pending_open_is_one_shot_and_not_transferable_to_an_equal_replacement() {
+        let owner = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.add("http://127.0.0.1:8123/"), Status::Added);
+        let first = Rc::new(OpenTarget::selected(&owner, &links).unwrap());
+        let replacement = Rc::new(OpenTarget::selected(&owner, &links).unwrap());
+        assert!(first == replacement);
+        let pending = PendingOpen::default();
+        assert!(pending.offer(&first));
+        assert!(!pending.offer(&first));
+        assert!(!pending.consume(&replacement));
+        assert!(pending.consume(&first));
+        assert!(!pending.consume(&first));
+        assert!(pending.offer(&first));
+        pending.cancel();
+        assert!(pending.offer(&replacement));
+        assert!(!pending.consume(&first));
+        assert!(pending.consume(&replacement));
+    }
 
     #[test]
     fn optional_name_cannot_change_identity_destination_scope_or_order() {
