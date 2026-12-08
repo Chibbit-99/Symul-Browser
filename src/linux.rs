@@ -1,7 +1,10 @@
 //! Linux CEF host for the first Symul desktop milestone.
 
 use std::{
-    env, io,
+    env,
+    fs::Permissions,
+    io,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     ptr,
     rc::{Rc, Weak},
@@ -123,9 +126,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(test)]
     let primary_bookmark_create = None;
     let runtime = resource_directory()?;
-    let profile = tempfile::Builder::new()
-        .prefix("symul-profile-")
-        .tempdir()?;
+    let profile = ephemeral_profile_builder().tempdir()?;
     let settings = Settings {
         no_sandbox: 0,
         command_line_args_disabled: 1,
@@ -181,6 +182,43 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         return Err(io::Error::other(error).into());
     }
     Ok(0)
+}
+
+fn ephemeral_profile_builder() -> tempfile::Builder<'static, 'static> {
+    let mut builder = tempfile::Builder::new();
+    builder
+        .prefix("symul-profile-")
+        .permissions(Permissions::from_mode(0o700));
+    builder
+}
+
+#[cfg(test)]
+mod ephemeral_profile_tests {
+    use std::{fs, io, os::unix::fs::MetadataExt};
+
+    use super::ephemeral_profile_builder;
+
+    #[test]
+    fn profile_is_owner_only_and_removed_on_drop() {
+        let fixture = tempfile::tempdir().unwrap();
+        let profile = ephemeral_profile_builder()
+            .tempdir_in(fixture.path())
+            .unwrap();
+        let path = profile.path().to_owned();
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let fixture_owner = fixture.path().metadata().unwrap().uid();
+        assert!(meta.is_dir());
+        assert_eq!(meta.uid(), fixture_owner);
+        assert_eq!(meta.mode() & 0o077, 0);
+
+        // Check the normal TempDir destructor with inert owned contents.
+        fs::write(path.join("fixture"), b"synthetic").unwrap();
+        drop(profile);
+        assert_eq!(
+            fs::symlink_metadata(&path).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+    }
 }
 
 fn cef_path(path: &Path) -> io::Result<CefString> {
