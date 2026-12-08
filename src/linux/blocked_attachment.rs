@@ -233,6 +233,9 @@ wrap_download_handler! {
             let after = before.finish(owner, item.id(), terminal);
             if before != after {
                 self.receipt.set(after);
+                if after == Receipt::Visible(owner) {
+                    tabs.record_attachment_not_saved(&window, owner.tab, owner.browser);
+                }
                 tabs.refresh_attachment_notice(&window);
             }
         }

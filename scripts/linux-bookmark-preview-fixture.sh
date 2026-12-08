@@ -5,9 +5,13 @@ set -euo pipefail
 umask 077
 fail() { printf '%s\n' "Bookmark fixture: $1" >&2; exit 1; }
 
-paging=0
-if (( $# == 3 )) && [[ $3 == --paging ]]; then
-  paging=1
+paging=0 toolbar=0
+if (( $# == 3 )); then
+  case "$3" in
+    --paging) paging=1 ;;
+    --toolbar) toolbar=1 ;;
+    *) fail 'Unknown native Bookmark fixture mode.' ;;
+  esac
 else
   (( $# == 2 )) || fail 'Expected the trusted desktop binary and its exact libcef.so.'
 fi
@@ -491,6 +495,35 @@ try:
         if ends[0] != ends[1]:
             raise SystemExit(1)
         print(ends[0])
+    elif operation == "star" and not fields and client_width == 900:
+        # The actual native star is independently detected before pointer
+        # input. Check only its small address-row region, never the page.
+        origin_x, origin_y = client_width - 210, 45
+        grid = pixels(origin_x, origin_y, 68, 30)
+
+        def outline(x, y):
+            tone = 0x202124
+            # A neutral outline with an empty center, not a circular badge
+            # or the button to its right. Fixed synthetic preview colors only.
+            ink = [(col, row) for row in range(y - 7, y + 8)
+                   for col in range(x - 7, x + 8) if grid[row][col] == tone]
+            return (12 <= len(ink) <= 100
+                    and grid[y][x] != tone
+                    and any(row <= y - 4 and abs(col - x) <= 2 for col, row in ink)
+                    and any(col <= x - 4 for col, _ in ink)
+                    and any(col >= x + 4 for col, _ in ink)
+                    and any(col <= x - 3 and row >= y + 4 for col, row in ink)
+                    and any(col >= x + 3 and row >= y + 4 for col, row in ink))
+
+        found = [(x, y) for y in range(8, 22) for x in range(10, 57) if outline(x, y)]
+        if not found:
+            print("none")
+        else:
+            span_x, span_y = ([entry[dim] for entry in found] for dim in (0, 1))
+            if max(span_x) - min(span_x) > 5 or max(span_y) - min(span_y) > 5:
+                raise SystemExit(1)
+            print(origin_x + (min(span_x) + max(span_x)) // 2,
+                  origin_y + (min(span_y) + max(span_y)) // 2)
     elif operation == "lines" and len(fields) > 0 and (len(fields) - 1) % 5 == 0:
         expected_edge = int(fields[0])
         specs = list(zip(*[iter(fields[1:])] * 5, strict=True))
@@ -778,6 +811,114 @@ show_pages() {
   printf '%s\n' 'Native bookmark paging: narrow and wide owned clients changed only sanitized title samples; reopening reset to page one.'
 }
 
+expect_star() {
+  local expectation="$1" turn result previous="" repeats=0
+  for turn in {1..36}; do
+    if owned_active && result="$(window_witness "$window" star)" &&
+      { [[ $expectation == absent && $result == none ]] ||
+        [[ $expectation == present && $result =~ ^[0-9]{3}\ [0-9]{2}$ ]]; }; then
+      if [[ $result == "$previous" ]]; then
+        repeats=$((repeats + 1))
+      else
+        repeats=1
+        previous="$result"
+      fi
+      if (( repeats == 3 )); then
+        printf '%s\n' "$result"
+        return 0
+      fi
+    else
+      repeats=0
+    fi
+    sleep 0.12
+  done
+  fail "Bookmark star did not reach the expected exact light native state: $expectation."
+}
+
+show_toolbar_preview() {
+  local compact_closed="$closed" compact_stock="$stock_delta" wide_closed wide_stock open_edge point x y
+  key_owned Escape
+  settled_edge "$compact_closed" "$compact_closed" >/dev/null ||
+    fail 'The compact Bookmark entry did not close before the wider star check.'
+  owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
+    fail 'The exact configured client could not be widened.'
+  witness_width=900
+  wide_closed="$(settled_edge 42 170)" || fail 'The closed wide preview client did not settle.'
+  wide_stock=$((wide_closed + stock_delta_wide))
+  open_edge=$((wide_stock + 34 + 3 * 21))
+
+  point="$(expect_star present)"
+  read -r x y <<< "$point"
+  key_owned ctrl+l Tab space
+  settled_edge "$open_edge" "$open_edge" >/dev/null ||
+    fail 'The focus stop after the address field did not open the actual read-only Bookmark preview.'
+  require_lines valid_rows "$open_edge" \
+    8 "$((wide_stock + 36))" 304 17 'bookmarks 2 shown 2' \
+    8 "$((wide_stock + 57))" 304 17 'proof alpha' \
+    8 "$((wide_stock + 78))" 304 17 'proof beta'
+  key_owned Escape
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'Escape did not close the wider Bookmark preview.'
+  # A second Space with no refocus must operate the star, not the stock Menu.
+  key_owned space
+  settled_edge "$open_edge" "$open_edge" >/dev/null ||
+    fail 'Escape did not restore focus to the live Bookmark star.'
+  key_owned Escape
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'The restored star did not close after the keyboard proof.'
+
+  click_owned "$x" "$y"
+  settled_edge "$open_edge" "$open_edge" >/dev/null ||
+    fail 'Direct pointer input did not open the read-only preview.'
+  require_lines valid_rows "$open_edge" \
+    8 "$((wide_stock + 36))" 304 17 'bookmarks 2 shown 2' \
+    8 "$((wide_stock + 57))" 304 17 'proof alpha' \
+    8 "$((wide_stock + 78))" 304 17 'proof beta'
+  key_owned Escape
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'Could not prove the closed wide state before holding the star.'
+  owned_active && xdotool mousemove --window "$window" "$x" "$y" mousedown 1 2>/dev/null ||
+    fail 'Could not hold the exact witnessed star.'
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'A press alone opened the Bookmark preview.'
+  owned_active && xdotool windowsize "$window" 320 620 2>/dev/null ||
+    fail 'The exact client could not revoke the held star at compact width.'
+  witness_width=320
+  settled_edge "$compact_closed" "$compact_closed" >/dev/null ||
+    fail 'The compact state did not settle before releasing the revoked star.'
+  # Recreate the icon before releasing so the old held receiver cannot pass
+  # merely because there is nowhere in the compact toolbar to dispatch.
+  owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
+    fail 'The exact client could not restore the wide toolbar after revocation.'
+  witness_width=900
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'The post-revocation wide client did not settle before release.'
+  point="$(expect_star present)"
+  read -r x y <<< "$point"
+  owned_active && xdotool mousemove --window "$window" "$x" "$y" mouseup 1 \
+    mousemove --window "$window" 8 520 2>/dev/null ||
+    fail 'Could not release the held input over the newly witnessed wide star.'
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'A stale release opened Bookmark preview after the compact round trip.'
+  click_owned "$x" "$y"
+  settled_edge "$open_edge" "$open_edge" >/dev/null ||
+    fail 'A fresh click on the replacement star did not reopen the preview.'
+  key_owned Escape
+  settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
+    fail 'The fresh preview did not close before restoring compact mode.'
+  owned_active && xdotool windowsize "$window" 320 620 2>/dev/null ||
+    fail 'Could not restore the exact compact geometry.'
+  witness_width=320
+  settled_edge "$compact_closed" "$compact_closed" >/dev/null ||
+    fail 'The final compact client did not settle.'
+  unset witness_width
+  stock_delta="$compact_stock"
+  opted_menu
+  show_labels valid
+  assert_store_unchanged
+  assert_requests "$requests"
+}
+
 verify_secondary_stock() {
   local primary="$window" candidate turn
   check_collapsed
@@ -800,8 +941,23 @@ verify_secondary_stock() {
     2>/dev/null || fail 'Could not enter the one scoped secondary fixture address.'
   key_owned Return
   wait_title 'Symul | Bookmark Fixture Ready'
-  stock_menu
-  key_owned Escape
+  if (( toolbar == 1 )); then
+    local previous_stock="$stock_delta"
+    owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
+      fail 'The exact secondary could not be widened.'
+    witness_width=900
+    stock_delta="$stock_delta_wide"
+    stock_menu
+    key_owned Escape
+    settled_edge "$closed" "$closed" >/dev/null ||
+      fail 'Secondary stock Menu did not restore its closed client.'
+    expect_star absent >/dev/null
+    stock_delta="$previous_stock"
+    unset witness_width
+  else
+    stock_menu
+    key_owned Escape
+  fi
   key_owned alt+F4
   for turn in {1..60}; do
     xdotool getwindowpid "$candidate" >/dev/null 2>&1 || break
@@ -828,6 +984,9 @@ stock_delta=''
 requests=''
 cases=(default valid absent corrupt symlink restart)
 (( paging == 0 )) || cases+=(pagination)
+if (( toolbar == 1 )); then
+  cases=(default valid)
+fi
 for case in "${cases[@]}"; do
   selected=''
   case "$case" in
@@ -840,7 +999,7 @@ for case in "${cases[@]}"; do
   assert_requests "$requests"
   if [[ $case == default ]]; then
     stock_menu
-    if (( paging == 1 )); then
+    if (( paging == 1 || toolbar == 1 )); then
       compact_stock="$stock_delta"
       key_owned Escape
       settled_edge "$closed" "$closed" >/dev/null ||
@@ -852,6 +1011,12 @@ for case in "${cases[@]}"; do
       stock_menu
       stock_delta_wide="$stock_delta"
       stock_delta="$compact_stock"
+      if (( toolbar == 1 )); then
+        key_owned Escape
+        settled_edge "$closed" "$closed" >/dev/null ||
+          fail 'Unconfigured stock Menu did not restore its closed wide client.'
+        expect_star absent >/dev/null
+      fi
       unset witness_width
     fi
   else
@@ -866,6 +1031,9 @@ for case in "${cases[@]}"; do
       pagination) show_pages ;;
     esac
     if [[ $case == valid ]]; then
+      if (( toolbar == 1 )); then
+        show_toolbar_preview
+      fi
       verify_secondary_stock
       requests+=$'\nsecondary'
     fi

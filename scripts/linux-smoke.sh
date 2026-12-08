@@ -1142,6 +1142,9 @@ wait_compact_test_width 1000
 echo "A fresh process painted an empty Recently closed picker at narrow width and made no navigation."
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
+# X geometry can become wide before the dark native title and toolbar paint.
+wait_palette dark
+[[ "$(xdotool getactivewindow)" == "$window" ]]
 native_colors neutral
 refusal="$(cat "$scratch/refused.port")"
 [[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
@@ -1334,7 +1337,32 @@ wait_compact_test_width 1000
 echo "Native Find at 320px visibly selected Match case and kept the query across explicit mode changes."
 # Observe an actual loading subresource while leaving the main document committed.
 button_pixels() { native_colors load-button; }
-reload_pixels="$(button_pixels)"
+
+# X11 can report the requested width before the native Views repaint. Require
+# the same exact wide palette/crop as every later Reload/Stop observation.
+settled_wide_reload_pixels() {
+  local sample previous="" same=0
+  for _ in {1..40}; do
+    [[ "$(xdotool getactivewindow)" == "$window" ]] || return 1
+    if sample="$(python3 "$colors" "$window" load-button --concept-rail 2>"$scratch/reload-baseline.log")"; then
+      if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
+      else same=1; previous="$sample"; fi
+      if (( same >= 3 )); then
+        printf '%s\n' "$sample"
+        return 0
+      fi
+    else
+      same=0
+    fi
+    sleep 0.15
+  done
+  echo "The owned wide Reload baseline never reached three matching native paints." >&2
+  if [[ -s "$scratch/reload-baseline.log" ]]; then
+    tail -c 500 "$scratch/reload-baseline.log" >&2
+  fi
+  return 1
+}
+reload_pixels="$(settled_wide_reload_pixels)"
 wait_button_pixels() {
   local relation="$1" previous="" same=0 sample
   for _ in {1..60}; do

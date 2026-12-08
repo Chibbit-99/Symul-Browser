@@ -13,6 +13,14 @@ use symul_chrome::{TabId, TabMove};
 use symul_portable::calculator::{Calculation, MAX_INPUT_BYTES, calculate, claims_input};
 use url::Url;
 
+mod session_button;
+mod toolbar_actions;
+
+pub(super) use toolbar_actions::{
+    Action as ToolbarAction, Binding as ToolbarActionBinding, Route as ToolbarActionRoute,
+    install as install_toolbar_action, owns as owns_toolbar_action,
+};
+
 use super::{
     address_suggestions::Key as SuggestionKey,
     appearance::ConceptColors,
@@ -29,6 +37,7 @@ pub(super) const FOCUS_ADDRESS: i32 = 106;
 const HOME: i32 = 107;
 const TOOLBAR: i32 = 920;
 const ADDRESS_SURROUND: i32 = 921;
+const ADDRESS_CAPSULE: i32 = 1130;
 const CONCEPT_RULE: i32 = 922;
 const CONCEPT_NAV_OFFSET: i32 = 1_000;
 const CONCEPT_TRAILING: i32 = 923;
@@ -163,9 +172,22 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
     let surround = panel_create(None)?;
     surround.set_id(ADDRESS_SURROUND);
     let surround_layout = surround.set_to_box_layout(Some(&surround_layout(false)))?;
+    // The actual editor and any eligible star are non-overlapping siblings.
+    // Never place a native button over the editor or change its own insets.
+    let capsule = panel_create(None)?;
+    capsule.set_id(ADDRESS_CAPSULE);
+    let capsule_layout = capsule.set_to_box_layout(Some(&BoxLayoutSettings {
+        horizontal: 1,
+        between_child_spacing: 2,
+        cross_axis_alignment: AxisAlignment::STRETCH,
+        ..BoxLayoutSettings::default()
+    }))?;
     let mut field = View::from(&address);
-    surround.add_child_view(Some(&mut field));
-    surround_layout.set_flex_for_view(Some(&mut field), 1);
+    capsule.add_child_view(Some(&mut field));
+    capsule_layout.set_flex_for_view(Some(&mut field), 1);
+    let mut capsule_view = View::from(&capsule);
+    surround.add_child_view(Some(&mut capsule_view));
+    surround_layout.set_flex_for_view(Some(&mut capsule_view), 1);
     let mut surround_view = View::from(&surround);
     toolbar.add_child_view(Some(&mut surround_view));
     row.set_flex_for_view(Some(&mut surround_view), 1);
@@ -176,8 +198,12 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
         horizontal: 1,
         main_axis_alignment: AxisAlignment::END,
         cross_axis_alignment: AxisAlignment::CENTER,
+        between_child_spacing: 4,
         ..BoxLayoutSettings::default()
     }))?;
+    if let Some(about) = session_button::build(tabs.clone()) {
+        trailing.add_child_view(Some(&mut View::from(&about)));
+    }
     trailing.add_child_view(Some(&mut View::from(menu)));
     trailing.set_visible(0);
     toolbar.add_child_view(Some(&mut View::from(&trailing)));
@@ -190,6 +216,18 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
 
     window.set_accelerator(FOCUS_ADDRESS, KEY_L, 0, 1, 0, 1);
     Some(outer)
+}
+
+pub(super) fn owns_about_toolbar(window: &Window, source: &Button) -> bool {
+    session_button::owns(window, source)
+}
+
+pub(super) fn focus_about_toolbar(window: &Window) -> bool {
+    session_button::focus(window)
+}
+
+pub(super) fn fits_about_toolbar(window: &Window) -> bool {
+    Density::for_window(window) == Density::Concept
 }
 
 fn toolbar_layout(concept: bool) -> BoxLayoutSettings {
@@ -422,11 +460,12 @@ pub(super) fn window_resized(window: &Window) {
         return;
     }
     if mode_changed {
-        let (Some(toolbar), Some(surround), Some(mut editor), Some(trailing)) = (
+        let (Some(toolbar), Some(surround), Some(mut capsule), Some(editor), Some(trailing)) = (
             window.view_for_id(TOOLBAR).and_then(|view| view.as_panel()),
             window
                 .view_for_id(ADDRESS_SURROUND)
                 .and_then(|view| view.as_panel()),
+            window.view_for_id(ADDRESS_CAPSULE),
             window.view_for_id(ADDRESS),
             window.view_for_id(CONCEPT_TRAILING),
         ) else {
@@ -439,7 +478,7 @@ pub(super) fn window_resized(window: &Window) {
             return;
         };
         row.set_flex_for_view(Some(&mut View::from(&surround)), 1);
-        field.set_flex_for_view(Some(&mut editor), 1);
+        field.set_flex_for_view(Some(&mut capsule), 1);
         // The same editor uses a concept-only height. Clear its cached
         // preference on a mode change, without replacing its text or focus.
         editor.invalidate_layout();
@@ -450,6 +489,9 @@ pub(super) fn window_resized(window: &Window) {
             if let Some(wide) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
                 wide.set_visible(i32::from(concept));
             }
+        }
+        if !concept {
+            toolbar_actions::hide_outside_concept(window);
         }
         trailing.set_visible(i32::from(concept));
         rule.set_visible(i32::from(concept));
