@@ -473,15 +473,21 @@ impl Palette {
             })
         };
         let dark = toolbar == 0xff35_363a;
+        let field_color = color(
+            Color::CEF_ColorTextfieldBackground,
+            if dark { 0xff1f_1f1f } else { 0xffff_ffff },
+        );
+        let [_, red, green, blue] = field_color.to_be_bytes().map(u32::from);
+        // Keep crisp Symul chrome ink over the actual native editor fill.
+        // CEF's default field foreground can differ from our icon palette.
+        let text = if 2 * red + 5 * green + blue >= 8 * 128 {
+            0xff20_2124
+        } else {
+            0xffe8_eaed
+        };
         Self {
-            text: color(
-                Color::CEF_ColorTextfieldForeground,
-                if dark { 0xffe8_eaed } else { 0xff20_2124 },
-            ),
-            field: color(
-                Color::CEF_ColorTextfieldBackground,
-                if dark { 0xff1f_1f1f } else { 0xffff_ffff },
-            ),
+            text,
+            field: field_color,
             border: color(
                 Color::CEF_ColorTextfieldOutline,
                 if dark { 0xff75_7575 } else { 0xff74_7775 },
