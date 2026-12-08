@@ -13,6 +13,9 @@ use symul_chrome::{
 };
 
 use super::super::{appearance::ChromeAppearance, tabs::Tabs};
+#[path = "work_tab_name.rs"]
+mod work_tab_name;
+use work_tab_name::NameRow;
 
 pub(in crate::linux) const MIN_WIDTH: i32 = 456;
 const CONTROL_HEIGHT: i32 = 30;
@@ -65,7 +68,7 @@ struct Presentation {
     snapshot: WorkTabsView,
     panel: Panel,
     commands: Vec<Command>,
-    labels: Vec<LabelButton>,
+    name: Rc<NameRow>,
 }
 
 #[derive(Clone, Copy)]
@@ -97,6 +100,7 @@ pub(in crate::linux) struct WorkPicker {
     retired_panel: RefCell<Option<Panel>>,
     model: RefCell<Option<(NonZeroU64, WorkTabs)>>,
     pending: RefCell<Option<Rc<()>>>,
+    caption: RefCell<Option<String>>,
 }
 
 impl WorkPicker {
@@ -120,6 +124,7 @@ impl WorkPicker {
             retired_panel: RefCell::new(None),
             model: RefCell::new(None),
             pending: RefCell::new(None),
+            caption: RefCell::new(None),
         }
     }
 
@@ -158,18 +163,22 @@ impl WorkPicker {
         let visible = self.open.borrow().as_ref().map(|item| {
             (
                 item.panel.clone(),
-                item.labels.clone(),
+                item.name.clone(),
                 item.commands
                     .iter()
                     .map(|row| row.button.clone())
                     .collect::<Vec<_>>(),
             )
         });
-        if let Some((panel, labels, commands)) = visible {
+        if let Some((panel, name, commands)) = visible {
             appearance.apply_tab_strip(&panel);
-            for label in &labels {
-                paint_label(appearance, label);
-            }
+            let caption = self.caption.borrow().clone();
+            name.sync(
+                self.host.window().as_ref(),
+                &panel,
+                appearance,
+                caption.as_deref(),
+            );
             for command in &commands {
                 appearance.apply_tab(command, false);
             }
@@ -248,6 +257,7 @@ impl WorkPicker {
         let old = self.open.borrow_mut().take();
         let Some(old) = old else { return false };
         self.pending.borrow_mut().take();
+        old.name.retire();
         for command in &old.commands {
             command.button.set_enabled(0);
         }
@@ -305,6 +315,7 @@ impl WorkPicker {
 
     fn mount(
         &self,
+        window: &Window,
         context: &Context,
         labels: &[(TabId, String)],
         appearance: ChromeAppearance,
@@ -336,11 +347,13 @@ impl WorkPicker {
             ..BoxLayoutSettings::default()
         }))?;
         panel.set_visible(0);
-        let mut static_labels = vec![label(if snapshot.rows().is_empty() {
-            "Work tabs: no marked tabs"
-        } else {
-            "Work tabs"
-        })?];
+        let name = Rc::new(NameRow::new(
+            self.tabs.clone(),
+            serial,
+            snapshot.rows().is_empty(),
+        )?);
+        let caption = self.caption.borrow().clone();
+        name.sync(Some(window), &panel, appearance, caption.as_deref());
         let mut commands = vec![self.command(serial, Action::Back, "Back to open tabs", 120)?];
         let add = !snapshot.active_is_member();
         commands.push(self.command(
@@ -364,10 +377,7 @@ impl WorkPicker {
             )?);
         }
         appearance.apply_tab_strip(&panel);
-        for text in &mut static_labels {
-            paint_label(appearance, text);
-            panel.add_child_view(Some(&mut View::from(&*text)));
-        }
+        name.attach(&panel);
         for control in &commands {
             appearance.apply_tab(&control.button, false);
             panel.add_child_view(Some(&mut View::from(&control.button)));
@@ -385,7 +395,7 @@ impl WorkPicker {
             snapshot,
             panel: panel.clone(),
             commands,
-            labels: static_labels,
+            name,
         }));
         panel.set_visible(1);
         if self.invalidated.get() {
@@ -494,7 +504,7 @@ impl WorkPicker {
             return Outcome::NoChange;
         }
         if intent.action == Action::Open {
-            return if self.mount(current, labels, appearance).is_some() {
+            return if self.mount(window, current, labels, appearance).is_some() {
                 Outcome::Refresh {
                     focus_stock_search: false,
                 }
@@ -562,16 +572,6 @@ fn same(a: &View, b: &View) -> bool {
     a.is_valid() != 0 && b.is_valid() != 0 && a.is_same(Some(&mut b.clone())) != 0
 }
 
-fn label(caption: &str) -> Option<LabelButton> {
-    let mut delegate = WorkLabel::new();
-    let text = CefString::from(caption);
-    let label = label_button_create(Some(&mut delegate), Some(&text))?;
-    label.set_focusable(0);
-    label.set_enabled(0);
-    label.set_accessible_name(Some(&text));
-    Some(label)
-}
-
 fn paint_label(appearance: ChromeAppearance, label: &LabelButton) {
     appearance.apply_tab(label, false);
     let canvas = label.background_color();
@@ -581,16 +581,6 @@ fn paint_label(appearance: ChromeAppearance, label: &LabelButton) {
         0xfff3effe
     };
     label.set_text_color(ButtonState::DISABLED, text);
-}
-
-wrap_button_delegate! {
-    struct WorkLabel {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 240, height: CONTROL_HEIGHT }
-        }
-    }
-    impl ButtonDelegate {}
 }
 
 wrap_button_delegate! {

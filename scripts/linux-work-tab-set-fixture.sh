@@ -69,12 +69,13 @@ if pid <= 1:
 DISPLAY_CHECK
 
 scratch=$(mktemp -d /tmp/symul-work-tab-set-XXXXXXXX)
-browser='' server='' wm='' held_window=''
+browser='' server='' wm='' held_window='' held_return=''
 cleanup() {
   local rc=$? pid
   trap - EXIT
   # Release fixture-only input, never point into another display or session.
   if [[ -n "$held_window" ]]; then xdo mouseup 1 2>/dev/null || true; fi
+  if [[ -n "$held_return" ]]; then xdo keyup Return 2>/dev/null || true; fi
   for pid in "$browser" "$server" "$wm"; do
     [[ -n "$pid" ]] || continue
     if jobs -pr | grep -Fxq -- "$pid"; then kill "$pid" 2>/dev/null || true; fi
@@ -265,7 +266,7 @@ import sys
 raw_xid, raw_width, role, mode, *args = sys.argv[1:]
 xid, width = int(raw_xid), int(raw_width)
 expected = {"alpha": 0x1D7358, "beta": 0x29689D, "cedar": 0x5A365C, "side": 0x85473E}[role]
-if width not in (320, 455, 456) or not 0 < xid < 2**32:
+if width not in (320, 455, 456, 700) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated native probe")
 x = c.CDLL("libX11.so.6")
 ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
@@ -410,7 +411,7 @@ try:
             crosses = plus_center(sample(plus_left+3,base+7,38,29))
             if len(crosses) != 1:
                 raise SystemExit(f"stock New tab did not paint in its original position at {width}px")
-            if width==456:
+            if width in (456, 700):
                 caption(right+3,base+7,114,27,"recently closed")
                 work = width-304  # before unchanged + and Recently closed
                 print(*caption(work+3,base+7,114,27,"work tabs"))
@@ -421,9 +422,9 @@ try:
                 raise SystemExit(f"unexpected empty Recently closed extent: {edge-base}")
             caption(11,base+7,width-150,27,"no recently closed tabs")
             caption(width-125,base+7,114,27,"open tabs")
-        elif mode=="work":
-            if width != 456:
-                raise SystemExit("Work mode must not paint below 456px")
+        elif mode in ("work", "workedit"):
+            if width not in (456, 700) or (mode == "workedit" and width != 700):
+                raise SystemExit("Work mode must not paint below 456px; Name requires a wide client")
             mark = int(args[1])
             labels = args[2:]
             count = len(labels)-3
@@ -431,7 +432,17 @@ try:
                 raise SystemExit(f"wrong Work picker extent/caption count: {edge-base} / {count}")
             hits = []
             for index, want in enumerate(labels):
-                hits.append(caption(12,base+10+33*index,width-24,22,want))
+                top = base+10+33*index
+                if index or width == 456:
+                    hits.append(caption(12,top,width-24,22,want))
+                elif mode == "workedit":
+                    if want != "editor":
+                        raise SystemExit("expected the explicit Name editor state")
+                    caption(width-196,top,84,22,"apply")
+                    hits.append(caption(width-100,top,84,22,"cancel"))
+                else:
+                    caption(12,top,width-120,22,want)
+                    hits.append(caption(width-100,top,84,22,"name"))
             if mark >= 0:
                 print(*hits[mark])
         elif mode=="pointer":
@@ -472,9 +483,9 @@ hit() {
 }
 width_is() { xdo windowsize "$1" "$2" 620 && wait_for 8 closed "$1" "$2" "$3"; }
 start_work() {
-  local window=$1 role=$2 count=$3
-  open_picker "$window" 456 "$role" &&
-    wait_for 8 hit "$window" 456 "$role" stock "$base" "$count" &&
+  local window=$1 role=$2 count=$3 width=${4:-456}
+  open_picker "$window" "$width" "$role" &&
+    wait_for 8 hit "$window" "$width" "$role" stock "$base" "$count" &&
     point "$window" "$hit_x" "$hit_y"
 }
 
@@ -696,6 +707,125 @@ point "$primary" 48 450 && key "$primary" ctrl+9 &&
   title "$secondary" 'Side Report' && owners_are && requests_exact ||
   fail 'The closed member survived in Work or disturbed the independent owner.'
 
+private_return_repeat() {
+  owns_wm && at "$1" &&
+    timeout -k 1s 3s python3 -I -B - <<'RETURN_REPEAT'
+import ctypes as c
+
+x = c.CDLL("libX11.so.6")
+P, U = c.c_void_p, c.c_uint
+
+class Keyboard(c.Structure):
+    _fields_ = [
+        ("click", c.c_int), ("bell", c.c_int), ("pitch", U), ("duration", U),
+        ("leds", c.c_ulong), ("global_repeat", c.c_int), ("keys", c.c_ubyte * 32),
+    ]
+
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], P
+x.XCloseDisplay.argtypes = [P]
+x.XSync.argtypes = [P, c.c_int]
+x.XAutoRepeatOn.argtypes = [P]
+x.XKeysymToKeycode.argtypes, x.XKeysymToKeycode.restype = [P, c.c_ulong], c.c_ubyte
+x.XGetKeyboardControl.argtypes = [P, c.POINTER(Keyboard)]
+x.XkbSetAutoRepeatRate.argtypes = [P, U, U, U]
+x.XkbGetAutoRepeatRate.argtypes = [P, U, c.POINTER(U), c.POINTER(U)]
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("could not open the exact private Xvfb for Return")
+try:
+    # Only the already authenticated, fixture-owned Xvfb session.
+    assert x.XkbSetAutoRepeatRate(display, 0x0100, 180, 55)
+    x.XAutoRepeatOn(display)
+    x.XSync(display, 0)
+    delay, interval = U(), U()
+    assert x.XkbGetAutoRepeatRate(display, 0x0100, c.byref(delay), c.byref(interval))
+    assert (delay.value, interval.value) == (180, 55)
+    state = Keyboard()
+    x.XGetKeyboardControl(display, c.byref(state))
+    key = x.XKeysymToKeycode(display, 0xFF0D)  # XK_Return
+    assert key and state.global_repeat and state.keys[key // 8] & (1 << (key % 8))
+finally:
+    x.XCloseDisplay(display)
+RETURN_REPEAT
+}
+
+held_name_return() {
+  local window=$1
+  owns_wm && at "$window" || return 1
+  held_return=$window
+  xdo keydown Return && sleep 0.75 && at "$window" && xdo keyup Return || return 1
+  held_return=''
+  at "$window"
+}
+
+phase='wide Work title uses the native Name editor without replacing a member'
+compact_name_base=$observed_base
+front "$primary" && width_is "$primary" 700 beta && private_return_repeat "$primary" &&
+  start_work "$primary" beta 2 700 &&
+  wait_for 8 paint "$primary" 700 beta work "$base" -1 \
+    'work tabs no marked tabs' 'back to open tabs' 'add current tab' &&
+  key "$primary" Tab && key "$primary" space &&
+  wait_for 8 hit "$primary" 700 beta stock "$base" 2 &&
+  point "$primary" "$hit_x" "$hit_y" &&
+  wait_for 8 hit "$primary" 700 beta work "$base" 0 \
+    'work tabs' 'back to open tabs' 'remove current tab' 'tab 2 beta report' ||
+  fail 'Wide setup did not preserve the existing mark or the Name control.'
+point "$primary" "$hit_x" "$hit_y" &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  at "$primary" && xdo type --clearmodifiers 'Atlas Notes' && key "$primary" Return &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  key "$primary" Tab && held_name_return "$primary" &&
+  wait_for 8 paint "$primary" 700 beta work "$base" -1 \
+    'work tabs atlas notes' 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  title "$primary" 'Beta Report' && requests_exact ||
+  fail 'Held Return on Apply did not settle on the caption, reopened Name, or moved the member.'
+
+phase='invalid input and held Cancel keep the caption; deliberate Tab reaches Name'
+key "$primary" Tab && key "$primary" space &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  key "$primary" ctrl+a && at "$primary" && xdo type --clearmodifiers 'invalid:name' &&
+  key "$primary" Tab && key "$primary" space &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  key "$primary" Tab && key "$primary" Tab && held_name_return "$primary" &&
+  wait_for 8 paint "$primary" 700 beta work "$base" -1 \
+    'work tabs atlas notes' 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  title "$primary" 'Beta Report' && requests_exact ||
+  fail 'Invalid or cancelled input changed the original caption, or held Cancel reopened Name.'
+
+phase='compact crossing retires only the draft and preserves both windows'
+key "$primary" Tab && key "$primary" space &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  key "$primary" ctrl+a && at "$primary" && xdo type --clearmodifiers 'Unsaved' &&
+  at "$primary" && xdo windowsize "$primary" 456 620 &&
+  wait_for 8 paint "$primary" 456 beta work "$compact_name_base" -1 \
+    'work tabs' 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  close_picker "$primary" 456 beta &&
+  front "$secondary" && width_is "$secondary" 700 side && start_work "$secondary" side 1 700 &&
+  wait_for 8 paint "$secondary" 700 side work "$base" -1 \
+    'work tabs' 'back to open tabs' 'remove current tab' 'tab 1 side report' &&
+  close_picker "$secondary" 700 side &&
+  front "$primary" && width_is "$primary" 700 beta && start_work "$primary" beta 2 700 &&
+  wait_for 8 paint "$primary" 700 beta work "$base" -1 \
+    'work tabs atlas notes' 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  title "$primary" 'Beta Report' && title "$secondary" 'Side Report' && owners_are && requests_exact ||
+  fail 'Resize, a second ordinary owner, or reopen observed stale draft/member state.'
+
+phase='explicit empty Apply restores the default caption and leaves live selection intact'
+key "$primary" shift+Tab && key "$primary" space &&
+  wait_for 8 paint "$primary" 700 beta workedit "$base" -1 \
+    editor 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  key "$primary" ctrl+a && key "$primary" BackSpace && key "$primary" Tab && key "$primary" space &&
+  wait_for 8 hit "$primary" 700 beta work "$base" 3 \
+    'work tabs' 'back to open tabs' 'remove current tab' 'tab 2 beta report' &&
+  point "$primary" "$hit_x" "$hit_y" && wait_for 8 closed "$primary" 700 beta &&
+  title "$primary" 'Beta Report' && owners_are && requests_exact ||
+  fail 'Explicit clear did not restore the original caption or live-tab action.'
+
 phase='close both exact clients normally without requests'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -704,3 +834,4 @@ wait "$browser"
 browser=''
 requests_exact || fail 'Closing changed the exact synthetic request ledger.'
 echo 'Work tabs stayed stock at 320/455, scoped mark/remove and actual live-tab selection at 456, preserved a trusted draft, rejected old releases after Escape and over a newly rendered same-position member, and isolated both owners without extra requests.'
+echo 'Wide Work name: pointer, keyboard, inert held Apply/Cancel, exact caption and unchanged membership, compact draft retirement, independent owners, zero extra requests.'
