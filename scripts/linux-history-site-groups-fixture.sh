@@ -269,26 +269,41 @@ view() {
   # The existing read-only X11 helper only samples this owned XID and the
   # mutually verified green page edges. Reuse its exact normalization, add
   # fixture-specific expected rows and crop the status before Prev/Next.
-  python3 - "$here/linux-history-text.py" "$window" "$phase" <<'PY'
+  python3 - "$here/linux-history-text.py" "$window" "$phase" "$history_origin" <<'PY'
 import importlib.util
 import os
 import sys
 
-path, xid, phase = sys.argv[1:]
+path, xid, phase, header_top = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("fixture_pixels", path)
 sample = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sample)
 expected = {
     "order": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "7 earlier pages 1 3"),
     "groups": ("127001 4 pages", "localhost 3 pages", "sites found 2"),
-    "local": ("localhost trail foxtrot", "localhost trail delta", "localhost trail bravo", "3 earlier pages"),
-    "bravo": ("localhost trail bravo", "1 match"),
-    "numeric": ("127001 trail golf", "127001 trail echo", "127001 trail charlie", "4 earlier pages 1 2"),
-    "numeric-last": ("127001 trail alpha", "4 earlier pages 2 2"),
+    "local": ("trail foxtrot", "trail delta", "trail bravo", "3 earlier pages"),
+    "bravo": ("trail bravo", "1 match"),
+    "numeric": ("trail golf", "trail echo", "trail charlie", "4 earlier pages 1 2"),
+    "numeric-last": ("trail alpha", "4 earlier pages 2 2"),
 }[phase]
 edge = sample.sample_fixture(int(xid), None, 0)
 rows = sample.sample_fixture(int(xid), edge, len(expected))
 env = dict(os.environ, OMP_THREAD_LIMIT="1")
+# Before the panel opened, the synthetic page edge marked the header's
+# top. Crop off the All sites/Done controls to read only the owned label.
+header = sample.sample_fixture(int(xid), int(header_top) + sample.CONTROL_HEIGHT, 1)[0]
+header = [row[:136] + [row[135]] * (len(row) - 136) for row in header]
+expected_header = {
+    "local": "localhost", "bravo": "localhost",
+    "numeric": "127001",
+    "numeric-last": "127001",
+}.get(phase, "thistabshistory")
+observed_header = sample.optical_line(header, env).replace(" ", "")
+if observed_header != expected_header:
+    raise SystemExit(
+        f"Owned History {phase} heading: expected {expected_header!r}, "
+        f"observed {observed_header[:100]!r}."
+    )
 for i, (rgb, phrase) in enumerate(zip(rows, expected, strict=True)):
     if i == len(rows)-1:
         # Status begins near x8; both fixed 54px pager controls follow x196.

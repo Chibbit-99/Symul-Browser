@@ -158,7 +158,11 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         run_message_loop,
         || {
             drop(timer_routing.take());
+            #[cfg(test)]
+            offline_save_fixture::note_before_shutdown();
             shutdown();
+            #[cfg(test)]
+            offline_save_fixture::note_shutdown_returned();
         },
     ) {
         Err(SessionError::InitializeRefused) => {

@@ -5,21 +5,75 @@ pub(super) use symul::bookmark_preview::BookmarkPreview;
 #[cfg(target_os = "linux")]
 use std::path::Path;
 #[cfg(target_os = "linux")]
-use symul_bookmark_store::{Record, linux_read::OwnedBookmarkDirectory};
+use symul::{
+    bookmark_export::{ExportEntry, export_bookmarks},
+    library_session::BookmarkScope,
+};
+#[cfg(target_os = "linux")]
+use symul_bookmark_store::{Record, Snapshot, linux_read::OwnedBookmarkDirectory};
+#[cfg(target_os = "linux")]
+use symul_library_model::bookmark_tree::{BookmarkId, FolderId};
 
 #[cfg(target_os = "linux")]
 pub(super) fn load_preview(directory: Option<&Path>) -> Option<BookmarkPreview> {
     let directory = directory?;
     let view = match OwnedBookmarkDirectory::open(directory).and_then(|store| store.read()) {
-        Ok(snapshot) => BookmarkPreview::from_titles(snapshot.records().iter().filter_map(
-            |record| match record {
-                Record::Link { title, .. } => Some(title.as_str()),
-                Record::Folder { .. } => None,
-            },
-        )),
+        Ok(snapshot) => project(&snapshot),
         Err(_) => BookmarkPreview::Unavailable,
     };
     Some(view)
+}
+
+// Only ordinary primary startup calls this, after one explicit --bookmarks-dir
+// read and before initializing the native UI. Do not retain the raw snapshot,
+// generated markup, directory, or error details in the preview.
+#[cfg(target_os = "linux")]
+fn project(snapshot: &Snapshot) -> BookmarkPreview {
+    let records = snapshot.records();
+    let preview = BookmarkPreview::from_titles(records.iter().filter_map(|record| match record {
+        Record::Link { title, .. } => Some(title.as_str()),
+        Record::Folder { .. } => None,
+    }));
+    if records.is_empty() {
+        return preview;
+    }
+    let mut folders = 0;
+    let entries: Vec<_> = records
+        .iter()
+        .map(|record| match record {
+            Record::Folder {
+                id,
+                parent,
+                order,
+                title,
+            } => {
+                folders += 1;
+                ExportEntry::Folder {
+                    id: FolderId(*id),
+                    parent: parent.map(FolderId),
+                    order: *order,
+                    title,
+                }
+            }
+            Record::Link {
+                id,
+                parent,
+                order,
+                title,
+                url,
+            } => ExportEntry::Link {
+                id: BookmarkId(*id),
+                parent: parent.map(FolderId),
+                order: *order,
+                title,
+                address: url,
+            },
+        })
+        .collect();
+    match export_bookmarks(BookmarkScope::Regular, &entries) {
+        Ok(html) => preview.with_launch_export_size(folders, html.len()),
+        Err(_) => preview,
+    }
 }
 
 #[cfg(all(test, target_os = "linux"))]
@@ -44,6 +98,7 @@ mod tests {
         assert!(matches!(
             load_preview(Some(fixture.path())),
             Some(BookmarkPreview::Ready(sample)) if sample.total() == 0 && sample.titles().is_empty()
+                && sample.launch_export_size().is_none()
         ));
         assert!(fs::read_dir(fixture.path()).unwrap().next().is_none());
 
@@ -71,6 +126,10 @@ mod tests {
             panic!("the synthetic bookmark store was not available");
         };
         assert_eq!(sample.total(), 40);
+        let export_size = sample.launch_export_size().unwrap();
+        assert_eq!(export_size.folders, 1);
+        assert_eq!(export_size.links, 40);
+        assert!(export_size.html_bytes > 40 * "Étiquette".len());
         assert_eq!(
             sample.titles(),
             (0..32)
@@ -92,5 +151,67 @@ mod tests {
             load_preview(Some(fixture.path())),
             Some(BookmarkPreview::Unavailable)
         ));
+    }
+
+    #[test]
+    fn launch_summary_matches_exact_export_bytes_and_hides_unsupported_sizes() {
+        let folder = Record::Folder {
+            id: 1,
+            parent: None,
+            order: 0,
+            title: "Fish & Chips".into(),
+        };
+        let link = |url: &str| Record::Link {
+            id: 2,
+            parent: Some(1),
+            order: 0,
+            title: "Café".into(),
+            url: url.into(),
+        };
+        let source = "https://example.invalid/a?q=1&x=2";
+        let tree = Snapshot::new(vec![folder.clone(), link(source)]).unwrap();
+        let BookmarkPreview::Ready(sample) = project(&tree) else {
+            panic!("expected the synthetic title sample");
+        };
+        let html = export_bookmarks(
+            BookmarkScope::Regular,
+            &[
+                ExportEntry::Folder {
+                    id: FolderId(1),
+                    parent: None,
+                    order: 0,
+                    title: "Fish & Chips",
+                },
+                ExportEntry::Link {
+                    id: BookmarkId(2),
+                    parent: Some(FolderId(1)),
+                    order: 0,
+                    title: "Café",
+                    address: source,
+                },
+            ],
+        )
+        .unwrap();
+        let summary = sample.launch_export_size().unwrap();
+        assert_eq!(
+            (summary.folders, summary.links, summary.html_bytes),
+            (1, 1, html.len())
+        );
+        assert_eq!(sample.titles(), ["Café"]);
+
+        for address in ["https://user:secret@example.invalid/", "file:///outside"] {
+            let unsupported = Snapshot::new(vec![folder.clone(), link(address)]).unwrap();
+            let BookmarkPreview::Ready(sample) = project(&unsupported) else {
+                panic!("export refusal must not hide safe titles");
+            };
+            assert_eq!(sample.titles(), ["Café"]);
+            assert!(sample.launch_export_size().is_none());
+        }
+
+        let BookmarkPreview::Ready(sample) = project(&Snapshot::new(vec![folder]).unwrap()) else {
+            panic!("expected a folder-only preview");
+        };
+        assert!(sample.titles().is_empty());
+        assert_eq!(sample.launch_export_size().unwrap().folders, 1);
     }
 }

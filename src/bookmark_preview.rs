@@ -1,8 +1,10 @@
-//! Portable title-only presentation model for explicitly supplied bookmark previews.
+//! Portable presentation model for explicitly supplied bookmark previews.
 //! No platform, store, URL, browser, or filesystem access lives here. The host
 //! must prove ownership before supplying records; this model confers none.
 
 use symul_library_model::bookmark_tree::MAX_ENTRIES;
+
+use crate::bookmark_export::MAX_EXPORT_BYTES;
 
 // Match the current bookmark store's per-title UTF-8 byte bound. This model
 // deliberately does not depend on the Linux-only store adapter.
@@ -21,6 +23,16 @@ pub enum BookmarkPreview {
 pub struct BookmarkTitleSample {
     titles: Vec<String>,
     total: usize,
+    launch_export_size: Option<BookmarkLaunchExportSize>,
+}
+
+/// Numeric-only facts about one already-projected launch snapshot. This does
+/// not authenticate the producer, attest file presence, or grant export authority.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BookmarkLaunchExportSize {
+    pub folders: usize,
+    pub links: usize,
+    pub html_bytes: usize,
 }
 
 impl BookmarkTitleSample {
@@ -30,6 +42,10 @@ impl BookmarkTitleSample {
 
     pub fn total(&self) -> usize {
         self.total
+    }
+
+    pub fn launch_export_size(&self) -> Option<BookmarkLaunchExportSize> {
+        self.launch_export_size
     }
 }
 
@@ -52,7 +68,26 @@ impl BookmarkPreview {
         Self::Ready(BookmarkTitleSample {
             titles: sample,
             total,
+            launch_export_size: None,
         })
+    }
+
+    /// Add counts derived by the host from the same already-selected
+    /// launch snapshot. Empty input has no summary: the existing reader
+    /// intentionally treats an absent file and a valid empty tree alike.
+    pub fn with_launch_export_size(mut self, folders: usize, html_bytes: usize) -> Self {
+        if let Self::Ready(sample) = &mut self {
+            sample.launch_export_size = (folders
+                .checked_add(sample.total)
+                .is_some_and(|count| (1..=MAX_ENTRIES).contains(&count))
+                && (1..=MAX_EXPORT_BYTES).contains(&html_bytes))
+            .then_some(BookmarkLaunchExportSize {
+                folders,
+                links: sample.total,
+                html_bytes,
+            });
+        }
+        self
     }
 }
 
@@ -159,6 +194,53 @@ mod tests {
         };
         assert_eq!(sample.total(), MAX_ENTRIES);
         assert_eq!(sample.titles(), &labels[..MAX_PREVIEW_TITLES]);
+    }
+
+    #[test]
+    fn launch_size_validates_bounds_without_overwriting_titles() {
+        fn ready(value: BookmarkPreview) -> BookmarkTitleSample {
+            match value {
+                BookmarkPreview::Ready(sample) => sample,
+                BookmarkPreview::Unavailable => panic!("expected synthetic title sample"),
+            }
+        }
+        let sample = ready(BookmarkPreview::from_titles(["One"]).with_launch_export_size(2, 500));
+        assert_eq!(sample.titles(), ["One"]);
+        assert_eq!(sample.total(), 1);
+        assert_eq!(
+            sample.launch_export_size(),
+            Some(BookmarkLaunchExportSize {
+                folders: 2,
+                links: 1,
+                html_bytes: 500
+            })
+        );
+        for (folders, bytes) in [
+            (usize::MAX, 1),
+            (MAX_ENTRIES, 1),
+            (0, 0),
+            (0, MAX_EXPORT_BYTES + 1),
+        ] {
+            assert!(
+                ready(
+                    BookmarkPreview::from_titles(["One"]).with_launch_export_size(folders, bytes)
+                )
+                .launch_export_size()
+                .is_none()
+            );
+        }
+        assert!(
+            ready(BookmarkPreview::from_titles([]).with_launch_export_size(0, 177))
+                .launch_export_size()
+                .is_none()
+        );
+        assert_eq!(
+            ready(BookmarkPreview::from_titles([]).with_launch_export_size(1, 177))
+                .launch_export_size()
+                .unwrap()
+                .links,
+            0
+        );
     }
 
     #[test]
