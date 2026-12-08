@@ -38,7 +38,12 @@ impl ViewportSize {
     fn before_panel_label(size: Option<Self>) -> String {
         size.map_or_else(
             || BEFORE_PANEL_UNAVAILABLE.to_owned(),
-            |size| format!("Viewport before panel: {} × {} DIP", size.width, size.height),
+            |size| {
+                format!(
+                    "Viewport before panel: {} × {} DIP",
+                    size.width, size.height
+                )
+            },
         )
     }
 }
