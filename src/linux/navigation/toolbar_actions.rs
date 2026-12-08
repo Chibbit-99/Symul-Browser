@@ -10,8 +10,8 @@ use cef::*;
 use crate::linux::{appearance::ConceptColors, tabs::Tabs};
 
 use super::{
-    ADDRESS, ADDRESS_CAPSULE, ADDRESS_SURROUND, CONCEPT_TRAILING, Stroke, TOOLBAR,
-    address_clip, fits_about_toolbar, on_stroke,
+    ADDRESS, ADDRESS_CAPSULE, ADDRESS_SURROUND, CONCEPT_TRAILING, Stroke, TOOLBAR, address_clip,
+    fits_about_toolbar, on_stroke,
 };
 
 const STAR_ID: i32 = 1131;
@@ -615,8 +615,9 @@ fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Opt
 
 fn blend_color(base: u32, ink: u32, mix: u32) -> u32 {
     let channel = |shift| {
-        (((base >> shift & 255) * (100 - mix) + (ink >> shift & 255) * mix + 50) / 100)
-            << shift
+        let from = (base >> shift) & 255_u32;
+        let toward = (ink >> shift) & 255_u32;
+        ((from * (100 - mix) + toward * mix + 50) / 100) << shift
     };
     0xff00_0000 | channel(16) | channel(8) | channel(0)
 }

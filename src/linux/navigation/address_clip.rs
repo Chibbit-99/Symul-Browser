@@ -19,7 +19,11 @@ pub(super) fn build(field: &Textfield) -> Option<Panel> {
 
 pub(super) fn sync(window: &Window) {
     if let Some(clip) = window.view_for_id(ID).and_then(|view| view.as_panel()) {
-        layout(&clip, &clip.bounds(), toolbar_actions::bookmark_visible(window));
+        layout(
+            &clip,
+            &clip.bounds(),
+            toolbar_actions::bookmark_visible(window),
+        );
     }
 }
 
