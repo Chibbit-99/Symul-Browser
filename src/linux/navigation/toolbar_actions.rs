@@ -622,7 +622,12 @@ mod tests {
                 let (w, h) = art_size(action);
                 let bytes = raster(action, colors, false, scale);
                 assert_eq!(bytes.len(), w * h * scale * scale * 4);
-                assert_eq!(bytes[3], 0);
+                // The bookmark cap joins the adjacent editor on the left.
+                // Its outer, right corner must still be truly transparent.
+                assert_eq!(bytes[(w * scale - 1) * 4 + 3], 0);
+                if action != Action::Bookmark {
+                    assert_eq!(bytes[3], 0);
+                }
                 assert!(bytes.as_chunks::<4>().0.contains(&[0xee, 0xee, 0xef, 255]));
             }
         }
