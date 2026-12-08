@@ -11,6 +11,12 @@ A checked box means only the named scope is complete. Unless otherwise noted, ve
 - [x] Widen the rail to 252 px, round the title outline and live counter, and join the bookmark star to the address bar. [PR #247](https://github.com/Chibbit-99/Symul-Browser/pull/247) merged after owner approval of the real Linux preview and native tests for wide and compact layouts, six tabs, and the bookmark control. Windows native verification remains separate.
 - [ ] Compare current chrome against the [UI reference](docs/ui-direction.md) with the vertical rail as the intentional addition. Check readable controls, spacing, focus, wide and compact layouts, and distinguish OS frame from application chrome.
 
+## P0 · Windows desktop support
+
+- [ ] Implement and verify a real sandboxed Windows x64 Symul build with the matched CEF runtime and approved bootstrap. On a clean standard Windows account, use a disposable profile to verify startup, address input, two real tabs, reload and recovery, relaunch, and normal shutdown. Follow the [Windows first-boot gate](docs/windows-first-boot-acceptance.md); portable tests and synthetic staging do not count as a native launch.
+- [ ] Require equivalent native Linux and Windows CI for the same real browser behaviors. Keep platform-specific drivers where needed; Windows must build and launch Symul, not just compile shared Rust code.
+- [ ] Build a Windows installer and verify install, launch, upgrade/rollback, uninstall, and profile preservation on a clean host. Follow the [Windows distribution gate](docs/windows-distribution.md). Do not publish without separate approval.
+
 ## P1 · Everyday browser parity
 
 - [x] Integrated Ubuntu preview verifies address editing, navigation, reload/stop, offline Start, core Find, native tab switching/reordering, and independent normal windows within current limits.
@@ -38,10 +44,9 @@ A checked box means only the named scope is complete. Unless otherwise noted, ve
 - [ ] Scope parity for reading lists, site shortcuts and web apps, file/PDF tools, timers, highlights, and page watches. Split this row into independently testable features as work starts.
 - [ ] Keep optional translation and assistant support separate from core browsing. Define provider consent and page-data permissions and verify with synthetic data before enabling network access. Legacy-only projects and VPN are not assumed migration requirements.
 
-## P3 · Windows, installers, and updates
+## P3 · Linux installers, updates, and performance
 
-- [ ] Verify a sandboxed Windows x64 native launch with the matched CEF runtime and bootstrap. Exercise two real tabs, input, relaunch, profiles, and normal shutdown. Windows portable tests and synthetic staging are not native launch.
-- [ ] Build and install disposable Ubuntu/Debian and Windows packages. Verify runtime integrity, clean launch, upgrade/rollback, uninstall, and profile preservation. Test AppImage mount separately from extract-and-run. No public release without separate approval.
+- [ ] Build and install disposable Ubuntu/Debian packages. Verify runtime integrity, clean launch, upgrade/rollback, uninstall, and profile preservation. Test AppImage mount separately from extract-and-run. No public release without separate approval.
 - [ ] Prepare authenticated update manifests and safe installer rollback before live auto-update. Test target/channel matching, stale/replayed metadata, integrity, and preservation of the owner’s data. A staging check is not an enabled updater.
 - [ ] Measure startup, one-tab and six-tab RAM, and binary, runtime, and installed sizes on named machines with repeatable workloads.
 
