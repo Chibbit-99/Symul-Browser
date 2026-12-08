@@ -1,0 +1,97 @@
+name: Capture the working Symul toolbar after native action checks (temporary)
+
+on:
+  push:
+    branches: [dot/native-toolbar-verified-dark]
+    paths:
+      - '.github/workflows/native-toolbar-final-dark.yml'
+      - 'scripts/linux-native-toolbar-final-dark.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-native-toolbar-verified-dark
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/native-toolbar-verified-dark'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require the exact preview source and only two capture additions
+        run: |
+          set -euo pipefail
+          base=f7ae083ad71a7efeace0f2021b31524e9bdc2215
+          [[ "$base" =~ ^[0-9a-f]{40}$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff --name-status --no-renames "$base" HEAD)" = \
+            "$(printf 'A\t%s\n' .github/workflows/native-toolbar-final-dark.yml scripts/linux-native-toolbar-final-dark.py)"
+          test "$(git rev-parse HEAD:scripts/linux-native-toolbar-final-dark.py)" = fec663e244f4a00eb847421229f389eee4a0ae44
+          test "$(git rev-parse HEAD:scripts/linux-bookmark-preview-fixture.sh)" = afadf25aac00523bd8ec4333205a783b922290cc
+          test "$(git rev-parse HEAD:scripts/linux-extensions-viewport-fixture.py)" = 38927021baa2052e58d6c414a34089b0f3cdc6eb
+          test "$(git rev-parse HEAD:scripts/linux-downloads-panel-fixture.py)" = f7428a5a33b80b226a3636408531fad3b5ee1118
+          test "$(git rev-parse HEAD:scripts/linux-toolbar-about-fixture.py)" = 88aeca0f301c47088c3858f6ecfb83a2477e89ef
+          test -z "$(git status --porcelain=1 --untracked-files=all)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the existing authenticated Linux fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the exact pinned native preview browser
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Prove the four genuine toolbar actions on this exact binary
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          binary="$(realpath -e target/debug/symul)"
+          lib="$(realpath -e "${libraries[0]}")"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" \
+            bash scripts/linux-bookmark-preview-fixture.sh "$binary" "$lib" --toolbar
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-extensions-viewport-fixture.py "$binary" "$lib" 132 59
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-downloads-panel-fixture.py "$binary" "$lib" 96 59
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-toolbar-about-fixture.py "$binary" "$lib"
+      - name: Capture one 1920x1152 verified owned dark client
+        run: |
+          set -euo pipefail
+          umask 077
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          output="$RUNNER_TEMP/symul-native-dark"
+          mkdir -m 700 -- "$output"
+          timeout -k 10s 210s xvfb-run -a -s "-screen 0 2048x1280x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-native-toolbar-final-dark.py \
+            "$(realpath -e target/debug/symul)" "$(realpath -e "${libraries[0]}")" "$(realpath -e "$output")"
+          test "$(find "$output" -mindepth 1 -maxdepth 1 -type f -printf '%f\n')" = 'symul-linux-dark-toolbar-1920x1152.png'
+          test "$(find "$output" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1
+      - name: Document what this image does and does not show
+        run: |
+          {
+            echo '### Native Symul dark client, 1920 × 1152'
+            echo 'Exact product parent: f7ae083ad71a7efeace0f2021b31524e9bdc2215 (Ubuntu 22.04 / pinned CEF 158.0.6).'
+            echo 'Two real synthetic tabs, exact badge 2, real painted Bookmarks, Extensions, Downloads, About and Menu. This disposable dark capture uses a read-only synthetic bookmark folder.'
+            echo 'A separate authenticated fixture proved each action on the same exact preview binary before capture; the full browser suite is tracked separately. The picture shows all panels closed, not a mockup or a new feature claim.'
+            echo 'Exact owned client closed normally; no extra loopback requests and no change to the synthetic bookmark store. Ubuntu X11, not a Windows/Wayland claim.'
+            echo 'Compare browser chrome only, not the concept site body. OS titlebar/decorations are outside this X11 client raster, and are not claimed absent. No Windows, Wayland or full parity claim.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only the native PNG for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-real-toolbar-two-tabs-native-1920x1152
+          path: ${{ runner.temp }}/symul-native-dark/symul-linux-dark-toolbar-1920x1152.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
