@@ -31,15 +31,19 @@ import sys
 import time
 
 release_stop = Path(sys.argv[1]).with_name("release-stop-image")
+release_compact = Path(sys.argv[1]).with_name("release-compact-stop-image")
 
 class Fixture(BaseHTTPRequestHandler):
     def do_GET(self):
-        if self.path == "/symul-held-image":
-            print("Held image request entered.", flush=True)
+        if self.path in ("/symul-held-image", "/symul-held-image-compact"):
+            compact = self.path == "/symul-held-image-compact"
+            gate = release_compact if compact else release_stop
+            print("Compact held image entered." if compact else "Held image request entered.",
+                  flush=True)
             deadline = time.monotonic() + 60
-            while not release_stop.exists() and time.monotonic() < deadline:
+            while not gate.exists() and time.monotonic() < deadline:
                 time.sleep(0.05)
-            if not release_stop.exists():
+            if not gate.exists():
                 self.send_error(503)
                 return
             body = b'<svg xmlns="http://www.w3.org/2000/svg" width="4" height="4"/>'
@@ -209,6 +213,10 @@ class Fixture(BaseHTTPRequestHandler):
                 b"document.title = 'Host Two Fixture Ready'));</script>"
             ),
         }
+        pages["/symul-stop-compact"] = (
+            b"<!doctype html><title>Compact Held Resource Ready</title>"
+            b'<img src="/symul-held-image-compact" alt="">'
+        )
         body = pages.get(self.path)
         if body is None:
             body = pages.get(self.path.split("?", 1)[0])
@@ -1417,6 +1425,95 @@ wait_button_pixels reload
 xdotool key --clearmodifiers ctrl+w
 wait_title 'Symul | Start'
 echo "Native Stop canceled the active held load and a separate Reload fetched it again."
+
+compact_owner() {
+  [[ "$(xdotool getactivewindow)" == "$window" &&
+     "$(xdotool getwindowpid "$window")" == "$browser_pid" &&
+     "$(readlink -f -- "/proc/$browser_pid/exe")" == "$preview_binary" ]]
+}
+compact_paint() {
+  local expected="$1" sample previous="" same=0
+  for _ in {1..40}; do
+    compact_owner || return 1
+    if sample="$(python3 "$colors" "$window" compact-load-button 2>"$scratch/compact-load.log")" &&
+       [[ "$sample" == "$expected"* ]]; then
+      if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
+      else same=1; previous="$sample"; fi
+      if (( same >= 3 )); then printf '%s\n' "$sample"; return 0; fi
+    else
+      same=0
+    fi
+    sleep 0.15
+  done
+  cat "$scratch/compact-load.log" >&2
+  echo "No stable expected 320px native load glyph." >&2
+  return 1
+}
+compact_requests() {
+  awk '/GET \/symul-stop-compact HTTP\// {p++}
+       /^Compact held image entered\.$/ {i++}
+       END {print p+0, i+0}' "$scratch/fixture.log"
+}
+wait_compact_requests() {
+  local expected="$1"
+  for _ in {1..40}; do
+    compact_owner || return 1
+    [[ "$(compact_requests)" == "$expected" ]] && return 0
+    sleep 0.15
+  done
+  echo "Wrong exact ordinary compact Stop/Reload request count." >&2
+  return 1
+}
+press_compact_load() {
+  compact_owner && [[ "$(width_now)" == 320 ]] &&
+    xdotool mousemove --window "$window" 115 23 && compact_owner &&
+    xdotool click 1 && xdotool mousemove --window "$window" 290 170
+}
+
+# Keep the earlier wide Stop flow unchanged; use a separate synthetic held
+# image and release gate here. Start with a real painted idle compact control.
+xdotool key --clearmodifiers ctrl+t
+wait_title 'Symul | Start'
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+xdotool mousemove --window "$window" 290 170
+compact_reload="$(compact_paint 'noncross ')"
+xdotool windowsize "$window" 1000 720
+wait_compact_test_width 1000
+wait_palette dark
+compact_owner
+[[ "$(compact_requests)" == '0 0' ]]
+xdotool key --clearmodifiers ctrl+l ctrl+a
+xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-stop-compact"
+xdotool key --clearmodifiers Return
+wait_title 'Compact Held Resource Ready'
+wait_compact_requests '1 1'
+wait_button_pixels stop
+
+# Ordinary width crossing must not reload the same mounted document.
+xdotool windowsize "$window" 320 590
+wait_compact_test_width 320
+xdotool mousemove --window "$window" 290 170
+compact_paint 'cross ' >/dev/null
+wait_title 'Compact Held Resource Ready'
+[[ "$(compact_requests)" == '1 1' && ! -e "$scratch/release-compact-stop-image" ]]
+press_compact_load
+compact_paint "$compact_reload" >/dev/null
+wait_title 'Compact Held Resource Ready'
+[[ "$(compact_requests)" == '1 1' && ! -e "$scratch/release-compact-stop-image" ]]
+press_compact_load
+wait_compact_requests '2 2'
+compact_paint 'cross ' >/dev/null
+[[ "$(compact_requests)" == '2 2' && ! -e "$scratch/release-compact-stop-image" ]]
+: >"$scratch/release-compact-stop-image"
+compact_paint "$compact_reload" >/dev/null
+wait_title 'Compact Held Resource Ready'
+[[ "$(compact_requests)" == '2 2' ]]
+compact_owner
+xdotool key --clearmodifiers ctrl+w
+wait_title 'Symul | Start'
+compact_owner
+echo "320px Stop after narrowing canceled the owned held load without a request; separate compact Reload fetched exactly once."
 timeout 5 xdotool windowactivate --sync "$window" key ctrl+w
 wait_browser_exit 'Ctrl+W on the last tab'
 

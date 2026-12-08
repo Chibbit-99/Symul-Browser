@@ -9,7 +9,7 @@ import sys
 CONCEPT_MODES = ("rail-row-third", "rail-row-fourth")
 MODES = (
     "light", "dark", "failure", "neutral", "find-metrics", "find-case-metrics",
-    "load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark",
+    "load-button", "compact-load-button", "menu-metrics", "narrow-tab-light", "narrow-tab-dark",
     "summary-muted", "summary-unmuted", "attachment-visible", "attachment-hidden",
     *CONCEPT_MODES,
 )
@@ -66,6 +66,35 @@ CONCEPT_MIN_WIDTH = 720
 CONCEPT_RAIL_WIDTH = 252
 CONCEPT_LIGHT = (0xdee1e6, 0xffffff)
 CONCEPT_DARK = (0x1f1f23, 0x35363a)
+
+def compact_load_glyph(rows):
+    background = collections.Counter(pixel for row in rows for pixel in row).most_common(1)[0][0]
+    ink = {
+        (x, y)
+        for y, row in enumerate(rows)
+        for x, pixel in enumerate(row)
+        if max(abs(((pixel >> shift) & 255) - ((background >> shift) & 255))
+               for shift in (16, 8, 0)) >= 55
+    }
+    if len(ink) < 10:
+        raise ValueError("compact glyph has not painted")
+    left, right = min(x for x, _ in ink), max(x for x, _ in ink)
+    top, bottom = min(y for _, y in ink), max(y for _, y in ink)
+    if not (4 <= right - left <= 19 and 4 <= bottom - top <= 19):
+        raise ValueError("compact glyph ink has unexpected bounds")
+    in_center = any(abs(2*x - left - right) <= 2 and abs(2*y - top - bottom) <= 2
+                    for x, y in ink)
+    # The Stop mark is a crossed pair of strokes, not just any difference
+    # from the idle glyph. Require center ink and all four diagonally placed arms.
+    has_arms = all(
+        any(abs(x - xx) <= 2 and abs(y - yy) <= 2 for x, y in ink)
+        for xx in (left, right) for yy in (top, bottom)
+    )
+    mark = "cross" if in_center and has_arms else "noncross"
+    # Do not emit pixels; equality across several reads confirms stable paint.
+    digest = hashlib.sha256(repr(sorted(ink)).encode("ascii")).hexdigest()
+    return mark, digest
+
 
 FIND_GREEN = 0x17ac79
 FIND_ROW_HEIGHT = 56
@@ -143,7 +172,7 @@ try:
                           ctypes.byref(top), ctypes.byref(width), ctypes.byref(height),
                           ctypes.byref(border), ctypes.byref(depth)):
         raise SystemExit("could not query the owned Symul fixture window")
-    minimum_width = 300 if theme in ("menu-metrics", "find-case-metrics") or theme.startswith(("narrow-tab-", "summary-")) else 420
+    minimum_width = 300 if theme in ("menu-metrics", "find-case-metrics", "compact-load-button") or theme.startswith(("narrow-tab-", "summary-")) else 420
     if width.value < minimum_width or height.value < 230 or depth.value != 24:
         raise SystemExit("fixture needs a visible 24-bit window at least 420x230")
     concept = None
@@ -235,6 +264,29 @@ try:
             print(viewport, sample[colors[0]], sample[colors[1]])
         finally:
             x.XDestroyImage(image)
+        raise SystemExit(0)
+    if theme == "compact-load-button":
+        if width.value != 320 or concept_requested:
+            raise SystemExit("expected the exact 320px compact client")
+        if counts(5, 63, 8, 66)[0x7a251a] >= 128:
+            raise SystemExit("unexpected page-load failure notice during ordinary compact Stop")
+        # Stock compact toolbar: left inset 8 plus two (38px buttons + 6px
+        # gaps) places the load control at x=96..133, row y=6..39.
+        crop_width, crop_height = 32, 26
+        image = x.XGetImage(display, window, 99, 10, crop_width, crop_height, id_type(-1), 2)
+        if not image:
+            raise SystemExit("could not read the owned compact load glyph")
+        try:
+            rows = [
+                [x.XGetPixel(image, a, b) & 0xffffff for a in range(crop_width)]
+                for b in range(crop_height)
+            ]
+            paint = compact_load_glyph(rows)
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        finally:
+            x.XDestroyImage(image)
+        print(*paint)
         raise SystemExit(0)
     if theme == "load-button":
         # Exact native label crop, with the pointer outside the toolbar.
