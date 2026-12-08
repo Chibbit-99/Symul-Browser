@@ -166,8 +166,8 @@ static_assert(sizeof(LifeSpan) == 88 && offsetof(LifeSpan, base) == 0 &&
 static_assert(offsetof(BrowserHost, try_close_browser) == 56 &&
               offsetof(BrowserHost, is_ready_to_be_closed) == 64);
 
-CHECK_CALLBACK(TabViewDelegate, get_browser_runtime_style, cef_runtime_style_t,
-               cef_browser_view_t*);
+static_assert(std::is_same_v<decltype(TabViewDelegate::get_browser_runtime_style),
+                             cef_runtime_style_t(CEF_CALLBACK*)(TabViewDelegate*)>);
 CHECK_CALLBACK(ChooseTabDelegate, on_button_pressed, void, struct _cef_button_t*);
 CHECK_CALLBACK(WindowDelegate, on_window_created, void, cef_window_t*);
 CHECK_CALLBACK(WindowDelegate, on_window_closing, void, cef_window_t*);

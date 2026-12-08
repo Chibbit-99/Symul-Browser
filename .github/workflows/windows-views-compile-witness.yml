@@ -170,7 +170,7 @@ jobs:
           # Compare stable SDK declarations without linking or executing the object.
           $types = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_export_table_abi.cc'
           $typesObj = Join-Path $out 'stable-cef-layout.obj'
-          if ((git hash-object -- $types) -cne 'bbfa413fadf4e85c1fcbaa8a84af307249319cc2') {
+          if ((git hash-object -- $types) -cne '59ef876004e83988fae79d4872da0902aaa231fc') {
             throw 'Stable CEF declarations witness source pin differs.'
           }
           & $cl.Source /nologo /std:c++20 /permissive- /Zc:preprocessor /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
@@ -189,7 +189,8 @@ jobs:
             $size = [BitConverter]::ToUInt32($coff, $s + 16)
             $relocations = [BitConverter]::ToUInt16($coff, $s + 32)
             $flags = [BitConverter]::ToUInt32($coff, $s + 36)
-            if ($relocations -or ($size -and (($flags -band 0x20000000) -or $name -match '^\.CRT'))) {
+            # Reject opaque long section names before checking for initializer sections.
+            if ($relocations -or ($size -and (($flags -band 0x20000020) -or $name -match '^(?:\.CRT|/)'))) {
               throw 'Declarations-only witness emitted relocations, code or a CRT initializer.'
             }
           }
