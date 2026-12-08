@@ -430,16 +430,16 @@ close_owned_browser() {
 window_witness() {
   # The captured pixels never leave memory. Reuse the existing single-line
   # optical routine, not its History-specific positions or expected text.
-  python3 -I -B - "$scripts/linux-history-text.py" "${witness_width:-320}" "${witness_limit:-400}" "$@" 2>"$scratch/paint.log" <<'PY'
+  python3 -I -B - "$scripts/linux-history-text.py" "${witness_width:-320}" "${witness_limit:-400}" "${#port}" "$@" 2>"$scratch/paint.log" <<'PY'
 import ctypes as c
 import os
 import runpy
 import sys
 
-helper, raw_width, raw_limit, window, operation, *fields = sys.argv[1:]
+helper, raw_width, raw_limit, port_digits, window, operation, *fields = sys.argv[1:]
 xid = int(window)
 client_width, edge_limit = int(raw_width), int(raw_limit)
-if client_width not in (320, 900) or edge_limit not in (400, 510):
+if client_width not in (320, 900) or edge_limit not in (400, 510) or port_digits not in ("4", "5"):
     raise SystemExit(1)
 x = c.CDLL("libX11.so.6")
 ptr, wid = c.c_void_p, c.c_ulong
@@ -546,6 +546,8 @@ try:
             "proof tango": "tango",
             "previous titles": "previous_page",
             "next titles": "next_page",
+            f"at launch 1 folder 2 links {374 + 2 * int(port_digits)} html bytes": "valid_summary",
+            f"at launch 0 folders 33 links {2993 + 33 * int(port_digits)} html bytes": "page_summary",
         }
         # Never expose arbitrary OCR output. Classify only a fixed small set
         # of known synthetic phrases and optical spacing/truncation shapes.
@@ -564,14 +566,18 @@ try:
                 raise SystemExit(1)
             start, y, wide, high = map(int, (start, y, wide, high))
             is_page_control = expected in ("previous titles", "next titles")
+            is_summary = row_codes[expected] in ("valid_summary", "page_summary")
             x_ok = start == (8 if expected == "previous titles" else 122) if is_page_control else 8 <= start <= 20
-            if not (x_ok and 16 <= high <= 30 and 96 <= wide <= 304
+            crop_width = 432 if is_summary else 304
+            if not (x_ok and 16 <= high <= 30 and 96 <= wide <= crop_width
+                    and (not is_summary or client_width == 900)
                     and 40 <= y <= edge_limit and y + high <= expected_edge):
                 raise SystemExit(1)
             image = pixels(start, y, wide, high)
             # Mask siblings outside a verified control rectangle. Match the
             # helper's fixed OCR input width using only constant padding.
-            rows = [row + [0xffffff] * (304 - wide) for row in image]
+            rows = [row + [0xffffff] * (crop_width - wide) for row in image]
+            optical_line.__globals__["RIGHT"] = optical_line.__globals__["LEFT"] + crop_width
             observed = optical_line(rows, env)
             if observed != expected:
                 if observed in row_codes:
@@ -648,7 +654,7 @@ require_lines() {
         fi
       elif owned_active && measured="$(window_witness "$window" edge)" &&
         (( measured == edge )) &&
-        [[ $candidate =~ ^(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page):(blank|unclassified|joined_trigger|split_trigger|trigger_first_word|trigger_last_word|joined_stock|count_prefix|count_suffix|count_missing_first_digit|other_(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page))$ ]]; then
+        [[ $candidate =~ ^(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary):(blank|unclassified|joined_trigger|split_trigger|trigger_first_word|trigger_last_word|joined_stock|count_prefix|count_suffix|count_missing_first_digit|other_(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary))$ ]]; then
         detail="$candidate"
       fi
     fi
@@ -751,7 +757,10 @@ show_labels() {
 }
 
 show_pages() {
-  local width base collapsed_edge page_edge control_y saved_stock="$stock_delta"
+  local width base collapsed_edge page_edge control_y saved_stock="$stock_delta" page_size_caption
+  # Independent byte count from the fixed fixture: 2,993 fixed HTML bytes,
+  # plus 33 copies of the decimal loopback port width. Never inspect product output.
+  page_size_caption="at launch 0 folders 33 links $((2993 + 33 * ${#port})) html bytes"
   witness_width=320
   witness_limit=510
   for width in 320 900; do
@@ -770,6 +779,10 @@ show_pages() {
     collapsed_edge="$collapsed"
     page_edge=$((collapsed_edge + 9 * 21))
     control_y=$((collapsed_edge + 8 * 21))
+    if (( width == 900 )); then
+      page_edge=$((page_edge + 21))
+      control_y=$((control_y + 21))
+    fi
     click_owned 89 "$((base + 3 + 28 / 2))"
     settled_edge "$page_edge" "$page_edge" >/dev/null ||
       fail 'A paged preview did not fit its existing label budget.'
@@ -778,6 +791,10 @@ show_pages() {
       8 "$((collapsed_edge + 23))" 304 17 'proof alpha' \
       8 "$((control_y + 2))" 114 17 'previous titles' \
       122 "$((control_y + 2))" 114 17 'next titles'
+    if (( width == 900 )); then
+      require_lines page_first "$page_edge" \
+        8 "$((control_y - 19))" 432 17 "$page_size_caption"
+    fi
     click_owned 65 "$((control_y + 10))"
     require_lines page_first "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32'
@@ -787,6 +804,10 @@ show_pages() {
       8 "$((collapsed_edge + 23))" 304 17 'proof delta'
     # A repeated traversal through freshly visible exact buttons is read-only.
     click_owned 179 "$((control_y + 10))"
+    if (( width == 900 )); then
+      require_lines page_third "$page_edge" \
+        8 "$((control_y - 19))" 432 17 "$page_size_caption"
+    fi
     require_lines page_third "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 15 to 21 of 32' \
       8 "$((collapsed_edge + 23))" 304 17 'proof tango'
@@ -836,7 +857,9 @@ expect_star() {
 }
 
 show_toolbar_preview() {
-  local compact_closed="$closed" compact_stock="$stock_delta" wide_closed wide_stock open_edge point x y
+  local compact_closed="$closed" compact_stock="$stock_delta" wide_closed wide_stock open_edge point x y valid_size_caption
+  # Two URLs each contribute one decimal port. All other HTML bytes are fixed.
+  valid_size_caption="at launch 1 folder 2 links $((374 + 2 * ${#port})) html bytes"
   key_owned Escape
   settled_edge "$compact_closed" "$compact_closed" >/dev/null ||
     fail 'The compact Bookmark entry did not close before the wider star check.'
@@ -845,7 +868,7 @@ show_toolbar_preview() {
   witness_width=900
   wide_closed="$(settled_edge 42 170)" || fail 'The closed wide preview client did not settle.'
   wide_stock=$((wide_closed + stock_delta_wide))
-  open_edge=$((wide_stock + 34 + 3 * 21))
+  open_edge=$((wide_stock + 34 + 4 * 21))
 
   point="$(expect_star present)"
   read -r x y <<< "$point"
@@ -855,7 +878,8 @@ show_toolbar_preview() {
   require_lines valid_rows "$open_edge" \
     8 "$((wide_stock + 36))" 304 17 'bookmarks 2 shown 2' \
     8 "$((wide_stock + 57))" 304 17 'proof alpha' \
-    8 "$((wide_stock + 78))" 304 17 'proof beta'
+    8 "$((wide_stock + 78))" 304 17 'proof beta' \
+    8 "$((wide_stock + 99))" 432 17 "$valid_size_caption"
   key_owned Escape
   settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
     fail 'Escape did not close the wider Bookmark preview.'
@@ -870,10 +894,12 @@ show_toolbar_preview() {
   click_owned "$x" "$y"
   settled_edge "$open_edge" "$open_edge" >/dev/null ||
     fail 'Direct pointer input did not open the read-only preview.'
+  click_owned 96 "$((wide_stock + 109))"
   require_lines valid_rows "$open_edge" \
     8 "$((wide_stock + 36))" 304 17 'bookmarks 2 shown 2' \
     8 "$((wide_stock + 57))" 304 17 'proof alpha' \
-    8 "$((wide_stock + 78))" 304 17 'proof beta'
+    8 "$((wide_stock + 78))" 304 17 'proof beta' \
+    8 "$((wide_stock + 99))" 432 17 "$valid_size_caption"
   key_owned Escape
   settled_edge "$wide_closed" "$wide_closed" >/dev/null ||
     fail 'Could not prove the closed wide state before holding the star.'
