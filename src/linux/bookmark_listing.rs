@@ -284,14 +284,14 @@ impl Listing {
         anchor: usize,
         can_page: bool,
     ) -> Page {
-        let BookmarkPreview::Ready { titles, total } = preview else {
+        let BookmarkPreview::Ready(sample) = preview else {
             return Page::default();
         };
         let bounds = window.client_area_bounds_in_screen();
         Page::for_view(
             bounds.width,
             bounds.height,
-            titles.len().min(*total),
+            sample.titles().len().min(sample.total()),
             anchor,
             can_page,
         )
@@ -347,10 +347,13 @@ impl Listing {
         self.page.set(page);
         let status = match preview {
             BookmarkPreview::Unavailable => "Bookmark preview unavailable".to_owned(),
-            BookmarkPreview::Ready { total: 0, .. } => "No bookmarks in preview".to_owned(),
-            BookmarkPreview::Ready { titles, total } if page.paged => {
-                let sampled = titles.len().min(*total);
-                let name = if sampled < *total {
+            BookmarkPreview::Ready(sample) if sample.total() == 0 => {
+                "No bookmarks in preview".to_owned()
+            }
+            BookmarkPreview::Ready(sample) if page.paged => {
+                let total = sample.total();
+                let sampled = sample.titles().len().min(total);
+                let name = if sampled < total {
                     "Title sample"
                 } else {
                     "Titles"
@@ -361,15 +364,15 @@ impl Listing {
                     page.first + page.shown
                 )
             }
-            BookmarkPreview::Ready { total, .. } => {
-                format!("Bookmarks: {total} · Shown: {}", page.shown)
+            BookmarkPreview::Ready(sample) => {
+                format!("Bookmarks: {} · Shown: {}", sample.total(), page.shown)
             }
         };
         set_line(&self.status, Some(&status));
         for (index, line) in self.titles.iter().enumerate() {
             let title = match preview {
-                BookmarkPreview::Ready { titles, .. } if index < page.shown => {
-                    titles.get(page.first + index).map(String::as_str)
+                BookmarkPreview::Ready(sample) if index < page.shown => {
+                    sample.titles().get(page.first + index).map(String::as_str)
                 }
                 // Keep controls in place when the last page is short.
                 // These are the existing nonfocusable inert labels.
@@ -381,7 +384,7 @@ impl Listing {
         let controls = self.controls.borrow().clone();
         if let Some(controls) = controls {
             let titles = match preview {
-                BookmarkPreview::Ready { titles, total } => titles.len().min(*total),
+                BookmarkPreview::Ready(sample) => sample.titles().len().min(sample.total()),
                 BookmarkPreview::Unavailable => 0,
             };
             let previous = page.step(titles, false).is_some();
@@ -440,14 +443,14 @@ impl Listing {
             return None;
         }
         let preview = tabs.bookmark_preview(&window)?;
-        let BookmarkPreview::Ready { titles, total } = preview else {
+        let BookmarkPreview::Ready(sample) = preview else {
             return None;
         };
         let page = self.page.get();
         if self.layout_page(&window, preview, page.first, true) != page {
             return None;
         }
-        let first = page.step(titles.len().min(*total), forward)?;
+        let first = page.step(sample.titles().len().min(sample.total()), forward)?;
         self.present_page(preview, self.layout_page(&window, preview, first, true));
         Some(())
     }
