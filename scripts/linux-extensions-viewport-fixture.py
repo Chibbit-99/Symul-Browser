@@ -17,6 +17,7 @@ wait, xdo, focused, deliver = (H[k] for k in ("wait", "xdo", "focused", "deliver
 GREEN = 0x17AC79
 ROUTES = {"/first": "Viewport First", "/second": "Viewport Second"}
 PHASE = "private-display"
+CHECKPOINT = "setup"
 
 
 class Source(BaseHTTPRequestHandler):
@@ -54,7 +55,7 @@ class Source(BaseHTTPRequestHandler):
 
 
 def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
-    global PHASE
+    global PHASE, CHECKPOINT
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
            "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
            "LD_LIBRARY_PATH": str(lib.parent), "LD_PRELOAD": str(lib),
@@ -147,16 +148,33 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
 
     def opening_snapshot(xid, caption, w, h, closed):
         wanted = f"viewportbeforepanel{w-252}x{h-closed}dip"
-        wait(lambda: focused(xid, proc.pid) and title(xid, caption) and
-             recognized(xid, w, 8, 146, 306, 28, wanted))
+        observed = "no-eligible-sample"
+
+        def matches():
+            nonlocal observed
+            if not focused(xid, proc.pid) or not title(xid, caption):
+                return False
+            sample = []
+            matched = recognized(xid, w, 8, 146, 306, 28, wanted, sample)
+            observed = "exact" if matched else ("nonempty-mismatch" if any(sample) else "empty")
+            return matched
+
+        try:
+            wait(matches)
+        except (RuntimeError, subprocess.SubprocessError):
+            print(f"Viewport snapshot OCR category: {observed}", file=sys.stderr)
+            raise
 
     def show_picker(xid, caption, w, h, closed):
+        global CHECKPOINT
+        CHECKPOINT = "pre-panel-geometry"
         # Observe actual pre-panel width and height, independently of text.
         assert wait(lambda: edge(xid, caption, w, h)) == closed
         seam = frame.capture(xid, w, 248, closed+34, 8, 1)[0]
         assert all(pixel != GREEN for pixel in seam[:4])
         assert all(pixel == GREEN for pixel in seam[4:])
         assert frame.pixel(xid, w, w//2, h-2) == GREEN
+        CHECKPOINT = "toolbar-glyph-and-open"
         # Exact installed toolbar coordinate plus a nonempty physical glyph.
         tx = w - toolbar_right
         probe = frame.capture(xid, w, tx-10, toolbar_y-10, 20, 20)
@@ -165,10 +183,13 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         opened = wait(lambda: (e := edge(xid, caption, w, h)) is not None and
                       e > closed + 80 and e)
         assert opened - closed == 124
+        CHECKPOINT = "existing-panel-labels"
         wait(lambda: recognized(xid, w, 8, 86, 210, 28, "builtinsymulextension"))
         wait(lambda: recognized(xid, w, 8, 116, 182, 28, "viewportsize"))
         wait(lambda: recognized(xid, w, 8, 176, 285, 28, "chromeextensionsarentsupported"))
+        CHECKPOINT = "initial-opening-snapshot"
         opening_snapshot(xid, caption, w, h, closed)
+        CHECKPOINT = "open-request-ledger"
         traffic()
         return opened
 
@@ -200,6 +221,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
 
     try:
         PHASE = "owned-first-page-and-draft"
+        CHECKPOINT = "phase-entry"
         first = wait(start)
         front(first, "Start")
         resize(first, 900, 620)
@@ -212,18 +234,25 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         wait(lambda: title(first, caption))
 
         PHASE = "toolbar-enable-and-native-geometry"
+        CHECKPOINT = "phase-entry"
         panel_top = show_picker(first, caption, 900, 620, baseline)
+        CHECKPOINT = "enable-control"
         toggle(first, caption, 900, "enable")
+        CHECKPOINT = "open-live-readout"
         readout(first, caption, 900, 620, panel_top)
+        CHECKPOINT = "snapshot-after-enable"
         opening_snapshot(first, caption, 900, 620, baseline)
+        CHECKPOINT = "close-and-live-readout"
         key(first, "Escape")
         readout(first, caption, 900, 620, baseline)
 
         PHASE = "real-resize-updates-visible-readout"
+        CHECKPOINT = "phase-entry"
         resize(first, 780, 560)
         readout(first, caption, 780, 560, baseline)
 
         PHASE = "second-window-starts-off"
+        CHECKPOINT = "phase-entry"
         point(first, caption, 460, baseline+125)
         key(first, "ctrl+n")
         other = wait(start)
@@ -238,6 +267,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         assert wait(lambda: edge(other, "Viewport Second", 860, 580)) == baseline
 
         PHASE = "original-readout-untouched-and-disable"
+        CHECKPOINT = "phase-entry"
         front(first, caption)
         readout(first, caption, 780, 560, baseline)
         show_picker(first, caption, 780, 560, baseline+34)
@@ -252,6 +282,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         traffic()
 
         PHASE = "normal-independent-close"
+        CHECKPOINT = "phase-entry"
         front(other, "Viewport Second")
         key(other, "alt+F4")
         wait(lambda: focused(first, proc.pid))
@@ -301,5 +332,5 @@ if __name__ == "__main__":
     except (AssertionError, RuntimeError, OSError, subprocess.SubprocessError) as error:
         if isinstance(error, AssertionError) and str(error).startswith("native viewport"):
             print(str(error), file=sys.stderr)
-        print(f"VIEWPORT_ADDON_NO_GO {PHASE} ({type(error).__name__})", file=sys.stderr)
+        print(f"VIEWPORT_ADDON_NO_GO {PHASE} checkpoint={CHECKPOINT} ({type(error).__name__})", file=sys.stderr)
         raise SystemExit(1) from None
