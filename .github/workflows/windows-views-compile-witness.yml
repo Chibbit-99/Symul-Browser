@@ -170,10 +170,10 @@ jobs:
           # Compare stable SDK declarations without linking or executing the object.
           $types = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_export_table_abi.cc'
           $typesObj = Join-Path $out 'stable-cef-layout.obj'
-          if ((git hash-object -- $types) -cne '59ef876004e83988fae79d4872da0902aaa231fc') {
+          if ((git hash-object -- $types) -cne '8a8efbc749a303bd0f8adf1f33033d950fc8c4c9') {
             throw 'Stable CEF declarations witness source pin differs.'
           }
-          & $cl.Source /nologo /std:c++20 /permissive- /Zc:preprocessor /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
+          & $cl.Source /nologo /TC /std:c11 /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
           if ($LASTEXITCODE -ne 0) { throw 'Stable CEF declarations witness did not compile.' }
           $coff = [System.IO.File]::ReadAllBytes($typesObj)
           if ($coff.Length -lt 20 -or [BitConverter]::ToUInt16($coff, 0) -ne 0x8664 -or [BitConverter]::ToUInt16($coff, 16) -ne 0) {
@@ -206,6 +206,30 @@ jobs:
             throw 'Declarations-only witness references a linker import, default library or exported code.'
           }
           Write-Host 'Verified stable CEF 15800 declarations and eight incoming callback layouts in an inert x64 COFF object.'
+          & {
+            # An expected compiler refusal must be observed, not made fatal before inspection.
+            $PSNativeCommandUseErrorActionPreference = $false
+            $missingMembers = @(
+              @{ define = 'SYMUL_ABI_PROBE_ABSENT_AX_SETTING'; member = 'ax_viewport_collapse'; type = '_cef_browser_settings_t'; file = 'no-ax-setting.obj' },
+              @{ define = 'SYMUL_ABI_PROBE_ABSENT_AX_METHOD'; member = 'set_ax_viewport_collapse'; type = '_cef_browser_host_t'; file = 'no-ax-method.obj' }
+            )
+            foreach ($probe in $missingMembers) {
+              $negativeObj = Join-Path $out $probe.file
+              $raw = & $cl.Source /nologo /TC /std:c11 /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/D$($probe.define)" "/I$env:CEF_PATH" "/Fo$negativeObj" $types 2>&1
+              $negativeExit = $LASTEXITCODE
+              $errors = @($raw | ForEach-Object { $_.ToString() } | Where-Object { $_ -match '\b(?:error|warning)\s+[A-Z]\d{4}\b' })
+              $expected = @($errors | Where-Object {
+                $_ -match '\bC2039\b' -and
+                $_ -match ('(?<!\w)' + [regex]::Escape($probe.member) + '(?!\w)') -and
+                $_ -match ('(?<!\w)' + [regex]::Escape($probe.type) + '(?!\w)')
+              })
+              if ($negativeExit -eq 0 -or $expected.Count -ne 1 -or $errors.Count -ne $expected.Count) {
+                $raw | Select-Object -First 12 | ForEach-Object { Write-Host ("CEF AX absence check: " + $_.ToString().Trim()) }
+                throw "Expected only the missing-member error for $($probe.member)."
+              }
+              Write-Host "Stable CEF 15800 excludes $($probe.member)."
+            }
+          }
           $decl = Join-Path $out 'typecheck.obj'
           $obj = Join-Path $out 'contract.obj'
           $map = Join-Path $out 'link.map'
