@@ -71,9 +71,8 @@ impl Registry {
     }
 
     fn readout(&self, size: Option<ViewportSize>) -> Option<String> {
-        self.enabled(AddOn::ViewportSize).then(|| {
-            size.map_or_else(|| "Viewport: unavailable".to_owned(), ViewportSize::label)
-        })
+        self.enabled(AddOn::ViewportSize)
+            .then(|| size.map_or_else(|| "Viewport: unavailable".to_owned(), ViewportSize::label))
     }
 }
 
@@ -160,9 +159,9 @@ impl BuiltInExtensions {
         let Some(index) = (0..window.child_view_count())
             .filter_map(|index| i32::try_from(index).ok())
             .find(|&index| {
-                window.child_view_at(index).is_some_and(|mut child| {
-                    body.is_same(Some(&mut child)) != 0
-                })
+                window
+                    .child_view_at(index)
+                    .is_some_and(|mut child| body.is_same(Some(&mut child)) != 0)
             })
         else {
             return false;
@@ -207,7 +206,8 @@ impl BuiltInExtensions {
         };
         let mut title_view = View::from(&title);
         actions.add_child_view(Some(&mut title_view));
-        self.actions_layout.set_flex_for_view(Some(&mut title_view), 1);
+        self.actions_layout
+            .set_flex_for_view(Some(&mut title_view), 1);
         actions.add_child_view(Some(&mut View::from(&toggle)));
         actions.add_child_view(Some(&mut View::from(&close)));
         self.driver.generation.set(generation);
@@ -216,7 +216,10 @@ impl BuiltInExtensions {
         self.panel.set_visible(1);
         window.set_accelerator(CLOSE_EXTENSIONS, 27, 0, 0, 0, 1);
         window.layout();
-        if self.driver.source(window, &View::from(&toggle), generation, Action::Toggle) {
+        if self
+            .driver
+            .source(window, &View::from(&toggle), generation, Action::Toggle)
+        {
             toggle.request_focus();
         }
         true
@@ -352,7 +355,9 @@ impl Driver {
     }
 
     fn update_toggle(&self, window: &Window) {
-        if let Some(toggle) = window.view_for_id(TOGGLE).and_then(|v| v.as_button())
+        if let Some(toggle) = window
+            .view_for_id(TOGGLE)
+            .and_then(|v| v.as_button())
             .and_then(|button| button.as_label_button())
         {
             let enabled = self.registry.borrow().enabled(BUNDLED[0].id);
@@ -488,9 +493,18 @@ mod tests {
         let two = ViewportSize::from_native(552, 512);
         assert_eq!(first.readout(one), None);
         first.toggle(BUNDLED[0].id);
-        assert_eq!(first.readout(one).as_deref(), Some("Viewport: 652 × 452 DIP"));
-        assert_eq!(first.readout(two).as_deref(), Some("Viewport: 552 × 512 DIP"));
-        assert_eq!(first.readout(None).as_deref(), Some("Viewport: unavailable"));
+        assert_eq!(
+            first.readout(one).as_deref(),
+            Some("Viewport: 652 × 452 DIP")
+        );
+        assert_eq!(
+            first.readout(two).as_deref(),
+            Some("Viewport: 552 × 512 DIP")
+        );
+        assert_eq!(
+            first.readout(None).as_deref(),
+            Some("Viewport: unavailable")
+        );
         assert_eq!(other.readout(two), None);
         first.toggle(BUNDLED[0].id);
         assert_eq!(first.readout(two), None);

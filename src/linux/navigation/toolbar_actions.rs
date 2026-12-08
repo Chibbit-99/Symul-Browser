@@ -97,8 +97,10 @@ impl Binding {
             return show && !self.dispatching.get() && self.mount(window, colors);
         };
         let native = Button::from(&button);
-        if show && attached(window, self.action, &native)
-            && native.is_visible() != 0 && native.is_enabled() != 0
+        if show
+            && attached(window, self.action, &native)
+            && native.is_visible() != 0
+            && native.is_enabled() != 0
         {
             self.paint(window, &button, colors);
             return false;
@@ -112,10 +114,9 @@ impl Binding {
         if self.dispatching.get() {
             return was_visible;
         }
-        if attached(window, self.action, &native)
-            && self.current_anchor(window)
-        {
-            self.anchor.remove_child_view(Some(&mut View::from(&button)));
+        if attached(window, self.action, &native) && self.current_anchor(window) {
+            self.anchor
+                .remove_child_view(Some(&mut View::from(&button)));
         }
         self.button.replace(None);
         self.shown_palette.set(None);
@@ -127,16 +128,17 @@ impl Binding {
         currently_on(ThreadId::UI) != 0
             && window.is_valid() != 0
             && window.is_closed() == 0
-            && window.view_for_id(self.action.parent())
+            && window
+                .view_for_id(self.action.parent())
                 .is_some_and(|mut actual| self.anchor.is_same(Some(&mut actual)) != 0)
     }
 
     fn can_show(&self, window: &Window) -> bool {
         fits_about_toolbar(window)
             && self.tabs.upgrade().is_some_and(|tabs| {
-                tabs.normal_window_source().is_some_and(|(owner, _)| {
-                    owner.is_same(Some(&mut View::from(window))) != 0
-                }) && (self.route.ready)(&tabs, window)
+                tabs.normal_window_source()
+                    .is_some_and(|(owner, _)| owner.is_same(Some(&mut View::from(window))) != 0)
+                    && (self.route.ready)(&tabs, window)
             })
     }
 
@@ -157,7 +159,11 @@ impl Binding {
             return false;
         }
         let Some(button) = build(
-            window, self.action, self.tabs.clone(), self.route, Rc::clone(&self.dispatching),
+            window,
+            self.action,
+            self.tabs.clone(),
+            self.route,
+            Rc::clone(&self.dispatching),
         ) else {
             return false;
         };
@@ -233,7 +239,8 @@ fn build(
     let parent = window.view_for_id(action.parent())?.as_panel()?;
     let mut delegate = ActionButton::new(action, tabs, route, dispatching);
     let button = label_button_create(
-        Some(&mut delegate), Some(&CefString::from(action.fallback())),
+        Some(&mut delegate),
+        Some(&CefString::from(action.fallback())),
     )?;
     button.set_id(action.id());
     button.set_visible(0);
@@ -247,9 +254,11 @@ fn build(
     let index = match action {
         Action::Bookmark => parent.child_view_count(),
         Action::Extensions => 0,
-        Action::Downloads => {
-            i32::from(parent.child_view_at(0).is_some_and(|v| v.id() == EXTENSIONS_ID))
-        }
+        Action::Downloads => i32::from(
+            parent
+                .child_view_at(0)
+                .is_some_and(|v| v.id() == EXTENSIONS_ID),
+        ),
     };
     parent.add_child_view_at(Some(&mut view), index);
     Some(button)
@@ -262,8 +271,11 @@ fn set_name(button: &LabelButton, name: &str) {
 }
 
 fn attached(window: &Window, action: Action, source: &Button) -> bool {
-    if currently_on(ThreadId::UI) == 0 || window.is_valid() == 0 || window.is_closed() != 0
-        || source.is_valid() == 0 || source.is_attached() == 0
+    if currently_on(ThreadId::UI) == 0
+        || window.is_valid() == 0
+        || window.is_closed() != 0
+        || source.is_valid() == 0
+        || source.is_attached() == 0
     {
         return false;
     }
@@ -287,13 +299,18 @@ fn attached(window: &Window, action: Action, source: &Button) -> bool {
             return false;
         };
         actual_parent.is_same(Some(&mut surround)) != 0
-            && surround.parent_view().is_some_and(|v| v.is_same(Some(&mut toolbar)) != 0)
+            && surround
+                .parent_view()
+                .is_some_and(|v| v.is_same(Some(&mut toolbar)) != 0)
     } else {
         actual_parent.is_same(Some(&mut toolbar)) != 0
     };
-    chain && projected.is_same(Some(&mut View::from(source))) != 0
+    chain
+        && projected.is_same(Some(&mut View::from(source))) != 0
         && parent.is_same(Some(&mut source_parent)) != 0
-        && source.window().is_some_and(|w| w.is_same(Some(&mut View::from(window))) != 0)
+        && source
+            .window()
+            .is_some_and(|w| w.is_same(Some(&mut View::from(window))) != 0)
 }
 
 pub(in crate::linux) fn owns(window: &Window, action: Action, source: &Button) -> bool {
@@ -307,7 +324,9 @@ pub(in crate::linux) fn owns(window: &Window, action: Action, source: &Button) -
 
 pub(super) fn hide_outside_concept(window: &Window) {
     for action in Action::ALL {
-        if let Some(button) = window.view_for_id(action.id()).and_then(|view| view.as_button())
+        if let Some(button) = window
+            .view_for_id(action.id())
+            .and_then(|view| view.as_button())
             && attached(window, action, &button)
         {
             hide(window, &button);
@@ -319,7 +338,8 @@ fn hide(window: &Window, button: &Button) {
     let focused = button.has_focus() != 0;
     button.set_enabled(0);
     button.set_visible(0);
-    if focused && window.is_active() != 0
+    if focused
+        && window.is_active() != 0
         && let Some(editor) = window.view_for_id(ADDRESS)
         && editor.is_drawn() != 0
     {
@@ -390,7 +410,9 @@ struct Palette {
 impl Palette {
     fn from_window(window: &Window, colors: ConceptColors) -> Self {
         let dark = colors.toolbar == 0xff35_363a;
-        let field = window.view_for_id(ADDRESS).map(|view| view.background_color())
+        let field = window
+            .view_for_id(ADDRESS)
+            .map(|view| view.background_color())
             .filter(|&tone| tone >> 24 == 255)
             .unwrap_or(if dark { 0xff20_2124 } else { 0xfff1_f3f4 });
         Self {
@@ -410,7 +432,11 @@ fn paint_art(button: &LabelButton, action: Action, palette: Palette, name: &str)
         button.set_image(ButtonState::PRESSED, hover.as_mut());
         button.set_text(Some(&CefString::from("")));
     } else {
-        for state in [ButtonState::NORMAL, ButtonState::HOVERED, ButtonState::PRESSED] {
+        for state in [
+            ButtonState::NORMAL,
+            ButtonState::HOVERED,
+            ButtonState::PRESSED,
+        ] {
             button.set_image(state, None);
         }
         button.set_text(Some(&CefString::from(action.fallback())));
@@ -478,7 +504,11 @@ fn raster(action: Action, palette: Palette, hot: bool, scale: usize) -> Vec<u8> 
 }
 
 fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Option<u32> {
-    let (local_x, local_y) = if action == Action::Bookmark { (x - 4.0, y - 9.0) } else { (x, y) };
+    let (local_x, local_y) = if action == Action::Bookmark {
+        (x - 4.0, y - 9.0)
+    } else {
+        (x, y)
+    };
     if glyph(action, (local_x, local_y)) {
         return Some(colors.text);
     }
@@ -502,21 +532,53 @@ fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Opt
 
 fn glyph(action: Action, point: (f32, f32)) -> bool {
     const STAR: &[(f32, f32)] = &[
-        (8.0, 1.8), (9.8, 5.8), (14.2, 6.4), (11.0, 9.5),
-        (11.8, 13.9), (8.0, 11.8), (4.2, 13.9), (5.0, 9.5),
-        (1.8, 6.4), (6.2, 5.8), (8.0, 1.8),
+        (8.0, 1.8),
+        (9.8, 5.8),
+        (14.2, 6.4),
+        (11.0, 9.5),
+        (11.8, 13.9),
+        (8.0, 11.8),
+        (4.2, 13.9),
+        (5.0, 9.5),
+        (1.8, 6.4),
+        (6.2, 5.8),
+        (8.0, 1.8),
     ];
     const PUZZLE: &[(f32, f32)] = &[
-        (5.9, 4.6), (5.9, 3.0), (7.1, 2.0), (8.8, 2.0), (10.0, 3.0),
-        (10.0, 4.6), (13.4, 4.6), (13.4, 7.1), (11.8, 7.1), (11.0, 8.4),
-        (11.8, 9.5), (13.4, 9.5), (13.4, 13.4), (10.1, 13.4), (10.1, 11.9),
-        (8.8, 11.1), (7.6, 11.9), (7.6, 13.4), (3.0, 13.4), (3.0, 9.7),
-        (4.5, 9.7), (5.3, 8.4), (4.5, 7.1), (3.0, 7.1), (3.0, 4.6),
+        (5.9, 4.6),
+        (5.9, 3.0),
+        (7.1, 2.0),
+        (8.8, 2.0),
+        (10.0, 3.0),
+        (10.0, 4.6),
+        (13.4, 4.6),
+        (13.4, 7.1),
+        (11.8, 7.1),
+        (11.0, 8.4),
+        (11.8, 9.5),
+        (13.4, 9.5),
+        (13.4, 13.4),
+        (10.1, 13.4),
+        (10.1, 11.9),
+        (8.8, 11.1),
+        (7.6, 11.9),
+        (7.6, 13.4),
+        (3.0, 13.4),
+        (3.0, 9.7),
+        (4.5, 9.7),
+        (5.3, 8.4),
+        (4.5, 7.1),
+        (3.0, 7.1),
+        (3.0, 4.6),
         (5.9, 4.6),
     ];
     const DOWNLOAD: &[Stroke] = &[
-        ((8.0, 2.0), (8.0, 9.4)), ((5.1, 6.4), (8.0, 9.4)), ((10.9, 6.4), (8.0, 9.4)),
-        ((2.5, 9.5), (2.5, 13.6)), ((2.5, 13.6), (13.5, 13.6)), ((13.5, 13.6), (13.5, 9.5)),
+        ((8.0, 2.0), (8.0, 9.4)),
+        ((5.1, 6.4), (8.0, 9.4)),
+        ((10.9, 6.4), (8.0, 9.4)),
+        ((2.5, 9.5), (2.5, 13.6)),
+        ((2.5, 13.6), (13.5, 13.6)),
+        ((13.5, 13.6), (13.5, 9.5)),
     ];
     match action {
         Action::Bookmark => STAR.windows(2).any(|p| on_stroke(point, (p[0], p[1]))),
@@ -531,20 +593,29 @@ mod tests {
 
     #[test]
     fn four_native_buttons_fit_the_existing_reserved_span() {
-        assert_eq!(4 * TRAILING_WIDTH + 3 * 4, super::super::CONCEPT_TRAILING_WIDTH);
+        assert_eq!(
+            4 * TRAILING_WIDTH + 3 * 4,
+            super::super::CONCEPT_TRAILING_WIDTH
+        );
         for width in [720, 900] {
             let capsule_right = width - 8 - super::super::CONCEPT_TRAILING_WIDTH - 4 - 6;
             let star_left = capsule_right - STAR_WIDTH;
             let field_right = star_left - 2;
             let field_left = 8 + 4 * TRAILING_WIDTH + 4 * 4 + 12;
-            assert_eq!((field_right - field_left, star_left - field_right), (width - 352, 2));
+            assert_eq!(
+                (field_right - field_left, star_left - field_right),
+                (width - 352, 2)
+            );
         }
     }
 
     #[test]
     fn all_independent_glyphs_have_a_real_transparent_exterior() {
         let colors = Palette {
-            text: 0xffee_eeef, field: 0xff20_2124, hover: 0xff2b_2c30, border: 0xff3c_4043,
+            text: 0xffee_eeef,
+            field: 0xff20_2124,
+            hover: 0xff2b_2c30,
+            border: 0xff3c_4043,
         };
         for action in Action::ALL {
             for scale in [1, 2] {
@@ -552,8 +623,13 @@ mod tests {
                 let bytes = raster(action, colors, false, scale);
                 assert_eq!(bytes.len(), w * h * scale * scale * 4);
                 assert_eq!(bytes[3], 0);
-                assert!(bytes.as_chunks::<4>().0.iter()
-                    .any(|pixel| *pixel == [0xee, 0xee, 0xef, 255]));
+                assert!(
+                    bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| *pixel == [0xee, 0xee, 0xef, 255])
+                );
             }
         }
     }

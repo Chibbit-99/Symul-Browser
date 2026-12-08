@@ -433,7 +433,11 @@ impl Tabs {
                 window,
                 Rc::downgrade(self),
                 kind,
-                ToolbarActionRoute { name, ready, activate },
+                ToolbarActionRoute {
+                    name,
+                    ready,
+                    activate,
+                },
             )
         };
         let bookmark = install(
@@ -511,7 +515,14 @@ impl Tabs {
         {
             return None;
         }
-        Some((ToolbarReceipt { tab, ticket, browser }, view))
+        Some((
+            ToolbarReceipt {
+                tab,
+                ticket,
+                browser,
+            },
+            view,
+        ))
     }
 
     fn toolbar_ready(&self, window: &Window) -> bool {
@@ -529,7 +540,8 @@ impl Tabs {
             return;
         }
         if let Some(window) = view.window()
-            && window.view_for_id(navigation::ACTIVE_VIEW_ID)
+            && window
+                .view_for_id(navigation::ACTIVE_VIEW_ID)
                 .is_some_and(|mut actual| view.is_same(Some(&mut actual)) != 0)
         {
             self.refresh_toolbar_viewport(&window);
@@ -581,7 +593,10 @@ impl Tabs {
     }
 
     pub(super) fn dismiss_toolbar_panels(&self, window: &Window) {
-        if self.window_owner.get().is_some_and(|owner| owner.owns(window))
+        if self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.owns(window))
             && let Some(services) = self.toolbar_services()
         {
             services.extensions.dismiss_panel(window, false);
@@ -607,7 +622,8 @@ impl Tabs {
         {
             services.downloads.dismiss(false);
             self.dismiss_competing_toolbar_surfaces(window);
-            if self.toolbar_action_source(window, source, ToolbarAction::Extensions)
+            if self
+                .toolbar_action_source(window, source, ToolbarAction::Extensions)
                 .is_some_and(|(_, current)| current == receipt)
             {
                 services.extensions.toggle_panel(window);
@@ -626,7 +642,8 @@ impl Tabs {
             }
             services.extensions.dismiss_panel(window, false);
             self.dismiss_competing_toolbar_surfaces(window);
-            if self.toolbar_action_source(window, source, ToolbarAction::Downloads)
+            if self
+                .toolbar_action_source(window, source, ToolbarAction::Downloads)
                 .is_some_and(|(_, current)| current == receipt)
             {
                 services.downloads.open(window);
@@ -642,13 +659,17 @@ impl Tabs {
     ) -> Option<(Rc<ToolbarServices>, ToolbarReceipt)> {
         let services = self.toolbar_services()?;
         let (receipt, _) = self.toolbar_live(window)?;
-        services.action(action).owns(window, source).then_some((services, receipt))
+        services
+            .action(action)
+            .owns(window, source)
+            .then_some((services, receipt))
     }
 
     pub(super) fn record_attachment_not_saved(&self, window: &Window, tab: TabId, browser: i32) {
-        if self.toolbar_live(window).is_some_and(|(receipt, _)| {
-            receipt.tab == tab && receipt.browser == browser
-        }) && let Some(services) = self.toolbar_services()
+        if self
+            .toolbar_live(window)
+            .is_some_and(|(receipt, _)| receipt.tab == tab && receipt.browser == browser)
+            && let Some(services) = self.toolbar_services()
         {
             services.downloads.record_not_saved(window);
         }
@@ -656,11 +677,15 @@ impl Tabs {
 
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
-            built_in_extensions::CLOSE_EXTENSIONS => self.toolbar_services().is_some_and(|services| {
-                services.extensions.dismiss_panel(window, true)
-            }),
-            downloads_panel::CLOSE_DOWNLOADS => self.toolbar_live(window).is_some()
-                && self.toolbar_services().is_some_and(|services| services.downloads.dismiss(true)),
+            built_in_extensions::CLOSE_EXTENSIONS => self
+                .toolbar_services()
+                .is_some_and(|services| services.extensions.dismiss_panel(window, true)),
+            downloads_panel::CLOSE_DOWNLOADS => {
+                self.toolbar_live(window).is_some()
+                    && self
+                        .toolbar_services()
+                        .is_some_and(|services| services.downloads.dismiss(true))
+            }
             app_menu::OPEN_MENU => {
                 self.app_menu_action(window, MenuAction::Toggle);
                 true
@@ -3479,7 +3504,9 @@ impl Tabs {
             };
             tab.site_receipt.observe(observation)
         };
-        if self.is_active(id) && let Some(window) = navigation::window_for_browser(Some(browser)) {
+        if self.is_active(id)
+            && let Some(window) = navigation::window_for_browser(Some(browser))
+        {
             self.sync_toolbar(&window);
         }
         let host = match &change {

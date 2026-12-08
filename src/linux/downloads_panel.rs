@@ -259,7 +259,8 @@ fn registered(window: &Window, ui: &Controls) -> bool {
     usable(window)
         && ui.panel.is_valid() != 0
         && ui.panel.is_attached() != 0
-        && ui.panel
+        && ui
+            .panel
             .parent_view()
             .is_some_and(|parent| same(&parent, &View::from(window)))
         && window

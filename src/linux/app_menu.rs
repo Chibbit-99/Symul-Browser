@@ -510,9 +510,13 @@ impl AppMenu {
         window.layout();
         if restore_focus {
             let restored_bookmark = from_bookmark_toolbar.is_some_and(|source| {
-                self.tabs.upgrade().is_some_and(|tabs| tabs.restore_bookmark_toolbar(window, &source))
+                self.tabs
+                    .upgrade()
+                    .is_some_and(|tabs| tabs.restore_bookmark_toolbar(window, &source))
             });
-            if !restored_bookmark && (!from_about_toolbar || !navigation::focus_about_toolbar(window)) {
+            if !restored_bookmark
+                && (!from_about_toolbar || !navigation::focus_about_toolbar(window))
+            {
                 self.focus_trigger();
             }
         }
