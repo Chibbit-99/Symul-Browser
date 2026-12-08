@@ -158,8 +158,15 @@ front "$first" && xdo windowsize "$first" 1000 650 && wait_for 8 deck "$first" 1
 baseline=/source
 requests_are "$baseline"
 
-# Another ordinary window must stay at the default even after this one opts in.
-key "$first" ctrl+n && wait_for 12 find_title Start || fail 'Could not open a second normal window.'
+# Ctrl+N is a BrowserView shortcut, not an X-window or address-field shortcut.
+# The settled page deck and exact active owner bound this click to web content.
+phase='focus the original ordinary page for Ctrl+N'
+(( top < 420 )) && point "$first" 500 420 &&
+  at "$first" && title "$first" 'New Tab Source' && requests_are "$baseline" ||
+  fail 'Could not select the original owned page without navigation.'
+phase='open the second ordinary window with Ctrl+N'
+key "$first" ctrl+n || fail 'Could not send Ctrl+N to the selected ordinary client.'
+wait_for 12 find_title Start || fail 'Ctrl+N did not produce a visible, uniquely owned Guide window.'
 other=$found
 [[ "$other" != "$first" ]] || fail 'The normal windows did not get distinct identities.'
 front "$other" && key "$other" ctrl+l && key "$other" ctrl+a &&
