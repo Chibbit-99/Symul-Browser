@@ -203,9 +203,10 @@ mod tests {
                 let image = raster(purple, scale);
                 assert_eq!(image.len(), side * side * 4);
                 assert_eq!(image[3], 0);
-                let center = (side / 2 * side + side / 2) * 4;
+                // Sample the disc away from the antialiased white silhouette.
+                let disc = (side / 2 * side + side * 3 / 4) * 4;
                 let [_, red, green, blue] = purple.to_be_bytes();
-                assert_eq!(&image[center..center + 4], &[red, green, blue, 255]);
+                assert_eq!(&image[disc..disc + 4], &[red, green, blue, 255]);
                 assert!(image.as_chunks::<4>().0.contains(&[255; 4]));
             }
         }
