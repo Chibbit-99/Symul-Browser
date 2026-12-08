@@ -43,7 +43,7 @@ ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 # commit, recompute these hashes from that checkout, and rerun structural and
 # native target checks. Do not learn or accept hashes from a candidate archive.
 HARNESS_SHA256 = {
-    "linux-smoke.sh": "5aaebc0c7f812eb995cd0c4659e4207ba4a9329eea8c90185f78426ee053636d",
+    "linux-smoke.sh": "d6521a30f46a110d52d9146dca4a6be9a3f0192d235a93c1d901c9a713ad1522",
     "linux-start-guide-fixture.sh": "3b895fb0c319b6f2e04d5cb4e8ccb51bc6304bca0b0b9b4526d11d3233b0da38",
     "run-linux-preview.sh": "d777cd766e27419f156c8d4ea16cb58e644715d5f0c5bee7b23ccc8cc7065e11",
     "linux-chrome-colors.py": "a3a2c275d1a0272893fb24dca1913c7f63f25d90c358b3dfc654017e2774be8c",

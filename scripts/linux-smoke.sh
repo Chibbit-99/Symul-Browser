@@ -1432,21 +1432,48 @@ compact_owner() {
      "$(readlink -f -- "/proc/$browser_pid/exe")" == "$preview_binary" ]]
 }
 compact_paint() {
-  local expected="$1" sample previous="" same=0
+  local expected="$1" phase="$2" sample previous="" same=0 category reason
+  local -A seen=()
   for _ in {1..40}; do
-    compact_owner || return 1
-    if sample="$(python3 "$colors" "$window" compact-load-button 2>"$scratch/compact-load.log")" &&
-       [[ "$sample" == "$expected"* ]]; then
-      if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
-      else same=1; previous="$sample"; fi
-      if (( same >= 3 )); then printf '%s\n' "$sample"; return 0; fi
+    if ! compact_owner; then
+      printf 'Compact load witness phase=%s category=owner-lost\n' "$phase" >&2
+      return 1
+    fi
+    if sample="$(python3 "$colors" "$window" compact-load-button 2>"$scratch/compact-load.log")"; then
+      if [[ "$sample" == "$expected"* ]]; then
+        if [[ "$sample" == "$previous" ]]; then same=$((same + 1));
+        else same=1; previous="$sample"; fi
+        if (( same >= 3 )); then printf '%s\n' "$sample"; return 0; fi
+        category=matching-not-stable
+      elif [[ "${sample%% *}" == "${expected%% *}" ]]; then
+        same=0
+        category=other-matching-class
+      else
+        same=0
+        category=other-glyph-class
+      fi
     else
       same=0
+      reason="$(<"$scratch/compact-load.log")"
+      case "$reason" in
+        'expected the exact 320px compact client') category=geometry ;;
+        'compact glyph has not painted') category=no-glyph ;;
+        'compact glyph ink has unexpected bounds') category=ink-bounds ;;
+        'unexpected page-load failure notice during ordinary compact Stop') category=page-failure ;;
+        *) category=probe-rejected ;;
+      esac
     fi
+    seen[$category]=$((${seen[$category]:-0} + 1))
     sleep 0.15
   done
-  cat "$scratch/compact-load.log" >&2
-  echo "No stable expected 320px native load glyph." >&2
+  printf 'No stable expected 320px native load glyph: phase=%s' "$phase" >&2
+  for category in geometry no-glyph ink-bounds page-failure probe-rejected \
+                  other-glyph-class other-matching-class matching-not-stable; do
+    if (( ${seen[$category]:-0} > 0 )); then
+      printf ' %s=%s' "$category" "${seen[$category]}" >&2
+    fi
+  done
+  printf '\n' >&2
   return 1
 }
 compact_requests() {
@@ -1477,7 +1504,7 @@ wait_title 'Symul | Start'
 xdotool windowsize "$window" 320 590
 wait_compact_test_width 320
 xdotool mousemove --window "$window" 290 170
-compact_reload="$(compact_paint 'noncross ')"
+compact_reload="$(compact_paint 'noncross ' idle-baseline)"
 xdotool windowsize "$window" 1000 720
 wait_compact_test_width 1000
 wait_palette dark
@@ -1494,19 +1521,19 @@ wait_button_pixels stop
 xdotool windowsize "$window" 320 590
 wait_compact_test_width 320
 xdotool mousemove --window "$window" 290 170
-compact_paint 'cross ' >/dev/null
+compact_paint 'cross ' held-after-narrowing >/dev/null
 wait_title 'Compact Held Resource Ready'
 [[ "$(compact_requests)" == '1 1' && ! -e "$scratch/release-compact-stop-image" ]]
 press_compact_load
-compact_paint "$compact_reload" >/dev/null
+compact_paint "$compact_reload" idle-after-stop >/dev/null
 wait_title 'Compact Held Resource Ready'
 [[ "$(compact_requests)" == '1 1' && ! -e "$scratch/release-compact-stop-image" ]]
 press_compact_load
 wait_compact_requests '2 2'
-compact_paint 'cross ' >/dev/null
+compact_paint 'cross ' held-after-reload >/dev/null
 [[ "$(compact_requests)" == '2 2' && ! -e "$scratch/release-compact-stop-image" ]]
 : >"$scratch/release-compact-stop-image"
-compact_paint "$compact_reload" >/dev/null
+compact_paint "$compact_reload" idle-after-release >/dev/null
 wait_title 'Compact Held Resource Ready'
 [[ "$(compact_requests)" == '2 2' ]]
 compact_owner
