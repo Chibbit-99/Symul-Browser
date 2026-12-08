@@ -73,12 +73,14 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-focus-timer.XXXXXX")
 export TMPDIR="$scratch"
 wm='' server='' browser=''
+pause_log_covered=0
 cleanup() {
   local rc=$? pid
   trap - EXIT
   if (( rc )); then
     printf 'Focus timer failed at %s.\n' "$phase" >&2
     for log in requests paint.log browser.log wm.log; do
+      if [[ "$log" == paint.log && "$pause_log_covered" == 1 ]]; then continue; fi
       [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
     done
   fi
@@ -195,10 +197,58 @@ mapfile -t versions < <(sed -n 's/^version = "\([0-9A-Za-z.+-]*\)"$/\1/p' "$here
   fail 'Expected one package version in the current trusted fixture source.'
 version=${versions[0]}
 
+# Pause-checkpoint counts describe only existing probes; record no pixels,
+# raw captions, window identifiers, or new observations.
+pause_probe_note() {
+  if [[ -n ${pause_diagnostics:-} ]]; then
+    printf '%s\n' "$1" >>"$pause_diagnostics" || :
+  fi
+}
+pause_probe_rejected() {
+  local error
+  [[ -n ${pause_diagnostics:-} ]] || return 0
+  if [[ "$1" == 124 || "$1" == 137 ]]; then
+    pause_probe_note probe-timeout
+    return
+  fi
+  error=$(<"$scratch/paint.log")
+  case "$error" in
+    'missing exact client geometry'*|'invalid client geometry'*) pause_probe_note client-geometry ;;
+    'unexpected solid-primary viewport canvas'*|'disagreeing solid-primary fixture edges'*|\
+    'solid-primary paint did not reach the full measured viewport'*) pause_probe_note viewport-paint ;;
+    'timer panel did not paint its 38px owned height'*) pause_probe_note panel-height ;;
+    'expected exact synthetic caption'*|'the native timer row has no visible dark caption ink'*|\
+    'timer caption touches a neighbor'*) pause_probe_note caption ;;
+    'expected measured digits in the timer status'*|'invalid real timer clock'*) pause_probe_note clock-caption ;;
+    *) pause_probe_note probe-rejected ;;
+  esac
+}
+pause_checkpoint() {
+  local checkpoint="$1" pause_diagnostics="$scratch/pause-checks" result item
+  local -A counts=()
+  shift
+  : >"$pause_diagnostics"
+  if "$@"; then return 0; else result=$?; fi
+  printf 'Focus Pause checkpoint=%s status=%s' "$checkpoint" "$result" >&2
+  while IFS= read -r item; do
+    case "$item" in
+      owner|client-geometry|viewport-paint|panel-height|caption|clock-caption|clock-range|probe-timeout|probe-rejected|probe-pass)
+        counts[$item]=$(( ${counts[$item]:-0} + 1 )) ;;
+    esac
+  done <"$pause_diagnostics"
+  for item in owner client-geometry viewport-paint panel-height caption clock-caption \
+              clock-range probe-timeout probe-rejected probe-pass; do
+    if [[ -n ${counts[$item]:-} ]]; then printf ' %s=%s' "$item" "${counts[$item]}" >&2; fi
+  done
+  printf '\n' >&2
+  pause_log_covered=1
+  return "$result"
+}
+
 # Witness exact owned client geometry and page edges at all three widths.
 probe() {
-  local surface
-  at "$1" || return 1
+  local surface result
+  if ! at "$1"; then pause_probe_note owner; return 1; fi
   if [[ -n ${secondary:-} && "$1" == "$secondary" && "$1" != "$primary" ]]; then
     title "$1" Start || return 1
     surface=offline-start
@@ -207,7 +257,7 @@ probe() {
   else
     return 1
   fi
-  timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
+  if timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
 from collections import Counter
 import ctypes as c
 import re
@@ -474,6 +524,13 @@ try:
 finally:
     x.XCloseDisplay(d)
 PROBE
+  then
+    pause_probe_note probe-pass
+  else
+    result=$?
+    pause_probe_rejected "$result"
+    return "$result"
+  fi
 }
 closed() {
   measured=$(probe "$1" "$2") && [[ "$measured" == 86 || "$measured" == 87 ]]
@@ -517,15 +574,20 @@ clock_below() {
 }
 clock_close_enough() {
   local got
-  got=$(probe "$1" 432 "$base" running) &&
-    [[ "$got" =~ ^[0-9]{3,4}$ ]] &&
-    (( got <= $2 && got >= $2-30 )) || return 1
+  got=$(probe "$1" 432 "$base" running) || return 1
+  if ! [[ "$got" =~ ^[0-9]{3,4}$ ]] || ! (( got <= $2 && got >= $2-30 )); then
+    pause_probe_note clock-range
+    return 1
+  fi
   clock_seconds=$got
 }
 paused_at() {
   local got
-  got=$(probe "$1" 432 "$base" paused) &&
-    [[ "$got" =~ ^[0-9]{3,4}$ ]] && (( got <= $2 && got >= $2-40 )) || return 1
+  got=$(probe "$1" 432 "$base" paused) || return 1
+  if ! [[ "$got" =~ ^[0-9]{3,4}$ ]] || ! (( got <= $2 && got >= $2-40 )); then
+    pause_probe_note clock-range
+    return 1
+  fi
   paused_seconds=$got
 }
 paused_is() { [[ "$(probe "$1" 432 "$base" paused)" == "$2" ]]; }
@@ -594,11 +656,13 @@ xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
 phase='painted Pause freezes the owned timer and repeated activation is inert'
 # The existing reopen focuses Stop. Go back across distinct fixed Resume
 # and Pause controls; confirm the initial action via its own painted caption.
-clock_close_enough "$primary" "$before_resize" &&
-  wait_for 8 hit_label "$primary" 432 pause &&
-  key "$primary" shift+Tab && key "$primary" shift+Tab &&
-  repeat_return "$primary" && wait_for 8 paused_at "$primary" "$clock_seconds" &&
-  wait_for 8 hit_label "$primary" 432 resume ||
+pause_checkpoint running-before-input clock_close_enough "$primary" "$before_resize" &&
+  pause_checkpoint pause-caption wait_for 8 hit_label "$primary" 432 pause &&
+  pause_checkpoint focus-previous-one key "$primary" shift+Tab &&
+  pause_checkpoint focus-previous-two key "$primary" shift+Tab &&
+  pause_checkpoint repeat-return repeat_return "$primary" &&
+  pause_checkpoint paused-clock wait_for 8 paused_at "$primary" "$clock_seconds" &&
+  pause_checkpoint resume-caption wait_for 8 hit_label "$primary" 432 resume ||
   fail 'Keyboard Pause did not freeze the current timer, or repeated Return was redirected.'
 frozen=$paused_seconds
 for _ in {1..3}; do
