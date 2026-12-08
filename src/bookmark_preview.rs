@@ -6,6 +6,8 @@ use symul_library_model::bookmark_tree::MAX_ENTRIES;
 
 use crate::bookmark_export::MAX_EXPORT_BYTES;
 
+pub mod open_review;
+
 // Match the current bookmark store's per-title UTF-8 byte bound. This model
 // deliberately does not depend on the Linux-only store adapter.
 const MAX_TITLE_INPUT_BYTES: usize = 16_384;

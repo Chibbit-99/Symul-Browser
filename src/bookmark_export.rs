@@ -33,7 +33,7 @@ pub enum ExportEntry<'a> {
 }
 
 impl ExportEntry<'_> {
-    fn placement(self) -> Entry {
+    pub(crate) fn placement(self) -> Entry {
         match self {
             Self::Folder {
                 id, parent, order, ..
