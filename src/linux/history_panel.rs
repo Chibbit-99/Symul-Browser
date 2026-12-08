@@ -25,6 +25,7 @@ const KEY_ENTER: i32 = 13;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
 const PAGE_ROWS: usize = 3;
+const HISTORY_HEADING: &str = "This tab’s history";
 
 #[derive(Clone)]
 pub(super) struct HistoryPanel {
@@ -42,6 +43,7 @@ struct Driver {
 
 struct Controls {
     panel: Panel,
+    heading: LabelButton,
     filter_row: Panel,
     input: Textfield,
     clear_filter: LabelButton,
@@ -87,6 +89,13 @@ struct Session {
 }
 
 impl Session {
+    fn site_heading(&self) -> Option<&str> {
+        match (&self.snapshot, &self.mode) {
+            (Some(_), Mode::Site(site)) => Some(site),
+            _ => None,
+        }
+    }
+
     fn can_clear_filter(&self) -> bool {
         self.snapshot.is_some() && self.query.as_deref() != Some("")
     }
@@ -189,9 +198,10 @@ impl Projection {
         session.page = session.page.min(pages - 1);
         let rows = std::array::from_fn(|index| {
             let row = matches.get(session.page * PAGE_ROWS + index)?;
-            Some(match row.title() {
-                Some(title) => format!("{} · {title}", row.site()),
-                None => row.site().to_owned(),
+            Some(match (&session.mode, row.title()) {
+                (Mode::Site(_), title) => title.unwrap_or("Untitled page").to_owned(),
+                (_, Some(title)) => format!("{} · {title}", row.site()),
+                (_, None) => row.site().to_owned(),
             })
         });
         let count_label = if query.trim().is_empty() {
@@ -239,7 +249,7 @@ impl HistoryPanel {
         panel.set_id(PANEL);
         panel.set_visible(0);
         let (header, header_layout) = container(true, 6, 0)?;
-        let heading = button(&weak, Command::Display, 0, "This tab’s history", 155)?;
+        let heading = button(&weak, Command::Display, 0, HISTORY_HEADING, 155)?;
         let done = button(&weak, Command::Done, DONE, "Done", 58)?;
         let group_mode = button(&weak, Command::GroupMode, GROUP_MODE, "By site", 78)?;
         add_flex(&header, &header_layout, View::from(&heading));
@@ -303,6 +313,7 @@ impl HistoryPanel {
             .controls
             .set(Controls {
                 panel,
+                heading,
                 filter_row,
                 input,
                 clear_filter,
@@ -479,9 +490,23 @@ fn set_label(label: &LabelButton, value: &str) {
     label.set_accessible_name(Some(&text));
 }
 
+fn set_heading(label: &LabelButton, site: Option<&str>) {
+    if label.is_valid() == 0 {
+        return;
+    }
+    set_label(label, site.unwrap_or(HISTORY_HEADING));
+    if let Some(site) = site {
+        let context = CefString::from(format!("This tab’s history for {site}").as_str());
+        label.set_accessible_name(Some(&context));
+        label.set_tooltip_text(Some(&context));
+    } else {
+        label.set_tooltip_text(None);
+    }
+}
+
 impl Driver {
     fn refresh(&self, ui: &Controls) -> bool {
-        let (projection, mode_label, has_sites, can_clear_filter) = {
+        let (projection, site_heading, mode_label, has_sites, can_clear_filter) = {
             let Ok(mut state) = self.session.try_borrow_mut() else {
                 return false;
             };
@@ -495,11 +520,13 @@ impl Driver {
                 .is_some_and(|rows| !rows.is_empty());
             (
                 Projection::for_session(session),
+                session.site_heading().map(str::to_owned),
                 session.mode.label(),
                 has_sites,
                 session.can_clear_filter(),
             )
         };
+        set_heading(&ui.heading, site_heading.as_deref());
         set_label(&ui.group_mode, mode_label);
         ui.group_mode.set_visible(i32::from(has_sites));
         ui.group_mode.set_enabled(i32::from(has_sites));
@@ -558,6 +585,7 @@ impl Driver {
 
     fn scrub(&self, ui: &Controls) {
         self.scrub_input(ui);
+        set_heading(&ui.heading, None);
         set_label(&ui.status, "");
         for label in ui.rows.iter().chain(&ui.groups) {
             set_label(label, "");
@@ -1102,14 +1130,17 @@ mod tests {
         state.mode = Mode::Site("b.test".to_owned());
         let selected = Projection::for_session(&mut state);
         assert_eq!(selected.status, "1 match");
-        assert_eq!(selected.rows[0].as_deref(), Some("b.test · Beta"));
+        assert_eq!(state.site_heading(), Some("b.test"));
+        assert_eq!(selected.rows[0].as_deref(), Some("Beta"));
         state.query = Some("Alpha".to_owned());
         let excluded = Projection::for_session(&mut state);
         assert_eq!(excluded.status, "0 matches");
+        assert_eq!(state.site_heading(), Some("b.test"));
         assert!(excluded.can_filter && excluded.rows.iter().all(Option::is_none));
 
         state.mode = state.mode.toggled().toggled();
         let restored = Projection::for_session(&mut state);
+        assert_eq!(state.site_heading(), None);
         assert_eq!(restored.rows[0].as_deref(), Some("a.test · Alpha"));
     }
 
@@ -1164,7 +1195,8 @@ mod tests {
         assert!(matches!(&state.mode, Mode::Site(site) if site == "local.test"));
         let first = Projection::for_session(&mut state);
         assert_eq!(first.status, "4 earlier pages · 1/2");
-        assert_eq!(first.rows[0].as_deref(), Some("local.test · Trail Four"));
+        assert_eq!(state.site_heading(), Some("local.test"));
+        assert_eq!(first.rows[0].as_deref(), Some("Trail Four"));
         assert!(!first.can_previous);
         assert!(!state.clear_filter());
 
@@ -1173,6 +1205,23 @@ mod tests {
         state.snapshot = None;
         state.query = Some("Trail".to_owned());
         assert!(!state.clear_filter());
+    }
+
+    #[test]
+    fn site_heading_and_untitled_fallback_do_not_disclose_rejected_title() {
+        let mut state = session(&["A /private?secret=data"]);
+        state.mode = Mode::Site("local.test".to_owned());
+        let scoped = Projection::for_session(&mut state);
+        assert_eq!(state.site_heading(), Some("local.test"));
+        assert_eq!(scoped.rows[0].as_deref(), Some("Untitled page"));
+        state.query = None;
+        assert_eq!(
+            Projection::for_session(&mut state).status,
+            "Filter not accepted"
+        );
+        assert_eq!(state.site_heading(), Some("local.test"));
+        state.snapshot = None;
+        assert_eq!(state.site_heading(), None);
     }
 
     #[test]
