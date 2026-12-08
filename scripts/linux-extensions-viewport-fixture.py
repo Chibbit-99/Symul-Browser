@@ -117,7 +117,10 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         if not (focused(xid, proc.pid) and title(xid, caption)
                 and frame.bounds(xid) == (w, h, 24)):
             return None
-        column = [r[0] for r in frame.capture(xid, w, w//2, 72, 1, 234)]
+        # At 780px the wider rail moves the real draft input across x390.
+        # Read an empty document column instead of mistaking the input's
+        # intentional non-green paint for an incomplete viewport.
+        column = [r[0] for r in frame.capture(xid, w, w-28, 72, 1, 234)]
         first = next((i for i, ink in enumerate(column) if ink == GREEN), None)
         if first is None or any(ink != GREEN for ink in column[first:]):
             return None
