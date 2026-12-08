@@ -293,9 +293,11 @@ def badge_bounds(rows):
     # Find the exact native badge, excluding the app icon and adjacent title.
     blue = [(x, y) for y, row in enumerate(rows) for x, px in enumerate(row)
             if px == 0x1A73E8]
-    # Preserve the former 80% minimum solid-accent coverage at the new size.
-    if len(blue) < 322:
-        raise SystemExit("native tab count badge did not paint")
+    # Count solid coverage against the exact rounded mask, not its square box.
+    # The bounding box and every corner below are still checked independently.
+    mask_area = sum(BADGE_SIZE - 2*inset for inset in BADGE_INSETS)
+    if len(blue)*5 < mask_area*4:
+        raise SystemExit(f"native tab count badge lacks solid accent: {len(blue)}/{mask_area}")
     lx, rx = min(x for x, _ in blue), max(x for x, _ in blue) + 1
     ty, by = min(y for _, y in blue), max(y for _, y in blue) + 1
     if (rx - lx, by - ty) != (BADGE_SIZE, BADGE_SIZE) or not (3 <= lx and rx <= len(rows[0]) - 3):
