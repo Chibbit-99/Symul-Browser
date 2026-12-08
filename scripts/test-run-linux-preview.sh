@@ -64,6 +64,24 @@ PY
 "$helper" --check "$fixture/symul" "$runtime" \
   --home-url=http://127.0.0.1:32100/home --start-url=https://example.test/ |
   grep -F 'Preflight passed; nothing was launched.'
+# Only synthetic paths and --check: no disposable profile or CEF process.
+mkdir -- "$fixture/profile-scratch"
+ln -s -- "$fixture/profile-scratch" "$fixture/profile-scratch-alias"
+ln -s -- "$runtime/locales" "$fixture/runtime-scratch-alias"
+for scratch in "" /tmp "$fixture/profile-scratch" "$fixture/profile-scratch-alias"; do
+  env TMPDIR="$scratch" "$helper" --check "$fixture/symul" "$runtime" |
+    grep -F 'Preflight passed; nothing was launched.'
+done
+env -u TMPDIR "$helper" --check "$fixture/symul" "$runtime" |
+  grep -F 'Preflight passed; nothing was launched.'
+for scratch in './profile-scratch' "$fixture/missing" "$fixture/symul"; do
+  expect_failure 'absolute existing directory for TMPDIR' env TMPDIR="$scratch" \
+    "$helper" --check "$fixture/symul" "$runtime"
+done
+for scratch in "$runtime" "$runtime/locales" "$fixture/runtime-scratch-alias"; do
+  expect_failure 'TMPDIR outside the selected CEF runtime' env TMPDIR="$scratch" \
+    "$helper" --check "$fixture/symul" "$runtime"
+done
 expect_failure 'explicit absolute paths' "$helper" --check ./symul "$runtime"
 expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" --no-sandbox
 expect_failure 'at most one --start-url' "$helper" --check "$fixture/symul" "$runtime" \

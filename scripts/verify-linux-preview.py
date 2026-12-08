@@ -37,7 +37,7 @@ REQUIRED_FILES = EXECUTABLES | {
 OPTIONAL = {"cef/libminigbm.so"}
 ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 # Exact native harness source for the other helpers: 6f9bf01644e7c69aebf6e64cd3c9a5170eb85948.
-# Launcher exception: reviewed closed-allowlist Git blob 49da31a73852d8998ee8156f6fdf08e0d114f39a.
+# Launcher exception: reviewed closed-allowlist Git blob 030964a14fd80232282485d37480f12cca0550f7.
 # Stock smoke and its Start helper were reviewed together at source 5b29001f8616884de01fb04998da2411c3948456.
 # After a harness change, review the whole dependency set at the new source
 # commit, recompute these hashes from that checkout, and rerun structural and
@@ -45,7 +45,7 @@ ARCHIVED_LAUNCHER = "run-linux-preview.sh"
 HARNESS_SHA256 = {
     "linux-smoke.sh": "7d65accdd48f44a6e3e5211037fac95909ff52f0a81ae393a1a59c9d79232d2b",
     "linux-start-guide-fixture.sh": "3b895fb0c319b6f2e04d5cb4e8ccb51bc6304bca0b0b9b4526d11d3233b0da38",
-    "run-linux-preview.sh": "d163955074b028f7edb11bd31204b7fbd64bfe533fd4932ea0300e1597034c09",
+    "run-linux-preview.sh": "d777cd766e27419f156c8d4ea16cb58e644715d5f0c5bee7b23ccc8cc7065e11",
     "linux-chrome-colors.py": "34ac6938e62a4867e150ed7fe07ba7e7265e05821a64f8f28a26f6f53065dc1a",
     # Exact synthetic Session Links caption crop, reviewed Git blob 6ba3aa64c2a7247e44cf4043016eee52f07c0a28.
     "linux-session-links-text.py": "dbff68ed00176dbb270c8862a8b51a51358b5a17577e7cb0cd91e7f762998364",

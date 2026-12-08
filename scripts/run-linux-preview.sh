@@ -125,6 +125,27 @@ def check_browser_args(args):
         seen.add(flag)
 
 
+def check_profile_scratch(runtime):
+    # This is a preflight of a named location, not a race-free pin or a
+    # persistent profile policy. Keep default temporary-directory behavior.
+    raw = os.environ.get("TMPDIR")
+    if not raw:
+        return
+    path = Path(raw)
+    error = "Use an absolute existing directory for TMPDIR."
+    if not path.is_absolute():
+        reject(error)
+    try:
+        resolved = path.resolve(strict=True)
+        is_directory = resolved.is_dir()
+    except (OSError, ValueError, RuntimeError):
+        reject(error)
+    if not is_directory:
+        reject(error)
+    if resolved.is_relative_to(runtime):
+        reject("Keep TMPDIR outside the selected CEF runtime directory.")
+
+
 def main():
     args = sys.argv[1:]
     check_only = bool(args and args[0] == "--check")
@@ -156,6 +177,7 @@ def main():
     for resource in ("resources.pak", "icudtl.dat", "locales/en-US.pak"):
         check_file(runtime / resource)
     validate_archive(runtime)
+    check_profile_scratch(runtime)
     if check_only:
         print("Preflight passed; nothing was launched. This is not a signature or compatibility check.")
         print(f"Symul: {binary}")
