@@ -306,24 +306,30 @@ def tooltip_words(root, aim_x, aim_y):
     rx, ry, child = ii(), ii(), wid()
     if not x.XTranslateCoordinates(d, xid, root, aim_x, aim_y,
                                     c.byref(rx), c.byref(ry), c.byref(child)):
-        raise SystemExit("missing tooltip anchor")
+        raise SystemExit("TOOLTIP_RASTER anchor-unavailable")
     ww, hh, border, depth = uu(), uu(), uu(), uu()
     gx, gy, unused = ii(), ii(), wid()
     if not x.XGetGeometry(d, root, *(c.byref(v) for v in (unused, gx, gy, ww, hh, border, depth))):
-        raise SystemExit("missing fixture display bounds")
+        raise SystemExit("TOOLTIP_RASTER root-bounds-unavailable")
     # Leave room for the complete title. Clicks and foreign-window fallbacks
     # are never used by the classifier. OCR output and images are not logged.
     left, top, width, height = rx.value, ry.value + 4, 482, 36
     if not (0 <= left <= ww.value-width and 0 <= top <= hh.value-height and depth.value == 24):
-        raise SystemExit("tooltip crop outside fixture display")
-    rows = pixels(left, top, width, height, root)
+        raise SystemExit("TOOLTIP_RASTER crop-out-of-bounds")
+    try:
+        rows = pixels(left, top, width, height, root)
+    except SystemExit:
+        raise SystemExit("TOOLTIP_RASTER capture-unavailable") from None
     scale = 4
     ppm = f"P6\n{width*scale} {height*scale}\n255\n".encode("ascii") + b"".join(
         bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
         for row in rows
     )
-    result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
-                            input=ppm, capture_output=True, timeout=3, check=True)
+    try:
+        result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
+                                input=ppm, capture_output=True, timeout=3, check=True)
+    except (OSError, subprocess.SubprocessError):
+        raise SystemExit("TOOLTIP_RASTER ocr-unavailable") from None
     lines = {}
     for line in result.stdout.decode().splitlines():
         if len(fields := line.split("\t")) != 12 or fields[0] != "5":
@@ -333,14 +339,20 @@ def tooltip_words(root, aim_x, aim_y):
             lines.setdefault(tuple(fields[1:5]), []).append((word, int(fields[6]), int(fields[7])))
     prefix = "local browser fixture with a very long title "
     hits = set()
+    outside = False
     for words in lines.values():
         phrase = " ".join(word for word, _, _ in words)
         lx, ty = words[0][1:]
-        if (2*scale <= lx <= 36*scale and 3*scale <= ty <= 28*scale and
-                phrase in (prefix+"amber", prefix+"green", prefix+"violet")):
-            hits.add(phrase.removeprefix(prefix))
+        if phrase in (prefix+"amber", prefix+"green", prefix+"violet"):
+            if 2*scale <= lx <= 36*scale and 3*scale <= ty <= 28*scale:
+                hits.add(phrase.removeprefix(prefix))
+            else:
+                outside = True
     if len(hits) > 1:
-        raise SystemExit("ambiguous fixture tooltip")
+        raise SystemExit("TOOLTIP_RASTER ambiguous-exact-titles")
+    kind = ("exact-at-anchor" if hits else "exact-outside-anchor" if outside else
+            "non-exact-ocr" if lines else "no-ocr-words")
+    print("TOOLTIP_RASTER", kind, file=sys.stderr)
     return next(iter(hits), "none")
 
 
@@ -806,34 +818,86 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
   x=76
   first=$((edge+24))
   second=$((edge+60))
+  tooltip_outcome() {
+    printf 'TOOLTIP_CHECK %s\n' "$1" >"$scratch/tooltip-check.log"
+    return 1
+  }
   tooltip_is() {
     local got
-    got=$(probe "$primary" "$1" tooltip "$x" "$2") && [[ $got == "$3" ]] &&
-      at "$primary" && title "$primary" "$4" && requests_exact
+    : >"$scratch/paint-class.log"
+    if ! got=$(probe "$primary" "$1" tooltip "$x" "$2"); then
+      if at "$primary"; then
+        tooltip_outcome probe-unavailable-owner-present
+      else
+        tooltip_outcome probe-unavailable-owner-not-confirmed
+      fi
+      return 1
+    fi
+    if [[ $got != "$3" ]]; then
+      if [[ $got == none ]]; then
+        tooltip_outcome expected-title-not-recognized
+      elif [[ $3 == none ]]; then
+        tooltip_outcome fixture-title-still-recognized
+      else
+        tooltip_outcome different-fixture-title-recognized
+      fi
+      return 1
+    fi
+    at "$primary" || { tooltip_outcome owner-not-confirmed; return 1; }
+    title "$primary" "$4" || { tooltip_outcome active-title-mismatch; return 1; }
+    requests_exact || { tooltip_outcome request-ledger-mismatch; return 1; }
+  }
+  tooltip_phase() {
+    phase=$1
+    : >"$scratch/tooltip-check.log"
+    : >"$scratch/paint-class.log"
+  }
+  tooltip_failure() {
+    [[ ! -s $scratch/tooltip-check.log ]] || cat -- "$scratch/tooltip-check.log" >&2
+    diagnostic_failure "$*"
   }
   move_to() { at "$primary" && xdo mousemove --window "$primary" "$x" "$1" && at "$primary"; }
   away() { at "$primary" && xdo mousemove --window "$primary" 290 410 && at "$primary"; }
 
-  phase='different unelided suffixes on both exact wide rows'
-  away && tooltip_is 900 "$first" none "$green" &&
-    move_to "$first" && wait_for 8 tooltip_is 900 "$first" amber "$green" &&
-    away && wait_for 8 tooltip_is 900 "$first" none "$green" &&
-    move_to "$second" && wait_for 8 tooltip_is 900 "$second" green "$green" ||
-    diagnostic_failure 'Wide row tooltip, pointer-leave, active source or request check failed.'
+  tooltip_phase 'wide first row neutral baseline'
+  away && tooltip_is 900 "$first" none "$green" ||
+    tooltip_failure 'The neutral wide baseline was not verified.'
+  tooltip_phase 'wide first row pointer enter'
+  move_to "$first" || tooltip_failure 'The first wide pointer move lost the owned client.'
+  tooltip_phase 'wide first row exact hover title'
+  wait_for 8 tooltip_is 900 "$first" amber "$green" ||
+    tooltip_failure 'The first wide full title was not verified.'
+  tooltip_phase 'wide first row pointer departure'
+  away && wait_for 8 tooltip_is 900 "$first" none "$green" ||
+    tooltip_failure 'Wide first-row departure was not verified.'
+  tooltip_phase 'wide second row pointer enter'
+  move_to "$second" || tooltip_failure 'The second wide pointer move lost the owned client.'
+  tooltip_phase 'wide second row exact hover title'
+  wait_for 8 tooltip_is 900 "$second" green "$green" ||
+    tooltip_failure 'The second wide full title was not verified.'
 
-  phase='same active document renames and compact summary shows the new suffix'
+  tooltip_phase 'same active document renames and enters compact mode'
   point "$primary" 310 360 && key "$primary" k && wait_for 8 title "$primary" "$violet" &&
     width_is "$primary" 320 compact ||
     diagnostic_failure 'The running synthetic tab did not rename or enter compact mode.'
   edge=$(probe "$primary" 320 compact)
   summary=$((edge-18))
-  away && tooltip_is 320 "$summary" none "$violet" &&
-    move_to "$summary" && wait_for 8 tooltip_is 320 "$summary" violet "$violet" &&
-    away && wait_for 8 tooltip_is 320 "$summary" none "$violet" &&
-    key "$primary" ctrl+shift+a && xdo type --clearmodifiers amber &&
+  tooltip_phase 'compact summary neutral baseline'
+  away && tooltip_is 320 "$summary" none "$violet" ||
+    tooltip_failure 'The neutral compact baseline was not verified.'
+  tooltip_phase 'compact summary pointer enter'
+  move_to "$summary" || tooltip_failure 'The compact pointer move lost the owned client.'
+  tooltip_phase 'compact summary exact current hover title'
+  wait_for 8 tooltip_is 320 "$summary" violet "$violet" ||
+    tooltip_failure 'The renamed compact title was not verified.'
+  tooltip_phase 'compact summary pointer departure'
+  away && wait_for 8 tooltip_is 320 "$summary" none "$violet" ||
+    tooltip_failure 'Compact departure was not verified.'
+  tooltip_phase 'compact keyboard tab search'
+  key "$primary" ctrl+shift+a && xdo type --clearmodifiers amber &&
     key "$primary" Down Return && wait_for 8 title "$primary" "$amber" &&
     wait_for 8 probe "$primary" 320 compact >/dev/null && requests_exact ||
-    diagnostic_failure 'Compact title disclosure or keyboard-only tab search did not settle.'
+    diagnostic_failure 'Keyboard-only tab search did not select the earlier mounted page.'
 
   phase='normal tooltip fixture close'
   front "$primary" && key "$primary" alt+F4 && wait_for 16 browser_gone &&
