@@ -434,7 +434,9 @@ window_witness() {
 import ctypes as c
 import os
 import runpy
+import subprocess
 import sys
+import time
 
 helper, raw_width, raw_limit, port_digits, window, operation, *fields = sys.argv[1:]
 xid = int(window)
@@ -524,7 +526,7 @@ try:
                 raise SystemExit(1)
             print(origin_x + (min(span_x) + max(span_x)) // 2,
                   origin_y + (min(span_y) + max(span_y)) // 2)
-    elif operation == "lines" and len(fields) > 0 and (len(fields) - 1) % 5 == 0:
+    elif operation in ("lines", "diagnose_lines") and len(fields) > 0 and (len(fields) - 1) % 5 == 0:
         expected_edge = int(fields[0])
         specs = list(zip(*[iter(fields[1:])] * 5, strict=True))
         if not 1 <= len(specs) <= 4:
@@ -564,6 +566,16 @@ try:
             "shown 2": "count_suffix",
             "bookmarks shown 2": "count_missing_first_digit",
         }
+        diagnostic = operation == "diagnose_lines"
+        deadline = time.monotonic() + 5.0
+
+        def read_line(start, y, wide, high, crop_width):
+            image = pixels(start, y, wide, high)
+            # Exact normalizer and padding used by the assertion path.
+            rows = [row + [0xffffff] * (crop_width - wide) for row in image]
+            optical_line.__globals__["RIGHT"] = optical_line.__globals__["LEFT"] + crop_width
+            return optical_line(rows, env)
+
         for start, y, wide, high, expected in specs:
             if expected not in row_codes:
                 raise SystemExit(1)
@@ -575,13 +587,40 @@ try:
             if not (x_ok and 16 <= high <= 30 and 96 <= wide <= crop_width
                     and (not is_summary or client_width == 900)
                     and 40 <= y <= edge_limit and y + high <= expected_edge):
+                if diagnostic:
+                    print(f"BOOKMARK_CROP row={row_codes[expected]} y={y} result=crop_guard")
                 raise SystemExit(1)
-            image = pixels(start, y, wide, high)
-            # Mask siblings outside a verified control rectangle. Match the
-            # helper's fixed OCR input width using only constant padding.
-            rows = [row + [0xffffff] * (crop_width - wide) for row in image]
-            optical_line.__globals__["RIGHT"] = optical_line.__globals__["LEFT"] + crop_width
-            observed = optical_line(rows, env)
+            if diagnostic:
+                # Failure-only. Compare only exact fixture vocabulary, within
+                # the attested chrome, using known one-row/search-sized deltas.
+                # Never print glyphs, OCR output, pixels, record data or paths.
+                nominal = "not_sampled"
+                shifted = "none"
+                for offset in (0, -30, 30, -6, 6):
+                    if time.monotonic() >= deadline:
+                        break
+                    top = y + offset
+                    if not 40 <= top <= edge_limit or top + high > expected_edge:
+                        continue
+                    try:
+                        result = read_line(start, top, wide, high, crop_width)
+                    except (OSError, UnicodeError, subprocess.SubprocessError):
+                        if offset == 0:
+                            nominal = "ocr_error"
+                        continue
+                    if offset == 0:
+                        nominal = ("exact" if result == expected else
+                                   "blank" if not result else
+                                   "other_" + row_codes[result] if result in row_codes else "unknown")
+                        if nominal == "exact":
+                            break
+                    elif result == expected:
+                        shifted = str(offset)
+                        break
+                print(f"BOOKMARK_CROP row={row_codes[expected]} y={y} nominal={nominal} exact_offset={shifted}")
+                continue
+
+            observed = read_line(start, y, wide, high, crop_width)
             if observed != expected:
                 if observed in row_codes:
                     classification = "other_" + row_codes[observed]
@@ -640,14 +679,25 @@ settled_edge() {
 
 require_lines() {
   local stage="$1" edge="$2" turn consecutive=0 measured candidate detail='no_stable_ocr_class'
+  local edge_samples=0 exact_edges=0 passing_ocr=0 last_edge=none
   shift 2
   case "$stage" in
     stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable|page_first|page_second|page_third|search_result) ;;
     *) fail 'Unexpected fixed optical evidence stage.' ;;
   esac
   for turn in {1..12}; do
-    if owned_active && measured="$(window_witness "$window" edge)" && (( measured == edge )); then
+    if owned_active && measured="$(window_witness "$window" edge)" &&
+      [[ $measured =~ ^[0-9]{2,3}$ ]]; then
+      edge_samples=$((edge_samples + 1))
+      last_edge="$measured"
+      if (( measured != edge )); then
+        consecutive=0
+        sleep 0.12
+        continue
+      fi
+      exact_edges=$((exact_edges + 1))
       if candidate="$(window_witness "$window" lines "$edge" "$@")"; then
+        passing_ocr=$((passing_ocr + 1))
         if owned_active && measured="$(window_witness "$window" edge)" &&
           (( measured == edge )); then
           consecutive=$((consecutive + 1))
@@ -664,6 +714,20 @@ require_lines() {
     consecutive=0
     sleep 0.12
   done
+  local diagnostic_phase=${optical_phase:-standard} diagnostic_width=${witness_width:-320}
+  case "$diagnostic_phase" in
+    standard|first_open|disabled_previous|page_forward|reopened_paging|wide_search|cleared_search|escape_reopen|resize_compact|resize_wide) ;;
+    *) diagnostic_phase=unknown ;;
+  esac
+  case "$diagnostic_width" in 320|900) ;; *) diagnostic_width=unknown ;; esac
+  printf 'BOOKMARK_OPTICAL phase=%s stage=%s width=%s expected_edge=%s observed_edge=%s edge_samples=%s exact_edges=%s passing_ocr=%s\n' \
+    "$diagnostic_phase" "$stage" "$diagnostic_width" "$edge" "$last_edge" \
+    "$edge_samples" "$exact_edges" "$passing_ocr" >&2
+  # A displaced label is diagnostic only. Do not accept it as visible in the
+  # original crop, and do not sample a shifted page or a different window.
+  if owned_active && measured="$(window_witness "$window" edge)" && [[ $measured == "$edge" ]]; then
+    window_witness "$window" diagnose_lines "$edge" "$@" >&2 || true
+  fi
   fail "Synthetic optical mismatch: $stage ($detail)."
 }
 wait_title() {
@@ -761,7 +825,7 @@ show_labels() {
 
 show_pages() {
   local width base collapsed_edge page_edge control_y saved_stock="$stock_delta" page_size_caption
-  local search_height first_title search_y result_edge zero_edge compact_edge compact_top
+  local search_height first_title search_y result_edge zero_edge compact_edge compact_top optical_phase
   # Independent byte count from the fixed fixture: 2,993 fixed HTML bytes,
   # plus 33 copies of the decimal loopback port width. Never inspect product output.
   page_size_caption="at launch 0 folders 33 links $((2993 + 33 * ${#port})) html bytes"
@@ -781,6 +845,7 @@ show_pages() {
     fi
     base="$stock"
     collapsed_edge="$collapsed"
+    optical_phase=first_open
     search_height=0
     page_edge=$((collapsed_edge + 9 * 21))
     control_y=$((collapsed_edge + 8 * 21))
@@ -806,9 +871,11 @@ show_pages() {
       require_lines page_first "$page_edge" \
         8 "$((control_y - 19))" 432 17 "$page_size_caption"
     fi
+    optical_phase=disabled_previous
     click_owned 65 "$((control_y + 10))"
     require_lines page_first "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32'
+    optical_phase=page_forward
     click_owned 179 "$((control_y + 10))"
     require_lines page_second "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 8 to 14 of 32' \
@@ -828,12 +895,14 @@ show_pages() {
     wait_title 'Symul | Bookmark Fixture Ready'
     key_owned Escape
     settled_edge "$closed" "$closed" >/dev/null || fail 'Escape did not close bookmark paging.'
+    optical_phase=reopened_paging
     key_owned space
     check_collapsed
     click_owned 89 "$((base + 3 + 28 / 2))"
     require_lines page_first "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32'
     if (( width == 900 )); then
+      optical_phase=wide_search
       search_y=$((collapsed_edge + 24))
       result_edge=$((collapsed_edge + search_height + 3 * 21))
       zero_edge=$((result_edge - 21))
@@ -855,6 +924,7 @@ show_pages() {
         fail 'Could not enter the synthetic URL-only query.'
       require_lines search_result "$zero_edge" \
         8 "$((collapsed_edge + 2))" 304 17 'title matches 0 32 sampled'
+      optical_phase=cleared_search
       key_owned ctrl+a BackSpace
       require_lines page_first "$page_edge" \
         8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32' \
@@ -867,6 +937,7 @@ show_pages() {
       key_owned Escape
       settled_edge "$closed" "$closed" >/dev/null ||
         fail 'Escape from the actual search field did not close the menu.'
+      optical_phase=escape_reopen
       key_owned space
       check_collapsed
       click_owned 89 "$((base + 3 + 28 / 2))"
@@ -880,12 +951,14 @@ show_pages() {
       require_lines search_result "$result_edge" 8 "$first_title" 304 17 'proof tango'
       owned_active && xdotool windowsize "$window" 320 620 2>/dev/null ||
         fail 'Could not shrink the exact menu owner with a focused title search.'
+      optical_phase=resize_compact
       witness_width=320
       require_lines page_first "$compact_edge" \
         8 "$((compact_top + 2))" 304 17 'title sample 1 to 7 of 32' \
         8 "$((compact_top + 23))" 304 17 'proof alpha'
       owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
         fail 'Could not widen the exact menu owner after search revocation.'
+      optical_phase=resize_wide
       witness_width=900
       require_lines page_first "$page_edge" \
         8 "$search_y" 304 23 'search titles' \
