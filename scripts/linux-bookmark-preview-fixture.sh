@@ -439,7 +439,7 @@ import sys
 helper, raw_width, raw_limit, port_digits, window, operation, *fields = sys.argv[1:]
 xid = int(window)
 client_width, edge_limit = int(raw_width), int(raw_limit)
-if client_width not in (320, 900) or edge_limit not in (400, 510) or port_digits not in ("4", "5"):
+if client_width not in (320, 900) or edge_limit not in (400, 510, 560) or port_digits not in ("4", "5"):
     raise SystemExit(1)
 x = c.CDLL("libX11.so.6")
 ptr, wid = c.c_void_p, c.c_ulong
@@ -546,6 +546,9 @@ try:
             "proof tango": "tango",
             "previous titles": "previous_page",
             "next titles": "next_page",
+            "search titles": "search_prompt",
+            "title matches 1 32 sampled": "search_one",
+            "title matches 0 32 sampled": "search_zero",
             f"at launch 1 folder 2 links {374 + 2 * int(port_digits)} html bytes": "valid_summary",
             f"at launch 0 folders 33 links {2993 + 33 * int(port_digits)} html bytes": "page_summary",
         }
@@ -639,7 +642,7 @@ require_lines() {
   local stage="$1" edge="$2" turn consecutive=0 measured candidate detail='no_stable_ocr_class'
   shift 2
   case "$stage" in
-    stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable|page_first|page_second|page_third) ;;
+    stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable|page_first|page_second|page_third|search_result) ;;
     *) fail 'Unexpected fixed optical evidence stage.' ;;
   esac
   for turn in {1..12}; do
@@ -654,7 +657,7 @@ require_lines() {
         fi
       elif owned_active && measured="$(window_witness "$window" edge)" &&
         (( measured == edge )) &&
-        [[ $candidate =~ ^(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary):(blank|unclassified|joined_trigger|split_trigger|trigger_first_word|trigger_last_word|joined_stock|count_prefix|count_suffix|count_missing_first_digit|other_(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary))$ ]]; then
+        [[ $candidate =~ ^(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary|search_prompt|search_one|search_zero):(blank|unclassified|joined_trigger|split_trigger|trigger_first_word|trigger_last_word|joined_stock|count_prefix|count_suffix|count_missing_first_digit|other_(stock|trigger|count|alpha|beta|empty|unavailable|sample_first|sample_second|sample_third|delta|tango|previous_page|next_page|valid_summary|page_summary|search_prompt|search_one|search_zero))$ ]]; then
         detail="$candidate"
       fi
     fi
@@ -758,11 +761,12 @@ show_labels() {
 
 show_pages() {
   local width base collapsed_edge page_edge control_y saved_stock="$stock_delta" page_size_caption
+  local search_height first_title search_y result_edge zero_edge compact_edge compact_top
   # Independent byte count from the fixed fixture: 2,993 fixed HTML bytes,
   # plus 33 copies of the decimal loopback port width. Never inspect product output.
   page_size_caption="at launch 0 folders 33 links $((2993 + 33 * ${#port})) html bytes"
   witness_width=320
-  witness_limit=510
+  witness_limit=560
   for width in 320 900; do
     if (( width == 900 )); then
       # Keep the compact witness until Escape restores the closed client.
@@ -777,18 +781,25 @@ show_pages() {
     fi
     base="$stock"
     collapsed_edge="$collapsed"
+    search_height=0
     page_edge=$((collapsed_edge + 9 * 21))
     control_y=$((collapsed_edge + 8 * 21))
     if (( width == 900 )); then
-      page_edge=$((page_edge + 21))
-      control_y=$((control_y + 21))
+      search_height=30
+      page_edge=$((page_edge + 21 + search_height))
+      control_y=$((control_y + 21 + search_height))
+    fi
+    first_title=$((collapsed_edge + 23 + search_height))
+    if (( width == 320 )); then
+      compact_edge="$page_edge"
+      compact_top="$collapsed_edge"
     fi
     click_owned 89 "$((base + 3 + 28 / 2))"
     settled_edge "$page_edge" "$page_edge" >/dev/null ||
       fail 'A paged preview did not fit its existing label budget.'
     require_lines page_first "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32' \
-      8 "$((collapsed_edge + 23))" 304 17 'proof alpha' \
+      8 "$first_title" 304 17 'proof alpha' \
       8 "$((control_y + 2))" 114 17 'previous titles' \
       122 "$((control_y + 2))" 114 17 'next titles'
     if (( width == 900 )); then
@@ -801,7 +812,7 @@ show_pages() {
     click_owned 179 "$((control_y + 10))"
     require_lines page_second "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 8 to 14 of 32' \
-      8 "$((collapsed_edge + 23))" 304 17 'proof delta'
+      8 "$first_title" 304 17 'proof delta'
     # A repeated traversal through freshly visible exact buttons is read-only.
     click_owned 179 "$((control_y + 10))"
     if (( width == 900 )); then
@@ -810,7 +821,7 @@ show_pages() {
     fi
     require_lines page_third "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 15 to 21 of 32' \
-      8 "$((collapsed_edge + 23))" 304 17 'proof tango'
+      8 "$first_title" 304 17 'proof tango'
     click_owned 65 "$((control_y + 10))"
     require_lines page_second "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 8 to 14 of 32'
@@ -822,6 +833,64 @@ show_pages() {
     click_owned 89 "$((base + 3 + 28 / 2))"
     require_lines page_first "$page_edge" \
       8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32'
+    if (( width == 900 )); then
+      search_y=$((collapsed_edge + 24))
+      result_edge=$((collapsed_edge + search_height + 3 * 21))
+      zero_edge=$((result_edge - 21))
+      require_lines search_result "$page_edge" 8 "$search_y" 304 23 'search titles'
+      # The focused disclosure trigger is immediately followed by the real
+      # edit field; a positive away-page match proves actual typing landed.
+      key_owned Tab
+      owned_active && xdotool type --clearmodifiers 'Tango' ||
+        fail 'Could not enter the synthetic bookmark-title query.'
+      require_lines search_result "$result_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title matches 1 32 sampled' \
+        8 "$first_title" 304 17 'proof tango'
+      key_owned Return
+      require_lines search_result "$result_edge" \
+        8 "$first_title" 304 17 'proof tango'
+      assert_requests "$requests"
+      key_owned ctrl+a
+      owned_active && xdotool type --clearmodifiers 'page-14' ||
+        fail 'Could not enter the synthetic URL-only query.'
+      require_lines search_result "$zero_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title matches 0 32 sampled'
+      key_owned ctrl+a BackSpace
+      require_lines page_first "$page_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32' \
+        8 "$first_title" 304 17 'proof alpha'
+      owned_active && xdotool type --clearmodifiers 'Tango' ||
+        fail 'Could not re-enter the queue-clearing search.'
+      require_lines search_result "$result_edge" 8 "$first_title" 304 17 'proof tango'
+      # Escape while the search editor is focused must use the existing
+      # menu accelerator, restoring its real trigger, not the page.
+      key_owned Escape
+      settled_edge "$closed" "$closed" >/dev/null ||
+        fail 'Escape from the actual search field did not close the menu.'
+      key_owned space
+      check_collapsed
+      click_owned 89 "$((base + 3 + 28 / 2))"
+      require_lines page_first "$page_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32' \
+        8 "$search_y" 304 23 'search titles' \
+        8 "$first_title" 304 17 'proof alpha'
+      key_owned Tab
+      owned_active && xdotool type --clearmodifiers 'Tango' ||
+        fail 'Could not enter the query before retiring the wide field.'
+      require_lines search_result "$result_edge" 8 "$first_title" 304 17 'proof tango'
+      owned_active && xdotool windowsize "$window" 320 620 2>/dev/null ||
+        fail 'Could not shrink the exact menu owner with a focused title search.'
+      witness_width=320
+      require_lines page_first "$compact_edge" \
+        8 "$((compact_top + 2))" 304 17 'title sample 1 to 7 of 32' \
+        8 "$((compact_top + 23))" 304 17 'proof alpha'
+      owned_active && xdotool windowsize "$window" 900 620 2>/dev/null ||
+        fail 'Could not widen the exact menu owner after search revocation.'
+      witness_width=900
+      require_lines page_first "$page_edge" \
+        8 "$search_y" 304 23 'search titles' \
+        8 "$first_title" 304 17 'proof alpha'
+    fi
     click_owned 89 "$((base + 3 + 28 / 2))"
     check_collapsed
     assert_store_unchanged

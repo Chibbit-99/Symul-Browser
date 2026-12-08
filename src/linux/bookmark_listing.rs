@@ -7,11 +7,14 @@ use std::{
 
 use cef::*;
 
-use super::super::bookmark_startup::BookmarkPreview;
+use super::super::{bookmark_startup::BookmarkPreview, navigation};
 use super::{ChromeAppearance, Tabs};
 
 const TRIGGER_HEIGHT: i32 = 28;
 const LINE_HEIGHT: i32 = 21;
+const SEARCH_HEIGHT: i32 = 30;
+const MAX_SEARCH_BYTES: usize = 96;
+const KEY_ENTER: i32 = 13;
 const MAX_TITLES: usize = 8;
 const PAGE_BUTTON_WIDTH: i32 = 114;
 const PAGE_CLIENT_MIN: i32 = 260;
@@ -25,6 +28,44 @@ const RESERVED_HEIGHT: i32 = 256;
 fn title_slots(height: i32) -> usize {
     ((height.saturating_sub(RESERVED_HEIGHT) / LINE_HEIGHT).saturating_sub(1))
         .clamp(0, MAX_TITLES as i32) as usize
+}
+
+fn search_fits(wide: bool, height: i32, sample_size: usize, has_summary: bool) -> bool {
+    wide && sample_size > MAX_TITLES
+        && title_slots(height.saturating_sub(SEARCH_HEIGHT + i32::from(has_summary) * LINE_HEIGHT))
+            == MAX_TITLES
+}
+
+#[derive(Clone, Default, Eq, PartialEq)]
+enum TitleQuery {
+    #[default]
+    All,
+    Literal(String),
+    Rejected,
+}
+
+impl TitleQuery {
+    fn from_text(text: &str) -> Self {
+        if text.len() > MAX_SEARCH_BYTES
+            || text.chars().any(|ch| ch.is_control() || ch == '\u{fffd}')
+        {
+            return Self::Rejected;
+        }
+        let text = text.trim();
+        if text.is_empty() {
+            Self::All
+        } else {
+            Self::Literal(text.to_lowercase())
+        }
+    }
+
+    fn matches(&self, title: &str) -> bool {
+        match self {
+            Self::All => true,
+            Self::Literal(needle) => title.to_lowercase().contains(needle),
+            Self::Rejected => false,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default, Eq, PartialEq)]
@@ -117,6 +158,9 @@ pub(super) struct Listing {
     summary: LabelButton,
     tabs: Weak<Tabs>,
     controls: RefCell<Option<PageControls>>,
+    search: RefCell<Option<Textfield>>,
+    query: RefCell<TitleQuery>,
+    clearing_search: Cell<bool>,
     page: Cell<Page>,
 }
 
@@ -171,6 +215,9 @@ impl BookmarkListing {
             summary,
             tabs,
             controls: RefCell::new(None),
+            search: RefCell::default(),
+            query: RefCell::default(),
+            clearing_search: Cell::default(),
             page: Cell::new(Page::default()),
         });
         listing.set_expanded_name(false);
@@ -214,14 +261,6 @@ impl BookmarkListing {
         }
     }
 
-    fn presentation_drawn(&self, window: &Window, menu: &Panel) -> bool {
-        self.owns(window, menu)
-            && window.is_active() != 0
-            && window.is_closed() == 0
-            && menu.is_drawn() != 0
-            && self.row.is_drawn() != 0
-    }
-
     pub(super) fn toggle(
         &self,
         window: &Window,
@@ -250,6 +289,14 @@ impl BookmarkListing {
 }
 
 impl Listing {
+    fn presentation_drawn(&self, window: &Window, menu: &Panel) -> bool {
+        self.owns(window, menu)
+            && window.is_active() != 0
+            && window.is_closed() == 0
+            && menu.is_drawn() != 0
+            && self.row.is_drawn() != 0
+    }
+
     fn line(panel: &Panel) -> Option<LabelButton> {
         let mut delegate = PreviewText::new();
         let label = label_button_create(Some(&mut delegate), Some(&CefString::from("")))?;
@@ -303,6 +350,7 @@ impl Listing {
         preview: &BookmarkPreview,
         anchor: usize,
         can_page: bool,
+        titles: usize,
     ) -> Page {
         let BookmarkPreview::Ready(sample) = preview else {
             return Page::default();
@@ -311,7 +359,7 @@ impl Listing {
         Page::for_view(
             bounds.width,
             bounds.height,
-            sample.titles().len().min(sample.total()),
+            titles,
             anchor,
             can_page,
             sample.launch_export_size().is_some(),
@@ -343,8 +391,150 @@ impl Listing {
         })
     }
 
+    fn preview_is_current(&self, window: &Window, preview: &BookmarkPreview) -> bool {
+        let Some(menu) = self.row.parent_view().and_then(|parent| parent.as_panel()) else {
+            return false;
+        };
+        self.presentation_drawn(window, &menu)
+            && self.tabs.upgrade().is_some_and(|tabs| {
+                tabs.bookmark_preview(window)
+                    .is_some_and(|current| std::ptr::eq(current, preview))
+            })
+    }
+
+    fn search_eligible(window: &Window, preview: &BookmarkPreview) -> bool {
+        let BookmarkPreview::Ready(sample) = preview else {
+            return false;
+        };
+        search_fits(
+            navigation::fits_about_toolbar(window),
+            window.client_area_bounds_in_screen().height,
+            sample.titles().len(),
+            sample.launch_export_size().is_some(),
+        )
+    }
+
+    fn registered_search(&self, source: &Textfield) -> bool {
+        self.search.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|field| {
+                field.is_valid() != 0 && field.is_same(Some(&mut View::from(source))) != 0
+            })
+        })
+    }
+
+    fn search_event(&self, window: &Window, field: &Textfield, preview: &BookmarkPreview) -> bool {
+        field.is_valid() != 0
+            && field.is_attached() != 0
+            && field.is_drawn() != 0
+            && field.is_enabled() != 0
+            && field.has_focus() != 0
+            && self.registered_search(field)
+            && field
+                .parent_view()
+                .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
+            && view_inside_client(window, &View::from(field))
+            && Self::search_eligible(window, preview)
+            && self.preview_is_current(window, preview)
+    }
+
+    fn edit_search(self: &Rc<Self>, field: &Textfield) {
+        if self.clearing_search.get() {
+            return;
+        }
+        let Some((window, tabs)) = field.window().zip(self.tabs.upgrade()) else {
+            return;
+        };
+        let Some(preview) = tabs.bookmark_preview(&window) else {
+            return;
+        };
+        if !self.search_event(&window, field, preview) {
+            return;
+        }
+        let raw = field.text();
+        let units: Option<&sys::_cef_string_utf16_t> = (&raw).into();
+        let query = if units.is_some_and(|data| data.length > MAX_SEARCH_BYTES) {
+            TitleQuery::Rejected
+        } else {
+            TitleQuery::from_text(&CefString::from(&raw).to_string())
+        };
+        if !self.search_event(&window, field, preview) {
+            return;
+        }
+        if query == TitleQuery::Rejected {
+            self.clearing_search.set(true);
+            field.set_text(Some(&CefString::from("")));
+            field.clear_edit_history();
+            self.clearing_search.set(false);
+        }
+        if !self.search_event(&window, field, preview) || *self.query.borrow() == query {
+            return;
+        }
+        self.query.replace(query);
+        self.page.set(Page::default());
+        self.present(&window, preview);
+        if !self.preview_is_current(&window, preview) {
+            return;
+        }
+        window.layout();
+        if self.registered_search(field) && !self.preview_is_current(&window, preview) {
+            self.collapse();
+        }
+    }
+
+    fn sync_search(self: &Rc<Self>, window: &Window, preview: &BookmarkPreview) {
+        if !Self::search_eligible(window, preview) {
+            self.retire_search(true);
+            return;
+        }
+        if self.search.borrow().is_some() {
+            return;
+        }
+        let mut delegate = BookmarkSearch::new(Rc::downgrade(self));
+        if let Some(field) = textfield_create(Some(&mut delegate)) {
+            let label = CefString::from("Search titles");
+            field.set_accessible_name(Some(&label));
+            field.set_placeholder_text(Some(&label));
+            field.set_focusable(1);
+            field.set_enabled(1);
+            field.set_visible(1);
+            self.search.replace(Some(field.clone()));
+            self.details
+                .add_child_view_at(Some(&mut View::from(&field)), 1);
+        }
+    }
+
+    fn retire_search(&self, restore_focus: bool) {
+        let old = self.search.replace(None);
+        if self.query.replace(TitleQuery::All) != TitleQuery::All {
+            self.page.set(Page::default());
+        }
+        if let Some(field) = old.filter(|field| field.is_valid() != 0) {
+            if restore_focus && field.has_focus() != 0 && self.button.is_drawn() != 0 {
+                self.button.request_focus();
+            }
+            field.set_enabled(0);
+            field.set_visible(0);
+            field.set_text(Some(&CefString::from("")));
+            field.clear_edit_history();
+            if field
+                .parent_view()
+                .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
+            {
+                self.details
+                    .remove_child_view(Some(&mut View::from(&field)));
+            }
+        }
+    }
+
     fn present(self: &Rc<Self>, window: &Window, preview: &BookmarkPreview) {
-        let mut page = self.layout_page(window, preview, self.page.get().first, true);
+        self.sync_search(window, preview);
+        if !self.preview_is_current(window, preview) {
+            self.collapse();
+            return;
+        }
+        let query = self.query.borrow().clone();
+        let titles = matching_titles(preview, &query);
+        let mut page = self.layout_page(window, preview, self.page.get().first, true, titles.len());
         if page.paged {
             let needs_controls = self.controls.borrow().is_none();
             if needs_controls {
@@ -353,25 +543,52 @@ impl Listing {
                     self.details
                         .add_child_view(Some(&mut View::from(&controls.row)));
                 } else {
-                    page = self.layout_page(window, preview, 0, false);
+                    page = self.layout_page(window, preview, 0, false, titles.len());
                 }
             }
         } else {
             self.retire_controls(true);
         }
-        self.present_page(preview, page);
+        if !self.preview_is_current(window, preview) {
+            self.collapse();
+            return;
+        }
+        self.present_page(preview, page, &query, &titles);
         self.details.set_visible(1);
         self.set_expanded_name(true);
+        if !self.preview_is_current(window, preview) {
+            self.collapse();
+        }
     }
 
-    fn present_page(&self, preview: &BookmarkPreview, page: Page) {
+    fn present_page(
+        &self,
+        preview: &BookmarkPreview,
+        page: Page,
+        query: &TitleQuery,
+        titles: &[&str],
+    ) {
         self.page.set(page);
-        let status = match preview {
-            BookmarkPreview::Unavailable => "Bookmark preview unavailable".to_owned(),
-            BookmarkPreview::Ready(sample) if sample.total() == 0 => {
+        let status = match (preview, query) {
+            (BookmarkPreview::Ready(_), TitleQuery::Rejected) => "Search not accepted".to_owned(),
+            (BookmarkPreview::Ready(sample), TitleQuery::Literal(_)) => {
+                let count = titles.len();
+                let sampled = sample.titles().len();
+                if page.paged {
+                    format!(
+                        "Title matches: {count} / {sampled} sampled · {}/{}",
+                        page.first / page.slots + 1,
+                        count.div_ceil(page.slots)
+                    )
+                } else {
+                    format!("Title matches: {count} / {sampled} sampled")
+                }
+            }
+            (BookmarkPreview::Unavailable, _) => "Bookmark preview unavailable".to_owned(),
+            (BookmarkPreview::Ready(sample), _) if sample.total() == 0 => {
                 "No bookmarks in preview".to_owned()
             }
-            BookmarkPreview::Ready(sample) if page.paged => {
+            (BookmarkPreview::Ready(sample), _) if page.paged => {
                 let total = sample.total();
                 let sampled = sample.titles().len().min(total);
                 let name = if sampled < total {
@@ -385,20 +602,19 @@ impl Listing {
                     page.first + page.shown
                 )
             }
-            BookmarkPreview::Ready(sample) => {
+            (BookmarkPreview::Ready(sample), _) => {
                 format!("Bookmarks: {} · Shown: {}", sample.total(), page.shown)
             }
         };
         set_line(&self.status, Some(&status));
         for (index, line) in self.titles.iter().enumerate() {
-            let title = match preview {
-                BookmarkPreview::Ready(sample) if index < page.shown => {
-                    sample.titles().get(page.first + index).map(String::as_str)
-                }
-                // Keep controls in place when the last page is short.
-                // These are the existing nonfocusable inert labels.
-                _ if page.paged && index < page.slots => Some(""),
-                _ => None,
+            // Keep controls in place when the last page is short.
+            let title = if index < page.shown {
+                titles.get(page.first + index).copied()
+            } else if page.paged && index < page.slots {
+                Some("")
+            } else {
+                None
             };
             set_line(line, title);
         }
@@ -422,12 +638,8 @@ impl Listing {
         set_line(&self.summary, summary.as_deref());
         let controls = self.controls.borrow().clone();
         if let Some(controls) = controls {
-            let titles = match preview {
-                BookmarkPreview::Ready(sample) => sample.titles().len().min(sample.total()),
-                BookmarkPreview::Unavailable => 0,
-            };
-            let previous = page.step(titles, false).is_some();
-            let next = page.step(titles, true).is_some();
+            let previous = page.step(titles.len(), false).is_some();
+            let next = page.step(titles.len(), true).is_some();
             // Move focus to the available direction before disabling the
             // other control, so keyboard users can turn back.
             if !previous && next && controls.previous.has_focus() != 0 {
@@ -470,27 +682,19 @@ impl Listing {
         {
             return None;
         }
-        let button = source.bounds_in_screen();
-        let client = window.client_area_bounds_in_screen();
-        if button.width <= 0
-            || button.height <= 0
-            || button.x < client.x
-            || button.y < client.y
-            || button.x.saturating_add(button.width) > client.x.saturating_add(client.width)
-            || button.y.saturating_add(button.height) > client.y.saturating_add(client.height)
-        {
+        if !view_inside_client(&window, &View::from(source)) {
             return None;
         }
         let preview = tabs.bookmark_preview(&window)?;
-        let BookmarkPreview::Ready(sample) = preview else {
-            return None;
-        };
+        let query = self.query.borrow().clone();
+        let titles = matching_titles(preview, &query);
         let page = self.page.get();
-        if self.layout_page(&window, preview, page.first, true) != page {
+        if self.layout_page(&window, preview, page.first, true, titles.len()) != page {
             return None;
         }
-        let first = page.step(sample.titles().len().min(sample.total()), forward)?;
-        self.present_page(preview, self.layout_page(&window, preview, first, true));
+        let first = page.step(titles.len(), forward)?;
+        let next = self.layout_page(&window, preview, first, true, titles.len());
+        self.present_page(preview, next, &query, &titles);
         Some(())
     }
 
@@ -513,6 +717,7 @@ impl Listing {
 
     fn collapse(&self) {
         self.details.set_visible(0);
+        self.retire_search(false);
         self.retire_controls(false);
         self.page.set(Page::default());
         set_line(&self.status, None);
@@ -555,6 +760,29 @@ impl Listing {
     }
 }
 
+fn view_inside_client(window: &Window, view: &View) -> bool {
+    let bounds = view.bounds_in_screen();
+    let client = window.client_area_bounds_in_screen();
+    bounds.width > 0
+        && bounds.height > 0
+        && bounds.x >= client.x
+        && bounds.y >= client.y
+        && bounds.x.saturating_add(bounds.width) <= client.x.saturating_add(client.width)
+        && bounds.y.saturating_add(bounds.height) <= client.y.saturating_add(client.height)
+}
+
+fn matching_titles<'a>(preview: &'a BookmarkPreview, query: &TitleQuery) -> Vec<&'a str> {
+    match preview {
+        BookmarkPreview::Ready(sample) => sample
+            .titles()
+            .iter()
+            .filter(|title| query.matches(title))
+            .map(String::as_str)
+            .collect(),
+        BookmarkPreview::Unavailable => Vec::new(),
+    }
+}
+
 fn set_line(label: &LabelButton, value: Option<&str>) {
     let text = CefString::from(value.unwrap_or(""));
     label.set_text(Some(&text));
@@ -579,6 +807,38 @@ wrap_button_delegate! {
             if currently_on(ThreadId::UI) != 0 && let Some(window) = button.window() {
                 tabs.toggle_bookmarks_from_menu(&window, button);
             }
+        }
+    }
+}
+
+wrap_textfield_delegate! {
+    struct BookmarkSearch {
+        listing: Weak<Listing>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 280, height: SEARCH_HEIGHT }
+        }
+    }
+
+    impl TextfieldDelegate {
+        fn on_after_user_action(&self, field: Option<&mut Textfield>) {
+            if let Some((listing, field)) = self.listing.upgrade().zip(field) {
+                listing.edit_search(field);
+            }
+        }
+
+        fn on_key_event(&self, field: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+            let Some((field, event)) = field.zip(event) else { return 0 };
+            // Do not intercept Escape. The existing high-priority Menu
+            // accelerator closes the disclosure and restores its origin.
+            if event.windows_key_code != KEY_ENTER { return 0; }
+            let Some(listing) = self.listing.upgrade() else { return 0 };
+            let Some((window, tabs)) = field.window().zip(listing.tabs.upgrade()) else { return 0 };
+            i32::from(tabs.bookmark_preview(&window).is_some_and(|preview| {
+                listing.search_event(&window, field, preview)
+            }))
         }
     }
 }
@@ -618,6 +878,53 @@ wrap_button_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_uses_only_spare_wide_space_and_keeps_existing_pages() {
+        for (wide, height, len, summary, expected) in [
+            (false, 620, 32, false, false),
+            (true, 620, 8, true, false),
+            (true, 495, 32, true, false),
+            (true, 496, 32, true, true),
+            (true, 475, 32, false, true),
+        ] {
+            assert_eq!(search_fits(wide, height, len, summary), expected);
+            let usable = height - SEARCH_HEIGHT - i32::from(summary) * LINE_HEIGHT;
+            if expected {
+                assert_eq!(title_slots(usable), MAX_TITLES);
+            }
+        }
+    }
+
+    #[test]
+    fn title_filter_is_literal_bounded_and_preserves_sample_order() {
+        let preview = BookmarkPreview::from_titles([
+            "Proof Tango",
+            "Café Proof",
+            "Proof Tango",
+            "Only Elsewhere",
+        ]);
+        assert_eq!(
+            matching_titles(&preview, &TitleQuery::from_text(" PROOF ")),
+            ["Proof Tango", "Café Proof", "Proof Tango"]
+        );
+        assert_eq!(
+            matching_titles(&preview, &TitleQuery::from_text("CAFÉ")),
+            ["Café Proof"]
+        );
+        for query in [
+            "not-a-title",
+            ".*",
+            "bad\ntext",
+            &"a".repeat(MAX_SEARCH_BYTES + 1),
+        ] {
+            assert!(matching_titles(&preview, &TitleQuery::from_text(query)).is_empty());
+        }
+        assert_eq!(
+            matching_titles(&preview, &TitleQuery::from_text(" ")).len(),
+            4
+        );
+    }
 
     #[test]
     fn bounded_titles_fit_after_all_compact_controls() {
