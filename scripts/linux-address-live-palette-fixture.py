@@ -92,6 +92,27 @@ def suggestion_paint(frame, win, theme, states):
     return frame.pixel(win, WIDTH, 450, BASE + total + 3) == native.GREEN
 
 
+def exact_survivor(pid, survivor, retired):
+    if survivor == retired or not all(0 < xid < 2**32 for xid in (survivor, retired)):
+        return False
+    try:
+        native.xdo("getwindowgeometry", retired)
+        return False
+    except subprocess.CalledProcessError as exc:
+        if exc.returncode != 1:
+            return False
+    except subprocess.SubprocessError:
+        return False
+    # A failed geometry probe is not enough: the same display must still
+    # return the original, distinct survivor as the only owned visible client.
+    try:
+        visible = native.xdo("search", "--all", "--onlyvisible", "--pid", pid,
+                             "--name", r"^Symul \|").splitlines()
+        return visible == [str(survivor)] and native.owned(survivor, pid)
+    except subprocess.SubprocessError:
+        return False
+
+
 def exercise(binary, lib, scratch, frame, server):
     private = scratch / "profile"
     private.mkdir(mode=0o700)
@@ -231,14 +252,23 @@ def exercise(binary, lib, scratch, frame, server):
         suggest(second, TITLES["/secondary"], "light", 1)
         key(second, "Return")
         wait_current(second, TITLES["/other"], lambda: frame.chrome(second, WIDTH, "light"))
+
+        phase = "secondary closes while the distinct owned primary survives"
         key(second, "alt+F4")
-        phase = "dark owner survives and restores light with normal keyboard selection"
-        foreground(first)
+        native.wait(lambda: p.poll() is None and traffic() and exact_survivor(p.pid, first, second))
+        phase = "original dark primary returns to the foreground and input focus"
+        assert p.poll() is None and native.owned(first, p.pid) and traffic()
+        native.xdo("windowactivate", "--sync", first)
+        wait_current(first, TITLES["/primary"], lambda: frame.chrome(first, WIDTH, "dark"))
+
+        phase = "surviving primary restores light through the real menu"
         toggle(first, "dark", "light", TITLES["/primary"])
+        phase = "surviving primary paints light suggestions and selects the first tab"
         suggest(first, TITLES["/primary"], "light", 2)
         key(first, "Return")
         wait_current(first, TITLES["/first"], lambda: frame.chrome(first, WIDTH, "light"))
         assert traffic() and native.owned(first, p.pid)
+        phase = "surviving primary closes normally without extra requests"
         key(first, "alt+F4")
         assert p.wait(timeout=native.TIMEOUT) == 0 and traffic()
     except (AssertionError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as e:
