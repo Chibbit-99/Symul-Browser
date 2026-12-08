@@ -7,7 +7,7 @@ import subprocess
 import sys
 
 STOCK = "ef6f1be8fd98f66cce95a34e68de0d09df7ad43b"
-POINTER = "bdc4d8df854c13e65be0ff645daf36bedad2d759"
+POINTER = "b4768d41624ad1e296cf596bed2d6f4610539b2c"
 
 
 def exact_blob(path, expected):
@@ -24,9 +24,9 @@ def insert_once(source, anchor, code):
     return source.replace(anchor, code + anchor)
 
 
-# The card's middle band spans x8..159; at x16 the native image slot starts.
-# Keep all 48 pixels of each fill probe inside the inset blank strip. The
-# unchanged stock hover/Close pointer locations are deliberately independent.
+# The card spans x8..243; at x16 the native image slot starts. Keep the
+# left fill probes in the blank inset and move the Close probes with the
+# trailing control, retaining independent paint and pointer checks.
 STOCK_REFINEMENTS = (
     ("LIGHT = (0xDEE1E6, 0xFFFFFF, 0xCFD3DA, 0xDADCE0)",
      "LIGHT = (0xDEE1E6, 0xE6E8EC, 0xCFD3DA, 0xDADCE0)"),
@@ -35,16 +35,23 @@ STOCK_REFINEMENTS = (
     ("ALPHA = (104, 102, 8, 8)", "ALPHA = (10, 102, 6, 8)"),
     ("BETA = (104, 138, 8, 8)", "BETA = (10, 138, 6, 8)"),
     ("((105, 106), (105, 142),", "((12, 106), (12, 142),"),
+    ("ALPHA_END = (150, 113, 8, 5)", "ALPHA_END = (234, 113, 8, 5)"),
+    ("BETA_END = (150, 149, 8, 5)", "BETA_END = (234, 149, 8, 5)"),
+    ("(152, 151), (152, 115)", "(236, 151), (236, 115)"),
+    ("move(152, 145)", "move(236, 145)"),
 )
 
 
 MEASURE = r'''
+CARD_WIDTH = 236
+
+
 def _card_spans(rows):
     return (
         rows[0][:5] + rows[0][-5:] + rows[31][:5] + rows[31][-5:],
-        rows[0][7:145] + rows[31][7:145]
+        rows[0][7:-7] + rows[31][7:-7]
         + [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]],
-        rows[1][7:145] + rows[30][7:145]
+        rows[1][7:-7] + rows[30][7:-7]
         + [rows[9][1], rows[9][-2], rows[22][1], rows[22][-2]],
     )
 
@@ -115,7 +122,7 @@ def _concept_title(frame, xid, top, wanted, theme):
 
 
 def _report_face(frame, xid, canvas, selected, rim):
-    rows = frame.capture(xid, WIDTH, 8, 127, 152, 32)
+    rows = frame.capture(xid, WIDTH, 8, 127, CARD_WIDTH, 32)
     # Counts for exterior, outline and core; neither image nor title data.
     return tuple(sum(p == color for p in span) for span, color in zip(
         _card_spans(rows), (canvas, rim, selected)))
@@ -182,7 +189,7 @@ def _report_visual_failure(frame, xid, theme, authorized, canvas, selected, rim)
 
 IDLE = r'''
         def shaped_tab(top, fill, rim):
-            return _concept_face(frame.capture(xid, WIDTH, 8, top, 152, 32),
+            return _concept_face(frame.capture(xid, WIDTH, 8, top, CARD_WIDTH, 32),
                                  canvas, fill, rim)
 
         def active_mark(top, other_top):
@@ -250,15 +257,15 @@ CLOSE = r'''
         keys("ctrl+Tab")
         paint("Beta Page", canvas, selected, selected, canvas)
         wait(readable)
-        move(152, 145)
+        move(236, 145)
         paint("Beta Page", canvas, selected, close_hover, canvas)
-        if not title("Beta Page") or not POINTER_IS_ON(frame, xid, (152, 145)):
+        if not title("Beta Page") or not POINTER_IS_ON(frame, xid, (236, 145)):
             raise RuntimeError("Close lacks independent pointer ownership")
         deliver(xid, proc.pid, "click", "1")
         move(420, 338)
         paint("Alpha Page", selected, canvas, canvas, selected)
         wait(lambda: title("Alpha Page") and shaped_tab(91, selected, close_hover)
-             and matches((8, 127, 152, 32), canvas))
+             and matches((8, 127, CARD_WIDTH, 32), canvas))
         traffic()
 '''
 

@@ -364,8 +364,8 @@ step_ready() {
   done
   fail "Find marker expected=$want, samples=$sampled, last(top/rows/marker/control)=$last_observed"
 }
-start_step() {
-  local word="$1" ready=''
+find_closed_baseline() {
+  local ready=''
   for _ in {1..60}; do
     owned_focus
     if step_sample && (( painted == 0 && marker == 0 && control == 0 )); then
@@ -376,7 +376,9 @@ start_step() {
     sleep 0.15
   done
   [[ "$ready" == yes ]] || fail 'The owned unhighlighted three-row fixture did not settle.'
-  keys ctrl+f
+}
+prime_step() {
+  local word="$1"
   owned_focus && timeout 5 xdotool type --clearmodifiers "$word"
   step_ready any
   # Use already-verified stock Enter to advance the selected row before F3.
@@ -384,11 +386,114 @@ start_step() {
   keys Return
   step_ready "$stock_next"
 }
+start_step() {
+  find_closed_baseline
+  keys ctrl+f
+  prime_step "$1"
+}
+sample_quiet() {
+  local info right_top right_mask
+  step_sample && (( painted == 0 && marker == 0 && control == 0 )) || return 1
+  info="$(timeout 3 python3 "$here/linux-chrome-colors.py" "$window" find-case-metrics --concept-rail 2>"$scratch/probe.log")" ||
+    return 1
+  read -r right_top right_mask quiet_chrome <<<"$info"
+  [[ "$right_top" == "$top" && "$right_mask" == 0 && "$quiet_chrome" =~ ^[0-9a-f]{12}$ ]]
+}
+expect_quiet() {
+  local kind="$1" wanted="${2:-}" previous='' stable=0
+  for _ in {1..60}; do
+    owned_focus
+    if sample_quiet &&
+       { { [[ "$kind" == open ]] && (( top >= base_top + 18 )); } ||
+         { [[ "$kind" == closed ]] && (( top == base_top )); }; } &&
+       { [[ -z "$wanted" ]] || [[ "$quiet_chrome" == "$wanted" ]]; }; then
+      if [[ "$quiet_chrome" == "$previous" ]]; then
+        stable=$((stable + 1))
+      else
+        stable=1
+        previous="$quiet_chrome"
+      fi
+      if (( stable >= 4 )); then
+        cmp -s "$scratch/expected" "$scratch/ledger" || fail 'A Find key changed the request ledger.'
+        return 0
+      fi
+    else
+      previous=''
+      stable=0
+    fi
+    sleep 0.15
+  done
+  fail "Find paint or controls changed unexpectedly ($kind)."
+}
+painted_no_matches() {
+  # Read only the owned wide fixture's right side of the Find row, never the
+  # page. Distinguish a completed zero-result query from a pending spinner.
+  timeout -k 1s 4s python3 - "$window" "$top" <<'STATUS'
+import ctypes as c
+import re
+import subprocess
+import sys
+
+window, page_top = map(int, sys.argv[1:])
+left, top, width, height, zoom = 700, page_top - 34, 192, 33, 4
+x = c.CDLL("libX11.so.6")
+ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
+x.XCloseDisplay.argtypes = [ptr]
+x.XGetImage.argtypes, x.XGetImage.restype = [ptr, wid, ii, ii, uu, uu, wid, ii], ptr
+x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
+x.XDestroyImage.argtypes = [ptr]
+display = x.XOpenDisplay(None)
+if not display:
+    raise SystemExit("no private X display")
+image = x.XGetImage(display, window, left, top, width, height, wid(-1), 2)
+try:
+    if not image:
+        raise SystemExit("no owned Find status image")
+    pixels = bytearray()
+    for v in range(height):
+        row = [x.XGetPixel(image, u, v) for u in range(width)]
+        scan = bytes(n for p in row for n in (((p >> 16) & 255, (p >> 8) & 255, p & 255) * zoom))
+        pixels.extend(scan * zoom)
+finally:
+    if image:
+        x.XDestroyImage(image)
+    x.XCloseDisplay(display)
+ppm = f"P6\n{width * zoom} {height * zoom}\n255\n".encode("ascii") + pixels
+ocr = subprocess.run(["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7"],
+                     input=ppm, capture_output=True, timeout=2, check=True).stdout.decode()
+if not re.search(r"\bno\s+matches\b", ocr, re.I):
+    raise SystemExit("no settled No matches caption in the owned Find row")
+STATUS
+}
+expect_zero_matches() {
+  for _ in {1..20}; do
+    owned_focus
+    if sample_quiet && (( top >= base_top + 18 )) &&
+       painted_no_matches 2>"$scratch/find-status.log"; then
+      expect_quiet open "$quiet_chrome"
+      return 0
+    fi
+    sleep 0.15
+  done
+  fail 'Did not observe a completed zero-result query in the owned Find field.'
+}
 wide_client
 navigate step-primary 'Find Step Primary'
+printf 'other\nquery\nstep-primary\n' >"$scratch/expected"
 click_owned 565 377
 keys j
 wait_title 'Find Step Primary Body 1'
+phase='physical-find-keys-closed'
+find_closed_baseline
+expect_quiet closed
+closed_chrome="$quiet_chrome"
+keys F3
+expect_quiet closed "$closed_chrome"
+keys shift+F3
+expect_quiet closed "$closed_chrome"
+keys j
+wait_title 'Find Step Primary Body 2'
 keys ctrl+n
 
 phase='physical-find-step-second-owner'
@@ -414,11 +519,33 @@ other_marker="$marker"
 printf 'other\nquery\nstep-primary\nstep-other\n' >"$scratch/expected"
 cmp -s "$scratch/expected" "$scratch/ledger"
 
-phase='physical-f3-from-the-exact-find-field'
+phase='physical-find-keys-blank'
 window="$primary"
 activate_owned
 click_owned 565 377
-start_step amber
+find_closed_baseline
+keys ctrl+f
+expect_quiet open
+blank_chrome="$quiet_chrome"
+keys F3
+expect_quiet open "$blank_chrome"
+keys shift+F3
+expect_quiet open "$blank_chrome"
+
+phase='physical-find-keys-zero-results'
+owned_focus && timeout 5 xdotool type --clearmodifiers 'nevermatchfixture'
+expect_zero_matches
+zero_chrome="$quiet_chrome"
+[[ "$zero_chrome" != "$blank_chrome" ]] || fail 'Blank and zero-result controls were not distinct.'
+keys F3
+expect_quiet open "$zero_chrome"
+keys shift+F3
+expect_quiet open "$zero_chrome"
+
+phase='physical-f3-from-the-exact-find-field'
+# A matching replacement is the positive focus control for both no-op phases.
+keys ctrl+a
+prime_step amber
 primary_base="$base_top"
 first="$marker"
 next=$((first % 3 + 1))
@@ -437,6 +564,18 @@ keys Return
 step_ready "$next"
 keys shift+Return
 step_ready "$first"
+
+phase='physical-find-keys-with-the-bar-open-and-the-web-body-focused'
+click_owned 565 "$((top + 300))"
+keys j
+wait_title 'Find Step Primary Body 3'
+keys F3
+step_ready "$first"
+keys shift+F3
+step_ready "$first"
+keys j
+wait_title 'Find Step Primary Body 4'
+cmp -s "$scratch/expected" "$scratch/ledger"
 
 phase='physical-find-keys-preserve-the-web-editor-draft'
 # This is the separate synthetic editor, below all four measured 56px rows.
@@ -496,3 +635,4 @@ browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
 echo 'Physical F3/Shift+F3 stepped exact live Find matches from each owned Find field at 900 px.'
+echo 'Physical F3/Shift+F3 left closed, blank, zero-result and web-body Find states unchanged.'

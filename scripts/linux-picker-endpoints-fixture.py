@@ -77,7 +77,7 @@ def green_edge(frame, xid, width):
     if frame.bounds(xid) != (width, 620, 24):
         return None
     starts = []
-    for x in (172 if width >= 720 else 4, width - 12):
+    for x in (256 if width >= 720 else 4, width - 12):
         stripe = frame.capture(xid, width, x, 40, 8, 360)
         solid = [all(px == GREEN for px in row) for row in stripe]
         y = next((40 + j for j in range(351) if all(solid[j:j + 10])), None)

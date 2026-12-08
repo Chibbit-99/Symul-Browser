@@ -137,7 +137,7 @@ page_key() {
   local width page_x=150
   front "$1" && width=$(fixture_width "$1") || return 1
   # Same document-local click. The native rail is not a page key target.
-  if [[ "$width" == 900 ]]; then page_x=$((168 + page_x)); fi
+  if [[ "$width" == 900 ]]; then page_x=$((252 + page_x)); fi
   point "$1" "$page_x" 510 && key "$1" "$2"
 }
 title() { owned "$1" && [[ $(xdo getwindowname "$1" 2>/dev/null) == "Symul | $2" ]]; }

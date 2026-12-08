@@ -314,7 +314,7 @@ deck_ready() {
   [[ "$text" =~ ^([0-9]{2,3})\ ([0-9]{3})$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
   page_height="${BASH_REMATCH[2]}"
-  page_left=168  # Qualified by the actual adjacent rail/deck paint above.
+  page_left=252  # Qualified by the actual adjacent rail/deck paint above.
 }
 press() { guarded_focus && xdo key --clearmodifiers "$1"; }
 click() {
@@ -335,7 +335,7 @@ import sys
 window, x_pos, y_pos = map(int, sys.argv[1:4])
 color = int(sys.argv[4], 16)
 if not 80 <= y_pos <= 270 or (x_pos, color) not in (
-    (168 + 60, 0xAF430F), (168 + 60, 0x184B96), (168 + 430, 0x126574)
+    (252 + 60, 0xAF430F), (252 + 60, 0x184B96), (252 + 430, 0x126574)
 ):
     raise SystemExit("invalid fixture paint coordinates")
 x = c.CDLL("libX11.so.6")

@@ -39,7 +39,6 @@ const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
 const PIN_WIDTH: i32 = 136;
-const COUNT_BADGE_SIZE: i32 = 20;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
 const ROW_HOST_SEPARATOR: &str = " · ";
@@ -780,12 +779,12 @@ wrap_button_delegate! {
                         .and_then(|view| view.as_button())
                         .and_then(|button| button.as_label_button())
                         .map_or(0, |label| CefString::from(&label.text()).to_string().chars().count());
-                    let width = (characters.min(42) as i32 * 6 + 34).clamp(88, 288);
+                    let width = concept_titlebar::summary_button_width(characters);
                     Size { width, height: 26 }
                 }
                 SummaryKind::Count => Size {
-                    width: COUNT_BADGE_SIZE,
-                    height: COUNT_BADGE_SIZE,
+                    width: concept_titlebar::COUNT_BADGE_SIZE,
+                    height: concept_titlebar::COUNT_BADGE_SIZE,
                 },
             }
         }

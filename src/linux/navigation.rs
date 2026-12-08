@@ -13,6 +13,7 @@ use symul_chrome::{TabId, TabMove};
 use symul_portable::calculator::{Calculation, MAX_INPUT_BYTES, calculate, claims_input};
 use url::Url;
 
+mod address_clip;
 mod session_button;
 mod toolbar_actions;
 
@@ -172,17 +173,16 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
     let surround = panel_create(None)?;
     surround.set_id(ADDRESS_SURROUND);
     let surround_layout = surround.set_to_box_layout(Some(&surround_layout(false)))?;
-    // The actual editor and any eligible star are non-overlapping siblings.
-    // Never place a native button over the editor or change its own insets.
+    // The clipped editor slot and eligible star have disjoint hit targets.
+    // Only the editor's unused trailing edge can extend inside its own clip.
     let capsule = panel_create(None)?;
     capsule.set_id(ADDRESS_CAPSULE);
     let capsule_layout = capsule.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
-        between_child_spacing: 2,
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..BoxLayoutSettings::default()
     }))?;
-    let mut field = View::from(&address);
+    let mut field = View::from(&address_clip::build(&address)?);
     capsule.add_child_view(Some(&mut field));
     capsule_layout.set_flex_for_view(Some(&mut field), 1);
     let mut capsule_view = View::from(&capsule);
@@ -520,6 +520,7 @@ pub(super) fn window_resized(window: &Window) {
         toolbar.invalidate_layout();
     }
     window.layout();
+    address_clip::sync(window);
 }
 
 pub(super) fn synchronize(window: &Window) {
@@ -1301,6 +1302,7 @@ wrap_textfield_delegate! {
             *self.last_calculator.borrow_mut() = None;
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
+            toolbar_actions::address_focus_changed(&window);
             if let Some(tabs) = self.tabs.upgrade() {
                 tabs.address_focused(&window, &suggestion_baseline(&field));
             }
@@ -1311,6 +1313,7 @@ wrap_textfield_delegate! {
             *self.last_calculator.borrow_mut() = None;
             let Some(field) = view.and_then(|view| view.as_textfield()) else { return };
             let Some(window) = field.window() else { return };
+            toolbar_actions::address_focus_changed(&window);
             if let Some(browser) = content_view(&window).and_then(|view| view.browser()) {
                 sync_address(&field, &browser);
             }

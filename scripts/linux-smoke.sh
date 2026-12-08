@@ -1524,10 +1524,14 @@ check_alloy_download_artifacts strict
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
 download_height="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == "HEIGHT" { print $2 }')"
+download_width="$(xdotool getwindowgeometry --shell "$window" | awk -F= '$1 == "WIDTH" { print $2 }')"
+[[ "$download_width" =~ ^[0-9]+$ ]] && (( download_width >= 320 ))
+download_x=200
+if (( download_width >= 720 )); then download_x=284; fi
 [[ "$download_height" =~ ^[0-9]+$ ]] && (( download_height >= 300 ))
 # The upper half of the web content is a single large attachment link.
 alloy_staging_deadline=$((SECONDS + 10))
-xdotool mousemove --window "$window" 200 "$((download_height / 3))" click 1
+xdotool mousemove --window "$window" "$download_x" "$((download_height / 3))" click 1
 confirmed_attachment=''
 for _ in {1..60}; do
   check_alloy_download_artifacts observing
@@ -1574,7 +1578,7 @@ done
 [[ "$notice" == yes ]] || { cat "$scratch/attachment-notice.log" >&2; exit 1; }
 # A second real pointer action in the original document proves it still responds.
 [[ "$(xdotool getactivewindow)" == "$window" ]]
-xdotool mousemove --window "$window" 200 "$((download_height * 3 / 4))" click 1
+xdotool mousemove --window "$window" "$download_x" "$((download_height * 3 / 4))" click 1
 wait_title 'Alloy Source Still Active'
 [[ "$(default_page_hits)" == 1 && "$(default_attachment_hits)" == 1 ]]
 check_alloy_download_artifacts strict
@@ -1600,7 +1604,9 @@ read -r link_width link_height < <(
 menu_baseline
 [[ "$menu_origin" =~ ^[0-9]+$ ]] && (( menu_origin >= 44 && menu_origin < 160 && link_height - menu_origin >= 160 ))
 link_view_height=$((link_height - menu_origin))
-link_x=$((link_width / 4))
+link_left=0
+if (( link_width >= 720 )); then link_left=252; fi
+link_x=$((link_left + (link_width - link_left) / 4))
 link_anchor_y=$((menu_origin + link_view_height / 4))
 popup_button_y=$((menu_origin + link_view_height * 3 / 4))
 echo 'Native link phase: physical scripted-popup attempt (before context menu).'

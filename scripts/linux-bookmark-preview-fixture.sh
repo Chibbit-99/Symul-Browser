@@ -483,7 +483,7 @@ try:
     if operation == "edge" and not fields:
         color = 0x17ac79
         ends = []
-        for pos in ((4, 308) if client_width == 320 else (176, 868)):
+        for pos in ((4, 308) if client_width == 320 else (260, 868)):
             stripe = pixels(pos, 0, 8, edge_limit + 30)
             full_green = [all(p == color for p in row) for row in stripe]
             faults = [i for i, is_green in enumerate(full_green) if not is_green]

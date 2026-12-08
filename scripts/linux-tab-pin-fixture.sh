@@ -526,7 +526,7 @@ try:
             raise SystemExit("physical pointer is above another native window")
         raise SystemExit(0)
 
-    cols = (172 if width == 900 else 4,width-12)
+    cols = (256 if width == 900 else 4,width-12)
     edges = []
     for col in cols:
         rows = sample(col,0,8,400)
@@ -604,7 +604,7 @@ stable_hit() {
 page_key() {
   local win=$1
   shift
-  point "$win" 240 510 && key "$win" "$@"
+  point "$win" 324 510 && key "$win" "$@"
 }
 resize() { at "$1" && xdo windowsize "$1" "$2" 620; }
 select_slot() {
@@ -757,9 +757,9 @@ for i in "${!routes[@]}"; do
 done
 cap_stays && select_slot 3 'Draft Page' draft ||
   fail 'The original non-last ordinal and six-tab cap were not established.'
-point "$primary" 218 "$((observed_base+179))" &&
+point "$primary" 302 "$((observed_base+179))" &&
   wait_for 8 title "$primary" 'Draft Section' && wait_for 8 closed "$primary" 900 edited &&
-  requests_exact && point "$primary" 310 "$((observed_base+239))" &&
+  requests_exact && point "$primary" 394 "$((observed_base+239))" &&
   at "$primary" && xdo type --clearmodifiers 'keep this pin draft' &&
   wait_for 8 title "$primary" 'Draft Held' && requests_exact ||
   fail 'Trusted form draft and physical same-document history were not established.'

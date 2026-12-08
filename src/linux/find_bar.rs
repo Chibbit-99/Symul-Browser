@@ -544,7 +544,11 @@ impl FindBar {
         let mut panel = window.view_for_id(PANEL_ID)?;
         let mut focused = window.focused_view()?;
         let field = input(window)?;
-        let mut field_panel = field.parent_view()?.parent_view()?;
+        let mut row = field.parent_view()?;
+        let mut field_panel = row.parent_view()?;
+        let direction = if forward { NEXT_ID } else { PREVIOUS_ID };
+        let button = window.view_for_id(direction)?;
+        let button_row = button.parent_view()?;
         if self.panel.is_drawn() == 0
             || self.panel.is_same(Some(&mut panel)) == 0
             || self.panel.is_same(Some(&mut field_panel)) == 0
@@ -554,6 +558,12 @@ impl FindBar {
             || field.has_focus() == 0
             || field.is_same(Some(&mut focused)) == 0
             || field.is_same(Some(&mut View::from(emitter))) == 0
+            || button.as_button().is_none()
+            || button.is_valid() == 0
+            || button.is_attached() == 0
+            || button.is_drawn() == 0
+            || button.is_enabled() == 0
+            || button_row.is_same(Some(&mut row)) == 0
         {
             return None;
         }
