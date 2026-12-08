@@ -127,7 +127,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             return None
         return 72 + first
 
-    def recognized(xid, w, x, y, cols, rows, wanted, observations=None):
+    def recognized(xid, w, x, y, cols, rows, wanted, observations=None, *, snapshot=False):
         pixels = frame.capture(xid, w, x, y, cols, rows)
         scale = 3
         raw = bytearray()
@@ -141,7 +141,11 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             input=pnm, capture_output=True, check=True, timeout=4,
             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         )
-        text = re.sub(r"[^a-z0-9]+", "", proc_ocr.stdout.decode("utf-8").lower())
+        decoded = proc_ocr.stdout.decode("utf-8").lower()
+        if snapshot:
+            # OCR may preserve the very multiplication glyph this label paints.
+            decoded = decoded.replace("×", "x")
+        text = re.sub(r"[^a-z0-9]+", "", decoded)
         if observations is not None and len(observations) < 8 and text not in observations:
             observations.append(text[:64])
         return text == wanted
@@ -155,7 +159,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             if not focused(xid, proc.pid) or not title(xid, caption):
                 return False
             sample = []
-            matched = recognized(xid, w, 8, 146, 306, 28, wanted, sample)
+            matched = recognized(xid, w, 8, 146, 306, 28, wanted, sample, snapshot=True)
             observed = "exact" if matched else ("nonempty-mismatch" if any(sample) else "empty")
             return matched
 
