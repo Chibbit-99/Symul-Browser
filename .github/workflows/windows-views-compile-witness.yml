@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/windows-views-compile-witness.yml'
       - 'scripts/stage-windows-views-witness.py'
+      - 'diagnostics/windows/cef_first_window.rs'
 permissions:
   contents: read
 jobs:
@@ -40,6 +41,7 @@ jobs:
             /scripts/windows-delay-link-probe.py
             /scripts/test-windows-delay-link-probe.py
             /scripts/stage-windows-views-witness.py
+            /diagnostics/windows/cef_first_window.rs
             /src/linux/content_deck.rs
             /src/linux/window_lifetime.rs
             /crates/symul-chrome/
@@ -202,10 +204,16 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $dump = Join-Path $env:SYMUL_ABI_MSVC_BIN 'dumpbin.exe'
           $imports = @(& $dump /nologo /imports $dll)
-          if ($LASTEXITCODE -ne 0 -or
-              -not ($imports | Select-String -Pattern '\bcef_browser_view_create\b') -or
-              -not (Select-String -LiteralPath $map -SimpleMatch 'shared_views')) {
-            throw 'The shared Views body or its CEF BrowserView import was not retained.'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect exact Release DLL imports.' }
+          foreach ($symbol in @('cef_browser_view_create', 'cef_window_create_top_level', 'cef_label_button_create')) {
+            if (-not ($imports | Select-String -Pattern ('\b' + [regex]::Escape($symbol) + '\b'))) {
+              throw "Missing real CEF Views import: $symbol"
+            }
+          }
+          foreach ($symbol in @('shared_views', 'first_window')) {
+            if (-not (Select-String -LiteralPath $map -SimpleMatch $symbol)) {
+              throw "Missing expected retained Windows link witness: $symbol"
+            }
           }
           if ($imports | Select-String -Pattern '(?i)^\s*(?:vcruntime[0-9_]*d?|msvcp[0-9_]*d?|ucrtbase[d]?|api-ms-win-crt-[a-z0-9-]+)\.dll\s*$') {
             throw 'Unexpected direct dynamic or debug CRT import.'

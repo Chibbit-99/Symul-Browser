@@ -6,6 +6,7 @@ import sys
 import tomllib
 
 PIN = {
+    "diagnostics/windows/cef_first_window.rs": "27aefcba7cd1a121cb5fa8b42cb5f3e22a792867",
     "src/linux/content_deck.rs": "a71da4b4b6c01b510d0c672cb6fe56acdd6c0c86",
     "src/linux/window_lifetime.rs": "b219666c9308a2e5d7d386b39f0cb306a4d38322",
     "crates/symul-chrome/Cargo.toml": "0e354e5bddcfd6864581e2724771b59ead5808e8",
@@ -23,6 +24,9 @@ WITNESS = r'''//! Compile/link witness, deliberately unreachable from the refusa
 
 use cef::*;
 use symul_chrome::{Chrome, TabId};
+
+#[path = "first_window.rs"]
+pub(crate) mod first_window;
 
 #[path = "native_deck.rs"]
 mod native_deck;
@@ -106,6 +110,9 @@ def transform(manifest, lock, root):
     anchor = '        let _ = std::hint::black_box(delay_link_fixture_body as *const ());\n        74'
     extra = ('        let _ = std::hint::black_box(\n'
              '            crate::compile_views::shared_views as crate::compile_views::LinkWitness,\n'
+             '        );\n'
+             '        let _ = std::hint::black_box(\n'
+             '            crate::compile_views::first_window::create_app as crate::compile_views::first_window::AppWitness,\n'
              '        );\n')
     root = exactly(root, anchor, anchor[:-len("        74")] + extra + "        74")
     stanza = '[[package]]\nname = "symul-windows-preview"\n'
@@ -138,6 +145,7 @@ def main(checkout, candidate):
                         pinned(lib, INERT).decode())
     new = {
         candidate / "src/compile_views.rs": WITNESS.encode(),
+        candidate / "src/first_window.rs": inputs["diagnostics/windows/cef_first_window.rs"],
         candidate / "src/native_deck.rs": inputs["src/linux/content_deck.rs"],
         candidate / "src/native_window_lifetime.rs": inputs["src/linux/window_lifetime.rs"],
     }
