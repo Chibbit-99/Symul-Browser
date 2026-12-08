@@ -63,7 +63,10 @@ fn current(window: &Window) -> Option<Button> {
     let mut current_parent = button.parent_view()?;
     let mut toolbar = current_parent.parent_view()?;
     (button.window()?.is_same(Some(&mut own_window)) != 0
-        && window.view_for_id(CONCEPT_TRAILING)?.is_same(Some(&mut current_parent)) != 0
+        && window
+            .view_for_id(CONCEPT_TRAILING)?
+            .is_same(Some(&mut current_parent))
+            != 0
         && window.view_for_id(TOOLBAR)?.is_same(Some(&mut toolbar)) != 0)
         .then_some(button)
 }
@@ -203,7 +206,13 @@ mod tests {
                 let center = (side / 2 * side + side / 2) * 4;
                 let [_, red, green, blue] = purple.to_be_bytes();
                 assert_eq!(&image[center..center + 4], &[red, green, blue, 255]);
-                assert!(image.as_chunks::<4>().0.iter().any(|pixel| *pixel == [255; 4]));
+                assert!(
+                    image
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .any(|pixel| *pixel == [255; 4])
+                );
             }
         }
     }
