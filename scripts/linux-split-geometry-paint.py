@@ -18,11 +18,11 @@ def solid_rail(pixels):
     return color if color in RAIL_COLORS and all(p == color for p in pixels) else None
 
 
-def green_top(stripe, rail_columns):
+def pane_top(stripe, rail_columns, expected):
     # Only the exact left edge of the active fixture, not a later inset, can
     # locate the deck. The compact probe retains its original four columns.
     return next((y for y in range(len(stripe) - 9)
-                 if all(p == GREEN for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
+                 if all(p == expected for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
 
 
 def preapply_rail(stripe, top, client_focus):
@@ -89,15 +89,16 @@ def main():
         rail_columns = 4 if deck_left else 0
         stripe = (sample(deck_left - 8, 42, 16, 188)
                   if deck_left else sample(4, 42, 4, 188))
-        top = green_top(stripe, 8 if deck_left else 0)
+        is_blue = len(sys.argv) == 3 and sys.argv[2] == "edge-blue"
+        top = pane_top(stripe, 8 if deck_left else 0, BLUE if is_blue else GREEN)
         if top is None:
             raise SystemExit("first fixture page has not painted")
         edge = top + 42
         if len(sys.argv) == 3:
-            if sys.argv[2] != "edge":
+            if sys.argv[2] not in {"edge", "edge-blue"}:
                 raise SystemExit("unexpected split edge operation")
             # Qualify the pre-Apply click from the same sampled stripe as
-            # the first green page. Do not take a second asynchronous image.
+            # the exact fixture page. Do not take a second asynchronous image.
             if deck_left:
                 focused, revert = window(), integer()
                 client_focus = bool(x.XGetInputFocus(display, c.byref(focused), c.byref(revert))

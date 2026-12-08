@@ -65,8 +65,25 @@ enum Verdict {
     Applying,
     GeometryDone,
     FocusStarted,
+    NativeExited,
+    NativeSurvivor,
     Failed,
     Verified,
+}
+
+#[derive(Clone, Copy)]
+enum NativeCloseOrder {
+    LeadingFirst,
+    TrailingFirst,
+}
+
+impl NativeCloseOrder {
+    fn survivor(self) -> usize {
+        match self {
+            Self::LeadingFirst => 1,
+            Self::TrailingFirst => 0,
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -74,6 +91,7 @@ struct Primary {
     port: u16,
     pointer: bool,
     pointer_recovery: bool,
+    native_order: Option<NativeCloseOrder>,
     attached: bool,
     closed: bool,
     verdict: Verdict,
@@ -90,6 +108,13 @@ struct Progress {
     pair: SplitPair<TabId>,
     identities: [(TabId, i32); 2],
     next: usize,
+    native: Option<NativeProof>,
+}
+
+struct NativeProof {
+    views: [BrowserView; 2],
+    documents: [(String, i64); 2],
+    controls: Vec<View>,
 }
 
 /// Supplied by the read-only Tabs seam in existing creation/deck order.
@@ -103,6 +128,7 @@ thread_local! {
     static PHASE: Cell<Phase> = const { Cell::new(Phase::Off) };
     static PROGRESS: RefCell<Option<Progress>> = const { RefCell::new(None) };
     static TRACK_PARENTS: Cell<bool> = const { Cell::new(false) };
+    static NATIVE_FENCE: Cell<bool> = const { Cell::new(false) };
     static PARENT_NOTIFICATIONS: Cell<u32> = const { Cell::new(0) };
 }
 
@@ -170,10 +196,21 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
             Some(value) if value == "recover-bounds" => (true, true),
             _ => return Err(input_error()),
         };
+        let native_order = match env::var_os("SYMUL_TEST_SPLIT_NATIVE_GEOMETRY") {
+            None => None,
+            Some(value) if value == "leading-first" && !pointer => {
+                Some(NativeCloseOrder::LeadingFirst)
+            }
+            Some(value) if value == "trailing-first" && !pointer => {
+                Some(NativeCloseOrder::TrailingFirst)
+            }
+            _ => return Err(input_error()),
+        };
         phase.set(Phase::Primary(Primary {
             port,
             pointer,
             pointer_recovery,
+            native_order,
             attached: false,
             closed: false,
             verdict: Verdict::Ready,
@@ -191,7 +228,9 @@ fn input_error() -> io::Error {
 
 /// The nonempty equal preferred size avoids CEF's fallback to previous size.
 pub(super) fn page_preferred_size() -> Option<Size> {
-    if !PHASE.with(|phase| matches!(phase.get(), Phase::Primary(_))) {
+    if !PHASE.with(|phase| {
+        matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_none())
+    }) {
         return None;
     }
     Some(Size {
@@ -246,9 +285,15 @@ pub(super) fn attach(window: &Window, tabs: &Rc<Tabs>) -> bool {
     true
 }
 
+/// Geometry-only mode has no authorized browser/toolbar action while paired.
+pub(super) fn blocks_native_geometry_accelerator(window: &Window) -> bool {
+    NATIVE_FENCE.with(Cell::get) && window.view_for_id(APPLY_BUTTON).is_some()
+}
+
 pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) != 0 {
         TRACK_PARENTS.with(|track| track.set(false));
+        NATIVE_FENCE.with(|state| state.set(false));
         PROGRESS.with(|state| *state.borrow_mut() = None);
         let focused = (if pointer_mode() {
             split_pointer_fixture::retire()
@@ -259,7 +304,11 @@ pub(super) fn note_window_destroyed() {
             if let Phase::Primary(mut phase) = state.get()
                 && phase.attached
             {
-                if phase.verdict == Verdict::FocusStarted && focused {
+                if (phase.native_order.is_some() && phase.verdict == Verdict::NativeSurvivor)
+                    || (phase.native_order.is_none()
+                        && phase.verdict == Verdict::FocusStarted
+                        && focused)
+                {
                     phase.verdict = Verdict::Verified;
                 }
                 phase.closed = true;
@@ -341,7 +390,15 @@ fn identities(window: &Window, members: &DeckMembers, port: u16) -> Option<[(Tab
             return None;
         }
         let preferred = view.preferred_size();
-        if preferred.width != i32::try_from(MIN_PANE_WIDTH).ok()? || preferred.height != 1 {
+        let native = PHASE.with(|phase| {
+            matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_some())
+        });
+        if native {
+            eprintln!(
+                "Split native geometry: natural preferred size {}x{}.",
+                preferred.width, preferred.height
+            );
+        } else if preferred.width != i32::try_from(MIN_PANE_WIDTH).ok()? || preferred.height != 1 {
             return None;
         }
     }
@@ -409,6 +466,7 @@ fn initial_progress(members: &DeckMembers, ids: [(TabId, i32); 2]) -> Option<Pro
         pair,
         identities: ids,
         next: 0,
+        native: None,
     })
 }
 
@@ -553,6 +611,37 @@ fn verified_apply_window(button: &Button) -> Option<Window> {
     Some(window)
 }
 
+fn native_documents(members: &DeckMembers, port: u16) -> Option<[(String, i64); 2]> {
+    Some([
+        recovery_document_identity(&members.members[0].1.browser()?, port, false)?,
+        recovery_document_identity(&members.members[1].1.browser()?, port, true)?,
+    ])
+}
+
+fn native_proof(window: &Window, members: &DeckMembers, port: u16) -> Option<NativeProof> {
+    let mut controls = Vec::new();
+    for index in 0..window.child_view_count() {
+        let view = window.child_view_at(i32::try_from(index).ok()?)?;
+        if view.id() != APPLY_BUTTON && view.is_enabled() != 0 {
+            controls.push(view);
+        }
+    }
+    Some(NativeProof {
+        views: [members.members[0].1.clone(), members.members[1].1.clone()],
+        documents: native_documents(members, port)?,
+        controls,
+    })
+}
+
+fn native_still_same(proof: &NativeProof, members: &DeckMembers, port: u16) -> bool {
+    proof
+        .views
+        .iter()
+        .zip(&members.members)
+        .all(|(expected, (_, live))| same(&View::from(expected), &View::from(live)))
+        && native_documents(members, port).is_some_and(|live| live == proof.documents)
+}
+
 fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
     let window = verified_apply_window(button)?;
     window.layout();
@@ -564,6 +653,9 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
         eprintln!("Split fixture: Apply rejected by the committed-document/identity preflight.");
         return None;
     };
+    let native = PHASE.with(|phase| {
+        matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_some())
+    });
     let prior = PROGRESS.with(|progress| progress.borrow_mut().take());
     let index = prior.as_ref().map_or(0, |progress| progress.next);
     let plan = *GATES.get(index)?;
@@ -578,21 +670,43 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
     }
     let mut state = match prior {
         Some(prior) => prior,
-        None => match initial_progress(&members, ids) {
-            Some(progress) => progress,
-            None => {
+        None => {
+            let proof = if native {
+                Some(native_proof(&window, &members, port)?)
+            } else {
+                None
+            };
+            if let Some(proof) = &proof {
+                NATIVE_FENCE.with(|fence| fence.set(true));
+                for view in &proof.controls {
+                    view.set_enabled(0);
+                }
+            }
+            let Some(mut progress) = initial_progress(&members, ids) else {
                 eprintln!("Split fixture: Apply rejected while attaching the spacer.");
                 return None;
-            }
-        },
+            };
+            progress.native = proof;
+            progress
+        }
     };
-    if state.identities != ids || PARENT_NOTIFICATIONS.with(Cell::get) != 0 {
+    if state.identities != ids
+        || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+        || state
+            .native
+            .as_ref()
+            .is_some_and(|proof| !native_still_same(proof, &members, port))
+    {
         return None;
     }
     apply_projection(&state, &members, plan)?;
     if PARENT_NOTIFICATIONS.with(Cell::get) != 0
         || identities(&window, &members, port)? != ids
         || members.deck.bounds().width != plan.width
+        || state
+            .native
+            .as_ref()
+            .is_some_and(|proof| !native_still_same(proof, &members, port))
     {
         return None;
     }
@@ -720,9 +834,120 @@ fn fail_focus_phase(button: &Button) {
     button.set_enabled(0);
 }
 
+fn exit_native_pair(tabs: &Tabs, button: &Button, port: u16) -> Option<()> {
+    let window = verified_apply_window(button)?;
+    let members = tabs.split_fixture_members(&window)?;
+    let mut state = PROGRESS.with(|progress| progress.borrow_mut().take())?;
+    let proof = state.native.as_ref()?;
+    if state.next != GATES.len()
+        || identities(&window, &members, port)? != state.identities
+        || !native_still_same(proof, &members, port)
+        || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+        || !state.pair.unpair()
+    {
+        return None;
+    }
+    let deck = &members.deck;
+    let mut spacer = deck.child_view_at(1)?;
+    if spacer.id() != SPACER_ID {
+        return None;
+    }
+    members.members[1].1.set_visible(0);
+    deck.remove_child_view(Some(&mut spacer));
+    window.layout();
+    let width = deck.bounds().width;
+    if deck.child_view_count() != 2
+        || !child_is(deck.child_view_at(0), &View::from(&members.members[0].1))
+        || !child_is(deck.child_view_at(1), &View::from(&members.members[1].1))
+        || !native_still_same(proof, &members, port)
+        || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+        || !exact_rect(members.members[0].1.bounds(), 0, width, deck.bounds().height)
+        || members.members[0].1.is_drawn() == 0
+        || members.members[1].1.is_drawn() != 0
+    {
+        return None;
+    }
+    for view in &proof.controls {
+        if !child_is(view.parent_view(), &View::from(&window)) {
+            return None;
+        }
+        view.set_enabled(1);
+    }
+    if !finish_focus_parent_gate() {
+        return None;
+    }
+    NATIVE_FENCE.with(|fence| fence.set(false));
+    PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
+    println!("Split native geometry: pair exited without a browser remount.");
+    Some(())
+}
+
+fn attest_native_survivor(
+    tabs: &Tabs,
+    button: &Button,
+    port: u16,
+    order: NativeCloseOrder,
+) -> Option<()> {
+    let window = verified_apply_window(button)?;
+    let (actual, browser_id) = tabs.normal_window_source()?;
+    if !same(&View::from(&actual), &View::from(&window)) {
+        return None;
+    }
+    let deck = tabs.split_fixture_deck(&window)?;
+    let survivor = order.survivor();
+    PROGRESS.with(|progress| {
+        let progress = progress.try_borrow().ok()?;
+        let state = progress.as_ref()?;
+        let proof = state.native.as_ref()?;
+        let (tab, expected_id) = state.identities[survivor];
+        let live = window.view_for_id(ACTIVE_VIEW_ID)?.as_browser_view()?;
+        let bounds = deck.bounds();
+        if browser_id != expected_id
+            || !tabs.is_active(tab)
+            || deck.child_view_count() != 1
+            || !child_is(deck.child_view_at(0), &View::from(&live))
+            || !same(&View::from(&live), &View::from(&proof.views[survivor]))
+            || recovery_document_identity(&live.browser()?, port, survivor == 1)?
+                != proof.documents[survivor]
+            || !exact_rect(live.bounds(), 0, bounds.width, bounds.height)
+        {
+            return None;
+        }
+        Some(())
+    })?;
+    println!("Split native geometry: exact original survivor remained mounted.");
+    Some(())
+}
+
 fn press(tabs: &Rc<Tabs>, button: &Button) {
     if currently_on(ThreadId::UI) == 0 || button.is_enabled() == 0 {
         return;
+    }
+    if let Phase::Primary(primary) = PHASE.with(Cell::get)
+        && let Some(order) = primary.native_order
+    {
+        let result = match primary.verdict {
+            Verdict::GeometryDone => exit_native_pair(tabs, button, primary.port)
+                .map(|()| Verdict::NativeExited),
+            Verdict::NativeExited => attest_native_survivor(tabs, button, primary.port, order)
+                .map(|()| Verdict::NativeSurvivor),
+            _ => None,
+        };
+        if matches!(primary.verdict, Verdict::GeometryDone | Verdict::NativeExited) {
+            PHASE.with(|phase| {
+                if let Phase::Primary(mut live) = phase.get()
+                    && !live.closed
+                    && live.verdict == primary.verdict
+                {
+                    live.verdict = result.unwrap_or(Verdict::Failed);
+                    phase.set(Phase::Primary(live));
+                }
+            });
+            if result.is_none() {
+                button.set_enabled(0);
+            }
+            return;
+        }
     }
     let restore_requested = PHASE.with(|mode| {
         matches!(mode.get(), Phase::Primary(p) if p.pointer && p.attached && !p.closed && p.verdict == Verdict::FocusStarted)

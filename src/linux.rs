@@ -422,6 +422,7 @@ wrap_window_delegate! {
             #[cfg(test)]
             if split_focus_fixture::exclusive(window)
                 || split_pointer_fixture::blocks_accelerator(window, command)
+                || split_geometry_fixture::blocks_native_geometry_accelerator(window)
             {
                 return 1;
             }
