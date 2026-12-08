@@ -572,16 +572,6 @@ fn same(a: &View, b: &View) -> bool {
     a.is_valid() != 0 && b.is_valid() != 0 && a.is_same(Some(&mut b.clone())) != 0
 }
 
-fn label(caption: &str) -> Option<LabelButton> {
-    let mut delegate = WorkLabel::new();
-    let text = CefString::from(caption);
-    let label = label_button_create(Some(&mut delegate), Some(&text))?;
-    label.set_focusable(0);
-    label.set_enabled(0);
-    label.set_accessible_name(Some(&text));
-    Some(label)
-}
-
 fn paint_label(appearance: ChromeAppearance, label: &LabelButton) {
     appearance.apply_tab(label, false);
     let canvas = label.background_color();
@@ -591,16 +581,6 @@ fn paint_label(appearance: ChromeAppearance, label: &LabelButton) {
         0xfff3effe
     };
     label.set_text_color(ButtonState::DISABLED, text);
-}
-
-wrap_button_delegate! {
-    struct WorkLabel {}
-    impl ViewDelegate {
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 240, height: CONTROL_HEIGHT }
-        }
-    }
-    impl ButtonDelegate {}
 }
 
 wrap_button_delegate! {

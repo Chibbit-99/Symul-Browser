@@ -390,9 +390,15 @@ wrap_button_delegate! {
             if revision == Some(u64::MAX) { return; }
             let ticket = Rc::new(());
             picker.pending.replace(Some(ticket.clone()));
+            let receipt = NameReceipt {
+                serial: self.serial,
+                context,
+                id: self.id.clone(),
+                action: self.action,
+                revision,
+            };
             let mut task = CommitName::new(
-                self.tabs.clone(), window, button.clone(), self.serial, context,
-                self.id.clone(), self.action, revision, ticket.clone(),
+                self.tabs.clone(), window, button.clone(), receipt, ticket.clone(),
             );
             if post_task(ThreadId::UI, Some(&mut task)) == 0 {
                 picker.take(&ticket);
@@ -433,37 +439,42 @@ wrap_textfield_delegate! {
     }
 }
 
+struct NameReceipt {
+    serial: NonZeroU64,
+    context: Context,
+    id: Option<Rc<()>>,
+    action: Edit,
+    revision: Option<u64>,
+}
+
 wrap_task! {
     struct CommitName {
         tabs: Weak<Tabs>,
         window: Window,
         source: Button,
-        serial: NonZeroU64,
-        context: Context,
-        id: Option<Rc<()>>,
-        action: Edit,
-        revision: Option<u64>,
+        receipt: NameReceipt,
         ticket: Rc<()>,
     }
     impl Task {
         fn execute(&self) {
+            let receipt = &self.receipt;
             if currently_on(ThreadId::UI) == 0 { return; }
             let Some(tabs) = self.tabs.upgrade() else { return; };
             let Some(picker) = tabs.work_picker() else { return; };
-            if !picker.take(&self.ticket) || tabs.work_picker_context(&self.window).as_ref() != Some(&self.context) {
+            if !picker.take(&self.ticket) || tabs.work_picker_context(&self.window).as_ref() != Some(&receipt.context) {
                 return;
             }
-            let Some((row, panel)) = name_scope(&picker, self.serial, &self.context) else { return; };
-            let current = || row.exact(&self.window, &panel, &self.source, self.id.as_ref(), self.action);
+            let Some((row, panel)) = name_scope(&picker, receipt.serial, &receipt.context) else { return; };
+            let current = || row.exact(&self.window, &panel, &self.source, receipt.id.as_ref(), receipt.action);
             if !current() { return; }
-            if self.action == Edit::Show {
+            if receipt.action == Edit::Show {
                 let name = picker.caption.borrow().clone();
                 let Some(changing) = picker.begin_mutation() else { return; };
                 row.begin(&tabs, &self.window, &panel, name.as_deref());
                 drop(changing);
                 if !fits(&self.window)
-                    || tabs.work_picker_context(&self.window).as_ref() != Some(&self.context)
-                    || name_scope(&picker, self.serial, &self.context)
+                    || tabs.work_picker_context(&self.window).as_ref() != Some(&receipt.context)
+                    || name_scope(&picker, receipt.serial, &receipt.context)
                         .is_none_or(|(actual, _)| !Rc::ptr_eq(&actual, &row))
                 {
                     row.scrub();
@@ -484,10 +495,10 @@ wrap_task! {
                 return;
             }
             let Some(draft) = row.draft.borrow().clone() else { return; };
-            if Some(draft.revision.get()) != self.revision || draft.revision.get() == u64::MAX {
+            if Some(draft.revision.get()) != receipt.revision || draft.revision.get() == u64::MAX {
                 return;
             }
-            let name = if self.action == Edit::Apply {
+            let name = if receipt.action == Edit::Apply {
                 if row.current_field(&self.window, &draft.field, &draft.id).is_none() { return; }
                 let Some(name) = read_name(&draft.field) else {
                     if current() { draft.field.request_focus(); }
@@ -498,9 +509,9 @@ wrap_task! {
                 None
             };
             if !current()
-                || Some(draft.revision.get()) != self.revision
-                || tabs.work_picker_context(&self.window).as_ref() != Some(&self.context)
-                || name_scope(&picker, self.serial, &self.context)
+                || Some(draft.revision.get()) != receipt.revision
+                || tabs.work_picker_context(&self.window).as_ref() != Some(&receipt.context)
+                || name_scope(&picker, receipt.serial, &receipt.context)
                     .is_none_or(|(actual, _)| !Rc::ptr_eq(&actual, &row))
             { return; }
             // Terminal revision: the exact old buttons are now inert even if
@@ -509,16 +520,16 @@ wrap_task! {
             draft.revision.set(u64::MAX);
             if !row.focus_heading(&self.window)
                 || !current()
-                || tabs.work_picker_context(&self.window).as_ref() != Some(&self.context)
-                || name_scope(&picker, self.serial, &self.context)
+                || tabs.work_picker_context(&self.window).as_ref() != Some(&receipt.context)
+                || name_scope(&picker, receipt.serial, &receipt.context)
                     .is_none_or(|(actual, _)| !Rc::ptr_eq(&actual, &row))
             { return; }
             if let Some(name) = name {
                 picker.caption.replace(name);
             }
             row.scrub();
-            if name_scope(&picker, self.serial, &self.context).is_some_and(|(actual, _)| Rc::ptr_eq(&actual, &row))
-                && tabs.work_picker_context(&self.window).as_ref() == Some(&self.context)
+            if name_scope(&picker, receipt.serial, &receipt.context).is_some_and(|(actual, _)| Rc::ptr_eq(&actual, &row))
+                && tabs.work_picker_context(&self.window).as_ref() == Some(&receipt.context)
             {
                 let name = picker.caption.borrow().clone();
                 row.sync(Some(&self.window), &panel, tabs.work_picker_appearance(), name.as_deref());
