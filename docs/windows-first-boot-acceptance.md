@@ -7,6 +7,33 @@ audit](https://github.com/Chibbit-99/Symul-Browser/pull/133), and the
 [synthetic receipt fixture](release-candidate-receipt-fixture.md) do not prove
 a Windows first boot.
 
+## Evidence so far (draft diagnostics only)
+
+The runs below tested [draft PR #250][views-pr] head
+`15bc8a9750c802c01cd9298d30c8bbcb24a0c493` at GitHub's test merge
+`ce99ac77c7932d970d79f672a29f247fb134c3fb`, not current main.
+
+- [Windows Views compile witness][views-run]: MSVC compiled stable CEF 15800
+  declarations and eight incoming callback layouts. The unlinked x64 COFF
+  object passed the import and directive audit; separate expected-failure
+  probes rejected both experimental accessibility members. Rust Views code
+  linked in the inert client with delay-loaded `libcef.dll`. The refusal-only
+  `RunWinMain` was not called. Stable Rust bindings were not regenerated, and
+  this did not load the CEF runtime.
+- [Hosted Windows window witness][hwnd-run]: an owned inert window opened and
+  closed under an elevated administrator token. It did not run Symul or a CEF
+  renderer and is not ordinary-user evidence.
+- [Ubuntu Foundation CI][foundation-run]: library-only tests and real Linux
+  CEF smoke passed on the same test merge. This is not Windows native CI parity.
+
+The signed app bootstrap, client and adjacent `chrome_elf.dll`, ordinary-user
+first boot, installer verification and equivalent Windows native CI remain pending.
+
+[views-pr]: https://github.com/Chibbit-99/Symul-Browser/pull/250
+[views-run]: https://github.com/Chibbit-99/Symul-Browser/actions/runs/48040614897/job/147388641750
+[hwnd-run]: https://github.com/Chibbit-99/Symul-Browser/actions/runs/48040614924/job/147388642522
+[foundation-run]: https://github.com/Chibbit-99/Symul-Browser/actions/runs/48040614895/job/147388642640
+
 ## 1. Agree to verify one exact candidate
 
 - The owner approves a publicly trusted Symul publisher identity and verification
