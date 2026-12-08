@@ -75,7 +75,10 @@ toolbar_click() {
 
 phase='wide keyboard role, owned About focus and Escape restores the exact shortcut'
 width=1000
-toolbar_snapshot && key "$wid" ctrl+l && key "$wid" Tab &&
+# Without an opted-in bookmark preview, normal wide order is Extensions,
+# Downloads, then About. All three are real native tab stops.
+toolbar_snapshot && key "$wid" ctrl+l &&
+  key "$wid" Tab && key "$wid" Tab && key "$wid" Tab &&
   key "$wid" space && wait_for 8 toolbar_version ||
   fail 'The extra native focus stop did not open the actual About disclosure.'
 menu_top=$((about_top - 32))

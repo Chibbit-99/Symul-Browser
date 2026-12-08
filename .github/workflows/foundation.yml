@@ -81,6 +81,9 @@ jobs:
           # Check the scoped audio shortcut against two real browser windows.
           xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-picker-background-audio-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-rail-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
+          xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --toolbar
+          xvfb-run -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-extensions-viewport-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 132 59
+          xvfb-run -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-downloads-panel-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 96 59
           # Exercise both themes and physical navigation before the broader browser fixtures.
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-glyphs-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-menu-glyph-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"

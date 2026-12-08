@@ -126,6 +126,7 @@ pub(super) struct AppMenu {
     new_window: LabelButton,
     about: AboutDisclosure,
     about_toolbar_origin: Rc<Cell<bool>>,
+    bookmark_toolbar_origin: Rc<RefCell<Option<Button>>>,
     bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
     page_audio: LabelButton,
     audio_target: Rc<Cell<Option<PageAudioTarget>>>,
@@ -361,6 +362,7 @@ impl AppMenu {
             new_window,
             about,
             about_toolbar_origin: Rc::default(),
+            bookmark_toolbar_origin: Rc::default(),
             bookmarks: Rc::new(RefCell::new(None)),
             page_audio,
             audio_target,
@@ -428,6 +430,7 @@ impl AppMenu {
         self.new_window
             .set_tooltip_text(Some(&CefString::from(hint)));
         self.about_toolbar_origin.set(false);
+        self.bookmark_toolbar_origin.borrow_mut().take();
         self.about.reset();
         let target = self
             .tabs
@@ -461,7 +464,14 @@ impl AppMenu {
             return false;
         }
         self.about_toolbar_origin.set(true);
+        self.dismiss_bookmark_preview(window);
         true
+    }
+
+    pub(super) fn dismiss_toolbar_bookmark(&self, window: &Window) {
+        if self.bookmark_toolbar_origin.borrow().is_some() {
+            self.close(window, false);
+        }
     }
 
     pub(super) fn dismiss_toolbar_about_below_breakpoint(&self, window: &Window) {
@@ -472,6 +482,7 @@ impl AppMenu {
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         let from_about_toolbar = self.about_toolbar_origin.replace(false);
+        let from_bookmark_toolbar = self.bookmark_toolbar_origin.borrow_mut().take();
         // Also revoke any stale registration when the panel is already hidden.
         self.revoke_open_page_copy();
         window.remove_accelerator(CLOSE_MENU);
@@ -497,8 +508,13 @@ impl AppMenu {
         self.about.reset();
         self.paint();
         window.layout();
-        if restore_focus && (!from_about_toolbar || !navigation::focus_about_toolbar(window)) {
-            self.focus_trigger();
+        if restore_focus {
+            let restored_bookmark = from_bookmark_toolbar.is_some_and(|source| {
+                self.tabs.upgrade().is_some_and(|tabs| tabs.restore_bookmark_toolbar(window, &source))
+            });
+            if !restored_bookmark && (!from_about_toolbar || !navigation::focus_about_toolbar(window)) {
+                self.focus_trigger();
+            }
         }
         true
     }
@@ -690,6 +706,7 @@ impl AppMenu {
     }
 
     pub(super) fn dismiss_bookmark_preview(&self, window: &Window) {
+        self.bookmark_toolbar_origin.borrow_mut().take();
         if self.clear_bookmark_preview(window) && window.is_valid() != 0 && window.is_closed() == 0
         {
             window.layout();
@@ -723,6 +740,45 @@ impl AppMenu {
             listing.sync(window, &self.panel, preview);
             listing.paint(self.appearance);
         }
+    }
+
+    pub(super) fn show_bookmark_from_toolbar(&self, window: &Window, source: &Button) -> bool {
+        let Some(tabs) = self.tabs.upgrade() else {
+            return false;
+        };
+        if !self.is_open() || !tabs.owns_bookmark_toolbar(window, source) {
+            return false;
+        }
+        self.sync_bookmark_preview(window);
+        window.layout();
+        let Some(preview) = tabs
+            .bookmark_preview(window)
+            .filter(|_| tabs.owns_bookmark_toolbar(window, source))
+        else {
+            return false;
+        };
+        let Some(listing) = self.preview_panel() else {
+            return false;
+        };
+        if !listing.show_from_toolbar(window, &self.panel, preview) {
+            return false;
+        }
+        listing.paint(self.appearance);
+        window.layout();
+        if !tabs.owns_bookmark_toolbar(window, source) {
+            self.dismiss_bookmark_preview(window);
+            return false;
+        }
+        self.about_toolbar_origin.set(false);
+        self.about.reset();
+        window.layout();
+        listing.focus_trigger(window, &self.panel);
+        if !self.is_open() || !tabs.owns_bookmark_toolbar(window, source) {
+            self.dismiss_bookmark_preview(window);
+            return false;
+        }
+        self.bookmark_toolbar_origin.replace(Some(source.clone()));
+        true
     }
 
     pub(super) fn toggle_bookmark_preview(

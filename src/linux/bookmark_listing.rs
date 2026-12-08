@@ -173,6 +173,35 @@ impl BookmarkListing {
         }
     }
 
+    pub(super) fn show_from_toolbar(
+        &self,
+        window: &Window,
+        menu: &Panel,
+        preview: &BookmarkPreview,
+    ) -> bool {
+        if !self.presentation_drawn(window, menu) {
+            return false;
+        }
+        if self.details.is_visible() == 0 {
+            self.0.present(window, preview);
+        }
+        true
+    }
+
+    pub(super) fn focus_trigger(&self, window: &Window, menu: &Panel) {
+        if self.presentation_drawn(window, menu) && self.button.is_drawn() != 0 {
+            self.button.request_focus();
+        }
+    }
+
+    fn presentation_drawn(&self, window: &Window, menu: &Panel) -> bool {
+        self.owns(window, menu)
+            && window.is_active() != 0
+            && window.is_closed() == 0
+            && menu.is_drawn() != 0
+            && self.row.is_drawn() != 0
+    }
+
     pub(super) fn toggle(
         &self,
         window: &Window,
@@ -180,11 +209,7 @@ impl BookmarkListing {
         source: &Button,
         preview: &BookmarkPreview,
     ) -> bool {
-        if !self.owns(window, menu)
-            || window.is_active() == 0
-            || window.is_closed() != 0
-            || menu.is_drawn() == 0
-            || self.row.is_drawn() == 0
+        if !self.presentation_drawn(window, menu)
             || source.is_valid() == 0
             || source.is_drawn() == 0
             || source.is_enabled() == 0

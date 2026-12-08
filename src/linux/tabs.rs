@@ -23,9 +23,11 @@ use super::{
     bookmark_create_worker::SaveStatus,
     bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
     bookmark_startup::BookmarkPreview,
+    built_in_extensions::{self, BuiltInExtensions, ViewportSize},
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
     concept_titlebar::{self, Titlebar},
     content_deck,
+    downloads_panel::{self, DownloadsPanel},
     find_bar::{self, FindBar},
     focus_owner::CycleFocus,
     focus_timer::{self, FocusPanel},
@@ -35,7 +37,7 @@ use super::{
         self, LinkShelf,
         bulk_review::{Candidate, WindowKey},
     },
-    navigation,
+    navigation::{self, ToolbarAction, ToolbarActionBinding, ToolbarActionRoute},
     page_status::{self, PageStatus},
     site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
     tab_audio::{self, AudioKey},
@@ -257,6 +259,32 @@ struct LiveView {
     ticket: Option<BrowserTicket>,
 }
 
+struct ToolbarServices {
+    bookmark: ToolbarActionBinding,
+    extensions_action: ToolbarActionBinding,
+    downloads_action: ToolbarActionBinding,
+    extensions: BuiltInExtensions,
+    downloads: DownloadsPanel,
+    refreshing: Cell<bool>,
+}
+
+impl ToolbarServices {
+    fn action(&self, action: ToolbarAction) -> &ToolbarActionBinding {
+        match action {
+            ToolbarAction::Bookmark => &self.bookmark,
+            ToolbarAction::Extensions => &self.extensions_action,
+            ToolbarAction::Downloads => &self.downloads_action,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ToolbarReceipt {
+    tab: TabId,
+    ticket: BrowserTicket,
+    browser: i32,
+}
+
 #[derive(Default)]
 pub(super) struct Tabs {
     window_owner: OnceCell<Rc<WindowOwner>>,
@@ -269,6 +297,7 @@ pub(super) struct Tabs {
     concept_painted: Cell<bool>,
     address_suggestions: RefCell<Option<Rc<SuggestionList>>>,
     app_menu: RefCell<Option<AppMenu>>,
+    toolbar_services: RefCell<Option<Rc<ToolbarServices>>>,
     focus_timer: RefCell<Option<Rc<FocusPanel>>>,
     shelf: RefCell<Option<Rc<LinkShelf>>>,
     history: RefCell<Option<HistoryPanel>>,
@@ -381,6 +410,9 @@ impl Tabs {
         let mut body_view = View::from(&body);
         window.add_child_view(Some(&mut body_view));
         column.set_flex_for_view(Some(&mut body_view), 1);
+        if let Some(owner) = self.window_owner.get().filter(|owner| owner.is_normal()) {
+            self.install_toolbar_services(window, &body_view, owner)?;
+        }
         window.set_accelerator(NEW_TAB, 84, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_TAB, 9, 0, 1, 0, 1);
         window.set_accelerator(CYCLE_PREVIOUS, 9, 1, 1, 0, 1);
@@ -390,8 +422,245 @@ impl Tabs {
         self.open(window, initial_address)
     }
 
+    fn install_toolbar_services(
+        self: &Rc<Self>,
+        window: &Window,
+        body: &View,
+        owner: &Rc<WindowOwner>,
+    ) -> Option<()> {
+        let install = |kind, name, ready, activate| {
+            navigation::install_toolbar_action(
+                window,
+                Rc::downgrade(self),
+                kind,
+                ToolbarActionRoute { name, ready, activate },
+            )
+        };
+        let bookmark = install(
+            ToolbarAction::Bookmark,
+            "Bookmarks",
+            Self::bookmark_toolbar_ready,
+            Self::open_bookmark_from_toolbar,
+        )?;
+        let extensions_action = install(
+            ToolbarAction::Extensions,
+            "Extensions",
+            Self::toolbar_ready,
+            Self::open_extensions_from_toolbar,
+        )?;
+        let downloads_action = install(
+            ToolbarAction::Downloads,
+            "Downloads",
+            Self::toolbar_ready,
+            Self::open_downloads_from_toolbar,
+        )?;
+        let measure = Rc::downgrade(self);
+        let extensions_focus = Rc::downgrade(self);
+        let downloads_focus = Rc::downgrade(self);
+        let extensions = BuiltInExtensions::build(
+            Rc::downgrade(owner),
+            move |window| measure.upgrade()?.toolbar_viewport(window),
+            move |window| {
+                if let Some(tabs) = extensions_focus.upgrade() {
+                    tabs.restore_toolbar_action(window, ToolbarAction::Extensions);
+                }
+            },
+            self.appearance.get(),
+        )?;
+        let downloads = DownloadsPanel::build(self.appearance.get().concept(), move |window| {
+            if let Some(tabs) = downloads_focus.upgrade() {
+                tabs.restore_toolbar_action(window, ToolbarAction::Downloads);
+            }
+        })?;
+        if !extensions.attach_before(window, body) || !downloads.attach_before(window, body) {
+            return None;
+        }
+        *self.toolbar_services.try_borrow_mut().ok()? = Some(Rc::new(ToolbarServices {
+            bookmark,
+            extensions_action,
+            downloads_action,
+            extensions,
+            downloads,
+            refreshing: Cell::new(false),
+        }));
+        Some(())
+    }
+
+    fn toolbar_services(&self) -> Option<Rc<ToolbarServices>> {
+        self.toolbar_services.try_borrow().ok()?.clone()
+    }
+
+    // The already registered Window, current native BrowserView and the
+    // lifetime ticket must all agree. No address, page script or scale hint
+    // can become a toolbar or viewport receipt.
+    fn toolbar_live(&self, window: &Window) -> Option<(ToolbarReceipt, BrowserView)> {
+        let (owner, browser) = self.normal_window_request_source(window)?;
+        if !owner.is_normal() || !owner.owns(window) {
+            return None;
+        }
+        let tab = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        let (view, ticket) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == tab)?;
+            (live.view.clone(), live.ticket?)
+        };
+        let mut active = window.view_for_id(navigation::ACTIVE_VIEW_ID)?;
+        if view.is_same(Some(&mut active)) == 0
+            || view.browser()?.identifier() != browser
+            || !owner.has_browser(ticket, browser)
+        {
+            return None;
+        }
+        Some((ToolbarReceipt { tab, ticket, browser }, view))
+    }
+
+    fn toolbar_ready(&self, window: &Window) -> bool {
+        self.toolbar_services().is_some() && self.toolbar_live(window).is_some()
+    }
+
+    fn toolbar_viewport(&self, window: &Window) -> Option<ViewportSize> {
+        let (_, view) = self.toolbar_live(window)?;
+        let bounds = view.bounds();
+        ViewportSize::from_native(bounds.width, bounds.height)
+    }
+
+    pub(super) fn toolbar_content_layout(&self, view: &View) {
+        if view.is_valid() == 0 || view.id() != navigation::ACTIVE_VIEW_ID {
+            return;
+        }
+        if let Some(window) = view.window()
+            && window.view_for_id(navigation::ACTIVE_VIEW_ID)
+                .is_some_and(|mut actual| view.is_same(Some(&mut actual)) != 0)
+        {
+            self.refresh_toolbar_viewport(&window);
+        }
+    }
+
+    fn refresh_toolbar_viewport(&self, window: &Window) {
+        if let Some(services) = self.toolbar_services()
+            && !services.refreshing.replace(true)
+        {
+            services.extensions.refresh(window);
+            services.refreshing.set(false);
+        }
+    }
+
+    pub(super) fn sync_toolbar(&self, window: &Window) {
+        let Some(services) = self.toolbar_services() else {
+            return;
+        };
+        let colors = self.appearance.get().concept();
+        let changed = services.bookmark.sync(window, colors)
+            | services.extensions_action.sync(window, colors)
+            | services.downloads_action.sync(window, colors);
+        if changed {
+            window.layout();
+        }
+        self.refresh_toolbar_viewport(window);
+    }
+
+    fn restore_toolbar_action(&self, window: &Window, action: ToolbarAction) {
+        if self.toolbar_live(window).is_some()
+            && let Some(services) = self.toolbar_services()
+        {
+            services.action(action).focus(window);
+        }
+    }
+
+    pub(super) fn restore_bookmark_toolbar(&self, window: &Window, source: &Button) -> bool {
+        self.owns_bookmark_toolbar(window, source)
+            && self.toolbar_services().is_some_and(|services| {
+                services.bookmark.owns(window, source) && services.bookmark.focus(window)
+            })
+    }
+
+    pub(super) fn dismiss_toolbar_bookmark(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.dismiss_toolbar_bookmark(window);
+        }
+    }
+
+    pub(super) fn dismiss_toolbar_panels(&self, window: &Window) {
+        if self.window_owner.get().is_some_and(|owner| owner.owns(window))
+            && let Some(services) = self.toolbar_services()
+        {
+            services.extensions.dismiss_panel(window, false);
+            services.downloads.dismiss(false);
+        }
+    }
+
+    fn dismiss_competing_toolbar_surfaces(&self, window: &Window) {
+        self.dismiss_focus_timer(window);
+        self.dismiss_history(false);
+        self.dismiss_menu(window);
+        self.dismiss_shelf(window);
+        self.dismiss_find(window);
+        self.dismiss_switcher(window);
+        if let Some(list) = self.suggestions() {
+            list.dismiss(window, navigation::address_text(window).as_deref());
+        }
+    }
+
+    fn open_extensions_from_toolbar(self: &Rc<Self>, window: &Window, source: &Button) {
+        if let Some((services, receipt)) =
+            self.toolbar_action_source(window, source, ToolbarAction::Extensions)
+        {
+            services.downloads.dismiss(false);
+            self.dismiss_competing_toolbar_surfaces(window);
+            if self.toolbar_action_source(window, source, ToolbarAction::Extensions)
+                .is_some_and(|(_, current)| current == receipt)
+            {
+                services.extensions.toggle_panel(window);
+                self.refresh_toolbar_viewport(window);
+            }
+        }
+    }
+
+    fn open_downloads_from_toolbar(self: &Rc<Self>, window: &Window, source: &Button) {
+        if let Some((services, receipt)) =
+            self.toolbar_action_source(window, source, ToolbarAction::Downloads)
+        {
+            if services.downloads.is_open() {
+                services.downloads.dismiss(true);
+                return;
+            }
+            services.extensions.dismiss_panel(window, false);
+            self.dismiss_competing_toolbar_surfaces(window);
+            if self.toolbar_action_source(window, source, ToolbarAction::Downloads)
+                .is_some_and(|(_, current)| current == receipt)
+            {
+                services.downloads.open(window);
+            }
+        }
+    }
+
+    fn toolbar_action_source(
+        &self,
+        window: &Window,
+        source: &Button,
+        action: ToolbarAction,
+    ) -> Option<(Rc<ToolbarServices>, ToolbarReceipt)> {
+        let services = self.toolbar_services()?;
+        let (receipt, _) = self.toolbar_live(window)?;
+        services.action(action).owns(window, source).then_some((services, receipt))
+    }
+
+    pub(super) fn record_attachment_not_saved(&self, window: &Window, tab: TabId, browser: i32) {
+        if self.toolbar_live(window).is_some_and(|(receipt, _)| {
+            receipt.tab == tab && receipt.browser == browser
+        }) && let Some(services) = self.toolbar_services()
+        {
+            services.downloads.record_not_saved(window);
+        }
+    }
+
     pub(super) fn on_accelerator(self: &Rc<Self>, window: &Window, command: i32) -> bool {
         match command {
+            built_in_extensions::CLOSE_EXTENSIONS => self.toolbar_services().is_some_and(|services| {
+                services.extensions.dismiss_panel(window, true)
+            }),
+            downloads_panel::CLOSE_DOWNLOADS => self.toolbar_live(window).is_some()
+                && self.toolbar_services().is_some_and(|services| services.downloads.dismiss(true)),
             app_menu::OPEN_MENU => {
                 self.app_menu_action(window, MenuAction::Toggle);
                 true
@@ -403,6 +672,7 @@ impl Tabs {
                 if self.destroyed.get() || self.model.borrow().switcher_view().is_some() {
                     return false;
                 }
+                self.dismiss_toolbar_panels(window);
                 self.dismiss_focus_timer(window);
                 if let Some(menu) = self.menu() {
                     menu.close(window, true);
@@ -502,6 +772,7 @@ impl Tabs {
     }
 
     pub(super) fn address_focused(&self, window: &Window, text: &str) {
+        self.dismiss_toolbar_panels(window);
         self.dismiss_work_picker(window);
         if let Some(list) = self.suggestions() {
             list.focused(window, text);
@@ -829,6 +1100,42 @@ impl Tabs {
         owner.bookmark_preview_for(window)
     }
 
+    pub(super) fn bookmark_toolbar_ready(&self, window: &Window) -> bool {
+        self.bookmark_preview(window).is_some()
+    }
+
+    pub(super) fn owns_bookmark_toolbar(&self, window: &Window, source: &Button) -> bool {
+        navigation::owns_toolbar_action(window, ToolbarAction::Bookmark, source)
+            && self.toolbar_live(window).is_some()
+            && self.bookmark_toolbar_ready(window)
+    }
+
+    pub(super) fn open_bookmark_from_toolbar(self: &Rc<Self>, window: &Window, source: &Button) {
+        let Some((owner, browser)) = self.normal_window_request_source(window) else {
+            return;
+        };
+        let owns_source = || {
+            self.owns_bookmark_toolbar(window, source)
+                && self
+                    .normal_window_request_source(window)
+                    .is_some_and(|(current, id)| Rc::ptr_eq(owner, current) && id == browser)
+        };
+        let Some(menu) = self.menu().filter(|_| owns_source()) else {
+            return;
+        };
+        let was_open = menu.is_open();
+        if !was_open {
+            // Use the same path as the ordinary Menu for other overlays.
+            self.app_menu_action(window, MenuAction::Toggle);
+        }
+        if owns_source() && menu.show_bookmark_from_toolbar(window, source) {
+            return;
+        }
+        if !was_open && owns_source() {
+            menu.close(window, true);
+        }
+    }
+
     pub(super) fn toggle_bookmarks_from_menu(&self, window: &Window, source: &Button) {
         let Some(menu) = self.menu().filter(AppMenu::is_open) else {
             return;
@@ -987,6 +1294,7 @@ impl Tabs {
             return;
         };
         if action == MenuAction::Toggle {
+            self.dismiss_toolbar_panels(window);
             self.dismiss_focus_timer(window);
             self.dismiss_history(false);
             if !menu.close(window, true) {
@@ -1006,6 +1314,7 @@ impl Tabs {
                 self.appearance.set(next);
                 menu.set_tab_bar_appearance(next);
                 self.update_labels(window);
+                self.sync_toolbar(window);
             }
             return;
         }
@@ -1513,6 +1822,7 @@ impl Tabs {
         if !self.can_open_tab() {
             return None;
         }
+        self.dismiss_toolbar_panels(window);
         let strip = window.view_for_id(TAB_STRIP)?.as_panel()?;
         let deck = window.view_for_id(CONTENT_DECK)?.as_panel()?;
         let deck_layout = content_deck::layout(&deck)?;
@@ -1536,7 +1846,7 @@ impl Tabs {
             Some(&CefString::from("Untitled tab")),
         );
         let mut client = PageClient::new(Rc::downgrade(self), id, ticket);
-        let mut view_delegate = PageViewStyle::new();
+        let mut view_delegate = PageViewStyle::new(Rc::downgrade(self));
         let view = button.as_ref().and_then(|_| {
             browser_view_create(
                 Some(&mut client),
@@ -1853,6 +2163,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_toolbar_panels(window);
         self.dismiss_menu(window);
         self.dismiss_shelf(window);
         let was_active = self.is_active(id);
@@ -1879,6 +2190,7 @@ impl Tabs {
         if self.destroyed.get() {
             return;
         }
+        self.dismiss_toolbar_panels(window);
         self.dismiss_focus_timer(window);
         self.dismiss_history(false);
         self.dismiss_menu(window);
@@ -3167,6 +3479,9 @@ impl Tabs {
             };
             tab.site_receipt.observe(observation)
         };
+        if self.is_active(id) && let Some(window) = navigation::window_for_browser(Some(browser)) {
+            self.sync_toolbar(&window);
+        }
         let host = match &change {
             HostUpdate::Keep => return,
             HostUpdate::Clear => None,
@@ -3334,6 +3649,12 @@ impl Tabs {
 
     pub(super) fn window_destroyed(&self) -> bool {
         self.destroyed.set(true);
+        if let Some(services) = self.toolbar_services.borrow_mut().take() {
+            services.downloads.retire();
+            // Extension Views have no persistent custody. Its queued work
+            // holds only a weak driver, dropped with the destroyed window.
+            drop(services);
+        }
         self.clear_attachment_notice(None);
         let history = self.history.borrow_mut().take();
         if let Some(history) = history {
@@ -3373,6 +3694,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.dismiss_toolbar_panels(window);
             self.clear_attachment_notice(Some(window));
             self.dismiss_history(false);
             self.advance_link_generation();
@@ -3396,6 +3718,7 @@ impl Tabs {
         }
         self.update_labels(window);
         navigation::synchronize(window);
+        self.sync_toolbar(window);
         // A tab switch, open or close replaces the displayed address.
         if let Some(list) = self.suggestions() {
             list.dismiss(window, navigation::address_text(window).as_deref());
@@ -3458,7 +3781,14 @@ impl Tabs {
         navigation::window_resized(window);
         if let Some(menu) = self.menu() {
             menu.dismiss_toolbar_about_below_breakpoint(window);
+            if !navigation::fits_about_toolbar(window) {
+                menu.dismiss_toolbar_bookmark(window);
+            }
         }
+        if !navigation::fits_about_toolbar(window) {
+            self.dismiss_toolbar_panels(window);
+        }
+        self.sync_toolbar(window);
     }
 
     fn update_labels(&self, window: &Window) {
