@@ -1,19 +1,335 @@
-name: Windows inert CEF ABI and loader-link audit
-
-# Run once when the reviewed diagnostic changes on main, never on PR pushes.
-# An explicit main-branch dispatch is available for later rechecks.
+name: Manual release diagnostics
 on:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/windows-loader-abi-audit.yml'
   workflow_dispatch:
+    inputs:
+      audit:
+        description: Run one read-only audit from main
+        type: choice
+        required: true
+        options:
+          - linux-inventory
+          - windows-delay-imports
+          - windows-loader-abi
+          - windows-release-imports
 
 permissions:
   contents: read
 
 jobs:
-  inspect:
+  linux-inventory:
+    if: github.ref == 'refs/heads/main' && inputs.audit == 'linux-inventory'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Count the locked Linux desktop graph without building it
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          target=x86_64-unknown-linux-gnu
+          checkout="$(cd -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d "$RUNNER_TEMP/symul-cargo-graph.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -- "$scratch/cargo-home" "$scratch/neutral"
+          rustup_bin="$(command -v rustup)"
+
+          # No repository or runner Cargo source replacement is allowed.
+          reject_cargo_config() {
+            local parent=$1 path
+            for path in .cargo/config .cargo/config.toml; do
+              if [[ -e "$parent/$path" || -L "$parent/$path" ]]; then
+                echo 'Unexpected Cargo configuration; review registry policy first.' >&2
+                return 1
+              fi
+            done
+          }
+          reject_cargo_config "$checkout"
+          parent="$scratch/neutral"
+          while :; do
+            reject_cargo_config "$parent"
+            [[ "$parent" != / ]] || break
+            parent="$(dirname -- "$parent")"
+          done
+
+          # Generated lock sources must be crates.io or absent (local paths).
+          awk '
+            /^[[:space:]]*source[[:space:]]*=/ {
+              if ($0 != "source = \"registry+https://github.com/rust-lang/crates.io-index\"") bad=1;
+              count++
+            }
+            END { exit(bad || !count) }
+          ' "$checkout/Cargo.lock" || { echo 'Unexpected lockfile source.' >&2; exit 1; }
+          cp -- "$checkout/Cargo.lock" "$scratch/Cargo.lock"
+          manifest="$checkout/Cargo.toml"
+          cd -- "$scratch/neutral"
+
+          # Use the stable toolchain already installed on the existing image.
+          # An absent toolchain fails rather than installing another one.
+          locked_tool() {
+            env -i PATH="$PATH" HOME="$HOME" LC_ALL=C \
+              RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$scratch/cargo-home" \
+              "$rustup_bin" run stable "$@"
+          }
+          capture() {
+            local label=$1
+            shift
+            if ! "$@" >"$scratch/$label" 2>"$scratch/$label.stderr"; then
+              printf 'Cargo inventory step failed: %s (no diagnostic files uploaded).\n' "$label" >&2
+              return 1
+            fi
+          }
+          capture rustc-version locked_tool rustc -vV
+          grep -Fxq -- "host: $target" "$scratch/rustc-version"
+          capture cargo-version locked_tool cargo -vV
+
+          # Cargo fetch acquires only the locked Rust crate sources. Neither
+          # this step nor metadata/tree builds anything or runs build.rs.
+          capture fetch locked_tool cargo fetch --locked --manifest-path "$manifest" --target "$target"
+          capture metadata.json locked_tool cargo metadata --locked --offline --format-version 1 \
+            --manifest-path "$manifest" --filter-platform "$target" --no-default-features --features desktop
+          for edges in normal normal,build normal,build,dev; do
+            capture "tree-$edges.txt" locked_tool cargo tree --locked --offline --manifest-path "$manifest" \
+              --target "$target" --no-default-features --features desktop --edges "$edges" --charset ascii
+          done
+          cmp -s -- "$scratch/Cargo.lock" "$checkout/Cargo.lock"
+          git -C "$checkout" diff --quiet -- Cargo.lock Cargo.toml \
+            crates/symul-chrome/Cargo.toml crates/symul-layout/Cargo.toml crates/symul-library-model/Cargo.toml
+
+          /usr/bin/python3 -I - "$checkout" "$scratch" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          checkout, scratch = map(Path, sys.argv[1:])
+          registry = 'registry+https://github.com/rust-lang/crates.io-index'
+          allowed = {'normal', 'build', 'dev'}
+
+          def require(test):
+              if not test:
+                  raise SystemExit('Unexpected locked Cargo metadata shape or source.')
+
+          def small(name, limit=16 * 1024 * 1024):
+              with (scratch / name).open('rb') as f:
+                  raw = f.read(limit + 1)
+              require(0 < len(raw) <= limit)
+              return raw
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def identity(package):
+              source = package['source']
+              require(source is None or source == registry)
+              if source is None:
+                  manifest = Path(package['manifest_path'])
+                  require(manifest.is_absolute() and manifest.is_relative_to(checkout))
+                  source = 'local:' + manifest.relative_to(checkout).as_posix()
+              return package['name'], package['version'], source
+
+          raw = small('metadata.json')
+          graph = json.loads(raw)
+          require(graph['version'] == 1 and bool(graph['resolve']))
+          packages = {p['id']: identity(p) for p in graph['packages']}
+          require(len(packages) == len(graph['packages']) == len(set(packages.values())))
+          nodes = {n['id']: n for n in graph['resolve']['nodes']}
+          root = graph['resolve']['root']
+          require(root in nodes and packages[root][0] == 'symul' and 'desktop' in nodes[root]['features'])
+          require(len(nodes) == len(graph['resolve']['nodes']) and set(nodes) <= packages.keys())
+
+          edges = {}
+          for ident, node in nodes.items():
+              outgoing = []
+              for edge in node['deps']:
+                  require(edge['pkg'] in nodes and bool(edge['dep_kinds']))
+                  for kind in edge['dep_kinds']:
+                      name = kind['kind'] or 'normal'
+                      require(name in allowed)
+                      outgoing.append((name, kind['target'] or '', edge['pkg'], edge['name']))
+              edges[ident] = outgoing
+
+          def closure(kinds):
+              found = set()
+              queue = [root]
+              while queue:
+                  ident = queue.pop()
+                  if ident not in found:
+                      found.add(ident)
+                      queue.extend(dst for kind, _, dst, _ in edges[ident] if kind in kinds)
+              return found
+
+          reachable = closure(allowed)
+          normalized = sorted(
+              (packages[i], sorted(nodes[i]['features']),
+               sorted((k, cond, packages[dst], dep) for k, cond, dst, dep in edges[i]))
+              for i in reachable
+          )
+          exact = json.dumps(normalized, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+          print('Cargo metadata diagnostics only; not linked contents or license approval.')
+          print('lock_sha256=' + sha(small('Cargo.lock')))
+          print('cargo_version_receipt_sha256=' + sha(small('cargo-version', 4096)))
+          print('rustc_version_receipt_sha256=' + sha(small('rustc-version', 4096)))
+          print('target_resolved_metadata_sha256=' + sha(exact))
+          print('metadata_package_records=' + str(len(packages)))
+          for label, kinds in (('normal', {'normal'}), ('normal_build', {'normal', 'build'}),
+                               ('normal_build_dev', allowed)):
+              # These are edge-reachable package identities, not shipped items.
+              print(f'{label}_reachable_packages_including_root={len(closure(kinds))}')
+              tree = small('tree-' + label.replace('_', ',') + '.txt')
+              stable = tree.replace(str(checkout).encode(), b'<checkout>')
+              print(f'{label}_tree_sha256={sha(stable)}')
+              print(f'{label}_tree_lines={len(stable.splitlines())}')
+          PY
+
+  windows-delay-imports:
+    if: github.ref == 'refs/heads/main' && inputs.audit == 'windows-delay-imports'
+    name: Inspect inert Windows x64 delayed link without loading it
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Run only from main on hosted x64 Windows.'
+          }
+
+      - name: Check out the exact reviewed delay diagnostic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: probe-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-delay-link-probe.py
+            /scripts/test-windows-delay-link-probe.py
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Require-GitHash 'probe-source' 'HEAD' $env:GITHUB_SHA
+          Require-GitHash 'probe-source' 'HEAD:scripts/windows-delay-link-probe.py' '904bc194dc2cb174472fe47232fa27d559bb5eba'
+          Require-GitHash 'probe-source' 'HEAD:scripts/test-windows-delay-link-probe.py' 'd035c85923dd97248ea3a17bae64a1fd7efe3e15'
+          git -C probe-source diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Verify and stage the isolated refusal-entry overlay
+        run: |
+          $helper = Join-Path $env:GITHUB_WORKSPACE 'probe-source/scripts'
+          $client = Join-Path $env:GITHUB_WORKSPACE 'win-client/crates/symul-windows-preview'
+          $audit = Join-Path $env:GITHUB_WORKSPACE 'pe-audit/scripts'
+          $staged = Join-Path $env:RUNNER_TEMP 'sdlink'
+          python (Join-Path $helper 'test-windows-delay-link-probe.py') $client $audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python (Join-Path $helper 'windows-delay-link-probe.py') stage $client $staged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "DELAY_PROBE_MANIFEST=$(Join-Path $staged 'Cargo.toml')" >> $env:GITHUB_ENV
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --manifest-path $env:DELAY_PROBE_MANIFEST --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Link only the inert x64 Release DLL with final-target delay imports
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR -or -not $env:DELAY_PROBE_MANIFEST) {
+            throw 'Verified SDK, staged crate or short build path is missing.'
+          }
+          cargo "+$env:RUST_VERSION" rustc --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- -C link-arg=/DELAYLOAD:libcef.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Require an exact delayed import and no eager CEF import without loading DLL
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Expected x64 Release DLL is missing; no debug fallback.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          python probe-source/scripts/windows-delay-link-probe.py check pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  windows-loader-abi:
+    if: github.ref == 'refs/heads/main' && inputs.audit == 'windows-loader-abi'
     name: Check official CEF ABI and wrapper linkage without loading code
     runs-on: windows-2025
     timeout-minutes: 35
@@ -465,3 +781,124 @@ jobs:
           CARGO_TARGET_DIR: ${{ runner.temp }}\swt-static
           SYMUL_CRT_AUDIT_DIR: swabi-static
         run: *inspect_inert_crt
+
+  windows-release-imports:
+    if: github.ref == 'refs/heads/main' && inputs.audit == 'windows-release-imports'
+    name: Inspect exact Windows x64 Release DLL without loading it
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Run only from main on hosted x64 Windows.'
+          }
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc "+$env:RUST_VERSION" --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build only the locked x64 Release client DLL
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR) {
+            throw 'Verified SDK or short runner-local build path is missing.'
+          }
+          cargo "+$env:RUST_VERSION" build --lib --target $env:TARGET --release --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Reject eager libcef import in the exact Release output
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Expected x64 Release DLL is missing; no debug fallback.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          python pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

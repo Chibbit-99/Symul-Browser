@@ -4,7 +4,7 @@ The current native target is the Ubuntu 22.04 Actions runner. The [foundation sm
 
 ## Reproduce the developer smoke
 
-Use the dependency setup in [foundation.yml](../.github/workflows/foundation.yml) on Ubuntu, including a stable Rust toolchain, system CEF runtime libraries, Xvfb, Openbox and xdotool. Use a fresh CEF_PATH in a directory you control. Build with `cargo +stable build --locked --bin symul --features desktop`. The workflow shows how to locate the exact runtime, verify the resources and invoke [the smoke script](../scripts/linux-smoke.sh). No live browsing data is required.
+Use the dependency setup in [linux-ci.yml](../.github/workflows/linux-ci.yml) on Ubuntu, including a stable Rust toolchain, system CEF runtime libraries, Xvfb, Openbox and xdotool. Use a fresh CEF_PATH in a directory you control. Build with `cargo +stable build --locked --bin symul --features desktop`. The workflow shows how to locate the exact runtime, verify the resources and invoke [the smoke script](../scripts/linux-smoke.sh). No live browsing data is required.
 
 ## Launch with the verified runtime ordering
 
@@ -39,3 +39,10 @@ put secrets, access tokens, or private query values in either URL: command-line
 arguments can appear in shell history and process listings.
 
 Real desktop sessions outside the CI setup and a distributable launcher have not yet been verified.
+
+## Continuous integration
+
+- [Linux CI](../.github/workflows/linux-ci.yml) runs the native sandboxed CEF browser on Ubuntu 22.04 and the standalone Rust crates on Ubuntu 24.04.
+- [Windows CI](../.github/workflows/windows-ci.yml) runs the core and standalone Rust checks and inert PE tests on hosted Windows x64. It does not launch CEF or validate an installer.
+- Both platform workflows run for code, build, diagnostics, fixtures and workflow changes. Markdown-only updates do not run the browser suite. [Distribution staging](../.github/workflows/distribution-staging.yml) independently checks synthetic package inputs; it does not publish.
+- Use [Manual release diagnostics](../.github/workflows/manual-release-diagnostics.yml) on `main` to run the Linux Cargo inventory or one pinned Windows runtime audit. None builds or launches the Windows browser.
