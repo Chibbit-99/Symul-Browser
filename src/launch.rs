@@ -5,7 +5,7 @@ use url::{Host, Url};
 const START_OPTION: &str = "--start-url";
 const HOME_OPTION: &str = "--home-url";
 const HOME_OPTION_PREFIX: &str = "--home-url=";
-const MAX_HOME_ADDRESS_BYTES: usize = 8 * 1024;
+pub const MAX_HOME_ADDRESS_BYTES: usize = 8 * 1024;
 
 const START_PREFIX: &str = "data:text/html;charset=utf-8,";
 const WELCOME_HTML: &str = r#"<!doctype html>
@@ -253,7 +253,8 @@ where
     Ok(requested)
 }
 
-fn home_web_url(raw: &str) -> Option<Url> {
+/// The same strict full-address policy used by native launch and Home settings.
+pub fn home_web_url(raw: &str) -> Option<Url> {
     // A deliberately narrow first policy: plain ASCII; encode any path/query
     // Unicode explicitly. Do not normalize a lookalike authority into a host.
     if raw.len() > MAX_HOME_ADDRESS_BYTES

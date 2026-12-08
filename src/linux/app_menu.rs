@@ -20,6 +20,7 @@ use super::{
 mod about;
 #[path = "bookmark_listing.rs"]
 mod bookmark_listing;
+mod home_settings;
 use about::AboutDisclosure;
 use bookmark_listing::BookmarkListing;
 
@@ -127,6 +128,7 @@ pub(super) struct AppMenu {
     tab_suggestions: LabelButton,
     new_window: LabelButton,
     about: AboutDisclosure,
+    home_settings: home_settings::HomeSettings,
     about_toolbar_origin: Rc<Cell<bool>>,
     bookmark_toolbar_origin: Rc<RefCell<Option<Button>>>,
     bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
@@ -340,6 +342,9 @@ impl AppMenu {
             order_button(TabMove::Earlier, "Move earlier", "Move active tab earlier")?,
             order_button(TabMove::Later, "Move later", "Move active tab later")?,
         ];
+        // Optional wide-only settings follow all stock controls.
+        let home_settings =
+            home_settings::HomeSettings::build(tabs.clone(), &panel, &window_row, appearance)?;
         // Keep the established action rows next to the web-page edge.
         panel.add_child_view(Some(&mut View::from(&window_row)));
         panel.add_child_view(Some(&mut View::from(&action_row)));
@@ -363,6 +368,7 @@ impl AppMenu {
             tab_suggestions,
             new_window,
             about,
+            home_settings,
             about_toolbar_origin: Rc::default(),
             bookmark_toolbar_origin: Rc::default(),
             bookmarks: Rc::new(RefCell::new(None)),
@@ -450,6 +456,7 @@ impl AppMenu {
         self.sync_recent(window);
         self.sync_tab_suggestions(window);
         self.sync_tab_order(window);
+        self.home_settings.sync_trigger(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
         #[cfg(target_os = "linux")]
@@ -483,7 +490,30 @@ impl AppMenu {
         }
     }
 
+    pub(super) fn sync_home_settings(&self, window: &Window) {
+        if self.home_settings.draft_open() && !self.home_settings.live(window) {
+            self.close(window, window.is_active() != 0);
+        }
+        if self.home_settings.sync_trigger(window) {
+            window.layout();
+        }
+    }
+
+    pub(super) fn revoke_home_draft(&self, window: &Window) {
+        // CanClose can be canceled after an asynchronous beforeunload. Never
+        // keep an editor token alive across that request, even if it is canceled.
+        // Leave the Menu itself and the ordinary native close flow in place.
+        self.home_settings.reset(window);
+    }
+
+    pub(super) fn discard_home_settings(&self, window: &Window) {
+        if self.home_settings.draft_open() {
+            self.close(window, false);
+        }
+    }
+
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        self.home_settings.reset(window);
         let from_about_toolbar = self.about_toolbar_origin.replace(false);
         let from_bookmark_toolbar = self.bookmark_toolbar_origin.borrow_mut().take();
         // Also revoke any stale registration when the panel is already hidden.

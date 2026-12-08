@@ -100,11 +100,11 @@ impl ProcessLifetime {
             id,
             marker,
             kind,
-            home_override: if kind == OwnerKind::Primary {
+            home_override: RefCell::new(if kind == OwnerKind::Primary {
                 self.pending_primary_home.take()
             } else {
                 None
-            },
+            }),
             bookmark_preview: if kind == OwnerKind::Primary {
                 self.pending_primary_bookmarks.take()
             } else {
@@ -168,7 +168,7 @@ pub(super) struct WindowOwner {
     id: WindowId,
     marker: i32,
     kind: OwnerKind,
-    home_override: Option<Url>,
+    home_override: RefCell<Option<Url>>,
     bookmark_preview: Option<BookmarkPreview>,
     #[cfg(target_os = "linux")]
     bookmark_create: Option<BookmarkCreateFlow>,
@@ -205,17 +205,31 @@ impl WindowOwner {
         drop(tabs);
     }
 
-    pub(super) fn home_for(&self, window: &Window) -> Option<&str> {
+    pub(super) fn home_for(&self, window: &Window) -> Option<String> {
         if !self.owns(window) || self.destroying.get() || window.is_closed() != 0 {
             return None;
         }
-        if self.kind == OwnerKind::Primary
-            && let Some(address) = &self.home_override
+        let value = self.home_override.try_borrow().ok()?;
+        Some(value.as_ref().map_or_else(
+            || symul::launch::start_page().to_owned(),
+            |address| address.as_str().to_owned(),
+        ))
+    }
+
+    pub(super) fn set_session_home(&self, window: &Window, destination: Option<Url>) -> bool {
+        if !self.is_normal()
+            || !self.owns(window)
+            || self.destroying.get()
+            || window.is_active() == 0
+            || window.is_closed() != 0
         {
-            return Some(address.as_str());
+            return false;
         }
-        // Secondary and fixture owners never inherit the primary override.
-        Some(symul::launch::start_page())
+        let Ok(mut value) = self.home_override.try_borrow_mut() else {
+            return false;
+        };
+        *value = destination;
+        true
     }
 
     pub(super) fn focus_timer_key(&self, window: &Window) -> Option<WindowId> {

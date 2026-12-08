@@ -282,7 +282,7 @@ impl ToolbarServices {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct ToolbarReceipt {
+pub(super) struct ToolbarReceipt {
     tab: TabId,
     ticket: BrowserTicket,
     browser: i32,
@@ -561,6 +561,9 @@ impl Tabs {
     }
 
     pub(super) fn sync_toolbar(&self, window: &Window) {
+        if let Some(menu) = self.menu() {
+            menu.sync_home_settings(window);
+        }
         let Some(services) = self.toolbar_services() else {
             return;
         };
@@ -931,6 +934,17 @@ impl Tabs {
 
     fn menu(&self) -> Option<AppMenu> {
         self.app_menu.borrow().clone()
+    }
+
+    pub(super) fn revoke_home_settings_on_close(&self, window: &Window) {
+        if self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.owns(window))
+            && let Some(menu) = self.menu()
+        {
+            menu.revoke_home_draft(window);
+        }
     }
 
     pub(super) fn dismiss_menu(&self, window: &Window) {
@@ -1722,7 +1736,27 @@ impl Tabs {
             .then_some(PageWindowSource { tab, generation })
     }
 
-    pub(super) fn owned_home_destination(&self, window: &Window, browser: i32) -> Option<&str> {
+    pub(super) fn home_settings_source(&self, window: &Window) -> Option<(ToolbarReceipt, u64)> {
+        let (receipt, _) = self.toolbar_live(window)?;
+        let generation = self.link_generation.get();
+        (generation != u64::MAX).then_some((receipt, generation))
+    }
+
+    pub(super) fn set_session_home(
+        &self,
+        window: &Window,
+        expected: (ToolbarReceipt, u64),
+        destination: Option<url::Url>,
+    ) -> bool {
+        if self.home_settings_source(window) != Some(expected) {
+            return false;
+        }
+        self.window_owner
+            .get()
+            .is_some_and(|owner| owner.set_session_home(window, destination))
+    }
+
+    pub(super) fn owned_home_destination(&self, window: &Window, browser: i32) -> Option<String> {
         let (owner, current) = self.normal_window_request_source(window)?;
         if current != browser {
             return None;
@@ -3550,6 +3584,9 @@ impl Tabs {
             self.clear_attachment_notice(window.as_ref());
             if let Some(window) = &window {
                 self.revoke_open_page_copy(window);
+                if let Some(menu) = self.menu() {
+                    menu.discard_home_settings(window);
+                }
                 #[cfg(target_os = "linux")]
                 self.dismiss_bookmark_create_review(window);
                 self.dismiss_work_picker(window);
