@@ -6,6 +6,7 @@ use std::{
 };
 
 use cef::*;
+use symul::launch::NewTabPage;
 use symul_chrome::{TabId, TabMove};
 
 #[cfg(target_os = "linux")]
@@ -52,6 +53,21 @@ const RECENT_WIDTH: i32 = 136;
 const RECENT_CLIENT_MIN: i32 = 456;
 const TAB_ORDER_WIDTH: i32 = 112;
 const TAB_ORDER_CLIENT_MIN: i32 = 560;
+const NEW_TAB_PAGE_WIDTH: i32 = 152;
+const NEW_TAB_PAGE_MIN: i32 = 850;
+
+pub(super) fn new_tab_page_fits(window: &Window) -> bool {
+    window.client_area_bounds_in_screen().width >= NEW_TAB_PAGE_MIN
+}
+
+pub(super) type NewTabPageTarget = (super::tabs::ToolbarReceipt, NewTabPage);
+
+#[derive(Clone)]
+struct NewTabPageControl {
+    view: LabelButton,
+    target: NewTabPageTarget,
+    queued: Rc<Cell<bool>>,
+}
 const OPEN_PAGE_WIDTH: i32 = 160;
 pub(super) const OPEN_PAGE_CLIENT_MIN: i32 = 600;
 const TAB_SUGGESTIONS_WIDTH: i32 = 148;
@@ -127,6 +143,8 @@ pub(super) struct AppMenu {
     recent_browser: Rc<Cell<Option<i32>>>,
     tab_suggestions: LabelButton,
     new_window: LabelButton,
+    new_tab_page: Rc<RefCell<Option<NewTabPageControl>>>,
+    new_tab_page_suspended: Rc<Cell<bool>>,
     about: AboutDisclosure,
     home_settings: home_settings::HomeSettings,
     about_toolbar_origin: Rc<Cell<bool>>,
@@ -367,6 +385,8 @@ impl AppMenu {
             recent_browser: Rc::new(Cell::new(None)),
             tab_suggestions,
             new_window,
+            new_tab_page: Rc::new(RefCell::new(None)),
+            new_tab_page_suspended: Rc::new(Cell::new(false)),
             about,
             home_settings,
             about_toolbar_origin: Rc::default(),
@@ -428,6 +448,7 @@ impl AppMenu {
     }
 
     pub(super) fn open(&self, window: &Window, can_open_tab: bool, can_open_window: bool) {
+        self.new_tab_page_suspended.set(false);
         self.items[0].set_enabled(i32::from(can_open_tab));
         self.new_window.set_enabled(i32::from(can_open_window));
         let hint = if can_open_window {
@@ -457,6 +478,7 @@ impl AppMenu {
         self.sync_tab_suggestions(window);
         self.sync_tab_order(window);
         self.home_settings.sync_trigger(window);
+        self.sync_new_tab_page(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
         #[cfg(target_os = "linux")]
@@ -499,11 +521,16 @@ impl AppMenu {
         }
     }
 
-    pub(super) fn revoke_home_draft(&self, window: &Window) {
-        // CanClose can be canceled after an asynchronous beforeunload. Never
-        // keep an editor token alive across that request, even if it is canceled.
-        // Leave the Menu itself and the ordinary native close flow in place.
+    pub(super) fn revoke_settings_controls_for_close(&self, window: &Window) {
+        // CanClose may be canceled after an asynchronous beforeunload. Drop
+        // the new-tab control registration before Home reset scrubs its editor
+        // and can reenter Views. Neither stale callback may keep its authority.
+        self.new_tab_page_suspended.set(true);
+        let new_tab = self.new_tab_page.borrow_mut().take();
         self.home_settings.reset(window);
+        if let Some(control) = new_tab {
+            self.retire_new_tab_page_control(control);
+        }
     }
 
     pub(super) fn discard_home_settings(&self, window: &Window) {
@@ -513,6 +540,7 @@ impl AppMenu {
     }
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        self.revoke_new_tab_page();
         self.home_settings.reset(window);
         let from_about_toolbar = self.about_toolbar_origin.replace(false);
         let from_bookmark_toolbar = self.bookmark_toolbar_origin.borrow_mut().take();
@@ -555,6 +583,177 @@ impl AppMenu {
             }
         }
         true
+    }
+
+    fn new_tab_page_target(&self, window: &Window) -> Option<NewTabPageTarget> {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || !self.is_open()
+            || !new_tab_page_fits(window)
+            || self.new_tab_page_suspended.get()
+            || !self
+                .panel
+                .window()
+                .is_some_and(|actual| actual.is_same(Some(&mut View::from(window))) != 0)
+        {
+            return None;
+        }
+        self.tabs.upgrade()?.new_tab_page_source(window)
+    }
+
+    pub(super) fn sync_new_tab_page(&self, window: &Window) {
+        let target = self.new_tab_page_target(window);
+        let current = self.new_tab_page.borrow().clone();
+        if match (&current, target) {
+            (None, None) => true,
+            (Some(current), Some(target)) => {
+                current.target == target
+                    && current.view.is_valid() != 0
+                    && current.view.is_enabled() != 0
+                    && current
+                        .view
+                        .parent_view()
+                        .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+            }
+            _ => false,
+        } {
+            return;
+        }
+        let had_focus = current
+            .as_ref()
+            .is_some_and(|current| current.view.is_valid() != 0 && current.view.has_focus() != 0);
+        self.revoke_new_tab_page();
+        let Some(target) = target else {
+            if window.is_valid() != 0 && window.is_closed() == 0 {
+                window.layout();
+                if had_focus && self.is_open() && window.is_active() != 0 {
+                    self.focus_trigger();
+                }
+            }
+            return;
+        };
+        let mut delegate = NewTabPageButton::new(self.tabs.clone(), target);
+        let caption = CefString::from(match target.1 {
+            NewTabPage::Guide => "New tabs: Guide",
+            NewTabPage::Minimal => "New tabs: Minimal",
+        });
+        let action = CefString::from(match target.1 {
+            NewTabPage::Guide => "New tabs use the Start guide. Switch to Minimal for this window.",
+            NewTabPage::Minimal => {
+                "New tabs use Minimal. Switch to the Start guide for this window."
+            }
+        });
+        let Some(view) = label_button_create(Some(&mut delegate), Some(&caption)) else {
+            return;
+        };
+        view.set_accessible_name(Some(&action));
+        view.set_tooltip_text(Some(&action));
+        view.set_focusable(1);
+        view.set_enabled(0);
+        self.appearance.apply_tab(&view, false);
+        if self.new_tab_page_target(window) != Some(target) || self.new_tab_page.borrow().is_some()
+        {
+            return;
+        }
+        self.new_tab_page.replace(Some(NewTabPageControl {
+            view: view.clone(),
+            target,
+            queued: Rc::new(Cell::new(false)),
+        }));
+        self.rows[0].add_child_view(Some(&mut View::from(&view)));
+        let exact = self
+            .new_tab_page
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| current.view.is_same(Some(&mut View::from(&view))) != 0);
+        if exact {
+            if self.new_tab_page_target(window) == Some(target)
+                && view
+                    .parent_view()
+                    .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+            {
+                view.set_enabled(1);
+                window.layout();
+            } else {
+                self.revoke_new_tab_page();
+            }
+        }
+    }
+
+    fn revoke_new_tab_page(&self) {
+        let current = self.new_tab_page.borrow_mut().take();
+        if let Some(current) = current {
+            self.retire_new_tab_page_control(current);
+        }
+    }
+
+    fn retire_new_tab_page_control(&self, current: NewTabPageControl) {
+        if current.view.is_valid() == 0 {
+            return;
+        }
+        current.view.set_enabled(0);
+        current.view.set_visible(0);
+        if current
+            .view
+            .parent_view()
+            .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+        {
+            self.rows[0].remove_child_view(Some(&mut View::from(&current.view)));
+        }
+    }
+
+    fn owned_new_tab_page(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: NewTabPageTarget,
+    ) -> Option<NewTabPageControl> {
+        if self.new_tab_page_target(window) != Some(expected)
+            || source.is_valid() == 0
+            || source.is_enabled() == 0
+            || source.is_drawn() == 0
+            || !source
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+        {
+            return None;
+        }
+        let current = self.new_tab_page.try_borrow().ok()?.as_ref()?.clone();
+        (current.target == expected && current.view.is_same(Some(&mut View::from(source))) != 0)
+            .then_some(current)
+    }
+
+    pub(super) fn claim_new_tab_page(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: NewTabPageTarget,
+    ) -> bool {
+        self.owned_new_tab_page(window, source, expected)
+            .is_some_and(|current| !current.queued.replace(true))
+    }
+
+    pub(super) fn unclaim_new_tab_page(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: NewTabPageTarget,
+    ) {
+        if let Some(current) = self.owned_new_tab_page(window, source, expected) {
+            current.queued.set(false);
+        }
+    }
+
+    pub(super) fn owns_new_tab_page(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: NewTabPageTarget,
+    ) -> bool {
+        self.owned_new_tab_page(window, source, expected)
+            .is_some_and(|current| current.queued.get())
     }
 
     fn attach_open_page_copy(&self, window: &Window) {
@@ -1095,6 +1294,33 @@ fn page_audio_source(tabs: &Tabs, window: &Window) -> Option<(Browser, PageAudio
         muted: tab_audio::read(&browser)?,
     };
     Some((browser, target))
+}
+
+wrap_button_delegate! {
+    struct NewTabPageButton {
+        tabs: Weak<Tabs>,
+        target: NewTabPageTarget,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: NEW_TAB_PAGE_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let Some((tabs, button)) = self.tabs.upgrade().zip(button)
+                && let Some(window) = button.window()
+            {
+                // The task may remove the originating button, never this callback.
+                tabs.queue_new_tab_page(&window, button, self.target);
+            }
+        }
+    }
 }
 
 wrap_button_delegate! {
