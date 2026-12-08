@@ -228,9 +228,9 @@ fn input_error() -> io::Error {
 
 /// The nonempty equal preferred size avoids CEF's fallback to previous size.
 pub(super) fn page_preferred_size() -> Option<Size> {
-    if !PHASE.with(|phase| {
-        matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_none())
-    }) {
+    if !PHASE.with(
+        |phase| matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_none()),
+    ) {
         return None;
     }
     Some(Size {
@@ -653,9 +653,9 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
         eprintln!("Split fixture: Apply rejected by the committed-document/identity preflight.");
         return None;
     };
-    let native = PHASE.with(|phase| {
-        matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_some())
-    });
+    let native = PHASE.with(
+        |phase| matches!(phase.get(), Phase::Primary(primary) if primary.native_order.is_some()),
+    );
     let prior = PROGRESS.with(|progress| progress.borrow_mut().take());
     let index = prior.as_ref().map_or(0, |progress| progress.next);
     let plan = *GATES.get(index)?;
@@ -861,7 +861,12 @@ fn exit_native_pair(tabs: &Tabs, button: &Button, port: u16) -> Option<()> {
         || !child_is(deck.child_view_at(1), &View::from(&members.members[1].1))
         || !native_still_same(proof, &members, port)
         || PARENT_NOTIFICATIONS.with(Cell::get) != 0
-        || !exact_rect(members.members[0].1.bounds(), 0, width, deck.bounds().height)
+        || !exact_rect(
+            members.members[0].1.bounds(),
+            0,
+            width,
+            deck.bounds().height,
+        )
         || members.members[0].1.is_drawn() == 0
         || members.members[1].1.is_drawn() != 0
     {
@@ -927,13 +932,17 @@ fn press(tabs: &Rc<Tabs>, button: &Button) {
         && let Some(order) = primary.native_order
     {
         let result = match primary.verdict {
-            Verdict::GeometryDone => exit_native_pair(tabs, button, primary.port)
-                .map(|()| Verdict::NativeExited),
+            Verdict::GeometryDone => {
+                exit_native_pair(tabs, button, primary.port).map(|()| Verdict::NativeExited)
+            }
             Verdict::NativeExited => attest_native_survivor(tabs, button, primary.port, order)
                 .map(|()| Verdict::NativeSurvivor),
             _ => None,
         };
-        if matches!(primary.verdict, Verdict::GeometryDone | Verdict::NativeExited) {
+        if matches!(
+            primary.verdict,
+            Verdict::GeometryDone | Verdict::NativeExited
+        ) {
             PHASE.with(|phase| {
                 if let Phase::Primary(mut live) = phase.get()
                     && !live.closed
