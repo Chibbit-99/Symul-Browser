@@ -623,13 +623,7 @@ mod tests {
                 let bytes = raster(action, colors, false, scale);
                 assert_eq!(bytes.len(), w * h * scale * scale * 4);
                 assert_eq!(bytes[3], 0);
-                assert!(
-                    bytes
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|pixel| *pixel == [0xee, 0xee, 0xef, 255])
-                );
+                assert!(bytes.as_chunks::<4>().0.contains(&[0xee, 0xee, 0xef, 255]));
             }
         }
     }
