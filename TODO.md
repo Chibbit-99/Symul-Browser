@@ -8,7 +8,7 @@ A checked box means only the named scope is complete. Unless otherwise noted, ve
 
 - [x] Wide vertical tabs provide native selection, hover, and Close. Keep the compact picker available below 720 px.
 - [x] Wide toolbar provides a selected bookmark folder preview, built-in Viewport Size tool, canceled-attachment activity, and About. These are not a bookmark editor, external extension host, or file-saving Downloads panel.
-- [ ] Widen the rail to 252 px, round both the live counter and the outline around it and the active tab title, and put the bookmark star inside the single address-bar outline. Verify light and dark, six tabs at 720 px, compact behavior at 719 and 320 px, real selection and Close, and keyboard focus and editing at the bookmark join. Deliver a real screenshot and wait for owner approval before merging these visual changes.
+- [x] Widen the rail to 252 px, round the title outline and live counter, and join the bookmark star to the address bar. [PR #247](https://github.com/Chibbit-99/Symul-Browser/pull/247) merged after owner approval of the real Linux preview and native tests for wide and compact layouts, six tabs, and the bookmark control. Windows native verification remains separate.
 - [ ] Compare current chrome against the [UI reference](docs/ui-direction.md) with the vertical rail as the intentional addition. Check readable controls, spacing, focus, wide and compact layouts, and distinguish OS frame from application chrome.
 
 ## P1 · Everyday browser parity
