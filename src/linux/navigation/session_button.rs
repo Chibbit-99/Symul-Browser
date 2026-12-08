@@ -206,13 +206,7 @@ mod tests {
                 let center = (side / 2 * side + side / 2) * 4;
                 let [_, red, green, blue] = purple.to_be_bytes();
                 assert_eq!(&image[center..center + 4], &[red, green, blue, 255]);
-                assert!(
-                    image
-                        .as_chunks::<4>()
-                        .0
-                        .iter()
-                        .any(|pixel| *pixel == [255; 4])
-                );
+                assert!(image.as_chunks::<4>().0.contains(&[255; 4]));
             }
         }
     }
