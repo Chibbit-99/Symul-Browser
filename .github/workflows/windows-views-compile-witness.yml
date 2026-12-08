@@ -195,7 +195,14 @@ jobs:
             }
           }
           $typesDump = & (Join-Path (Split-Path -Parent $cl.Source) 'dumpbin.exe') /directives /symbols $typesObj
-          if ($LASTEXITCODE -ne 0 -or ($typesDump -match '\bUNDEF\b.*\bExternal\s+\||__imp_|[-/](?:DEFAULTLIB|EXPORT|INCLUDE|DELAYLOAD):')) {
+          $dumpbinExit = $LASTEXITCODE
+          $unexpectedCoff = @($typesDump | Where-Object { $_ -match '\bUNDEF\b.*\bExternal\s+\||__imp_|[-/](?:DEFAULTLIB|EXPORT|INCLUDE|DELAYLOAD):' })
+          if ($dumpbinExit -ne 0) {
+            $typesDump | Select-Object -Last 6 | ForEach-Object { Write-Host ("COFF audit tool: " + $_.Trim()) }
+            throw "Declarations-only dumpbin audit exited $dumpbinExit."
+          }
+          if ($unexpectedCoff.Count -ne 0) {
+            $unexpectedCoff | Select-Object -First 12 | ForEach-Object { Write-Host ("COFF rejected symbol/directive: " + $_.Trim()) }
             throw 'Declarations-only witness references a linker import, default library or exported code.'
           }
           Write-Host 'Verified stable CEF 15800 declarations and eight incoming callback layouts in an inert x64 COFF object.'
