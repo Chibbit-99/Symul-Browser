@@ -11,6 +11,7 @@ import argparse
 import ctypes as c
 from ctypes import wintypes as w
 from dataclasses import dataclass, replace
+from enum import IntEnum
 from io import BytesIO
 import os
 from pathlib import Path
@@ -32,6 +33,39 @@ NONCE = re.compile(rb"[0-9a-f]{32}")
 
 class Rejected(RuntimeError):
     """A missing witness, never a reason to weaken the launch boundary."""
+
+
+class TokenClass(IntEnum):
+    TokenUser = 1
+    TokenGroups = 2
+    TokenStatistics = 10
+    TokenElevationType = 18
+    TokenElevation = 20
+    TokenHasRestrictions = 21
+    TokenIntegrityLevel = 25
+    TokenUIAccess = 26
+    TokenIsAppContainer = 29
+
+
+def token_buffer(read, kind, fixed_size=None):
+    # Microsoft WIL calls fixed-size GetTokenInformation classes directly.
+    # Only a variable layout requires a NULL/zero-length sizing call.
+    def reject(phase, error, expected, actual):
+        last_error = "not-applicable (call succeeded)" if error is None else str(error)
+        raise Rejected(f"{kind.name} ({int(kind)}) {phase} query rejected: "
+                       f"GetLastError={last_error}; expected_bytes={expected}; returned_bytes={actual}.")
+
+    if fixed_size is None:
+        ok, error, capacity = read(kind, None, 0)
+        if ok or error != 122 or not 4 <= capacity <= 65536:  # ERROR_INSUFFICIENT_BUFFER
+            reject("sizing", error, "4..65536 on ERROR_INSUFFICIENT_BUFFER (122)", capacity)
+    else:
+        capacity = fixed_size
+    data = c.create_string_buffer(capacity)
+    ok, error, returned = read(kind, data, capacity)
+    if not ok or returned != capacity:
+        reject("data", error, str(capacity), returned)
+    return data
 
 
 @dataclass(frozen=True)
@@ -178,26 +212,19 @@ class Windows:
             if not open_token(process, 0x0008, c.byref(handle)):  # TOKEN_QUERY
                 raise Rejected("Could not read the owned primary token.")
 
-            def query(kind):
+            def read(kind, data, capacity):
                 needed = w.DWORD()
-                if info(handle, kind, None, 0, c.byref(needed)) or c.get_last_error() != 122:
-                    raise Rejected("Unexpected first token-query response.")
-                if not 4 <= needed.value <= 65536:
-                    raise Rejected("Invalid token metadata length.")
-                data = c.create_string_buffer(needed.value)
-                if not info(handle, kind, data, c.sizeof(data), c.byref(needed)):
-                    raise Rejected("Incomplete token metadata.")
-                if needed.value != c.sizeof(data):
-                    raise Rejected("Token metadata changed during its query.")
-                return data
+                c.set_last_error(0)
+                ok = info(handle, kind, data, capacity, c.byref(needed))
+                # Only the immediate failure path has meaningful LastError.
+                error = None if ok else c.get_last_error()
+                return bool(ok), error, needed.value
 
             def number(kind):
-                data = query(kind)
-                if c.sizeof(data) != c.sizeof(w.DWORD):
-                    raise Rejected("Unexpected token scalar size.")
+                data = token_buffer(read, kind, c.sizeof(w.DWORD))
                 return w.DWORD.from_buffer(data).value
 
-            groups = query(2)  # TokenGroups
+            groups = token_buffer(read, TokenClass.TokenGroups)
             count = w.DWORD.from_buffer(groups).value
             first = TokenGroups.group.offset
             stride = c.sizeof(SidAndAttributes)
@@ -207,21 +234,21 @@ class Windows:
             # SIDs are still evidence of a filtered administrative token.
             administrators = ADMINISTRATORS in [
                 sid_bytes(groups, first + i * stride) for i in range(count)]
-            level = sid_bytes(query(25), 0)  # TokenIntegrityLevel
+            level = sid_bytes(token_buffer(read, TokenClass.TokenIntegrityLevel), 0)
             if level[:8] != bytes.fromhex("0101000000000010"):
                 raise Rejected("Unexpected integrity label authority.")
             integrity = int.from_bytes(level[8:12], "little")
             elevation, elevated, had_restrictions, appcontainer, ui_access = (
-                number(18), number(20), number(21), number(29), number(26))
+                number(kind) for kind in (TokenClass.TokenElevationType, TokenClass.TokenElevation,
+                                          TokenClass.TokenHasRestrictions, TokenClass.TokenIsAppContainer,
+                                          TokenClass.TokenUIAccess))
             if elevation not in (1, 2, 3) or any(
                     flag not in (0, 1) for flag in (elevated, had_restrictions, appcontainer, ui_access)):
                 raise Rejected("Invalid token elevation or restrictions metadata.")
             restricted_sid_token = binding(self.auth, "IsTokenRestricted", w.BOOL, w.HANDLE)
             restricted = bool(restricted_sid_token(handle)) or bool(had_restrictions)
-            user = sid_bytes(query(1), 0)  # TokenUser
-            statistics = query(10)  # TokenStatistics
-            if c.sizeof(statistics) != c.sizeof(TokenStatistics):
-                raise Rejected("Unexpected token statistics size.")
+            user = sid_bytes(token_buffer(read, TokenClass.TokenUser), 0)
+            statistics = token_buffer(read, TokenClass.TokenStatistics, c.sizeof(TokenStatistics))
             fields = TokenStatistics.from_buffer(statistics)
             if fields.token_type != 1 or fields.group_count != count:
                 raise Rejected("Process token type or group metadata changed.")
@@ -505,6 +532,35 @@ def self_test():
     first = TokenProof(ordinary, b"synthetic user SID", (123, 0))
     require(first != replace(first, user_sid=b"distinct synthetic user SID"))
     require(first != replace(first, authentication_id=(123, 1)))
+    calls = []
+
+    def read_fixed(kind, data, capacity):
+        require(kind == TokenClass.TokenElevationType and data is not None and capacity == 4)
+        calls.append(capacity)
+        return True, None, capacity
+
+    require(c.sizeof(token_buffer(read_fixed, TokenClass.TokenElevationType, 4)) == 4 and calls == [4])
+    calls.clear()
+
+    def read_variable(kind, data, capacity):
+        require(kind == TokenClass.TokenGroups and (data is None) == (capacity == 0))
+        calls.append(capacity)
+        return (False, 122, 64) if capacity == 0 else (True, None, 64)
+
+    require(c.sizeof(token_buffer(read_variable, TokenClass.TokenGroups)) == 64 and calls == [0, 64])
+    for kind, fixed, response, snippets in (
+            (TokenClass.TokenGroups, None, (True, None, 0), ("sizing", "not-applicable", "returned_bytes=0")),
+            (TokenClass.TokenGroups, None, (False, 5, 64), ("sizing", "GetLastError=5", "returned_bytes=64")),
+            (TokenClass.TokenGroups, None, (False, 122, 65537), ("sizing", "returned_bytes=65537")),
+            (TokenClass.TokenElevationType, 4, (False, 24, 0), ("data", "GetLastError=24", "expected_bytes=4")),
+            (TokenClass.TokenHasRestrictions, 4, (True, None, 1), ("data", "expected_bytes=4", "returned_bytes=1"))):
+        try:
+            token_buffer(lambda *_: response, kind, fixed)
+        except Rejected as error:
+            require(kind.name in str(error) and all(piece in str(error) for piece in snippets))
+        else:
+            raise Rejected("An invalid token-query result was accepted.")
+
     raw = c.create_string_buffer(64)
     entry = SidAndAttributes.from_buffer(raw)
     address = c.addressof(raw)
