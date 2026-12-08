@@ -165,7 +165,7 @@ impl Projection {
         }
         if matches.is_empty() {
             return if query.trim().is_empty() {
-                Self::message("No earlier pages in this tab", false)
+                Self::message("No earlier pages to show", false)
             } else {
                 Self::message("0 matches", true)
             };
@@ -1228,8 +1228,26 @@ mod tests {
     fn distinguishes_unavailable_empty_and_literal_filter_results() {
         let mut state = session(&[]);
         let empty = Projection::for_session(&mut state);
-        assert_eq!(empty.status, "No earlier pages in this tab");
+        assert_eq!(empty.status, "No earlier pages to show");
         assert!(!empty.can_filter);
+
+        // A complete scan can have an earlier entry that cannot be shown.
+        // The empty state conveys nothing about whether such an entry exists.
+        let mut omitted = Scan::default();
+        omitted.observe(0, 2, false, None).unwrap();
+        omitted.observe(1, 2, true, None).unwrap();
+        state.snapshot = Some(omitted.finish().unwrap());
+        let omitted = Projection::for_session(&mut state);
+        assert_eq!(omitted.status, empty.status);
+        assert!(!omitted.can_filter && !omitted.can_previous && !omitted.can_next);
+        assert!(
+            omitted
+                .rows
+                .iter()
+                .chain(&omitted.groups)
+                .all(Option::is_none)
+        );
+
         state.snapshot = None;
         let blocked = Projection::for_session(&mut state);
         assert_eq!(blocked.status, "History unavailable for this page");

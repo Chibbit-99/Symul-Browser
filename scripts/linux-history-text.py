@@ -19,7 +19,7 @@ EXPECTED = {
     "beta": ("localhost history beta", "1 match"),
     "none": ("0 matches",),
     "unavailable": ("history unavailable for this page",),
-    "empty": ("no earlier pages in this tab",),
+    "empty": ("no earlier pages to show",),
 }
 CLIENT_WIDTH = 320
 CONTROL_HEIGHT = 24
