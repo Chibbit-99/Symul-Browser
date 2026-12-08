@@ -123,7 +123,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             return None
         return 72 + first
 
-    def recognized(xid, w, x, y, cols, rows, wanted):
+    def recognized(xid, w, x, y, cols, rows, wanted, observations=None):
         pixels = frame.capture(xid, w, x, y, cols, rows)
         scale = 3
         raw = bytearray()
@@ -138,6 +138,8 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         )
         text = re.sub(r"[^a-z0-9]+", "", proc_ocr.stdout.decode("utf-8").lower())
+        if observations is not None and len(observations) < 8 and text not in observations:
+            observations.append(text[:64])
         return text == wanted
 
     def show_picker(xid, caption, w, h, closed):
@@ -166,11 +168,19 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         # Independently observe the native content's left boundary and its
         # bottom. The green test page does not set size based on reported DIP.
         across = frame.capture(xid, w, 248, top+34, 8, 1)[0]
-        assert all(p != GREEN for p in across[:4])
-        assert all(p == GREEN for p in across[4:])
-        assert frame.pixel(xid, w, w//2, h-2) == GREEN
+        assert all(p != GREEN for p in across[:4]), "native viewport starts before x252"
+        assert all(p == GREEN for p in across[4:]), "native viewport starts after x252"
+        assert frame.pixel(xid, w, w//2, h-2) == GREEN, "native viewport bottom did not paint"
         wanted = f"viewport{w-252}x{h-top}dip"
-        wait(lambda: recognized(xid, w, 8, top-31, 225, 28, wanted))
+        observations = []
+        try:
+            wait(lambda: focused(xid, proc.pid) and title(xid, caption)
+                 and recognized(xid, w, 8, top-31, 225, 28, wanted, observations))
+        except (RuntimeError, subprocess.SubprocessError):
+            if focused(xid, proc.pid) and title(xid, caption):
+                print(f"Synthetic viewport readout: expected {wanted}, observed {observations}",
+                      file=sys.stderr)
+            raise
         traffic()
 
     try:
@@ -271,6 +281,8 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (AssertionError, RuntimeError, OSError, subprocess.SubprocessError):
-        print(f"VIEWPORT_ADDON_NO_GO {PHASE}", file=sys.stderr)
+    except (AssertionError, RuntimeError, OSError, subprocess.SubprocessError) as error:
+        if isinstance(error, AssertionError) and str(error).startswith("native viewport"):
+            print(str(error), file=sys.stderr)
+        print(f"VIEWPORT_ADDON_NO_GO {PHASE} ({type(error).__name__})", file=sys.stderr)
         raise SystemExit(1) from None
