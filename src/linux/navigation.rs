@@ -971,7 +971,7 @@ fn run_home(tabs: &Weak<Tabs>, window: &Window, browser: &Browser) -> bool {
         return false;
     };
     if current != destination {
-        frame.load_url(Some(&CefString::from(destination)));
+        frame.load_url(Some(&CefString::from(destination.as_str())));
     }
     true
 }

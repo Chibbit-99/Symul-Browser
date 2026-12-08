@@ -458,6 +458,7 @@ wrap_window_delegate! {
                 split_pointer_fixture::invalidate_pending(window);
             }
             if let Some(window) = window.as_deref() {
+                self.tabs.revoke_home_settings_on_close(window);
                 #[cfg(target_os = "linux")]
                 self.tabs.revoke_bookmark_create(window);
                 self.tabs.dismiss_work_picker(window);
