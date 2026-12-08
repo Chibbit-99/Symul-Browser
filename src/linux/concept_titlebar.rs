@@ -1,6 +1,8 @@
 //! Native wide titlebar presentation. The system frame stays in control of
 //! move, resize, minimize, maximize and normal close for all client widths.
 
+use std::{cell::Cell, rc::Rc};
+
 use cef::*;
 
 use super::appearance::ConceptColors;
@@ -10,6 +12,15 @@ const TITLEBAR_ID: i32 = 925;
 const TITLE_HEIGHT: i32 = 36;
 const CONTROL_HEIGHT: i32 = 28;
 const BRAND_WIDTH: i32 = 120;
+const CARD_HEIGHT: i32 = 28;
+const COUNT_HIT_SIZE: i32 = 20;
+const CARD_EDGE: [i32; 28] = [
+    8, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 8,
+];
+const CARD_FACE: [i32; 26] = [
+    7, 5, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 5, 7,
+];
+const COUNT_CIRCLE: [i32; 18] = [6, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 6];
 
 // User-owned icon from the UI concept: 2cc77f4493d775b01f43990912dafc0c7c4cd3fe,
 // source blob 6676a3bea311402da2a35035f0e78824b150c571. These are only
@@ -131,13 +142,108 @@ const ICON_20: &[u8] = &[
     0x44, 0xae, 0x42, 0x60, 0x82,
 ];
 
+// Small static runs, not alternate controls. CEF paints these siblings
+// below the original title and count receivers, like the native rail.
+struct Bands(Vec<(Panel, i32, i32, i32)>);
+
+impl Bands {
+    fn new(insets: &[i32]) -> Option<Self> {
+        let mut bands = Vec::new();
+        let mut y = 0;
+        while y < insets.len() {
+            let inset = insets[y];
+            let height = insets[y..].iter().take_while(|&&x| x == inset).count();
+            let panel = panel_create(None)?;
+            panel.set_focusable(0);
+            panel.set_enabled(0);
+            bands.push((panel, y as i32, height as i32, inset));
+            y += height;
+        }
+        Some(Self(bands))
+    }
+
+    fn attach(&self, parent: &Panel) {
+        for (band, _, _, _) in &self.0 {
+            parent.add_child_view(Some(&mut View::from(band)));
+        }
+    }
+
+    fn place(&self, x: i32, y: i32, width: i32) {
+        for (band, top, height, inset) in &self.0 {
+            let target = Rect {
+                x: x + inset,
+                y: y + top,
+                width: (width - 2 * inset).max(0),
+                height: *height,
+            };
+            let current = band.bounds();
+            if (current.x, current.y, current.width, current.height)
+                != (target.x, target.y, target.width, target.height)
+            {
+                band.set_bounds(Some(&target));
+            }
+        }
+    }
+
+    fn fill(&self, color: u32) {
+        for (panel, _, _, _) in &self.0 {
+            if panel.background_color() != color {
+                panel.set_background_color(color);
+            }
+        }
+    }
+}
+
+struct CardPaint {
+    content: Panel,
+    title: LabelButton,
+    count: LabelButton,
+    outline: Bands,
+    face: Bands,
+    badge: Bands,
+    colors: Cell<Option<ConceptColors>>,
+    round_count: Cell<bool>,
+}
+
+impl CardPaint {
+    fn lay_out(&self, width: i32, height: i32) {
+        let fit = width >= COUNT_HIT_SIZE && height == CARD_HEIGHT;
+        self.outline.place(0, 0, if fit { width } else { 0 });
+        self.face.place(1, 1, if fit { width - 2 } else { 0 });
+        // Count's unchanged full 20px button sits on the original BoxLayout.
+        // The inset plate changes just its visible accent, not its hit target.
+        let b = self.count.bounds();
+        let round = fit && b.width == COUNT_HIT_SIZE && b.height == COUNT_HIT_SIZE;
+        self.round_count.set(round);
+        self.badge.place(
+            b.x + 1,
+            b.y + 1,
+            if round { COUNT_HIT_SIZE - 2 } else { 0 },
+        );
+        self.paint();
+    }
+
+    fn paint(&self) {
+        if let Some(colors) = self.colors.get() {
+            self.outline.fill(colors.border);
+            self.face.fill(colors.titlebar);
+            self.badge.fill(colors.accent);
+            self.content.set_background_color(0);
+            self.title.set_background_color(0);
+            self.title.set_enabled_text_colors(colors.text);
+            self.count
+                .set_background_color(if self.round_count.get() { 0 } else { colors.accent });
+            self.count.set_enabled_text_colors(colors.badge_text);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct Titlebar {
     panel: Panel,
     brand: LabelButton,
     card: Panel,
-    title: LabelButton,
-    count: LabelButton,
+    paint: Rc<CardPaint>,
 }
 
 pub(super) fn is_wide(width: i32) -> bool {
@@ -201,8 +307,8 @@ impl Titlebar {
         count.set_insets(Some(&Insets::default()));
         set_icon(&brand, true);
         panel.add_child_view(Some(&mut View::from(&brand)));
-        let card = panel_create(None)?;
-        card.set_to_box_layout(Some(&BoxLayoutSettings {
+        let content = panel_create(None)?;
+        content.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
             between_child_spacing: 4,
             inside_border_insets: Insets {
@@ -214,16 +320,32 @@ impl Titlebar {
             cross_axis_alignment: AxisAlignment::CENTER,
             ..BoxLayoutSettings::default()
         }))?;
-        card.add_child_view(Some(&mut View::from(&title)));
-        card.add_child_view(Some(&mut View::from(&count)));
+        content.add_child_view(Some(&mut View::from(&title)));
+        content.add_child_view(Some(&mut View::from(&count)));
+        let paint = Rc::new(CardPaint {
+            content,
+            title,
+            count,
+            outline: Bands::new(&CARD_EDGE)?,
+            face: Bands::new(&CARD_FACE)?,
+            badge: Bands::new(&COUNT_CIRCLE)?,
+            colors: Cell::new(None),
+            round_count: Cell::new(false),
+        });
+        let mut delegate = CardSlot::new(Rc::clone(&paint));
+        let card = panel_create(Some(&mut delegate))?;
+        card.set_to_fill_layout()?;
+        paint.outline.attach(&card);
+        paint.face.attach(&card);
+        paint.badge.attach(&card);
+        card.add_child_view(Some(&mut View::from(&paint.content)));
         panel.add_child_view(Some(&mut View::from(&card)));
         panel.set_visible(0);
         Some(Self {
             panel,
             brand,
             card,
-            title,
-            count,
+            paint,
         })
     }
 
@@ -235,11 +357,9 @@ impl Titlebar {
         self.panel.set_background_color(colors.titlebar);
         self.brand.set_background_color(colors.titlebar);
         self.brand.set_enabled_text_colors(colors.text);
-        self.card.set_background_color(colors.border);
-        self.title.set_background_color(colors.titlebar);
-        self.title.set_enabled_text_colors(colors.text);
-        self.count.set_background_color(colors.accent);
-        self.count.set_enabled_text_colors(colors.badge_text);
+        self.card.set_background_color(colors.titlebar);
+        self.paint.colors.set(Some(colors));
+        self.paint.paint();
         if (self.panel.is_visible() != 0) != show {
             self.panel.set_visible(i32::from(show));
         }
@@ -252,6 +372,36 @@ wrap_panel_delegate! {
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 1, height: TITLE_HEIGHT }
+        }
+    }
+    impl PanelDelegate {}
+}
+
+wrap_panel_delegate! {
+    struct CardSlot {
+        paint: Rc<CardPaint>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            self.paint.content.preferred_size()
+        }
+
+        fn on_layout_changed(&self, _view: Option<&mut View>, bounds: Option<&Rect>) {
+            if let Some(bounds) = bounds {
+                // FillLayout stretches the original input row. Restore the
+                // decorative siblings to their narrower strips afterwards.
+                self.paint.lay_out(bounds.width, bounds.height);
+            }
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let (Some(view), Some(colors)) = (view, self.paint.colors.get()) {
+                // CEF clears explicit backgrounds while walking children
+                // first. Reapply the original foreground buttons last.
+                view.set_background_color(colors.titlebar);
+                self.paint.paint();
+            }
         }
     }
     impl PanelDelegate {}
@@ -271,6 +421,24 @@ wrap_button_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn contour_keeps_the_original_native_receivers_and_a_complete_badge() {
+        assert_eq!(CARD_EDGE.len() as i32, CARD_HEIGHT);
+        assert_eq!(CARD_FACE.len() as i32 + 2, CARD_HEIGHT);
+        assert_eq!(COUNT_CIRCLE.len() as i32 + 2, COUNT_HIT_SIZE);
+        for insets in [&CARD_EDGE[..], &CARD_FACE[..], &COUNT_CIRCLE[..]] {
+            assert!(insets.iter().eq(insets.iter().rev()));
+            let upper = &insets[..insets.len() / 2];
+            assert!(upper.windows(2).all(|pair| pair[0] >= pair[1]));
+        }
+        assert_eq!(COUNT_CIRCLE[0], 6);
+        assert_eq!(COUNT_CIRCLE[8], 0);
+        assert!(CARD_FACE
+            .iter()
+            .zip(CARD_EDGE.iter().skip(1))
+            .all(|(inside, outside)| inside + 1 > *outside));
+    }
 
     #[test]
     fn wide_concept_leaves_the_narrow_responsive_path_available() {

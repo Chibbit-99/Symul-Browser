@@ -285,20 +285,28 @@ def word_box(rows, left, top, label):
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
-BADGE_SIZE = 20
+BADGE_SIZE = 18
+BADGE_BLUE = 0x1A73E8
+BADGE_INSETS = (6, 4, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4, 6)
 
 
 def badge_bounds(rows):
-    # Find the exact native badge, excluding the app icon and adjacent title.
-    blue = [(x, y) for y, row in enumerate(rows) for x, px in enumerate(row)
-            if px == 0x1A73E8]
-    # Preserve the former 80% minimum solid-accent coverage at the new size.
-    if len(blue) < 322:
+    # Find the isolated 18px accent plate, not the unchanged 20px hit area.
+    blue = {(x, y) for y, row in enumerate(rows) for x, px in enumerate(row)
+            if px == BADGE_BLUE}
+    if not blue:
         raise SystemExit("native tab count badge did not paint")
     lx, rx = min(x for x, _ in blue), max(x for x, _ in blue) + 1
     ty, by = min(y for _, y in blue), max(y for _, y in blue) + 1
-    if (rx - lx, by - ty) != (BADGE_SIZE, BADGE_SIZE) or not (3 <= lx and rx <= len(rows[0]) - 3):
-        raise SystemExit("count is not an isolated complete native badge")
+    if ((rx - lx, by - ty) != (BADGE_SIZE, BADGE_SIZE)
+            or not (3 <= lx and rx <= len(rows[0]) - 3 and ty == 4)):
+        raise SystemExit("count is not an isolated, centered 18px native badge")
+    allowed = {(lx + col, ty + row) for row, inset in enumerate(BADGE_INSETS)
+               for col in range(inset, BADGE_SIZE - inset)}
+    edge = {(lx + col, ty + row) for row, inset in enumerate(BADGE_INSETS)
+            for col in (inset, BADGE_SIZE - 1 - inset)}
+    if not edge <= blue <= allowed or len(allowed - blue) > 70:
+        raise SystemExit("native badge lacks the exact circular shoulders and solid accent")
     return lx, rx, ty, by
 
 
@@ -307,16 +315,23 @@ def centered_badge_ink(red, max_red):
         raise SystemExit("native count contains no light glyph")
     # Allow ink side bearings and odd-pixel centering, not a left-edge glyph.
     cutoff = (26 + max_red) // 2
-    ink_x = [x for row in red for x, level in enumerate(row) if level >= cutoff]
-    left, right = min(ink_x), len(red[0]) - 1 - max(ink_x)
-    if min(left, right) < 3 or abs(left - right) > 3:
-        raise SystemExit(f"native tab count not centered: ink gutters {left}/{right}")
+    ink = [(x, y) for y, row in enumerate(red) for x, level in enumerate(row) if level >= cutoff]
+    left = min(x for x, _ in ink)
+    right = BADGE_SIZE - 1 - max(x for x, _ in ink)
+    top = min(y for _, y in ink)
+    bottom = BADGE_SIZE - 1 - max(y for _, y in ink)
+    if min(left, right) < 3 or abs(left - right) > 3 or min(top, bottom) < 2:
+        raise SystemExit("native count glyph is off-center or clipped")
 
 
 def badge_digit(rows, expected):
     lx, rx, ty, by = badge_bounds(rows)
     # Keep antialias coverage instead of thresholding the tiny digit for OCR.
-    red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
+    # The titlebar outside the circle is not part of the digit.
+    red = [[(rows[ty + y][lx + x] >> 16) & 255
+            if inset <= x < BADGE_SIZE - inset else 26
+            for x in range(BADGE_SIZE)]
+           for y, inset in enumerate(BADGE_INSETS)]
     max_red = max(max(row) for row in red)
     centered_badge_ink(red, max_red)
     scale = 4
@@ -454,6 +469,7 @@ try:
             # title width: crop just to the left of the separately painted
             # badge, leaving the full glyph and the original OCR margins.
             badge_x, _, _, _ = badge_bounds(pixels(225, 5, 39, 26))
+            badge_x -= 1  # Convert painted circle back to the original hit origin.
             title_left, title_right = 169, 225 + badge_x - 3
             if not 58 <= title_right - title_left <= 76:
                 raise SystemExit("unexpected native fixture title span")
