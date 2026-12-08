@@ -215,11 +215,18 @@ wrap_app! {
 
         fn on_before_command_line_processing(
             &self,
-            _process_type: Option<&CefString>,
+            process_type: Option<&CefString>,
             command_line: Option<&mut CommandLine>,
         ) {
             if let Some(command_line) = command_line {
                 command_line.append_switch(Some(&CefString::from("disable-background-networking")));
+                // The explicit dark preview must seed the native Views palette
+                // before Chromium creates its address editor and selection.
+                if process_type.is_none_or(|kind| kind.to_string().is_empty())
+                    && env::var("SYMUL_CHROME_THEME").as_deref() == Ok("dark")
+                {
+                    command_line.append_switch(Some(&CefString::from("force-dark-mode")));
+                }
             }
         }
     }
