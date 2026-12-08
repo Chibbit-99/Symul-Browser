@@ -961,6 +961,24 @@ show_pages() {
       optical_phase=resize_wide
       witness_width=900
       require_lines page_first "$page_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title sample 1 to 7 of 32' \
+        8 "$search_y" 304 23 'search titles' \
+        8 "$first_title" 304 17 'proof alpha'
+      # The new blank field must not regain the retired editor's focus.
+      # Before Tab, typing must leave the unfiltered menu unchanged.
+      owned_active && xdotool type --clearmodifiers 'Tango' ||
+        fail 'Could not check that the restored field did not steal focus.'
+      require_lines page_first "$page_edge" \
+        8 "$search_y" 304 23 'search titles' \
+        8 "$first_title" 304 17 'proof alpha'
+      key_owned Tab
+      owned_active && xdotool type --clearmodifiers 'Tango' ||
+        fail 'Could not type in the newly focused field after widening.'
+      require_lines search_result "$result_edge" \
+        8 "$((collapsed_edge + 2))" 304 17 'title matches 1 32 sampled' \
+        8 "$first_title" 304 17 'proof tango'
+      key_owned ctrl+a BackSpace
+      require_lines page_first "$page_edge" \
         8 "$search_y" 304 23 'search titles' \
         8 "$first_title" 304 17 'proof alpha'
     fi

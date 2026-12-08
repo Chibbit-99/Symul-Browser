@@ -7,7 +7,7 @@ use std::{
 
 use cef::*;
 
-use super::super::{bookmark_startup::BookmarkPreview, navigation};
+use super::super::{bookmark_startup::BookmarkPreview, concept_titlebar};
 use super::{ChromeAppearance, Tabs};
 
 const TRIGGER_HEIGHT: i32 = 28;
@@ -30,8 +30,9 @@ fn title_slots(height: i32) -> usize {
         .clamp(0, MAX_TITLES as i32) as usize
 }
 
-fn search_fits(wide: bool, height: i32, sample_size: usize, has_summary: bool) -> bool {
-    wide && sample_size > MAX_TITLES
+fn search_fits(width: i32, height: i32, sample_size: usize, has_summary: bool) -> bool {
+    width >= concept_titlebar::MIN_WIDTH
+        && sample_size > MAX_TITLES
         && title_slots(height.saturating_sub(SEARCH_HEIGHT + i32::from(has_summary) * LINE_HEIGHT))
             == MAX_TITLES
 }
@@ -406,9 +407,12 @@ impl Listing {
         let BookmarkPreview::Ready(sample) = preview else {
             return false;
         };
+        // Resize syncs the Menu before updating the titlebar's visibility.
+        // This read-only Menu field needs space, not a mounted toolbar action.
+        let bounds = window.client_area_bounds_in_screen();
         search_fits(
-            navigation::fits_about_toolbar(window),
-            window.client_area_bounds_in_screen().height,
+            bounds.width,
+            bounds.height,
             sample.titles().len(),
             sample.launch_export_size().is_some(),
         )
@@ -881,14 +885,18 @@ mod tests {
 
     #[test]
     fn search_uses_only_spare_wide_space_and_keeps_existing_pages() {
-        for (wide, height, len, summary, expected) in [
-            (false, 620, 32, false, false),
-            (true, 620, 8, true, false),
-            (true, 495, 32, true, false),
-            (true, 496, 32, true, true),
-            (true, 475, 32, false, true),
+        let wide = concept_titlebar::MIN_WIDTH;
+        for (width, height, len, summary, expected) in [
+            (0, 620, 32, false, false),
+            (320, 620, 32, false, false),
+            (wide - 1, 620, 32, true, false),
+            (wide, 620, 32, true, true),
+            (900, 620, 8, true, false),
+            (900, 495, 32, true, false),
+            (900, 496, 32, true, true),
+            (900, 475, 32, false, true),
         ] {
-            assert_eq!(search_fits(wide, height, len, summary), expected);
+            assert_eq!(search_fits(width, height, len, summary), expected);
             let usable = height - SEARCH_HEIGHT - i32::from(summary) * LINE_HEIGHT;
             if expected {
                 assert_eq!(title_slots(usable), MAX_TITLES);
