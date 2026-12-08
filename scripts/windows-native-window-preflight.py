@@ -47,7 +47,7 @@ class TokenClass(IntEnum):
     TokenIsAppContainer = 29
 
 
-def token_buffer(read, kind, fixed_size=None):
+def token_buffer(read, kind, fixed_size=None, *, hosted_filter_diagnostic=False):
     # Microsoft WIL calls fixed-size GetTokenInformation classes directly.
     # Only a variable layout requires a NULL/zero-length sizing call.
     def reject(phase, error, expected, actual):
@@ -63,9 +63,25 @@ def token_buffer(read, kind, fixed_size=None):
         capacity = fixed_size
     data = c.create_string_buffer(capacity)
     ok, error, returned = read(kind, data, capacity)
+    if (hosted_filter_diagnostic and kind is TokenClass.TokenHasRestrictions
+            and fixed_size == 4 and ok and error is None and returned == 1):
+        # Observed on hosted Windows. The documented value is a DWORD.
+        # Neither read the byte nor promote it to known history.
+        return None
     if not ok or returned != capacity:
         reject("data", error, str(capacity), returned)
     return data
+
+
+def token_filter_history(read, mode):
+    data = token_buffer(read, TokenClass.TokenHasRestrictions, 4,
+                        hosted_filter_diagnostic=mode == "hosted")
+    if data is None:
+        return None
+    value = int.from_bytes(data, "little")
+    if value not in (0, 1):
+        raise Rejected("TokenHasRestrictions (21) returned an invalid verified DWORD flag.")
+    return bool(value)
 
 
 @dataclass(frozen=True)
@@ -77,6 +93,7 @@ class Token:
     restricted: bool
     appcontainer: bool
     ui_access: bool = False
+    ever_filtered: bool | None = False
 
 
 @dataclass(frozen=True)
@@ -103,12 +120,19 @@ def assessment(token, mode, interactive, hosted):
         raise Rejected("No active, visible, unlocked interactive desktop was proved.")
     ordinary = (token.elevation == TOKEN_ELEVATION_DEFAULT and not token.elevated
                 and not token.administrators and token.integrity == MEDIUM_INTEGRITY
-                and not token.restricted and not token.appcontainer and not token.ui_access)
+                and not token.restricted and token.ever_filtered is False
+                and not token.appcontainer and not token.ui_access)
     if mode == "hosted":
         return "hosted-diagnostic; not ordinary-user evidence", ordinary
     if mode != "ordinary" or hosted or not ordinary:
         raise Rejected("Ordinary mode requires a non-hosted, medium, unrestricted standard token.")
     return "ordinary-token preflight only; not Windows browser first boot", ordinary
+
+
+def filter_history_label(token):
+    if token.ever_filtered is None:
+        return "unknown (one-byte result; documented DWORD not verified)"
+    return "yes" if token.ever_filtered else "no"
 
 
 def handshake(line, verb, nonce):
@@ -184,7 +208,7 @@ class Windows:
                 or process_machine.value != 0 or host_machine.value != 0x8664):
             raise Rejected("A native x64 Windows host and interpreter are required.")
 
-    def token(self, pid, alive=None):
+    def token(self, pid, mode, alive=None):
         open_process = binding(self.kernel, "OpenProcess", w.HANDLE,
                                w.DWORD, w.BOOL, w.DWORD)
         process_id = binding(self.kernel, "GetProcessId", w.DWORD, w.HANDLE)
@@ -238,15 +262,22 @@ class Windows:
             if level[:8] != bytes.fromhex("0101000000000010"):
                 raise Rejected("Unexpected integrity label authority.")
             integrity = int.from_bytes(level[8:12], "little")
-            elevation, elevated, had_restrictions, appcontainer, ui_access = (
+            elevation, elevated, appcontainer, ui_access = (
                 number(kind) for kind in (TokenClass.TokenElevationType, TokenClass.TokenElevation,
-                                          TokenClass.TokenHasRestrictions, TokenClass.TokenIsAppContainer,
-                                          TokenClass.TokenUIAccess))
+                                          TokenClass.TokenIsAppContainer, TokenClass.TokenUIAccess))
             if elevation not in (1, 2, 3) or any(
-                    flag not in (0, 1) for flag in (elevated, had_restrictions, appcontainer, ui_access)):
+                    flag not in (0, 1) for flag in (elevated, appcontainer, ui_access)):
                 raise Rejected("Invalid token elevation or restrictions metadata.")
+            ever_filtered = token_filter_history(read, mode)
+            # IsTokenRestricted measures current restricting SIDs, not
+            # whether filtered state has ever existed on this token.
             restricted_sid_token = binding(self.auth, "IsTokenRestricted", w.BOOL, w.HANDLE)
-            restricted = bool(restricted_sid_token(handle)) or bool(had_restrictions)
+            c.set_last_error(0)
+            restricted_result = restricted_sid_token(handle)
+            restriction_error = 0 if restricted_result else c.get_last_error()
+            if restriction_error:
+                raise Rejected(f"IsTokenRestricted failed: GetLastError={restriction_error}.")
+            restricted = bool(restricted_result)
             user = sid_bytes(token_buffer(read, TokenClass.TokenUser), 0)
             statistics = token_buffer(read, TokenClass.TokenStatistics, c.sizeof(TokenStatistics))
             fields = TokenStatistics.from_buffer(statistics)
@@ -256,7 +287,7 @@ class Windows:
             check_live()
             # Only same-user/logon equality is checked. Do not emit either ID.
             policy = Token(elevation, bool(elevated), administrators, integrity,
-                           restricted, bool(appcontainer), bool(ui_access))
+                           restricted, bool(appcontainer), bool(ui_access), ever_filtered)
             return TokenProof(policy, user, logon_id)
         finally:
             if handle:
@@ -440,7 +471,7 @@ def live(mode):
     hosted = os.environ.get("GITHUB_ACTIONS", "").casefold() == "true"
     # Precheck the runner before opening a window; the child checks again.
     tid = binding(api.kernel, "GetCurrentThreadId", w.DWORD)()
-    first = api.token(os.getpid())
+    first = api.token(os.getpid(), mode)
     classification, ordinary = assessment(first.policy, mode, api.interactive(os.getpid(), tid), hosted)
     with subprocess.Popen([exe, "-IBS", script, "--inert-child"],
                           stdin=subprocess.PIPE, stdout=subprocess.PIPE) as process:
@@ -451,7 +482,7 @@ def live(mode):
             if pid != process.pid or process.poll() is not None:
                 raise Rejected("Ready receipt does not identify the exact live child.")
             owned = api.owned_visible(hwnd, pid, title_for(nonce))
-            proof = api.token(pid, alive=lambda: process.poll() is None)
+            proof = api.token(pid, mode, alive=lambda: process.poll() is None)
             token = proof.policy
             result = assessment(token, mode, api.interactive(pid, owned), hosted)
             if proof != first or result != (classification, ordinary):
@@ -469,8 +500,9 @@ def live(mode):
                   "HWND/PID, desktop, and private ready/close verified.")
             print(f"Token: elevation_type={token.elevation}, elevated={token.elevated}, "
                   f"administrators_sid={token.administrators}, integrity=0x{token.integrity:04x}, "
-                  f"restricted={token.restricted}, appcontainer={token.appcontainer}, "
-                  f"ui_access={token.ui_access}.")
+                  f"current_restricting_sids={token.restricted}, "
+                  f"ever_filtered={filter_history_label(token)}, "
+                  f"appcontainer={token.appcontainer}, ui_access={token.ui_access}.")
         finally:
             if process.poll() is None:
                 # Failure cleanup only, exact retained child handle; no global input.
@@ -499,7 +531,8 @@ def self_test():
     for changed in (dict(elevated=True), dict(elevation=2), dict(elevation=3),
                     dict(administrators=True), dict(integrity=0x3000),
                     dict(integrity=0x1000), dict(integrity=0x2100),
-                    dict(restricted=True), dict(appcontainer=True), dict(ui_access=True)):
+                    dict(restricted=True), dict(ever_filtered=True), dict(ever_filtered=None),
+                    dict(appcontainer=True), dict(ui_access=True)):
         token = replace(ordinary, **changed)
         reject(lambda: assessment(token, "ordinary", True, False))
         require(not assessment(token, "hosted", True, True)[1])
@@ -561,6 +594,30 @@ def self_test():
         else:
             raise Rejected("An invalid token-query result was accepted.")
 
+    unknown = replace(ordinary, ever_filtered=None)
+    require(filter_history_label(unknown).startswith("unknown"))
+    require(assessment(unknown, "hosted", True, True) ==
+            ("hosted-diagnostic; not ordinary-user evidence", False))
+    require(assessment(replace(unknown, restricted=True), "hosted", True, True)[1] is False)
+    reject(lambda: assessment(unknown, "ordinary", True, False))
+
+    def reader(value, ok=True, error=None, returned=4):
+        def read(kind, data, capacity):
+            require(kind == TokenClass.TokenHasRestrictions and data is not None and capacity == 4)
+            data[0] = bytes((value,))
+            return ok, error, returned
+        return read
+
+    require(token_filter_history(reader(0), "ordinary") is False)
+    require(token_filter_history(reader(1), "ordinary") is True)
+    for byte in (0, 1, 255):
+        require(token_filter_history(reader(byte, returned=1), "hosted") is None)
+        reject(lambda: token_filter_history(reader(byte, returned=1), "ordinary"))
+    for bad in (reader(1, ok=False, error=122, returned=1), reader(2), reader(1, returned=0),
+                reader(1, returned=2), reader(1, returned=8)):
+        reject(lambda: token_filter_history(bad, "hosted"))
+    reject(lambda: token_buffer(lambda *_: (True, None, 1), TokenClass.TokenElevationType, 4,
+                                hosted_filter_diagnostic=True))
     raw = c.create_string_buffer(64)
     entry = SidAndAttributes.from_buffer(raw)
     address = c.addressof(raw)
