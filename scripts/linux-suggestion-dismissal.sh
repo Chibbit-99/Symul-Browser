@@ -169,7 +169,7 @@ x.XGetPixel.argtypes, x.XGetPixel.restype = [pointer, integer, integer], xid
 x.XDestroyImage.argtypes, x.XDestroyImage.restype = [pointer], integer
 
 ROW, SELECTED, RAIL_COLOR, PAGE = 0xFFFFFF, 0xE7DEF4, 0xDEE1E6, 0x17AC79
-TOP, LEFT, RAIL, MENU_HEIGHT = 83, 12, 168, 102
+TOP, LEFT, RAIL, MENU_HEIGHT = 83, 12, 252, 102
 
 
 def menu_label(pixel, box, expected):

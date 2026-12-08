@@ -10,7 +10,7 @@ use cef::*;
 use crate::linux::{appearance::ConceptColors, tabs::Tabs};
 
 use super::{
-    ADDRESS, ADDRESS_CAPSULE, ADDRESS_SURROUND, CONCEPT_TRAILING, Stroke, TOOLBAR,
+    ADDRESS, ADDRESS_CAPSULE, ADDRESS_SURROUND, CONCEPT_TRAILING, Stroke, TOOLBAR, address_clip,
     fits_about_toolbar, on_stroke,
 };
 
@@ -143,7 +143,7 @@ impl Binding {
     }
 
     fn paint(&self, window: &Window, button: &LabelButton, colors: ConceptColors) {
-        let palette = Palette::from_window(window, colors);
+        let palette = Palette::from_window(window, colors, self.action);
         if self.shown_palette.get() != Some(palette) {
             paint_art(button, self.action, palette, self.route.name);
             self.shown_palette.set(Some(palette));
@@ -175,6 +175,9 @@ impl Binding {
         self.paint(window, &button, colors);
         native.set_enabled(1);
         native.set_visible(1);
+        if self.action == Action::Bookmark {
+            address_clip::sync(window);
+        }
         true
     }
 
@@ -322,6 +325,36 @@ pub(in crate::linux) fn owns(window: &Window, action: Action, source: &Button) -
         && source.is_focusable() != 0
 }
 
+pub(super) fn bookmark_visible(window: &Window) -> bool {
+    fits_about_toolbar(window)
+        && window
+            .view_for_id(STAR_ID)
+            .and_then(|view| view.as_button())
+            .is_some_and(|button| {
+                button.is_visible() != 0
+                    && button.is_enabled() != 0
+                    && attached(window, Action::Bookmark, &button)
+            })
+}
+
+pub(super) fn address_focus_changed(window: &Window) {
+    let Some(button) = window
+        .view_for_id(STAR_ID)
+        .and_then(|view| view.as_button())
+        .and_then(|button| button.as_label_button())
+    else {
+        return;
+    };
+    if !bookmark_visible(window) {
+        return;
+    }
+    let Some(toolbar) = window.view_for_id(TOOLBAR) else {
+        return;
+    };
+    let palette = Palette::from_editor(window, toolbar.background_color());
+    paint_art(&button, Action::Bookmark, palette, "Bookmarks");
+}
+
 pub(super) fn hide_outside_concept(window: &Window) {
     for action in Action::ALL {
         if let Some(button) = window
@@ -338,6 +371,9 @@ fn hide(window: &Window, button: &Button) {
     let focused = button.has_focus() != 0;
     button.set_enabled(0);
     button.set_visible(0);
+    if button.id() == STAR_ID {
+        address_clip::sync(window);
+    }
     if focused
         && window.is_active() != 0
         && let Some(editor) = window.view_for_id(ADDRESS)
@@ -403,23 +439,69 @@ wrap_button_delegate! {
 struct Palette {
     text: u32,
     field: u32,
-    hover: u32,
     border: u32,
+    focus: Option<u32>,
+    toolbar: u32,
 }
 
 impl Palette {
-    fn from_window(window: &Window, colors: ConceptColors) -> Self {
-        let dark = colors.toolbar == 0xff35_363a;
-        let field = window
-            .view_for_id(ADDRESS)
-            .map(|view| view.background_color())
-            .filter(|&tone| tone >> 24 == 255)
-            .unwrap_or(if dark { 0xff20_2124 } else { 0xfff1_f3f4 });
+    fn from_window(window: &Window, colors: ConceptColors, action: Action) -> Self {
+        if action == Action::Bookmark {
+            Self::from_editor(window, colors.toolbar)
+        } else {
+            Self {
+                text: colors.text,
+                field: 0,
+                border: 0,
+                focus: None,
+                toolbar: colors.toolbar,
+            }
+        }
+    }
+
+    fn from_editor(window: &Window, toolbar: u32) -> Self {
+        use sys::cef_color_id_t as Color;
+        let field = window.view_for_id(ADDRESS);
+        let color = |id: Color, fallback| {
+            field.as_ref().map_or(fallback, |view| {
+                let value = view.theme_color(id as i32);
+                if value >> 24 == 255 && value != 0xffff_0000 {
+                    value
+                } else {
+                    fallback
+                }
+            })
+        };
+        let dark = toolbar == 0xff35_363a;
+        let field_color = color(
+            Color::CEF_ColorTextfieldBackground,
+            if dark { 0xff1f_1f1f } else { 0xffff_ffff },
+        );
+        let [_, red, green, blue] = field_color.to_be_bytes().map(u32::from);
+        // Keep crisp Symul chrome ink over the actual native editor fill.
+        // CEF's default field foreground can differ from our icon palette.
+        let text = if 2 * red + 5 * green + blue >= 8 * 128 {
+            0xff20_2124
+        } else {
+            0xffe8_eaed
+        };
         Self {
-            text: colors.text,
-            field,
-            hover: if dark { colors.hover } else { 0xffe8_eaed },
-            border: colors.border,
+            text,
+            field: field_color,
+            border: color(
+                Color::CEF_ColorTextfieldOutline,
+                if dark { 0xff75_7575 } else { 0xff74_7775 },
+            ),
+            focus: field
+                .as_ref()
+                .filter(|view| view.has_focus() != 0)
+                .map(|_| {
+                    color(
+                        Color::CEF_ColorFocusableBorderFocused,
+                        if dark { 0xff8a_b4f8 } else { 0xff0b_57d0 },
+                    )
+                }),
+            toolbar,
         }
     }
 }
@@ -505,7 +587,7 @@ fn raster(action: Action, palette: Palette, hot: bool, scale: usize) -> Vec<u8> 
 
 fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Option<u32> {
     let (local_x, local_y) = if action == Action::Bookmark {
-        (x - 4.0, y - 9.0)
+        (x - 6.0, y - 9.0)
     } else {
         (x, y)
     };
@@ -515,19 +597,36 @@ fn sample(action: Action, colors: Palette, hot: bool, (x, y): (f32, f32)) -> Opt
     if action != Action::Bookmark {
         return None;
     }
-    // This is artwork inside the star's own hit slot, not over the editor.
-    // Match the adjoining editor surface without overriding its native ring.
-    let arc = (x - 11.2).max(0.0).powi(2) + (y - 17.0).powi(2);
-    if arc >= 16.6 * 16.6 {
-        return None;
+    // Match the native 8px corner on the single continuing outline. A
+    // flat left edge is intentional: only the parent clips the editor's
+    // unused right gutter; this real button never overlaps that receiver.
+    let dx = (x - 20.0).max(0.0);
+    let dy = (8.0 - y).max(y - 26.0).max(0.0);
+    let arc = dx * dx + dy * dy;
+    if arc >= 8.0 * 8.0 {
+        return Some(colors.toolbar);
     }
-    Some(if arc >= 15.55 * 15.55 {
-        colors.border
-    } else if hot {
-        colors.hover
+    let fill = if hot && (x - 14.0).powi(2) + (y - 17.0).powi(2) < 100.0 {
+        // Keep the tiny hover halo away from the join and capsule outline.
+        blend_color(colors.field, colors.text, 7)
     } else {
         colors.field
+    };
+    Some(if arc >= 7.0 * 7.0 {
+        colors.focus.unwrap_or(colors.border)
+    } else {
+        fill
     })
+}
+
+fn blend_color(base: u32, ink: u32, mix: u32) -> u32 {
+    let channel = |shift: u32| -> u32 {
+        let from = (base >> shift) & 255_u32;
+        let toward = (ink >> shift) & 255_u32;
+        let weighted = from * (100_u32 - mix) + toward * mix + 50_u32;
+        (weighted / 100_u32) << shift
+    };
+    0xff00_0000_u32 | channel(16) | channel(8) | channel(0)
 }
 
 fn glyph(action: Action, point: (f32, f32)) -> bool {
@@ -600,32 +699,56 @@ mod tests {
         for width in [720, 900] {
             let capsule_right = width - 8 - super::super::CONCEPT_TRAILING_WIDTH - 4 - 6;
             let star_left = capsule_right - STAR_WIDTH;
-            let field_right = star_left - 2;
+            let field_right = star_left;
             let field_left = 8 + 4 * TRAILING_WIDTH + 4 * 4 + 12;
             assert_eq!(
                 (field_right - field_left, star_left - field_right),
-                (width - 352, 2)
+                (width - 350, 0)
             );
         }
     }
 
     #[test]
-    fn all_independent_glyphs_have_a_real_transparent_exterior() {
+    fn bookmark_cap_continues_the_field_without_a_left_border() {
+        let palette = Palette {
+            text: 0xffe8_eaed,
+            field: 0xff1f_1f1f,
+            border: 0xff75_7575,
+            focus: None,
+            toolbar: 0xff35_363a,
+        };
+        let cap = |x, y| sample(Action::Bookmark, palette, false, (x, y));
+        assert_eq!(cap(0.5, 17.5), Some(palette.field));
+        assert_eq!(cap(0.5, 0.5), Some(palette.border));
+        assert_eq!(cap(0.5, 33.5), Some(palette.border));
+        assert_eq!(cap(27.5, 17.5), Some(palette.border));
+        assert_eq!(cap(27.5, 0.5), Some(palette.toolbar));
+        assert_eq!(cap(27.5, 33.5), Some(palette.toolbar));
+        assert_eq!(
+            sample(Action::Bookmark, palette, true, (0.5, 17.5)),
+            Some(palette.field)
+        );
+    }
+
+    #[test]
+    fn bookmark_uses_native_toolbar_outside_its_joined_cap() {
         let colors = Palette {
             text: 0xffee_eeef,
             field: 0xff20_2124,
-            hover: 0xff2b_2c30,
             border: 0xff3c_4043,
+            focus: None,
+            toolbar: 0xff35_363a,
         };
         for action in Action::ALL {
             for scale in [1, 2] {
                 let (w, h) = art_size(action);
                 let bytes = raster(action, colors, false, scale);
                 assert_eq!(bytes.len(), w * h * scale * scale * 4);
-                // The bookmark cap joins the adjacent editor on the left.
-                // Its outer, right corner must still be truly transparent.
-                assert_eq!(bytes[(w * scale - 1) * 4 + 3], 0);
-                if action != Action::Bookmark {
+                let corner = (w * scale - 1) * 4;
+                if action == Action::Bookmark {
+                    assert_eq!(&bytes[corner..corner + 4], &[0x35, 0x36, 0x3a, 255]);
+                } else {
+                    assert_eq!(bytes[corner + 3], 0);
                     assert_eq!(bytes[3], 0);
                 }
                 assert!(bytes.as_chunks::<4>().0.contains(&[0xee, 0xee, 0xef, 255]));

@@ -237,7 +237,7 @@ deck_ready() {
   result=$(timeout -k 1s 3s python3 "$deck_helper" "$window" 1000 one --concept-rail 2>/dev/null) || return 1
   [[ "$result" =~ ^([0-9]{2,3})\ [0-9]{3}$ ]] || return 1
   page_top="${BASH_REMATCH[1]}"
-  page_left=168  # Qualified by the actual adjacent rail/deck paint above.
+  page_left=252  # Qualified by the actual adjacent rail/deck paint above.
 }
 click() {
   focused && xdo mousemove --window "$window" "$1" "$2" && focused && xdo click 1

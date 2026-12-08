@@ -8,7 +8,8 @@ import sys
 BASE_A, BASE_B = 0x1D7358, 0x29689D
 KEY_A, KEY_B = 0xF9D65C, 0xEF72A7
 EXPECTED = {"initial": (BASE_A, BASE_B), "right": (BASE_A, KEY_B), "both": (KEY_A, KEY_B)}
-WIDTH, MARK, DECK_LEFT, RIGHT_ORIGIN = 1168, 12, 168, 504
+MARK, DECK_LEFT, RIGHT_ORIGIN = 12, 252, 504
+WIDTH = DECK_LEFT + 1000
 
 
 def markers_match(sample, edge, expected):

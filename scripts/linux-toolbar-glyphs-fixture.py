@@ -136,7 +136,7 @@ def exercise(binary, lib, base, frame, server, theme, ordinal):
             if not title(caption) or frame.bounds(xid) != (WIDTH, HEIGHT, 24):
                 return False
             if caption == "Start":
-                return (frame.pixel(xid, WIDTH, 167, 265) == H["RAIL"][theme]
+                return (frame.pixel(xid, WIDTH, 251, 265) == H["RAIL"][theme]
                         and frame.pixel(xid, WIDTH, 150, 48) == canvas)
             return frame.chrome(xid, WIDTH, theme)
 

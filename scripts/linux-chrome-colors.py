@@ -63,7 +63,7 @@ def counts(left, top, width, height):
 # Shared with the fixed-layout synthetic fixture in linux-smoke.sh.
 # The first concept layout gives the rail its own page-side boundary.
 CONCEPT_MIN_WIDTH = 720
-CONCEPT_RAIL_WIDTH = 168
+CONCEPT_RAIL_WIDTH = 252
 CONCEPT_LIGHT = (0xdee1e6, 0xffffff)
 CONCEPT_DARK = (0x1f1f23, 0x35363a)
 

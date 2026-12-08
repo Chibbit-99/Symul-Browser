@@ -6,7 +6,8 @@ import os
 import sys
 
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
-RAIL = 168
+RAIL = 252
+WIDE_CLIENTS = (1000 + RAIL, 920 + RAIL)
 RAIL_COLORS = (0xDEE1E6, 0x1F1F23)
 APPLY_RING = 0x0B57D0
 
@@ -25,7 +26,7 @@ def green_top(stripe, rail_columns):
 
 
 def preapply_rail(stripe, top, client_focus):
-    # Wide stripe is x160..175: the final four rail pixels are x164..167.
+    # The wide stripe straddles the seam; indexes 4..7 are its last rail pixels.
     rail_rows = [row[4:8] for row in stripe[top:top + 10]]
     if solid_rail([pixel for row in rail_rows for pixel in row]) is not None:
         return True
@@ -81,9 +82,9 @@ def main():
                               c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
             raise SystemExit("could not measure split fixture geometry")
         wide, tall = width.value, height.value
-        if wide not in (1168, 1088, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
+        if wide not in (*WIDE_CLIENTS, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
             raise SystemExit("unexpected split fixture geometry")
-        deck_left = RAIL if wide in (1168, 1088) else 0
+        deck_left = RAIL if wide in WIDE_CLIENTS else 0
         deck_width = wide - deck_left
         rail_columns = 4 if deck_left else 0
         stripe = (sample(deck_left - 8, 42, 16, 188)

@@ -111,7 +111,7 @@ count_fixture_requests() {
 count_fixture_requests
 probe="$(dirname "$0")/linux-split-geometry-paint.py"
 # Contract: keep the native deck widths, not the old pre-rail client widths.
-split_rail=168
+split_rail=252
 split_client_width() {
   case "$1" in
     1000|920) printf '%s\n' "$(($1 + split_rail))" ;;

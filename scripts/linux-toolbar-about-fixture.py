@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-STOCK = "1e35e45b40a5e59928a2d2faa1a5fa50276020d4"
+STOCK = "3ed8cada352f0a820e3789111664e93126e43760"
 
 PROBE = r'''
     if mode in ("about-idle", "about-hover", "about-absent", "about-pointer"):
