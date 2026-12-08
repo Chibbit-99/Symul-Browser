@@ -7,6 +7,7 @@ use std::{
 };
 
 use cef::*;
+use symul::launch::NewTabPage;
 use url::Url;
 
 #[cfg(target_os = "linux")]
@@ -105,6 +106,7 @@ impl ProcessLifetime {
             } else {
                 None
             }),
+            new_tab_choice: Cell::new(NewTabPage::Guide),
             bookmark_preview: if kind == OwnerKind::Primary {
                 self.pending_primary_bookmarks.take()
             } else {
@@ -169,6 +171,7 @@ pub(super) struct WindowOwner {
     marker: i32,
     kind: OwnerKind,
     home_override: RefCell<Option<Url>>,
+    new_tab_choice: Cell<NewTabPage>,
     bookmark_preview: Option<BookmarkPreview>,
     #[cfg(target_os = "linux")]
     bookmark_create: Option<BookmarkCreateFlow>,
@@ -229,6 +232,23 @@ impl WindowOwner {
             return false;
         };
         *value = destination;
+        true
+    }
+
+    pub(super) fn new_tab_page(&self, window: &Window) -> Option<NewTabPage> {
+        (self.is_normal()
+            && self.owns(window)
+            && !self.destroying.get()
+            && window.is_active() != 0
+            && window.is_closed() == 0)
+            .then(|| self.new_tab_choice.get())
+    }
+
+    pub(super) fn toggle_new_tab_page(&self, window: &Window, before: NewTabPage) -> bool {
+        if self.new_tab_page(window) != Some(before) {
+            return false;
+        }
+        self.new_tab_choice.set(before.toggled());
         true
     }
 

@@ -127,6 +127,52 @@ const WELCOME_HTML: &str = r#"<!doctype html>
 </html>"#;
 
 static WELCOME_ADDRESS: OnceLock<String> = OnceLock::new();
+static MINIMAL_NEW_TAB_ADDRESS: OnceLock<String> = OnceLock::new();
+
+const MINIMAL_NEW_TAB_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>New Tab</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { margin: 0; font: 1rem/1.5 system-ui, sans-serif; }
+  main { min-height: 100dvh; display: grid; place-items: center; text-align: center; }
+  h1 { margin: 0; }
+</style>
+</head>
+<body><main><div><h1>New Tab</h1><p>Type a web address in the bar above</p></div></main></body>
+</html>"#;
+
+/// The choice for explicit blank new tabs in one ordinary window.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum NewTabPage {
+    #[default]
+    Guide,
+    Minimal,
+}
+
+impl NewTabPage {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Guide => Self::Minimal,
+            Self::Minimal => Self::Guide,
+        }
+    }
+
+    /// Both destinations are fixed offline documents. This does not change
+    /// the startup, Home, or new-window destination.
+    pub fn address(self) -> &'static str {
+        match self {
+            Self::Guide => start_page(),
+            Self::Minimal => {
+                MINIMAL_NEW_TAB_ADDRESS.get_or_init(|| data_address(MINIMAL_NEW_TAB_HTML))
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LaunchError {
@@ -374,6 +420,27 @@ fn web_url(raw: &str) -> Result<Url, LaunchError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimal_new_tab_has_only_the_fixed_offline_document() {
+        let minimal = NewTabPage::Minimal.address();
+        assert_eq!(NewTabPage::default().address(), start_page());
+        assert_eq!(NewTabPage::Guide.toggled().toggled(), NewTabPage::Guide);
+        assert_ne!(minimal, start_page());
+        assert_eq!(minimal, data_address(MINIMAL_NEW_TAB_HTML));
+        for absent in ["<script", "<a ", "href=", "src=", "<form", "Quick start"] {
+            assert!(!MINIMAL_NEW_TAB_HTML.contains(absent));
+        }
+        for required in [
+            "<title>New Tab</title>",
+            "default-src 'none'",
+            "Type a web address",
+        ] {
+            assert!(MINIMAL_NEW_TAB_HTML.contains(required));
+        }
+        assert_eq!(destination([] as [&str; 0]).unwrap(), start_page());
+        assert_eq!(home_destination(Some(minimal)), Some(start_page()));
+    }
 
     #[test]
     fn start_page_is_static_without_an_explicit_destination() {

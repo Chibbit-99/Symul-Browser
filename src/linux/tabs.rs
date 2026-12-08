@@ -563,6 +563,7 @@ impl Tabs {
     pub(super) fn sync_toolbar(&self, window: &Window) {
         if let Some(menu) = self.menu() {
             menu.sync_home_settings(window);
+            menu.sync_new_tab_page(window);
         }
         let Some(services) = self.toolbar_services() else {
             return;
@@ -727,9 +728,12 @@ impl Tabs {
                 true
             }
             NEW_TAB => {
-                if let Ok(address) = symul::launch::destination([] as [&str; 0]) {
-                    let _ = self.open(window, &address);
-                }
+                let page = self
+                    .window_owner
+                    .get()
+                    .and_then(|owner| owner.new_tab_page(window))
+                    .unwrap_or_default();
+                let _ = self.open(window, page.address());
                 true
             }
             CLOSE_TAB => {
@@ -936,14 +940,14 @@ impl Tabs {
         self.app_menu.borrow().clone()
     }
 
-    pub(super) fn revoke_home_settings_on_close(&self, window: &Window) {
+    pub(super) fn revoke_settings_on_close(&self, window: &Window) {
         if self
             .window_owner
             .get()
             .is_some_and(|owner| owner.owns(window))
             && let Some(menu) = self.menu()
         {
-            menu.revoke_home_draft(window);
+            menu.revoke_settings_controls_for_close(window);
         }
     }
 
@@ -1734,6 +1738,56 @@ impl Tabs {
         let address = url::Url::parse(&CefString::from(&frame.url()).to_string()).ok()?;
         (matches!(address.scheme(), "http" | "https") && address.has_host())
             .then_some(PageWindowSource { tab, generation })
+    }
+
+    pub(super) fn new_tab_page_source(
+        &self,
+        window: &Window,
+    ) -> Option<(ToolbarReceipt, symul::launch::NewTabPage)> {
+        let (receipt, _) = self.toolbar_live(window)?;
+        let page = self.window_owner.get()?.new_tab_page(window)?;
+        Some((receipt, page))
+    }
+
+    pub(super) fn queue_new_tab_page(
+        self: &Rc<Self>,
+        window: &Window,
+        source: &Button,
+        expected: (ToolbarReceipt, symul::launch::NewTabPage),
+    ) {
+        let Some(menu) = self.menu() else { return };
+        if self.new_tab_page_source(window) != Some(expected)
+            || !menu.claim_new_tab_page(window, source, expected)
+        {
+            return;
+        }
+        let mut task = FinishNewTabPage::new(Rc::downgrade(self), source.clone(), expected);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            menu.unclaim_new_tab_page(window, source, expected);
+        }
+    }
+
+    fn finish_new_tab_page(
+        &self,
+        source: &Button,
+        expected: (ToolbarReceipt, symul::launch::NewTabPage),
+    ) {
+        let Some(window) = source.window() else {
+            return;
+        };
+        let Some(menu) = self.menu() else { return };
+        if !menu.owns_new_tab_page(&window, source, expected)
+            || self.new_tab_page_source(&window) != Some(expected)
+            || !menu.close(&window, true)
+            || menu.is_open()
+            || !app_menu::new_tab_page_fits(&window)
+            || self.new_tab_page_source(&window) != Some(expected)
+        {
+            return;
+        }
+        if let Some(owner) = self.window_owner.get() {
+            let _ = owner.toggle_new_tab_page(&window, expected.1);
+        }
     }
 
     pub(super) fn home_settings_source(&self, window: &Window) -> Option<(ToolbarReceipt, u64)> {
@@ -4041,6 +4095,24 @@ wrap_task! {
         fn execute(&self) {
             if let Some(tabs) = self.tabs.upgrade() {
                 tabs.finish_rail_close(self.id, &self.hit, self.receipt);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct FinishNewTabPage {
+        tabs: Weak<Tabs>,
+        source: Button,
+        expected: (ToolbarReceipt, symul::launch::NewTabPage),
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if currently_on(ThreadId::UI) != 0
+                && let Some(tabs) = self.tabs.upgrade()
+            {
+                tabs.finish_new_tab_page(&self.source, self.expected);
             }
         }
     }
