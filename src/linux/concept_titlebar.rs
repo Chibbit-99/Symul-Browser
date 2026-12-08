@@ -1,6 +1,8 @@
 //! Native wide titlebar presentation. The system frame stays in control of
 //! move, resize, minimize, maximize and normal close for all client widths.
 
+use std::{cell::Cell, rc::Rc};
+
 use cef::*;
 
 use super::appearance::ConceptColors;
@@ -10,6 +12,21 @@ const TITLEBAR_ID: i32 = 925;
 const TITLE_HEIGHT: i32 = 36;
 const CONTROL_HEIGHT: i32 = 28;
 const BRAND_WIDTH: i32 = 120;
+pub(super) const COUNT_BADGE_SIZE: i32 = 20;
+
+// Symmetric inset bands round the accent without changing the native
+// button's size, centered text, or full rectangular pointer target.
+const COUNT_BADGE_BANDS: [(i32, i32, i32); 9] = [
+    (0, 1, 5),
+    (1, 1, 3),
+    (2, 1, 2),
+    (3, 2, 1),
+    (5, 10, 0),
+    (15, 2, 1),
+    (17, 1, 2),
+    (18, 1, 3),
+    (19, 1, 5),
+];
 
 // User-owned icon from the UI concept: 2cc77f4493d775b01f43990912dafc0c7c4cd3fe,
 // source blob 6676a3bea311402da2a35035f0e78824b150c571. These are only
@@ -137,7 +154,71 @@ pub(super) struct Titlebar {
     brand: LabelButton,
     card: Panel,
     title: LabelButton,
-    count: LabelButton,
+    count: Rc<CountBadge>,
+    count_slot: Panel,
+}
+
+struct CountBadge {
+    button: LabelButton,
+    bands: Vec<(Panel, Rect)>,
+    colors: Cell<Option<ConceptColors>>,
+}
+
+impl CountBadge {
+    fn new(button: LabelButton) -> Option<Rc<Self>> {
+        let mut bands = Vec::with_capacity(COUNT_BADGE_BANDS.len());
+        for (y, height, inset) in COUNT_BADGE_BANDS {
+            let band = panel_create(None)?;
+            band.set_focusable(0);
+            band.set_enabled(0);
+            bands.push((
+                band,
+                Rect {
+                    x: inset,
+                    y,
+                    width: COUNT_BADGE_SIZE - 2 * inset,
+                    height,
+                },
+            ));
+        }
+        Some(Rc::new(Self {
+            button,
+            bands,
+            colors: Cell::new(None),
+        }))
+    }
+
+    fn attach(&self, slot: &Panel) {
+        for (band, bounds) in &self.bands {
+            slot.add_child_view(Some(&mut View::from(band)));
+            band.set_bounds(Some(bounds));
+        }
+        self.button.set_background_color(0);
+        // The original native action sits above every paint-only band.
+        slot.add_child_view(Some(&mut View::from(&self.button)));
+    }
+
+    fn restore_bounds(&self) {
+        for (band, bounds) in &self.bands {
+            let actual = band.bounds();
+            if (actual.x, actual.y, actual.width, actual.height)
+                != (bounds.x, bounds.y, bounds.width, bounds.height)
+            {
+                band.set_bounds(Some(bounds));
+            }
+        }
+    }
+
+    fn paint(&self, slot: &View) {
+        if let Some(colors) = self.colors.get() {
+            slot.set_background_color(colors.border);
+            for (band, _) in &self.bands {
+                band.set_background_color(colors.accent);
+            }
+            self.button.set_background_color(0);
+            self.button.set_enabled_text_colors(colors.badge_text);
+        }
+    }
 }
 
 pub(super) fn is_wide(width: i32) -> bool {
@@ -215,7 +296,11 @@ impl Titlebar {
             ..BoxLayoutSettings::default()
         }))?;
         card.add_child_view(Some(&mut View::from(&title)));
-        card.add_child_view(Some(&mut View::from(&count)));
+        let count = CountBadge::new(count)?;
+        let mut count_delegate = CountBadgeSlot::new(count.clone());
+        let count_slot = panel_create(Some(&mut count_delegate))?;
+        count.attach(&count_slot);
+        card.add_child_view(Some(&mut View::from(&count_slot)));
         panel.add_child_view(Some(&mut View::from(&card)));
         panel.set_visible(0);
         Some(Self {
@@ -224,6 +309,7 @@ impl Titlebar {
             card,
             title,
             count,
+            count_slot,
         })
     }
 
@@ -238,12 +324,42 @@ impl Titlebar {
         self.card.set_background_color(colors.border);
         self.title.set_background_color(colors.titlebar);
         self.title.set_enabled_text_colors(colors.text);
-        self.count.set_background_color(colors.accent);
-        self.count.set_enabled_text_colors(colors.badge_text);
+        self.count.colors.set(Some(colors));
+        self.count.paint(&View::from(&self.count_slot));
         if (self.panel.is_visible() != 0) != show {
             self.panel.set_visible(i32::from(show));
         }
     }
+}
+
+wrap_panel_delegate! {
+    struct CountBadgeSlot {
+        count: Rc<CountBadge>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: COUNT_BADGE_SIZE, height: COUNT_BADGE_SIZE }
+        }
+
+        fn on_layout_changed(&self, _view: Option<&mut View>, new_bounds: Option<&Rect>) {
+            if new_bounds.is_some_and(|bounds|
+                bounds.width == COUNT_BADGE_SIZE && bounds.height == COUNT_BADGE_SIZE)
+            {
+                // CEF's FillLayout also lays out the passive paint children.
+                // Re-inset them without changing the topmost button's bounds.
+                self.count.restore_bounds();
+            }
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                self.count.paint(view);
+            }
+        }
+    }
+
+    impl PanelDelegate {}
 }
 
 wrap_panel_delegate! {
@@ -271,6 +387,24 @@ wrap_button_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounded_badge_preserves_the_native_size_and_center() {
+        let mut next_y = 0;
+        let mut area = 0;
+        for (index, (y, height, inset)) in COUNT_BADGE_BANDS.into_iter().enumerate() {
+            assert_eq!(y, next_y);
+            next_y += height;
+            area += height * (COUNT_BADGE_SIZE - 2 * inset);
+            assert!(inset >= 0 && 2 * inset < COUNT_BADGE_SIZE);
+            let mirrored = COUNT_BADGE_BANDS[COUNT_BADGE_BANDS.len() - 1 - index];
+            assert_eq!(mirrored, (COUNT_BADGE_SIZE - y - height, height, inset));
+        }
+        assert_eq!(next_y, 20);
+        assert_eq!(area, 352);
+        assert_eq!(COUNT_BADGE_BANDS[0].2, 5);
+        assert_eq!(COUNT_BADGE_BANDS[4].2, 0);
+    }
 
     #[test]
     fn wide_concept_leaves_the_narrow_responsive_path_available() {
