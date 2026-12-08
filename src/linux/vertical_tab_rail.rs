@@ -175,7 +175,8 @@ impl RowChrome {
         let select = self.select_state.get();
         self.rim.fill(style.rim(select));
         self.center.fill(style.center(select));
-        self.close_pill.fill(style.close_fill(self.close_state.get()));
+        self.close_pill
+            .fill(style.close_fill(self.close_state.get()));
     }
 }
 
