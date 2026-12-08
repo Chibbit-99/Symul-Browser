@@ -27,7 +27,11 @@ def insert_once(source, anchor, code):
 # The card's middle band spans x8..159; at x16 the native image slot starts.
 # Keep all 48 pixels of each fill probe inside the inset blank strip. The
 # unchanged stock hover/Close pointer locations are deliberately independent.
-FILL_PROBES = (
+STOCK_REFINEMENTS = (
+    ("LIGHT = (0xDEE1E6, 0xFFFFFF, 0xCFD3DA, 0xDADCE0)",
+     "LIGHT = (0xDEE1E6, 0xE6E8EC, 0xCFD3DA, 0xDADCE0)"),
+    ("DARK = (0x1F1F23, 0x35363A, 0x2B2C30, 0x3C4043)",
+     "DARK = (0x1F1F23, 0x1F1F23, 0x2B2C30, 0x3C4043)"),
     ("ALPHA = (104, 102, 8, 8)", "ALPHA = (10, 102, 6, 8)"),
     ("BETA = (104, 138, 8, 8)", "BETA = (10, 138, 6, 8)"),
     ("((105, 106), (105, 142),", "((12, 106), (12, 142),"),
@@ -35,11 +39,29 @@ FILL_PROBES = (
 
 
 MEASURE = r'''
-def _concept_face(rows, outside, inside):
-    return (all(p == outside for p in rows[0][:5] + rows[0][-5:]
-                + rows[31][:5] + rows[31][-5:])
-            and all(p == inside for p in rows[0][7:145] + rows[31][7:145]
-                    + [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]]))
+def _card_spans(rows):
+    return (
+        rows[0][:5] + rows[0][-5:] + rows[31][:5] + rows[31][-5:],
+        rows[0][7:145] + rows[31][7:145]
+        + [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]],
+        rows[1][7:145] + rows[30][7:145]
+        + [rows[9][1], rows[9][-2], rows[22][1], rows[22][-2]],
+    )
+
+
+def _concept_face(rows, outside, inside, rim):
+    return all(all(p == color for p in span)
+               for span, color in zip(_card_spans(rows), (outside, rim, inside)))
+
+
+def _mark_strength(frame, xid, top, background):
+    rows = frame.capture(xid, WIDTH, 16, top + 7, 16, 18)
+    def channels(pixel):
+        return ((pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255)
+
+    colors = channels(background)
+    return max(max(abs(a - b) for a, b in zip(channels(p), colors))
+               for row in rows for p in row)
 
 
 def _mark_ink(rows, background):
@@ -92,14 +114,11 @@ def _concept_title(frame, xid, top, wanted, theme):
     return _concept_tokens(frame, xid, top, theme) == wanted
 
 
-def _report_face(frame, xid, canvas, selected):
+def _report_face(frame, xid, canvas, selected, rim):
     rows = frame.capture(xid, WIDTH, 8, 127, 152, 32)
-    spans = (rows[0][:5], rows[0][-5:], rows[31][:5], rows[31][-5:],
-             rows[0][7:145], rows[31][7:145],
-             [rows[9][0], rows[9][-1], rows[22][0], rows[22][-1]])
-    # Counts for each expected exterior corner and fill span; no image data.
-    return tuple(sum(p == c for p in span) for span, c in zip(
-        spans, (canvas,) * 4 + (selected,) * 3))
+    # Counts for exterior, outline and core; neither image nor title data.
+    return tuple(sum(p == color for p in span) for span, color in zip(
+        _card_spans(rows), (canvas, rim, selected)))
 
 
 def _report_mark(frame, xid, top, background):
@@ -140,7 +159,7 @@ def _probe(call):
         return "ERROR"
 
 
-def _report_visual_failure(frame, xid, theme, authorized, canvas, selected):
+def _report_visual_failure(frame, xid, theme, authorized, canvas, selected, rim):
     # Require an unchanged exact synthetic owner; never print raw OCR or pixels.
     if _probe(authorized) is not True:
         print("Rail visual diagnostics withheld: exact owned synthetic frame unavailable.",
@@ -149,9 +168,9 @@ def _report_visual_failure(frame, xid, theme, authorized, canvas, selected):
     def title_report(top, wanted):
         return _title_class(_concept_tokens(frame, xid, top, theme), wanted)
 
-    print("Rail visual diagnostics (corner/face counts; mark count, box, hollow rows,"
+    print("Rail visual diagnostics (corner/rim/core counts; mark count, box, hollow rows,"
           " matching x origins; title class, word count): "
-          f"face={_probe(lambda: _report_face(frame, xid, canvas, selected))} "
+          f"face={_probe(lambda: _report_face(frame, xid, canvas, selected, rim))} "
           f"alpha_mark={_probe(lambda: _report_mark(frame, xid, 91, canvas))} "
           f"beta_mark={_probe(lambda: _report_mark(frame, xid, 127, selected))} "
           f"alpha_title={_probe(lambda: title_report(91, ('alpha', 'page')))} "
@@ -162,14 +181,20 @@ def _report_visual_failure(frame, xid, theme, authorized, canvas, selected):
 '''
 
 IDLE = r'''
-        def shaped_tab(top, fill):
-            return _concept_face(frame.capture(xid, WIDTH, 8, top, 152, 32), canvas, fill)
+        def shaped_tab(top, fill, rim):
+            return _concept_face(frame.capture(xid, WIDTH, 8, top, 152, 32),
+                                 canvas, fill, rim)
+
+        def active_mark(top, other_top):
+            return (_mark_strength(frame, xid, top, selected)
+                    >= _mark_strength(frame, xid, other_top, canvas) + 24)
 
         def readable():
             return (title("Beta Page") and frame.chrome(xid, WIDTH, theme)
-                    and shaped_tab(127, selected)
+                    and shaped_tab(127, selected, close_hover)
                     and _concept_mark(frame, xid, 91, canvas)
                     and _concept_mark(frame, xid, 127, selected)
+                    and active_mark(127, 91)
                     and _concept_title(frame, xid, 91, ("alpha", "page"), theme)
                     and _concept_title(frame, xid, 127, ("beta", "page"), theme))
 
@@ -182,7 +207,7 @@ IDLE = r'''
                     lambda: (title("Beta Page")
                              and frame.bounds(xid) == (WIDTH, HEIGHT, 24)
                              and frame.chrome(xid, WIDTH, theme)),
-                    canvas, selected,
+                    canvas, selected, close_hover,
                 )
                 raise
 
@@ -193,7 +218,19 @@ IDLE = r'''
 
 HOVER = r'''
         PHASE = f"{theme}: quiet exterior preserves the hovered card shape"
-        wait(lambda: title("Beta Page") and shaped_tab(91, hover) and shaped_tab(127, selected))
+        wait(lambda: title("Beta Page") and shaped_tab(91, hover, hover)
+             and shaped_tab(127, selected, close_hover))
+        traffic()
+'''
+
+ACTIVE_HOVER = r'''
+        PHASE = f"{theme}: hovered active plate retains its separate outline"
+        move(105, 142)
+        paint("Beta Page", canvas, hover, hover, canvas)
+        wait(lambda: title("Beta Page") and shaped_tab(127, hover, close_hover))
+        move(420, 338)
+        paint("Beta Page", canvas, selected, selected, canvas)
+        wait(readable)
         traffic()
 '''
 
@@ -208,8 +245,11 @@ RESIZE = r'''
 
 CLOSE = r'''
         PHASE = f"{theme}: actual tab selection and physical owned Close"
+        wait(lambda: title("Alpha Page") and shaped_tab(91, selected, close_hover)
+             and active_mark(91, 127))
         keys("ctrl+Tab")
         paint("Beta Page", canvas, selected, selected, canvas)
+        wait(readable)
         move(152, 145)
         paint("Beta Page", canvas, selected, close_hover, canvas)
         if not title("Beta Page") or not POINTER_IS_ON(frame, xid, (152, 145)):
@@ -217,21 +257,22 @@ CLOSE = r'''
         deliver(xid, proc.pid, "click", "1")
         move(420, 338)
         paint("Alpha Page", selected, canvas, canvas, selected)
-        wait(lambda: title("Alpha Page") and shaped_tab(91, selected)
+        wait(lambda: title("Alpha Page") and shaped_tab(91, selected, close_hover)
              and matches((8, 127, 152, 32), canvas))
         traffic()
 '''
 
 
 def harness(stock):
-    for before, after in FILL_PROBES:
+    for before, after in STOCK_REFINEMENTS:
         if stock.count(before) != 1:
-            raise RuntimeError("missing exact native rail fill probe")
+            raise RuntimeError("missing exact stock palette or fill probe")
         stock = stock.replace(before, after)
     for anchor, content in (
         ("def exercise(", MEASURE),
         ('        PHASE = f"{theme}: Alpha hover, Beta remains active"', IDLE),
         ('        PHASE = f"{theme}: clear inactive hover by moving into content"', HOVER),
+        ('        PHASE = f"{theme}: Beta Close hover repaints only that control"', ACTIVE_HOVER),
         ('        PHASE = f"{theme}: prior page remains selectable without a reload"', RESIZE),
         ('        PHASE = f"{theme}: normal close of the exact live window"', CLOSE),
     ):
@@ -254,7 +295,7 @@ def main(argv):
     except (AssertionError, KeyError, OSError, ValueError, RuntimeError,
             subprocess.SubprocessError) as error:
         sys.exit(f"Could not prove native concept rail ({scope['PHASE']}; {type(error).__name__}).")
-    print("Concept rail: real rounded faces, visible labels, exact owned Close and viewport seam.")
+    print("Concept rail: exact outlined selection, real active mark, hover, Close and viewport seam.")
 
 
 if __name__ == "__main__":
