@@ -24,6 +24,10 @@ const PANEL: i32 = 9021;
 const START: i32 = 9022;
 const STOP: i32 = 9023;
 const DONE: i32 = 9024;
+const PAUSE: i32 = 9025;
+const RESUME: i32 = 9026;
+const STATUS_WIDTH: i32 = 188;
+const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
 const SAMPLE_MS: i64 = 1000;
 
@@ -126,7 +130,10 @@ pub(super) struct FocusPanel {
     wake: WakeQueue,
     panel: Panel,
     status: LabelButton,
+    status_width: Rc<Cell<i32>>,
     start: LabelButton,
+    pause: LabelButton,
+    resume: LabelButton,
     stop: LabelButton,
     done: LabelButton,
     appearance: ChromeAppearance,
@@ -154,7 +161,8 @@ impl FocusPanel {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
-        let mut status_delegate = TimerStatus::new();
+        let status_width = Rc::new(Cell::new(STATUS_WIDTH));
+        let mut status_delegate = TimerStatus::new(Rc::clone(&status_width));
         let status = label_button_create(
             Some(&mut status_delegate),
             Some(&CefString::from("Focus timer")),
@@ -170,6 +178,24 @@ impl FocusPanel {
             "Start a 25-minute focus timer",
             65,
         )?;
+        let pause = control(
+            &tabs,
+            Action::Pause,
+            PAUSE,
+            "Pause",
+            "Pause the focus timer",
+            65,
+        )?;
+        let resume = control(
+            &tabs,
+            Action::Resume,
+            RESUME,
+            "Resume",
+            "Resume the focus timer",
+            65,
+        )?;
+        pause.set_visible(0);
+        resume.set_visible(0);
         let stop = control(
             &tabs,
             Action::Stop,
@@ -186,7 +212,7 @@ impl FocusPanel {
             "Hide the focus timer",
             65,
         )?;
-        for button in [&status, &start, &stop, &done] {
+        for button in [&status, &start, &pause, &resume, &stop, &done] {
             panel.add_child_view(Some(&mut View::from(button)));
         }
         panel.set_visible(0);
@@ -199,7 +225,10 @@ impl FocusPanel {
             wake: WakeQueue::default(),
             panel,
             status,
+            status_width,
             start,
+            pause,
+            resume,
             stop,
             done,
             appearance,
@@ -257,7 +286,7 @@ impl FocusPanel {
         };
         self.presentation.set(presentation);
         self.panel.set_visible(1);
-        if !self.sample_and_paint() {
+        if !self.sample_and_paint(window) {
             self.hide(window);
             return false;
         }
@@ -277,9 +306,16 @@ impl FocusPanel {
     }
 
     pub(super) fn has_command_focus(&self) -> bool {
-        [&self.start, &self.stop, &self.done]
-            .iter()
-            .any(|control| control.has_focus() != 0)
+        [
+            &self.status,
+            &self.start,
+            &self.pause,
+            &self.resume,
+            &self.stop,
+            &self.done,
+        ]
+        .iter()
+        .any(|control| control.has_focus() != 0)
     }
 
     pub(super) fn hide(&self, window: &Window) -> bool {
@@ -305,6 +341,8 @@ impl FocusPanel {
     fn invoke(&self, tabs: &Tabs, window: &Window, pressed: &Button, action: Action) -> bool {
         let expected = match action {
             Action::Start => &self.start,
+            Action::Pause => &self.pause,
+            Action::Resume => &self.resume,
             Action::Stop => &self.stop,
             Action::Done => &self.done,
             Action::Menu => return false,
@@ -326,24 +364,30 @@ impl FocusPanel {
         let now = self.origin.elapsed();
         {
             let mut timer = self.model.borrow_mut();
-            let changed = if action == Action::Start {
-                timer.start(receipt, now)
-            } else {
-                timer.stop(receipt, now)
+            let changed = match action {
+                Action::Start => timer.start(receipt, now),
+                Action::Pause => timer.pause(receipt, now),
+                Action::Resume => timer.resume(receipt, now),
+                Action::Stop => timer.stop(receipt, now),
+                Action::Done | Action::Menu => return false,
             };
             if changed.is_err() {
                 return false;
             }
         }
-        self.paint();
+        self.paint(window);
         if self.can_update(tabs, window) {
-            self.focus_command();
+            // Pause and Resume stay attached and keep their own focus. A
+            // repeat must not become the opposite action (or Stop).
+            if matches!(action, Action::Start | Action::Stop) {
+                self.focus_command();
+            }
             self.arm();
         }
         false
     }
 
-    fn sample_and_paint(&self) -> bool {
+    fn sample_and_paint(&self, window: &Window) -> bool {
         {
             let mut timer = self.model.borrow_mut();
             let receipt = timer.view().receipt;
@@ -351,30 +395,87 @@ impl FocusPanel {
                 return false;
             }
         }
-        self.paint();
+        self.paint(window);
         true
     }
 
-    fn paint(&self) {
+    fn paint(&self, window: &Window) {
         let view = self.model.borrow().view();
-        let caption = CefString::from(caption(view.state).as_str());
-        self.status.set_text(Some(&caption));
-        self.status.set_accessible_name(Some(&caption));
-        self.start
-            .set_enabled(i32::from(!matches!(view.state, State::Running { .. })));
-        self.stop.set_enabled(i32::from(view.state != State::Ready));
-        self.appearance.apply_tab_strip(&self.panel);
-        for control in [&self.status, &self.start, &self.stop, &self.done] {
-            self.appearance.apply_tab(control, false);
+        let running = matches!(view.state, State::Running { .. });
+        let paused = matches!(view.state, State::Paused { .. });
+        let mut active_layout = running || paused;
+        if !active_layout && (self.pause.has_focus() != 0 || self.resume.has_focus() != 0) {
+            // At natural expiry, retire the focused action only after moving
+            // to a non-command control. Held Return cannot restart the timer.
+            self.status.set_enabled(1);
+            self.status.set_focusable(1);
+            self.status.request_focus();
+            if self.status.has_focus() == 0 {
+                self.status.set_focusable(0);
+                self.status.set_enabled(0);
+                // Keep each inactive action inert until a new presentation.
+                active_layout = true;
+            }
         }
-        let foreground = if ((self.panel.background_color() >> 16) & 0xff) >= 128 {
-            0xff252138
+        let layout_changed = (self.pause.is_visible() != 0) != active_layout;
+        if layout_changed {
+            self.status_width.set(if active_layout {
+                ACTIVE_STATUS_WIDTH
+            } else {
+                STATUS_WIDTH
+            });
+            self.status.invalidate_layout();
+            self.start.set_visible(i32::from(!active_layout));
+            self.pause.set_visible(i32::from(active_layout));
+            self.resume.set_visible(i32::from(active_layout));
+        }
+        let caption = caption(view.state, active_layout);
+        self.status
+            .set_text(Some(&CefString::from(caption.as_str())));
+        let name = if active_layout {
+            format!("Focus timer: {caption}")
         } else {
-            0xfff3effe
+            caption
         };
         self.status
+            .set_accessible_name(Some(&CefString::from(name.as_str())));
+        self.start.set_enabled(i32::from(!active_layout));
+        self.stop.set_enabled(i32::from(view.state != State::Ready));
+        self.appearance.apply_tab_strip(&self.panel);
+        for control in [
+            &self.status,
+            &self.start,
+            &self.pause,
+            &self.resume,
+            &self.stop,
+            &self.done,
+        ] {
+            self.appearance.apply_tab(control, false);
+        }
+        let light = ((self.panel.background_color() >> 16) & 0xff) >= 128;
+        let foreground = if light { 0xff252138 } else { 0xfff3effe };
+        let inactive = if light { 0xff5b5369 } else { 0xffb6aec4 };
+        self.status
             .set_text_color(ButtonState::DISABLED, foreground);
+        self.status.set_enabled_text_colors(foreground);
+        present_progress_action(
+            &self.pause,
+            "Pause",
+            running,
+            if paused { "Paused" } else { "Ended" },
+            inactive,
+        );
+        present_progress_action(
+            &self.resume,
+            "Resume",
+            paused,
+            if running { "Running" } else { "Ended" },
+            inactive,
+        );
         self.shown.set(Some(view.receipt));
+        if layout_changed {
+            window.layout();
+        }
     }
 
     fn focus_command(&self) {
@@ -415,7 +516,7 @@ impl FocusPanel {
         let state = self.model.borrow().view().receipt;
         if pulse.presentation == self.presentation.get()
             && pulse.state == state
-            && !self.sample_and_paint()
+            && !self.sample_and_paint(&window)
         {
             self.hide(&window);
             return;
@@ -428,22 +529,48 @@ impl FocusPanel {
     }
 }
 
-fn caption(state: State) -> String {
+fn caption(state: State, active_layout: bool) -> String {
     match state {
         State::Ready => "Focus timer: 25:00 ready".into(),
-        State::Running { remaining_seconds } => format!(
-            "Focus timer: {:02}:{:02} left",
-            remaining_seconds / 60,
-            remaining_seconds % 60
-        ),
+        State::Running { remaining_seconds } => clock_caption(remaining_seconds, "left"),
+        State::Paused { remaining_seconds } => clock_caption(remaining_seconds, "paused"),
+        State::Finished if active_layout => "Finished".into(),
         State::Finished => "Focus timer: Finished".into(),
     }
+}
+
+fn clock_caption(seconds: u64, state: &str) -> String {
+    format!("{:02}:{:02} {state}", seconds / 60, seconds % 60)
+}
+
+fn present_progress_action(
+    button: &LabelButton,
+    action: &str,
+    available: bool,
+    inactive_label: &str,
+    inactive: u32,
+) {
+    // Do not set native disabled: that can move focus to the opposite action
+    // while its predecessor is held. An unavailable button is a fixed no-op.
+    let name = if available {
+        format!("{action} the focus timer")
+    } else {
+        button.set_enabled_text_colors(inactive);
+        format!("{action} unavailable in the current timer state")
+    };
+    let label = CefString::from(if available { action } else { inactive_label });
+    button.set_text(Some(&label));
+    let name = CefString::from(name.as_str());
+    button.set_accessible_name(Some(&name));
+    button.set_tooltip_text(Some(&name));
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Action {
     Menu,
     Start,
+    Pause,
+    Resume,
     Stop,
     Done,
 }
@@ -493,11 +620,20 @@ fn control(
 }
 
 wrap_button_delegate! {
-    struct TimerStatus {}
+    struct TimerStatus {
+        width: Rc<Cell<i32>>,
+    }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 188, height: ROW_HEIGHT }
+            Size { width: self.width.get(), height: ROW_HEIGHT }
+        }
+
+        fn on_blur(&self, view: Option<&mut View>) {
+            if let Some(view) = view {
+                view.set_focusable(0);
+                view.set_enabled(0);
+            }
         }
     }
     impl ButtonDelegate {}
@@ -569,14 +705,27 @@ mod tests {
         for width in [432, 455, 456, 560] {
             assert!(fits_width(width));
         }
-        assert_eq!(caption(State::Ready), "Focus timer: 25:00 ready");
+        assert_eq!(caption(State::Ready, false), "Focus timer: 25:00 ready");
+        assert_eq!(STATUS_WIDTH + 6 + 65, ACTIVE_STATUS_WIDTH + 6 + 65 + 6 + 65);
         assert_eq!(
-            caption(State::Running {
-                remaining_seconds: 1499
-            }),
-            "Focus timer: 24:59 left"
+            caption(
+                State::Running {
+                    remaining_seconds: 1499
+                },
+                true
+            ),
+            "24:59 left"
         );
-        assert_eq!(caption(State::Finished), "Focus timer: Finished");
+        assert_eq!(
+            caption(
+                State::Paused {
+                    remaining_seconds: 1499
+                },
+                true
+            ),
+            "24:59 paused"
+        );
+        assert_eq!(caption(State::Finished, false), "Focus timer: Finished");
     }
 
     #[test]

@@ -441,9 +441,18 @@ try:
                 if mode == "parked-ready" and local_pointer() != (48, 420):
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
-            elif mode == "running":
-                actual, _ = caption(pixels(9, top, 186, 28), 9, top)
-                token = re.fullmatch(r"focustimer([0-9]{2})([0-9]{2})[a-z]+", actual)
+            elif mode in ("running", "paused"):
+                # Same 38px row and fixed Stop/Done slots. The active clock now
+                # uses a narrower, independently bounded caption.
+                actual, _ = caption(pixels(9, top, 115, 28), 9, top)
+                if mode == "running":
+                    # Numeric OCR keeps its previous suffix tolerance. The
+                    # independently painted Pause button proves active mode.
+                    expect_label(132, top, 63, 28, "pause")
+                    token = re.fullmatch(r"([0-9]{2})([0-9]{2})[a-z]+", actual)
+                else:
+                    expect_label(203, top, 63, 28, "resume")
+                    token = re.fullmatch(r"([0-9]{2})([0-9]{2})paused", actual)
                 if not token:
                     raise SystemExit(f"expected measured digits in the timer status, saw {actual}")
                 minutes, seconds = map(int, token.groups())
@@ -454,6 +463,10 @@ try:
                 print(*expect_label(203, top, 63, 28, "start"))
             elif mode == "stop":
                 print(*expect_label(274, top, 58, 28, "stop"))
+            elif mode == "pause":
+                print(*expect_label(132, top, 63, 28, "pause"))
+            elif mode == "resume":
+                print(*expect_label(203, top, 63, 28, "resume"))
             elif mode == "done":
                 print(*expect_label(340, top, 63, 28, "done"))
             else:
@@ -509,6 +522,14 @@ clock_close_enough() {
     (( got <= $2 && got >= $2-30 )) || return 1
   clock_seconds=$got
 }
+paused_at() {
+  local got
+  got=$(probe "$1" 432 "$base" paused) &&
+    [[ "$got" =~ ^[0-9]{3,4}$ ]] && (( got <= $2 && got >= $2-40 )) || return 1
+  paused_seconds=$got
+}
+paused_is() { [[ "$(probe "$1" 432 "$base" paused)" == "$2" ]]; }
+repeat_return() { at "$1" && xdo key --clearmodifiers --repeat 4 --delay 55 Return && at "$1"; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
@@ -570,6 +591,38 @@ xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
   wait_for 12 clock_below "$primary" "$before_resize" ||
   fail 'A stale compact coordinate could act, or resized countdown did not continue independently.'
 
+phase='painted Pause freezes the owned timer and repeated activation is inert'
+# The existing reopen focuses Stop. Go back across distinct fixed Resume
+# and Pause controls; confirm the initial action via its own painted caption.
+clock_close_enough "$primary" "$before_resize" &&
+  wait_for 8 hit_label "$primary" 432 pause &&
+  key "$primary" shift+Tab && key "$primary" shift+Tab &&
+  repeat_return "$primary" && wait_for 8 paused_at "$primary" "$clock_seconds" &&
+  wait_for 8 hit_label "$primary" 432 resume ||
+  fail 'Keyboard Pause did not freeze the current timer, or repeated Return was redirected.'
+frozen=$paused_seconds
+for _ in {1..3}; do
+  sleep 0.9
+  paused_is "$primary" "$frozen" || fail 'The frozen clock did not survive its retired pulse.'
+done
+repeat_return "$primary" && paused_is "$primary" "$frozen" ||
+  fail 'Repeated activation landed on Resume or Stop.'
+
+phase='a separate owned window stays ready; reopening preserves the paused clock'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  wait_for 8 hit_label "$secondary" 432 done &&
+  point "$secondary" "$target_x" "$target_y" && wait_for 8 closed "$secondary" 432 &&
+  front "$primary" && wait_for 8 closed "$primary" 432 && open_timer "$primary" &&
+  wait_for 8 paused_is "$primary" "$frozen" && requests_are '/primary' ||
+  fail 'Pause was shared with the other window, or lost while the panel was hidden.'
+
+phase='painted Resume continues the same remainder without an automatic opposite action'
+wait_for 8 hit_label "$primary" 432 resume &&
+  key "$primary" shift+Tab && repeat_return "$primary" &&
+  wait_for 12 clock_below "$primary" "$frozen" &&
+  wait_for 8 hit_label "$primary" 432 pause && requests_are '/primary' ||
+  fail 'Keyboard Resume did not continue the same timer, or repeated Return changed its state.'
+
 phase='pointer Stop resets the timer and a retired repaint never revives it'
 wait_for 8 hit_label "$primary" 432 stop && point "$primary" "$target_x" "$target_y" ||
   fail 'Could not physically press Stop in the owned timer panel.'
@@ -600,4 +653,4 @@ front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
 wait "$browser"
 browser=''
 requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
-echo 'Native Focus timer respected 432/431px ownership, real time, Start/Stop and stale revocation, independent windows, and the unchanged one-request ledger.'
+echo 'Native Focus timer respected 432/431px ownership, real time, Start/Stop, frozen Pause and independent Resume, and stale revocation, independent windows, and the unchanged one-request ledger.'
