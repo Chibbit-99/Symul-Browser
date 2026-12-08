@@ -11,6 +11,10 @@ use symul_chrome::{Chrome, TabId};
 use super::{native_deck, native_window_lifetime as ownership};
 use ownership::{BrowserTicket, Shutdown, WindowId, WindowLifetime};
 
+// This candidate admits exactly one primary window. Its marker is issued
+// by WindowLifetime; deck lookup must not reuse that positive marker.
+const CONTENT_DECK_ID: i32 = 10_001;
+
 struct Tab {
     id: TabId,
     ticket: BrowserTicket,
@@ -30,6 +34,7 @@ struct State {
 pub(crate) struct Session {
     state: RefCell<State>,
     completed: Cell<Option<Shutdown>>,
+    close_sweep: Cell<bool>,
     destinations: [String; 2],
 }
 
@@ -45,6 +50,12 @@ fn ui_thread() {
 }
 
 impl Session {
+    /// Snapshot of this session's single reducer-issued drain receipt. An
+    /// initialized host may only consume it after returning to its loop owner.
+    pub(crate) fn shutdown_receipt(&self) -> Option<Shutdown> {
+        self.completed.get()
+    }
+
     fn observe_drain(&self) {
         let receipt = {
             let mut state = self.state.borrow_mut();
@@ -54,10 +65,21 @@ impl Session {
             state.lifetime.take_shutdown()
         };
         if let Some(receipt) = receipt {
-            if self.completed.replace(Some(receipt)).is_some() {
+            if self.shutdown_receipt().is_some() {
                 invariant();
             }
+            self.completed.set(Some(receipt));
             quit_message_loop();
+        }
+    }
+
+    // Both callers are before browser-view attachment. The pinned CEF Views
+    // API does not create the native browser until attachment; a pending or
+    // bound view on/after that stack is never rolled back here.
+    fn abort_unattached_tab(&self, id: TabId, ticket: BrowserTicket) {
+        let mut state = self.state.borrow_mut();
+        if !state.lifetime.browser_create_aborted(ticket) || !state.tabs.close_tab(id) {
+            invariant();
         }
     }
 
@@ -79,7 +101,12 @@ impl Session {
                     "Second tab"
                 })
                 .ok_or(())?;
-            let ticket = state.lifetime.reserve_browser(owner).ok_or(())?;
+            let Some(ticket) = state.lifetime.reserve_browser(owner) else {
+                if !state.tabs.close_tab(id) {
+                    invariant();
+                }
+                return Err(());
+            };
             (id, ticket)
         };
         let mut button_handler = ChooseTab::new(Rc::downgrade(self), id);
@@ -91,14 +118,7 @@ impl Session {
         });
         let mut view_delegate = TabView::new();
         let Some(button) = label_button_create(Some(&mut button_handler), Some(&caption)) else {
-            if !self
-                .state
-                .borrow_mut()
-                .lifetime
-                .browser_create_aborted(ticket)
-            {
-                invariant();
-            }
+            self.abort_unattached_tab(id, ticket);
             return Err(());
         };
         let Some(view) = browser_view_create(
@@ -109,14 +129,7 @@ impl Session {
             None,
             Some(&mut view_delegate),
         ) else {
-            if !self
-                .state
-                .borrow_mut()
-                .lifetime
-                .browser_create_aborted(ticket)
-            {
-                invariant();
-            }
+            self.abort_unattached_tab(id, ticket);
             return Err(());
         };
         // Attaching can synchronously deliver on_after_created. The slot and
@@ -131,6 +144,7 @@ impl Session {
         native_deck::mount(deck, layout, &view);
         let native_id = view
             .browser()
+            .filter(|browser| browser.is_valid() != 0)
             .map(|browser| browser.identifier())
             .unwrap_or_else(|| invariant());
         let state = self.state.borrow();
@@ -140,7 +154,7 @@ impl Session {
                 .iter()
                 .any(|tab| tab.ticket == ticket && tab.browser_id == Some(native_id))
         {
-            return Err(());
+            invariant();
         }
         Ok(())
     }
@@ -149,14 +163,17 @@ impl Session {
         ui_thread();
         let views = {
             let mut state = self.state.borrow_mut();
+            let Some(owner) = state.owner else { return; };
             if state.closing
-                || !state
-                    .owner
-                    .is_some_and(|owner| state.lifetime.is_usable(owner))
-                || !state
-                    .mounted
-                    .iter()
-                    .any(|tab| tab.id == id && tab.browser_id.is_some())
+                || !state.lifetime.is_usable(owner)
+                || state.mounted.len() != 2
+                || !state.mounted.iter().any(|tab| tab.id == id)
+                || !state.mounted.iter().all(|tab| {
+                    tab.ticket.belongs_to(owner)
+                        && tab.browser_id.is_some_and(|browser_id| {
+                            state.lifetime.browser_is_bound(tab.ticket, browser_id)
+                        })
+                })
                 || !state.tabs.activate_tab(id)
             {
                 return;
@@ -167,45 +184,89 @@ impl Session {
                 .map(|tab| (tab.view.clone(), tab.id == id))
                 .collect::<Vec<_>>()
         };
-        for (view, active) in views {
-            View::from(&view).set_visible(i32::from(active));
+        for (view, _) in views.iter().filter(|(_, active)| !active) {
+            View::from(view).set_visible(0);
         }
+        if let Some((view, _)) = views.iter().find(|(_, active)| *active) {
+            View::from(view).set_visible(1);
+        }
+    }
+
+    fn exact_host(
+        &self,
+        owner: WindowId,
+        ticket: BrowserTicket,
+        id: i32,
+    ) -> Option<BrowserHost> {
+        let view = {
+            let state = self.state.borrow();
+            if state.owner != Some(owner)
+                || state.closing
+                || !ticket.belongs_to(owner)
+                || !state.lifetime.browser_is_bound(ticket, id)
+            {
+                return None;
+            }
+            state
+                .mounted
+                .iter()
+                .find(|tab| tab.ticket == ticket && tab.browser_id == Some(id))?
+                .view
+                .clone()
+        };
+        view.browser()
+            .filter(|browser| browser.is_valid() != 0 && browser.identifier() == id)?
+            .host()
     }
 
     fn close_allowed(&self, owner: WindowId) -> bool {
         ui_thread();
-        let views = {
-            let mut state = self.state.borrow_mut();
-            if state.owner != Some(owner) {
-                return false;
-            }
-            state.closing = true;
-            if state.mounted.iter().any(|tab| {
-                !tab.browser_id
-                    .is_some_and(|id| state.lifetime.browser_is_bound(tab.ticket, id))
-            }) {
+        // TryCloseBrowser can ask the same window to close synchronously.
+        // The outer sweep, not another stack frame, owns this attempt.
+        if self.close_sweep.replace(true) {
+            return false;
+        }
+        let _sweep = CloseSweep(&self.close_sweep);
+        let targets = {
+            let state = self.state.borrow();
+            if state.owner != Some(owner) || state.closing {
                 return false;
             }
             state
                 .mounted
                 .iter()
-                .map(|tab| (tab.view.clone(), tab.browser_id))
-                .collect::<Vec<_>>()
+                .map(|tab| Some((tab.ticket, tab.browser_id?)))
+                .collect::<Option<Vec<_>>>()
         };
-        let mut ready = true;
-        for (view, expected) in views {
-            // Always ask every exact owned host, even if an earlier one
-            // is awaiting its normal CEF close confirmation.
-            let Some(browser) = view
-                .browser()
-                .filter(|browser| Some(browser.identifier()) == expected)
-            else {
-                invariant();
+        let Some(targets) = targets else {
+            return false;
+        };
+        let mut already_ready = Vec::with_capacity(targets.len());
+        for &(ticket, id) in &targets {
+            let Some(host) = self.exact_host(owner, ticket, id) else {
+                return false;
             };
-            let host = browser.host().unwrap_or_else(|| invariant());
-            ready &= host.try_close_browser() != 0;
+            // Do not short-circuit for a pending beforeunload confirmation.
+            already_ready.push(host.try_close_browser() != 0);
         }
-        ready
+        // A first TryCloseBrowser can return false even after its synchronous
+        // nested notification. Consult fresh exact hosts; never approve a
+        // still-pending/canceled close or keep asking in an unbounded loop.
+        targets
+            .into_iter()
+            .zip(already_ready)
+            .all(|((ticket, id), ready)| {
+                self.exact_host(owner, ticket, id)
+                    .is_some_and(|host| ready || host.is_ready_to_be_closed() != 0)
+            })
+    }
+}
+
+struct CloseSweep<'a>(&'a Cell<bool>);
+
+impl Drop for CloseSweep<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
     }
 }
 
@@ -270,11 +331,20 @@ wrap_window_delegate! {
             ui_thread();
             let session = self.session.upgrade().unwrap_or_else(|| invariant());
             let window = window.unwrap_or_else(|| invariant());
-            if !session.state.borrow_mut().lifetime.window_created(self.owner) {
+            if window.is_valid() == 0 {
                 invariant();
+            }
+            {
+                let mut state = session.state.borrow_mut();
+                if state.owner != Some(self.owner) || !state.lifetime.window_created(self.owner) {
+                    invariant();
+                }
             }
             let window_id = self.owner.native_view_id().unwrap_or_else(|| invariant());
             window.set_id(window_id);
+            if window.id() != window_id {
+                invariant();
+            }
             window.set_title(Some(&CefString::from("Symul")));
             let install = || -> Result<TabId, ()> {
                 let column = window.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -286,7 +356,7 @@ wrap_window_delegate! {
                     horizontal: 1,
                     ..BoxLayoutSettings::default()
                 })).ok_or(())?;
-                let deck = native_deck::build(window_id).ok_or(())?;
+                let deck = native_deck::build(CONTENT_DECK_ID).ok_or(())?;
                 let deck_layout = native_deck::layout(&deck).ok_or(())?;
                 window.add_child_view(Some(&mut View::from(&chrome)));
                 let mut deck_view = View::from(&deck);
@@ -321,10 +391,26 @@ wrap_window_delegate! {
 
         fn can_close(&self, window: Option<&mut Window>) -> i32 {
             let Some(window) = window else { return 0; };
-            if Some(window.id()) != self.owner.native_view_id() {
+            if window.is_valid() == 0 || Some(window.id()) != self.owner.native_view_id() {
                 return 0;
             }
             i32::from(self.session.upgrade().is_some_and(|session| session.close_allowed(self.owner)))
+        }
+
+        fn on_window_closing(&self, window: Option<&mut Window>) {
+            ui_thread();
+            let session = self.session.upgrade().unwrap_or_else(|| invariant());
+            let window = window.unwrap_or_else(|| invariant());
+            if window.is_valid() == 0 || Some(window.id()) != self.owner.native_view_id() {
+                invariant();
+            }
+            let mut state = session.state.borrow_mut();
+            if state.owner != Some(self.owner) {
+                invariant();
+            }
+            // CEF accepted the host close. A failed CanClose probe (including
+            // canceling beforeunload) never makes selection stay disabled.
+            state.closing = true;
         }
 
         fn on_window_destroyed(&self, _window: Option<&mut Window>) {
@@ -337,6 +423,7 @@ wrap_window_delegate! {
                 if state.owner.take() != Some(self.owner) || !state.lifetime.window_destroyed(self.owner) {
                     invariant();
                 }
+                state.closing = true;
             }
             session.observe_drain();
         }
@@ -411,7 +498,10 @@ wrap_life_span_handler! {
         fn on_after_created(&self, browser: Option<&mut Browser>) {
             ui_thread();
             let session = self.session.upgrade().unwrap_or_else(|| invariant());
-            let native_id = browser.map(|browser| browser.identifier()).unwrap_or_else(|| invariant());
+            let native_id = browser
+                .filter(|browser| browser.is_valid() != 0)
+                .map(|browser| browser.identifier())
+                .unwrap_or_else(|| invariant());
             let mut state = session.state.borrow_mut();
             if native_id <= 0 || !state.lifetime.browser_created(self.ticket, native_id) {
                 invariant();
@@ -434,6 +524,9 @@ wrap_life_span_handler! {
                 let position = state.mounted.iter().position(|tab| {
                     tab.id == self.id && tab.ticket == self.ticket && tab.browser_id == Some(native_id)
                 }).unwrap_or_else(|| invariant());
+                if !state.tabs.close_tab(self.id) {
+                    invariant();
+                }
                 state.mounted.remove(position)
             };
             drop(retired);
@@ -452,6 +545,7 @@ pub(crate) fn create_app(destinations: [String; 2]) -> (App, Rc<Session>) {
     let session = Rc::new(Session {
         state: RefCell::new(State::default()),
         completed: Cell::new(None),
+        close_sweep: Cell::new(false),
         destinations,
     });
     let app = CandidateApp::new(Rc::clone(&session));
