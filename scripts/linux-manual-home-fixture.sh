@@ -243,11 +243,11 @@ primary=$found_window
 foreground "$primary"
 requests_are seed
 phase='both flags: measured wide seed deck and real page focus'
-# The wide deck helper proves both painted edges, the 168px rail boundary,
+# The wide deck helper proves both painted edges, the 252px rail boundary,
 # and full deck paint before we target an interior non-editable point.
 xdo windowsize "$primary" 1000 620 &&
   wait_for 8 capture_wide_seed "$primary" &&
-  point "$primary" "$((168 + 150))" "$((seed_top + seed_height / 2))" &&
+  point "$primary" "$((252 + 150))" "$((seed_top + seed_height / 2))" &&
   key "$primary" v && wait_for 8 has_title "$primary" 'Seed Page Focused' ||
   fail 'The owned wide seed page did not receive a real focus key.'
 requests_are seed

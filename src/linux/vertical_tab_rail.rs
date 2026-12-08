@@ -11,7 +11,7 @@ use symul_chrome::TabId;
 
 use super::{appearance::ConceptColors, tabs::Tabs};
 
-pub(super) const WIDTH: i32 = 168;
+pub(super) const WIDTH: i32 = 252;
 const ROW_HEIGHT: i32 = 32;
 const ROW_INSET: i32 = 8;
 const ROW_WIDTH: i32 = WIDTH - 2 * ROW_INSET;
@@ -720,7 +720,7 @@ mod tests {
     fn rounded_caps_leave_the_existing_full_hit_rect_and_gutter_intact() {
         assert_eq!(
             (WIDTH, ROW_WIDTH, ROW_HEIGHT, CLOSE_WIDTH),
-            (168, 152, 32, 26)
+            (252, 236, 32, 26)
         );
         let mut bottom = 0;
         for (top, height, inset) in ROUNDED_ROW {

@@ -147,7 +147,7 @@ key() { owned_window && xdo key --clearmodifiers "$@"; }
 point() { owned_window && xdo mousemove --window "$window" "$1" "$2" && owned_window; }
 title() { owned_window && [[ "$(xdo getwindowname "$window")" == "Symul | $1" ]]; }
 # Map the exact tested web-deck width to the owned client around it.
-split_rail=168
+split_rail=252
 split_client_width() {
   case "$1" in
     1000|920) printf '%s\n' "$(($1 + split_rail))" ;;
@@ -195,7 +195,7 @@ if not 0 < xid < 2**32 or mode not in {"address-a", "address-b", "resized", "bas
 if mode in {"base", "released", "second", "key"} and not 42 <= edge <= 218:
     raise SystemExit(1)
 GREEN, BLUE, GUTTER = 0x1D7358, 0x29689D, 0xCD50D8
-RAIL = 168
+RAIL = 252
 x = c.CDLL("libX11.so.6")
 ptr, win, uint, num = c.c_void_p, c.c_ulong, c.c_uint, c.c_int
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr

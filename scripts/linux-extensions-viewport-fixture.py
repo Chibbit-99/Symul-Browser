@@ -165,11 +165,11 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
                    and e == without_readout + 34 and e)
         # Independently observe the native content's left boundary and its
         # bottom. The green test page does not set size based on reported DIP.
-        across = frame.capture(xid, w, 164, top+34, 8, 1)[0]
+        across = frame.capture(xid, w, 248, top+34, 8, 1)[0]
         assert all(p != GREEN for p in across[:4])
         assert all(p == GREEN for p in across[4:])
         assert frame.pixel(xid, w, w//2, h-2) == GREEN
-        wanted = f"viewport{w-168}x{h-top}dip"
+        wanted = f"viewport{w-252}x{h-top}dip"
         wait(lambda: recognized(xid, w, 8, top-31, 225, 28, wanted))
         traffic()
 
@@ -181,7 +181,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         go(first, "/first")
         baseline = wait(lambda: edge(first, "Viewport First", 900, 620))
         assert baseline == 83
-        point(first, "Viewport First", 230, baseline+42)
+        point(first, "Viewport First", 314, baseline+42)
         deliver(first, proc.pid, "type", "--clearmodifiers", "draft-stays")
         caption = "Viewport First Draft"
         wait(lambda: title(first, caption))

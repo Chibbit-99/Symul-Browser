@@ -304,9 +304,14 @@ guarded_key() {
   xdo key --clearmodifiers "$2"
 }
 focus_page() {
-  # Keep the page-focus click to the right of the native concept rail.
-  foreground "$1" &&
-    xdo mousemove --window "$1" 240 220 click 1 &&
+  # Keep the same page-local click in compact and wide owned clients.
+  local width page_x=240
+  foreground "$1" || return 1
+  width=$(xdo getwindowgeometry --shell "$1" | awk -F= '$1=="WIDTH"{print $2}') &&
+    [[ "$width" =~ ^[0-9]{3,4}$ ]] || return 1
+  if (( width >= 720 )); then page_x=324; fi
+  (( page_x < width )) &&
+    xdo mousemove --window "$1" "$page_x" 220 click 1 &&
     [[ $(xdo getactivewindow) == "$1" && $(xdo getwindowfocus) == "$1" ]]
 }
 input_on_page() {

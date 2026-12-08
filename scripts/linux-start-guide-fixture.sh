@@ -43,7 +43,7 @@ try:
         def pixel_at(xx, yy):
             return x.XGetPixel(image, xx, yy) & 0xffffff
 
-        deck_left = 168 if expected_width == 900 else 0
+        deck_left = 252 if expected_width == 900 else 0
         palette = {pixel_at(xx, yy) for xx in (deck_left + 7, expected_width - 24)
                    for yy in (height.value // 3, height.value // 2, 3 * height.value // 4)}
         if len(palette) != 1 or not palette <= {0xffffff, 0x202124}:
@@ -54,7 +54,7 @@ try:
         if phase == "blank" and deck_left:
             # The measured native chrome ends at 36 + 47 px. The pale
             # Start canvas and toolbar can be identical; find the true
-            # boundary where the real 168 px rail begins in this same image.
+            # boundary where the real 252 px rail begins in this same image.
             crop_top = 83
             left_seam = range(deck_left - 8, deck_left)
             right_seam = range(deck_left, deck_left + 8)

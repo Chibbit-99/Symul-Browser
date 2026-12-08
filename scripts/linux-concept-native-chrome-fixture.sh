@@ -286,6 +286,7 @@ def word_box(rows, left, top, label):
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
 BADGE_SIZE = 20
+BADGE_INSETS = (5, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 5)
 
 
 def badge_bounds(rows):
@@ -299,6 +300,11 @@ def badge_bounds(rows):
     ty, by = min(y for _, y in blue), max(y for _, y in blue) + 1
     if (rx - lx, by - ty) != (BADGE_SIZE, BADGE_SIZE) or not (3 <= lx and rx <= len(rows[0]) - 3):
         raise SystemExit("count is not an isolated complete native badge")
+    for y, inset in enumerate(BADGE_INSETS):
+        row = rows[ty + y][lx:rx]
+        if (row[:inset] + row[BADGE_SIZE-inset:] != [0xDADCE0] * (2*inset)
+                or row[inset] != 0x1A73E8 or row[BADGE_SIZE-1-inset] != 0x1A73E8):
+            raise SystemExit("native tab counter is not rounded")
     return lx, rx, ty, by
 
 
@@ -316,7 +322,9 @@ def centered_badge_ink(red, max_red):
 def badge_digit(rows, expected):
     lx, rx, ty, by = badge_bounds(rows)
     # Keep antialias coverage instead of thresholding the tiny digit for OCR.
-    red = [[(px >> 16) & 255 for px in row[lx:rx]] for row in rows[ty:by]]
+    red = [[(px >> 16) & 255 if inset <= x < BADGE_SIZE-inset else 26
+            for x, px in enumerate(row[lx:rx])]
+           for inset, row in zip(BADGE_INSETS, rows[ty:by])]
     max_red = max(max(row) for row in red)
     centered_badge_ink(red, max_red)
     scale = 4
@@ -356,16 +364,16 @@ def minimum_focus_readout(rows, edge, action):
     for ordinal in range(6):
         top = 8 + 36*ordinal
         # The rail has 8px insets per side and the attached Close is 26px
-        # wide; thus the select/close join is near x134, not the rail edge.
+        # wide; thus the select/close join is near x218, not the rail edge.
         left = wall(top, 3, 14)
-        join = wall(top, 128, 140)
-        right = wall(top, 154, 167)
+        join = wall(top, 212, 224)
+        right = wall(top, 238, 251)
         sides = (left, join, right)
         if sides == (True, False, True) and roof(top, 24, 124):
             shapes.append("full-select")
         elif sides == (True, True, False) and roof(top, 24, 124):
             shapes.append("short-select")
-        elif sides == (False, True, True) and roof(top, 139, 155):
+        elif sides == (False, True, True) and roof(top, 223, 239):
             shapes.append("close")
         else:
             shapes.append("ambiguous" if sum(sides) >= 2 else "none")
@@ -387,7 +395,7 @@ def minimum_focus_readout(rows, edge, action):
         for y in range(top-3, min(top+33, len(rows))):
             run = 0
             run_tone = ""
-            for x_pos, pixel in enumerate(rows[y][8:160]):
+            for x_pos, pixel in enumerate(rows[y][8:244]):
                 color = tone(pixel)
                 if color and color == run_tone:
                     run += 1
@@ -414,7 +422,7 @@ try:
     if ((minimum and expected_width != 720)
             or (width.value, height.value, depth.value) != (expected_width, expected_height, 24)):
         raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
-    expected_rail = 168 if expected_width >= 720 else 0
+    expected_rail = 252 if expected_width >= 720 else 0
     columns = (expected_rail+4, expected_width-12)
     edges = [start(pixels(pos, 0, 8, 240)) for pos in columns]
     if edges[0] is None or edges[0] != edges[1]:
@@ -428,11 +436,11 @@ try:
                 raise SystemExit("fixture paint did not reach the clipped deck")
     if expected_rail:
         # At the minimum width/height the sixth row can reach the bottom.
-        # Qualify x=167/168 from adjacent owned pixels, not the row fill.
+        # Qualify x=251/252 from adjacent owned pixels, not the row fill.
         if minimum:
             for y0 in (edge+12, expected_height-12):
                 if any(row[:4] != [0xDEE1E6]*4 or row[4:] != [0x1D7358]*4
-                       for row in pixels(164, y0, 8, 8)):
+                       for row in pixels(expected_rail-4, y0, 8, 8)):
                     raise SystemExit("minimum client lost the exact native rail/page seam")
         else:
             for y0 in (edge+144, 608):
@@ -471,7 +479,10 @@ try:
                 if not all(all(c == 0x0B57D0 for row in pixels(*band) for c in row)
                            for band in bands):
                     raise SystemExit("the exact native title card focus ring did not return")
-        if mode in ("count", "minimum-count"):
+        if mode == "badge-hit":
+            lx, rx, ty, by = badge_bounds(pixels(225, 5, 39, 26))
+            print(225 + (lx + rx) // 2, 5 + (ty + by) // 2)
+        elif mode in ("count", "minimum-count"):
             badge_digit(pixels(225, 5, 39, 26), sys.argv[4])
         if mode == "minimum-row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
@@ -491,7 +502,7 @@ try:
             action = sys.argv[4]
             if action not in ("select", "close"):
                 raise SystemExit("invalid minimum focus probe")
-            print(minimum_focus_readout(pixels(0, edge, 168, expected_height-edge), edge, action))
+            print(minimum_focus_readout(pixels(0, edge, expected_rail, expected_height-edge), edge, action))
         if mode == "minimum-pointer":
             want_x, want_y = map(int, sys.argv[4:6])
             sixth_top = edge + 8 + 36*5
@@ -742,6 +753,15 @@ phase='Escape closes the physical Menu and restores full Alpha paint'
 key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null &&
   title "$primary" 'Alpha Page' && requests_exact ||
   diagnostic_failure 'The physical Menu did not close cleanly or altered the selected page.'
+phase='physical launch from the rounded native tab counter'
+badge_point="$(probe "$primary" 900 badge-hit)" &&
+  read -r badge_hit_x badge_hit_y <<<"$badge_point" &&
+  [[ "$badge_hit_x" =~ ^[0-9]+$ && "$badge_hit_y" =~ ^[0-9]+$ ]] &&
+  point "$primary" "$badge_hit_x" "$badge_hit_y" &&
+  wait_for 8 probe "$primary" 900 picker >/dev/null &&
+  title "$primary" 'Alpha Page' && requests_exact &&
+  key "$primary" Escape && wait_for 8 probe "$primary" 900 wide alphapage >/dev/null ||
+  diagnostic_failure 'The rounded native counter did not open and close the existing picker.'
 phase='physical press of the measured title card'
 point "$primary" 190 18 || diagnostic_failure 'The physical title card click lost the owned foreground client.'
 phase='actual in-window picker after the physical title card press'
@@ -757,7 +777,7 @@ phase='actual selected rail close never navigates or closes a different source'
 wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_y" &&
   wait_for 8 title "$primary" 'Beta Page' &&
   edge=$(probe "$primary" 900 wide betapage) &&
-  point "$primary" 147 "$((edge+8+36+16))" &&
+  point "$primary" 231 "$((edge+8+36+16))" &&
   wait_for 8 title "$primary" 'Cedar Page' &&
   wait_for 8 row_hit "$primary" 900 0 alphapage &&
   wait_for 8 row_hit "$primary" 900 1 cedarpage && requests_exact ||

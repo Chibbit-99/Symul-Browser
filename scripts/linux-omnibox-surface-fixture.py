@@ -119,8 +119,8 @@ class NativeFrame:
             return self.pixel(xid, width, 12, 265) == GREEN
         color = TOOLBAR[theme]
         return (
-            self.pixel(xid, width, 167, 265) == RAIL[theme]
-            and self.pixel(xid, width, 168, 265) == GREEN
+            self.pixel(xid, width, 251, 265) == RAIL[theme]
+            and self.pixel(xid, width, 252, 265) == GREEN
             and all(self.pixel(xid, width, x, 48) == color
                     for x in (150, 155, width - 157, width - 152))
         )

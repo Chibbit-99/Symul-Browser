@@ -118,7 +118,7 @@ def pointer_is_on(frame, xid, point):
 
 
 def deck_edge(frame, xid, width):
-    left = 172 if width >= 720 else 4
+    left = 256 if width >= 720 else 4
     edges = []
     for x in (left, width - 12):
         rows = frame.capture(xid, width, x, 40, 6, 215)

@@ -190,7 +190,7 @@ try:
             or not 500 <= height.value <= 800 or depth.value != 24):
         raise SystemExit(1)
     # The measured concept rail is beside the deck, not above the Menu.
-    rail = 168 if wide >= 720 else 0
+    rail = 252 if wide >= 720 else 0
     edges = []
     for xoff in (rail + 4, wide - 12):
         stripe = pixels(xoff, 0, 8, 315)
