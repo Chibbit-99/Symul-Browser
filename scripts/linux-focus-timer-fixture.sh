@@ -225,8 +225,10 @@ pause_probe_rejected() {
 }
 pause_checkpoint() {
   local checkpoint="$1" pause_diagnostics="$scratch/pause-checks" result item
+  local pause_stack_receipt="" stacking
   local -A counts=()
   shift
+  if [[ "$checkpoint" == pause-caption ]]; then pause_stack_receipt="$scratch/pause-stack"; fi
   : >"$pause_diagnostics"
   if "$@"; then return 0; else result=$?; fi
   printf 'Focus Pause checkpoint=%s status=%s' "$checkpoint" "$result" >&2
@@ -240,6 +242,12 @@ pause_checkpoint() {
               clock-range probe-timeout probe-rejected probe-pass; do
     if [[ -n ${counts[$item]:-} ]]; then printf ' %s=%s' "$item" "${counts[$item]}" >&2; fi
   done
+  if [[ -n "$pause_stack_receipt" && -s "$pause_stack_receipt" ]] &&
+    IFS= read -r stacking <"$pause_stack_receipt"; then
+    case "$stacking" in
+      owned-root-child|other-mapped-root-child|ambiguous) printf ' sample-stack=%s' "$stacking" >&2 ;;
+    esac
+  fi
   printf '\n' >&2
   pause_log_covered=1
   return "$result"
@@ -257,9 +265,11 @@ probe() {
   else
     return 1
   fi
-  if timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
+  if SYMUL_FOCUS_STACK_RECEIPT="${pause_stack_receipt:-}" \
+    timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
 from collections import Counter
 import ctypes as c
+import os
 import re
 import subprocess
 import sys
@@ -303,6 +313,105 @@ def local_pointer():
                            (root, child, gx, gy, local_x, local_y, keys))):
         return None
     return local_x.value, local_y.value
+
+
+def owned_root_child(client, root, parent_of):
+    visited = set()
+    for _ in range(8):
+        if not client or client in visited or client == root:
+            return None
+        visited.add(client)
+        found_root, parent = parent_of(client)
+        if found_root != root:
+            return None
+        if parent == root:
+            return client
+        client = parent
+    return None
+
+
+def stack_at_sample_point(client, root, parent_of, mapped_child, focused):
+    # Non-atomic post-paint context: no root pixels, focus changes, or grabs.
+    # A mapped root child can be InputOnly; no claim about opacity or a frame
+    # under the owned root child. Stable own ancestry is only an extra check.
+    if not root or not focused():
+        return "ambiguous"
+    branch = owned_root_child(client, root, parent_of)
+    if not branch:
+        return "ambiguous"
+    other = mapped_child()
+    if not other or owned_root_child(client, root, parent_of) != branch or not focused():
+        return "ambiguous"
+    return "owned-root-child" if other == branch else "other-mapped-root-child"
+
+
+def x11_sample_stack(root, local_x, local_y):
+    x.XQueryTree.argtypes = [
+        ptr, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(c.POINTER(wid)), c.POINTER(uu)
+    ]
+    x.XQueryTree.restype = ii
+    x.XFree.argtypes, x.XFree.restype = [ptr], ii
+    x.XTranslateCoordinates.argtypes = [
+        ptr, wid, wid, ii, ii, c.POINTER(ii), c.POINTER(ii), c.POINTER(wid)
+    ]
+    x.XTranslateCoordinates.restype = ii
+    x.XGetInputFocus.argtypes, x.XGetInputFocus.restype = [ptr, c.POINTER(wid), c.POINTER(ii)], ii
+    x.XSetErrorHandler.argtypes, x.XSetErrorHandler.restype = [ptr], ptr
+    x.XSync.argtypes, x.XSync.restype = [ptr, ii], ii
+    xerror = False
+
+    @c.CFUNCTYPE(ii, ptr, ptr)
+    def note_error(_d, _event):
+        nonlocal xerror
+        xerror = True
+        return 0
+
+    def parent_of(child):
+        found_root, parent, count = wid(), wid(), uu()
+        children = c.POINTER(wid)()
+        try:
+            ok = x.XQueryTree(d, child, c.byref(found_root), c.byref(parent),
+                              c.byref(children), c.byref(count))
+            return (found_root.value, parent.value) if ok else (0, 0)
+        finally:
+            if children:
+                x.XFree(c.cast(children, ptr))
+
+    def mapped_child():
+        screen_x, screen_y, child = ii(), ii(), wid()
+        ok = x.XTranslateCoordinates(d, xid, root, local_x, local_y, c.byref(screen_x),
+                                     c.byref(screen_y), c.byref(child))
+        return child.value if ok else 0
+
+    def focused():
+        focus, revert = wid(), ii()
+        return bool(x.XGetInputFocus(d, c.byref(focus), c.byref(revert))) and focus.value == xid
+
+    original = x.XSetErrorHandler(c.cast(note_error, ptr))
+    try:
+        verdict = stack_at_sample_point(xid, root, parent_of, mapped_child, focused)
+        x.XSync(d, 0)
+        return "ambiguous" if xerror else verdict
+    finally:
+        x.XSetErrorHandler(original)
+
+
+def record_first_sample_stack(path, root, left, top, raster, color):
+    if not path:
+        return
+    try:
+        # Exclusive, fixture-private receipt; subsequent polls do no lookup.
+        with open(path, "x", encoding="ascii") as report:
+            local_x, local_y = next((left + a, top + b)
+                                    for b, row in enumerate(raster)
+                                    for a, value in enumerate(row) if value != color)
+            try:
+                verdict = x11_sample_stack(root, local_x, local_y)
+            except (AttributeError, OSError, TypeError, ValueError):
+                verdict = "ambiguous"
+            report.write(verdict + "\n")
+    except OSError:
+        pass
 
 
 def start(stripe, color):
@@ -445,6 +554,9 @@ try:
         for top in (edge+8, 608):
             raster = pixels(left, top, wide, 8)
             if any(p != color for row in raster for p in row):
+                if surface == "solid-primary" and len(sys.argv) > 4 and sys.argv[4] == "pause":
+                    record_first_sample_stack(os.environ.get("SYMUL_FOCUS_STACK_RECEIPT", ""),
+                                              root.value, left, top, raster, color)
                 counts = Counter(p for row in raster for p in row).most_common(4)
                 palette = [(f"{p:06x}", count) for p, count in counts]
                 raise SystemExit(
