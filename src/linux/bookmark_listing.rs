@@ -15,6 +15,9 @@ const LINE_HEIGHT: i32 = 21;
 const MAX_TITLES: usize = 8;
 const PAGE_BUTTON_WIDTH: i32 = 114;
 const PAGE_CLIENT_MIN: i32 = 260;
+// Allow the complete (max. 256 records, 1 MiB) numeric caption to fit.
+// Compact previews keep their exact existing layout and focus order.
+const SUMMARY_CLIENT_MIN: i32 = 480;
 // Allow the compact toolbar, all stock menu rows, About, our trigger and a
 // small layout margin even when the user shrinks the client to 300px.
 const RESERVED_HEIGHT: i32 = 256;
@@ -30,17 +33,30 @@ struct Page {
     shown: usize,
     slots: usize,
     paged: bool,
+    show_summary: bool,
 }
 
 impl Page {
-    fn for_view(width: i32, height: i32, titles: usize, anchor: usize, can_page: bool) -> Self {
+    fn for_view(
+        width: i32,
+        height: i32,
+        titles: usize,
+        anchor: usize,
+        can_page: bool,
+        has_summary: bool,
+    ) -> Self {
         let slots = title_slots(height);
+        // Show only if it costs none of the original title/pager slots.
+        let show_summary = has_summary
+            && width >= SUMMARY_CLIENT_MIN
+            && title_slots(height.saturating_sub(LINE_HEIGHT)) == MAX_TITLES;
         // Paging shares one existing line's height. On short windows keep
         // the existing title preview rather than squeezing in more controls.
         if !can_page || width < PAGE_CLIENT_MIN || slots < 2 || titles <= slots {
             return Self {
                 shown: titles.min(slots),
                 slots,
+                show_summary,
                 ..Self::default()
             };
         }
@@ -51,6 +67,7 @@ impl Page {
             shown: (titles - first).min(slots),
             slots,
             paged: true,
+            show_summary,
         }
     }
 
@@ -97,6 +114,7 @@ pub(super) struct Listing {
     details: Panel,
     status: LabelButton,
     titles: [LabelButton; MAX_TITLES],
+    summary: LabelButton,
     tabs: Weak<Tabs>,
     controls: RefCell<Option<PageControls>>,
     page: Cell<Page>,
@@ -142,6 +160,7 @@ impl BookmarkListing {
             .collect::<Option<Vec<_>>>()?
             .try_into()
             .ok()?;
+        let summary = Listing::line(&details)?;
         details.set_visible(0);
         let listing = Rc::new(Listing {
             row,
@@ -149,6 +168,7 @@ impl BookmarkListing {
             details,
             status,
             titles,
+            summary,
             tabs,
             controls: RefCell::new(None),
             page: Cell::new(Page::default()),
@@ -294,6 +314,7 @@ impl Listing {
             sample.titles().len().min(sample.total()),
             anchor,
             can_page,
+            sample.launch_export_size().is_some(),
         )
     }
 
@@ -381,6 +402,24 @@ impl Listing {
             };
             set_line(line, title);
         }
+        let summary = match preview {
+            BookmarkPreview::Ready(sample) if page.show_summary => {
+                sample.launch_export_size().map(|stats| {
+                    let folders = if stats.folders == 1 {
+                        "folder"
+                    } else {
+                        "folders"
+                    };
+                    let links = if stats.links == 1 { "link" } else { "links" };
+                    format!(
+                        "At launch: {} {folders} · {} {links} · {} HTML bytes",
+                        stats.folders, stats.links, stats.html_bytes
+                    )
+                })
+            }
+            _ => None,
+        };
+        set_line(&self.summary, summary.as_deref());
         let controls = self.controls.borrow().clone();
         if let Some(controls) = controls {
             let titles = match preview {
@@ -477,6 +516,7 @@ impl Listing {
         self.retire_controls(false);
         self.page.set(Page::default());
         set_line(&self.status, None);
+        set_line(&self.summary, None);
         for title in &self.titles {
             set_line(title, None);
         }
@@ -505,7 +545,10 @@ impl Listing {
         }
         let light = ((self.details.background_color() >> 16) & 0xff) >= 128;
         let foreground = if light { 0xff252138 } else { 0xfff3effe };
-        for label in std::iter::once(&self.status).chain(self.titles.iter()) {
+        for label in [&self.status, &self.summary]
+            .into_iter()
+            .chain(self.titles.iter())
+        {
             appearance.apply_tab(label, false);
             label.set_text_color(ButtonState::DISABLED, foreground);
         }
@@ -589,7 +632,7 @@ mod tests {
     fn pages_use_the_old_height_budget_and_have_hard_endpoints() {
         let mut pos = 0;
         for (first, shown) in [(0usize, 7usize), (7, 7), (14, 7), (21, 7), (28, 4)] {
-            let page = Page::for_view(320, 620, 32, pos, true);
+            let page = Page::for_view(320, 620, 32, pos, true, true);
             assert!(page.paged);
             assert_eq!((page.first, page.shown), (first, shown));
             assert_eq!(page.slots + 1, title_slots(620));
@@ -598,7 +641,7 @@ mod tests {
         }
         assert_eq!(pos, usize::MAX);
         assert_eq!(
-            Page::for_view(900, 620, 32, 0, true).step(32, true),
+            Page::for_view(900, 620, 32, 0, true, true).step(32, true),
             Some(7)
         );
     }
@@ -612,10 +655,26 @@ mod tests {
             (320, 620, 32, false, 8),
             (320, 620, 0, true, 0),
         ] {
-            let page = Page::for_view(width, height, len, 21, available);
+            let page = Page::for_view(width, height, len, 21, available, false);
             assert!(!page.paged);
             assert_eq!((page.first, page.shown), (0, shown));
             assert_eq!(page.step(len, true), None);
+        }
+    }
+
+    #[test]
+    fn launch_summary_requires_spare_height_and_never_changes_paging() {
+        for (width, height, has_summary, expected) in [
+            (479, 620, true, false),
+            (480, 465, true, false),
+            (480, 466, true, true),
+            (900, 620, true, true),
+            (900, 620, false, false),
+        ] {
+            let mut stocked = Page::for_view(width, height, 32, 21, true, has_summary);
+            assert_eq!(stocked.show_summary, expected);
+            stocked.show_summary = false;
+            assert!(stocked == Page::for_view(width, height, 32, 21, true, false));
         }
     }
 }
