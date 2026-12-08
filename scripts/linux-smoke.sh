@@ -1142,6 +1142,9 @@ wait_compact_test_width 1000
 echo "A fresh process painted an empty Recently closed picker at narrow width and made no navigation."
 timeout 5 xdotool windowactivate --sync "$window"
 [[ "$(xdotool getactivewindow)" == "$window" ]]
+# X geometry can become wide before the dark native title and toolbar paint.
+wait_palette dark
+[[ "$(xdotool getactivewindow)" == "$window" ]]
 native_colors neutral
 refusal="$(cat "$scratch/refused.port")"
 [[ "$refusal" =~ ^[0-9]+$ ]] && (( refusal != port ))
