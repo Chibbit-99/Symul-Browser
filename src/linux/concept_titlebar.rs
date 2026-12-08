@@ -193,7 +193,10 @@ struct TitleCardPaint {
 impl TitleCardPaint {
     fn new(title: LabelButton, controls: Panel) -> Option<Rc<Self>> {
         let mut bands = Vec::with_capacity(CARD_OUTLINE.len() + CARD_INTERIOR.len());
-        for (outline, shape) in [(true, CARD_OUTLINE.as_slice()), (false, CARD_INTERIOR.as_slice())] {
+        for (outline, shape) in [
+            (true, CARD_OUTLINE.as_slice()),
+            (false, CARD_INTERIOR.as_slice()),
+        ] {
             for &(y, height, inset) in shape {
                 let band = panel_create(None)?;
                 band.set_focusable(0);
@@ -244,7 +247,11 @@ impl TitleCardPaint {
             self.title.set_background_color(0);
             self.title.set_enabled_text_colors(colors.text);
             for (band, _, _, _, outline) in &self.bands {
-                band.set_background_color(if *outline { colors.border } else { colors.titlebar });
+                band.set_background_color(if *outline {
+                    colors.border
+                } else {
+                    colors.titlebar
+                });
             }
         }
     }
