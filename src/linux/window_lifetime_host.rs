@@ -9,9 +9,12 @@ use std::{
 use cef::*;
 use url::Url;
 
+#[cfg(target_os = "linux")]
+use super::bookmark_save_panel::{
+    Flow as BookmarkCreateFlow, Selection as BookmarkCreateSelection,
+};
 use super::{
     HostWindow, Tabs,
-    bookmark_save_panel::{Flow as BookmarkCreateFlow, Selection as BookmarkCreateSelection},
     bookmark_startup::BookmarkPreview,
     tabs::PageWindowSource,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
@@ -26,6 +29,7 @@ pub(super) struct ProcessLifetime {
     owned: Weak<OwnedWindows>,
     pending_primary_home: Cell<Option<Url>>,
     pending_primary_bookmarks: Cell<Option<BookmarkPreview>>,
+    #[cfg(target_os = "linux")]
     pending_primary_bookmark_create: Cell<Option<BookmarkCreateSelection>>,
     pending_error: Cell<Option<&'static str>>,
     finished: Cell<bool>,
@@ -36,13 +40,14 @@ impl ProcessLifetime {
         owned: &Rc<OwnedWindows>,
         primary_home: Option<Url>,
         primary_bookmarks: Option<BookmarkPreview>,
-        primary_bookmark_create: Option<BookmarkCreateSelection>,
+        #[cfg(target_os = "linux")] primary_bookmark_create: Option<BookmarkCreateSelection>,
     ) -> Self {
         Self {
             state: RefCell::default(),
             owned: Rc::downgrade(owned),
             pending_primary_home: Cell::new(primary_home),
             pending_primary_bookmarks: Cell::new(primary_bookmarks),
+            #[cfg(target_os = "linux")]
             pending_primary_bookmark_create: Cell::new(primary_bookmark_create),
             pending_error: Cell::default(),
             finished: Cell::default(),
@@ -105,6 +110,7 @@ impl ProcessLifetime {
             } else {
                 None
             },
+            #[cfg(target_os = "linux")]
             bookmark_create: if kind == OwnerKind::Primary {
                 self.pending_primary_bookmark_create
                     .take()
@@ -164,6 +170,7 @@ pub(super) struct WindowOwner {
     kind: OwnerKind,
     home_override: Option<Url>,
     bookmark_preview: Option<BookmarkPreview>,
+    #[cfg(target_os = "linux")]
     bookmark_create: Option<BookmarkCreateFlow>,
     destroying: Cell<bool>,
     queued_open: Cell<bool>,
@@ -220,6 +227,7 @@ impl WindowOwner {
             .then_some(self.id)
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn bookmark_create_for(
         &self,
         window: &Window,
@@ -237,6 +245,7 @@ impl WindowOwner {
     }
 
     /// Revocation needs no focused window but is limited to the same owner.
+    #[cfg(target_os = "linux")]
     pub(super) fn revoke_bookmark_create(&self, window: &Window) {
         if self.owns(window)
             && let Some(flow) = &self.bookmark_create
@@ -467,6 +476,7 @@ impl WindowOwner {
         }
         self.destroying.set(true);
         self.queued_open.set(false);
+        #[cfg(target_os = "linux")]
         if let Some(flow) = &self.bookmark_create {
             flow.close();
         }

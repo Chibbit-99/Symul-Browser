@@ -19,9 +19,6 @@ use super::{
     app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
-    bookmark_create_intent::{Capture as BookmarkCapture, Source as BookmarkSource},
-    bookmark_create_worker::SaveStatus,
-    bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
     bookmark_startup::BookmarkPreview,
     built_in_extensions::{self, BuiltInExtensions, ViewportSize},
     closed_pages::{ClosedPages, Owner as CloseOwner, ReopenEntry},
@@ -46,6 +43,12 @@ use super::{
     vertical_tab_rail::Rail,
     window_lifetime::{BrowserTicket, WindowId},
     window_lifetime_host::{self, WindowOwner},
+};
+#[cfg(target_os = "linux")]
+use super::{
+    bookmark_create_intent::{Capture as BookmarkCapture, Source as BookmarkSource},
+    bookmark_create_worker::SaveStatus,
+    bookmark_save_panel::{Action as BookmarkCreateAction, SiteCapture as BookmarkSiteCapture},
 };
 
 const MAX_TABS: usize = 6;
@@ -967,23 +970,27 @@ impl Tabs {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn bookmark_create_available(&self, window: &Window) -> bool {
         self.normal_window_request_source(window)
             .and_then(|(owner, _)| owner.bookmark_create_for(window))
             .is_some()
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn bookmark_create_status(&self, window: &Window) -> Option<SaveStatus> {
         let (owner, _) = self.normal_window_request_source(window)?;
         Some(owner.bookmark_create_for(window)?.1.status())
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn revoke_bookmark_create(&self, window: &Window) {
         if let Some(owner) = self.window_owner.get() {
             owner.revoke_bookmark_create(window);
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn dismiss_bookmark_create_review(&self, window: &Window) {
         if let Some(menu) = self.menu() {
             menu.clear_bookmark_create(window, false);
@@ -992,6 +999,7 @@ impl Tabs {
         }
     }
 
+    #[cfg(target_os = "linux")]
     pub(super) fn bookmark_create_action(
         &self,
         window: &Window,
@@ -1067,6 +1075,7 @@ impl Tabs {
         menu.paint_bookmark_create();
     }
 
+    #[cfg(target_os = "linux")]
     fn bookmark_save_capture(&self, window: &Window) -> Option<BookmarkSiteCapture> {
         let (owner, browser_id) = self.normal_window_request_source(window)?;
         let (window_id, _) = owner.bookmark_create_for(window)?;
@@ -3492,6 +3501,7 @@ impl Tabs {
             self.clear_attachment_notice(window.as_ref());
             if let Some(window) = &window {
                 self.revoke_open_page_copy(window);
+                #[cfg(target_os = "linux")]
                 self.dismiss_bookmark_create_review(window);
                 self.dismiss_work_picker(window);
             }
@@ -3779,6 +3789,7 @@ impl Tabs {
         if window.client_area_bounds_in_screen().width < app_menu::OPEN_PAGE_CLIENT_MIN {
             self.revoke_open_page_copy(window);
         }
+        #[cfg(target_os = "linux")]
         self.dismiss_bookmark_create_review(window);
         if let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) {
             picker.revoke_pin_resized(window);
