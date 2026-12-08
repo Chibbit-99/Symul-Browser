@@ -93,6 +93,32 @@ enum Verdict {
     Verified,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ShutdownProof {
+    Pending,
+    CleanBeforeShutdown,
+    Complete,
+    Failed,
+}
+
+impl ShutdownProof {
+    fn before(&mut self, clean: bool) {
+        *self = if *self == Self::Pending && clean {
+            Self::CleanBeforeShutdown
+        } else {
+            Self::Failed
+        };
+    }
+
+    fn returned(&mut self) {
+        *self = if *self == Self::CleanBeforeShutdown {
+            Self::Complete
+        } else {
+            Self::Failed
+        };
+    }
+}
+
 struct Config {
     port: Option<u16>,
     control_url: String,
@@ -115,6 +141,7 @@ struct Primary {
     closed: bool,
     step: Step,
     verdict: Verdict,
+    shutdown: ShutdownProof,
     next_message_id: i32,
     pending: Option<PendingProbe>,
 }
@@ -171,9 +198,12 @@ pub(crate) fn run() -> Exit {
     IN_RUN.with(|flag| flag.set(true));
     STATE.with(|state| *state.borrow_mut() = Phase::Dispatching);
     let outcome = super::run();
-    REGISTRATION.with(|slot| {
-        slot.borrow_mut().take();
-    });
+    if !registration_is_empty() {
+        // Never release a foreign reference here: the host may already
+        // have called cef_shutdown. A failed process is not a close receipt.
+        eprintln!("OFFLINE_SAVE_LIFECYCLE retained-after-host-return");
+        std::process::exit(1);
+    }
     let phase = STATE.with(|state| {
         let mut guard = state.borrow_mut();
         std::mem::replace(&mut *guard, Phase::Off)
@@ -188,6 +218,7 @@ pub(crate) fn run() -> Exit {
                 closed: true,
                 step: Step::Done,
                 verdict: Verdict::Verified,
+                shutdown: ShutdownProof::Complete,
                 pending: None,
                 ..
             }),
@@ -316,6 +347,7 @@ pub(super) fn prepare_primary() -> io::Result<Option<String>> {
             closed: false,
             step,
             verdict: Verdict::Running,
+            shutdown: ShutdownProof::Pending,
             next_message_id: 1,
             pending: None,
         });
@@ -364,21 +396,94 @@ pub(super) fn attach(window: &Window, _tabs: &Rc<Tabs>) -> bool {
     true
 }
 
+fn registration_is_empty() -> bool {
+    REGISTRATION.with(|slot| slot.borrow().is_none())
+}
+
+fn retire_slot<T>(slot: &RefCell<Option<T>>) -> bool {
+    let registration = slot.borrow_mut().take();
+    let had_registration = registration.is_some();
+    // Native release can re-enter a callback. Do not hold the slot borrow.
+    drop(registration);
+    had_registration
+}
+
+fn retire_registration() -> bool {
+    REGISTRATION.with(retire_slot)
+}
+
+fn emit_lifecycle(milestone: &'static str) {
+    println!("OFFLINE_SAVE_LIFECYCLE {milestone}");
+    let _ = io::stdout().flush();
+}
+
 pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) == 0 {
         return;
     }
-    REGISTRATION.with(|slot| {
-        slot.borrow_mut().take();
-    });
-    STATE.with(|state| {
+    let closed = STATE.with(|state| {
         if let Phase::Primary(primary) = &mut *state.borrow_mut()
             && primary.attached
+            && !primary.closed
         {
-            primary.pending = None;
+            if primary.pending.take().is_some() {
+                primary.verdict = Verdict::Failed;
+            }
             primary.closed = true;
+            return true;
         }
+        false
     });
+    if closed {
+        if retire_registration() {
+            fail_state();
+            emit_lifecycle("observer-retired-on-close");
+        }
+        emit_lifecycle("window-destroyed");
+    }
+}
+
+// The existing runtime calls this after its loop and all owned browser/window
+// receipts drain, on the initializing thread, before cef_shutdown.
+pub(super) fn note_before_shutdown() {
+    if !STATE.with(|state| matches!(*state.borrow(), Phase::Primary(_))) {
+        return;
+    }
+    let on_ui = currently_on(ThreadId::UI) != 0;
+    if !on_ui && !registration_is_empty() {
+        // Do not release on the wrong thread, pass the safety gate, or
+        // allow thread-local destructors to release after host shutdown.
+        eprintln!("OFFLINE_SAVE_LIFECYCLE wrong-thread-with-observer");
+        std::process::exit(1);
+    }
+    let compensated = on_ui && retire_registration();
+    let clean = STATE.with(|state| match &mut *state.borrow_mut() {
+        Phase::Primary(primary) => {
+            let clean = on_ui && !compensated && primary.closed && primary.pending.is_none();
+            primary.shutdown.before(clean);
+            primary.shutdown == ShutdownProof::CleanBeforeShutdown
+        }
+        _ => false,
+    });
+    emit_lifecycle(if clean {
+        "before-shutdown-clean"
+    } else {
+        "before-shutdown-failed"
+    });
+}
+
+// No CEF access here. A return by itself cannot turn failed cleanup into proof.
+pub(super) fn note_shutdown_returned() {
+    let primary_returned = STATE.with(|state| {
+        if let Phase::Primary(primary) = &mut *state.borrow_mut() {
+            primary.shutdown.returned();
+            return true;
+        }
+        false
+    });
+    if primary_returned {
+        emit_lifecycle("shutdown-returned");
+    }
 }
 
 pub(super) fn note_console_message(
@@ -517,6 +622,11 @@ fn handle_press(button: &mut Button) {
         emit_ready(step.label());
         return;
     };
+    if !registration_is_empty() {
+        fail_state();
+        emit_ready(step.label());
+        return;
+    }
     let mut observer = ProbeObserver::new();
     let Some(registration) = host.add_dev_tools_message_observer(Some(&mut observer)) else {
         fail_state();
@@ -524,12 +634,15 @@ fn handle_press(button: &mut Button) {
         return;
     };
     REGISTRATION.with(|slot| {
-        *slot.borrow_mut() = Some(registration);
+        // The UI thread serialized the empty-slot check and registration.
+        let previous = slot.replace(Some(registration));
+        if previous.is_some() {
+            fail_state();
+        }
+        drop(previous);
     });
     let Some(mut params) = dictionary_value_create() else {
-        REGISTRATION.with(|slot| {
-            slot.borrow_mut().take();
-        });
+        retire_registration();
         fail_state();
         emit_ready(step.label());
         return;
@@ -542,9 +655,7 @@ fn handle_press(button: &mut Button) {
     let _ = params.set_bool(Some(&by_value_key), 1);
     let submitted = host.execute_dev_tools_method(message_id, Some(&method), Some(&mut params));
     if submitted != message_id {
-        REGISTRATION.with(|slot| {
-            slot.borrow_mut().take();
-        });
+        retire_registration();
         fail_state();
         emit_ready(step.label());
     }
@@ -766,9 +877,11 @@ wrap_task! {
 
     impl Task {
         fn execute(&self) {
-            REGISTRATION.with(|slot| {
-                slot.borrow_mut().take();
-            });
+            if retire_registration() {
+                emit_lifecycle("observer-retired");
+            } else {
+                fail_state();
+            }
             emit_ready(self.label);
         }
     }
@@ -814,4 +927,50 @@ fn dedicated_offline_save_fixture_entry_compiles_without_starting_cef() {
     assert_eq!(Exit::Helper(7).status(), 7);
     assert_eq!(Exit::Verified.status(), 0);
     assert_eq!(Exit::Failed.status(), 1);
+}
+
+#[test]
+fn registration_is_taken_before_a_reentrant_drop_and_retires_once() {
+    struct Reenters(std::rc::Weak<RefCell<Option<Reenters>>>, Rc<Cell<u32>>);
+
+    impl Drop for Reenters {
+        fn drop(&mut self) {
+            let slot = self.0.upgrade().unwrap();
+            assert!(slot.try_borrow_mut().unwrap().is_none());
+            self.1.set(self.1.get() + 1);
+        }
+    }
+
+    let releases = Rc::new(Cell::new(0));
+    let slot = Rc::new(RefCell::new(None));
+    *slot.borrow_mut() = Some(Reenters(Rc::downgrade(&slot), Rc::clone(&releases)));
+    assert!(retire_slot(&slot));
+    assert!(!retire_slot(&slot));
+    assert_eq!(releases.get(), 1);
+}
+
+#[test]
+fn shutdown_receipt_requires_clean_pre_shutdown_and_normal_return() {
+    let mut proof = ShutdownProof::Pending;
+    proof.before(true);
+    assert_eq!(proof, ShutdownProof::CleanBeforeShutdown);
+    proof.returned();
+    assert_eq!(proof, ShutdownProof::Complete);
+    proof.returned();
+    assert_eq!(proof, ShutdownProof::Failed);
+
+    let mut compensated = ShutdownProof::Pending;
+    compensated.before(false);
+    compensated.returned();
+    assert_eq!(compensated, ShutdownProof::Failed);
+
+    let mut missing = ShutdownProof::Pending;
+    missing.returned();
+    assert_eq!(missing, ShutdownProof::Failed);
+
+    let mut repeated = ShutdownProof::Pending;
+    repeated.before(true);
+    repeated.before(true);
+    repeated.returned();
+    assert_eq!(repeated, ShutdownProof::Failed);
 }
