@@ -645,7 +645,7 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
   done
 
   phase='measured sixth pointer selection without a reload'
-  key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
+  key "$primary" ctrl+l Tab Tab Tab space && wait_for 8 minimum_title 'Alpha Page' &&
     requests_exact && wait_for 8 minimum_row 5 foxpage ||
     diagnostic_failure 'Could not focus a different tab and read its sixth mounted neighbor.'
   at "$primary" && xdo mousemove --window "$primary" "$hit_x" "$hit_y" &&
@@ -657,7 +657,7 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
 
   phase='keyboard baseline switches from Fox to Alpha'
   minimum_title 'Fox Page' && requests_exact &&
-    key "$primary" ctrl+l Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
+    key "$primary" ctrl+l Tab Tab Tab space && wait_for 8 minimum_title 'Alpha Page' && requests_exact ||
     diagnostic_failure 'The trusted baseline shortcut did not establish Alpha and the exact ledger.'
   phase='physical keyboard traversal to sixth select without activating'
   minimum_tab_until_focus select 'Alpha Page' ||
