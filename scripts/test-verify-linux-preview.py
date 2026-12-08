@@ -144,6 +144,9 @@ class CheckedOutHarnessTest(unittest.TestCase):
             helper = harness / "linux-start-guide-fixture.sh"
             self.assertFalse(helper.is_symlink())
             self.assertEqual(helper.read_bytes(), (SCRIPTS / helper.name).read_bytes())
+            server = harness / "native-browser-smoke-server.py"
+            self.assertFalse(server.is_symlink())
+            self.assertEqual(server.read_bytes(), (SCRIPTS / server.name).read_bytes())
 
 
 class HarnessIntegrityTest(unittest.TestCase):

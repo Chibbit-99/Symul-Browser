@@ -1,0 +1,79 @@
+name: Symul Windows CI
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'src/**'
+      - 'crates/**'
+      - 'diagnostics/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'assets/**'
+      - '.github/workflows/**'
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'src/**'
+      - 'crates/**'
+      - 'diagnostics/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'assets/**'
+      - '.github/workflows/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-windows-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  core:
+    name: Windows x64 core (no CEF launch)
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo +stable test --locked --no-default-features
+
+  portable:
+    name: Standalone Rust crates and inert PE fixtures
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install stable and the existing pinned toolchains
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Check all ten standalone crates
+        shell: bash
+        run: bash scripts/ci-portable-rust.sh
+      - name: Check Windows first-boot token and window receipt policy with synthetic inputs
+        run: python -IBS scripts/windows-native-window-preflight.py --self-test
+      - name: Check the shared native smoke fixture without launching a browser
+        run: python -I scripts/test-native-browser-smoke-server.py
+      - name: Check the PE audit against inert synthetic fixtures
+        run: python -I scripts/test-windows-pe-import-audit.py

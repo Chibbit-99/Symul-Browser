@@ -1,22 +1,48 @@
-name: Symul foundation CI
+name: Symul Linux CI
 
 on:
   pull_request:
     branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'src/**'
+      - 'crates/**'
+      - 'diagnostics/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'assets/**'
+      - '.github/workflows/**'
   push:
     branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'build.rs'
+      - 'rust-toolchain*'
+      - '.cargo/**'
+      - 'src/**'
+      - 'crates/**'
+      - 'diagnostics/**'
+      - 'scripts/**'
+      - 'tests/**'
+      - 'assets/**'
+      - '.github/workflows/**'
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: symul-foundation-${{ github.ref }}
+  group: symul-linux-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   linux:
-    name: Ubuntu Rust and CEF launch
+    name: Ubuntu 22.04 native browser and sandboxed CEF
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     steps:
@@ -157,3 +183,25 @@ jobs:
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-work-tab-set-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-open-page-copy-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
           xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-open-tab-suggestions-preference-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+
+  portable:
+    name: Standalone Rust crates and inert PE fixtures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install stable and the existing pinned toolchains
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+          rustup toolchain install 1.100.1 --profile minimal --component rustfmt --component clippy
+      - name: Check all ten standalone crates
+        shell: bash
+        run: bash scripts/ci-portable-rust.sh
+      - name: Check the shared native smoke fixture without launching a browser
+        run: python -I scripts/test-native-browser-smoke-server.py
+      - name: Check the PE audit against inert synthetic fixtures
+        run: python -I scripts/test-windows-pe-import-audit.py
