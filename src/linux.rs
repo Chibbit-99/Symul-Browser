@@ -19,8 +19,11 @@ mod app_menu;
 mod appearance;
 mod blocked_attachment;
 mod bookmark_arguments;
+#[cfg(target_os = "linux")]
 mod bookmark_create_intent;
+#[cfg(target_os = "linux")]
 mod bookmark_create_worker;
+#[cfg(target_os = "linux")]
 mod bookmark_save_panel;
 mod bookmark_startup;
 mod built_in_extensions;
@@ -413,6 +416,7 @@ wrap_window_delegate! {
                 split_pointer_fixture::invalidate_pending(window);
             }
             if let Some(window) = window.as_deref() {
+                #[cfg(target_os = "linux")]
                 self.tabs.revoke_bookmark_create(window);
                 self.tabs.dismiss_work_picker(window);
             }
@@ -435,6 +439,7 @@ wrap_window_delegate! {
                     self.tabs.dismiss_toolbar_bookmark(window);
                     self.tabs.dismiss_focus_timer(window);
                     self.tabs.dismiss_bookmark_preview(window);
+                    #[cfg(target_os = "linux")]
                     self.tabs.dismiss_bookmark_create_review(window);
                     self.tabs.dismiss_work_picker(window);
                     self.tabs.dismiss_address_calculation(window);
