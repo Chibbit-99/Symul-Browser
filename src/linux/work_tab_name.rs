@@ -439,6 +439,7 @@ wrap_textfield_delegate! {
     }
 }
 
+#[derive(Clone)]
 struct NameReceipt {
     serial: NonZeroU64,
     context: Context,
