@@ -41,7 +41,7 @@ Update the launcher itself separately when needed, with the Windows replacement 
 
 ## 4. Preserve the profile during rollback
 
-Symul’s current preview uses a temporary profile. Persistent profiles are a prerequisite for this plan. Put the profile in a dedicated per-user data directory outside the launcher and version directories. Uninstall should keep it by default.
+Every normal installed launch uses a persistent profile by default, starting with the first launch. The launcher supplies the same dedicated per-user profile directory across restarts and bundle updates. Keep it outside the launcher and version directories. If the profile cannot be opened, report the failure and keep the user’s data in place. Disposable profiles remain available for developer previews and test fixtures. Uninstall should keep the persistent profile by default.
 
 Before the trial opens the profile, take a recoverable snapshot after the old browser has fully shut down. If the trial fails before it opens the profile, the last known-good bundle can reopen the current profile. After the trial opens the profile, reuse it with the older build only when compatibility is known. Treat an uncertain write or compatibility state as requiring recovery.
 
