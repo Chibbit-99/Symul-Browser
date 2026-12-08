@@ -779,7 +779,7 @@ wrap_button_delegate! {
                         .and_then(|view| view.as_button())
                         .and_then(|button| button.as_label_button())
                         .map_or(0, |label| CefString::from(&label.text()).to_string().chars().count());
-                    let width = (characters.min(42) as i32 * 6 + 34).clamp(88, 288);
+                    let width = concept_titlebar::summary_button_width(characters);
                     Size { width, height: 26 }
                 }
                 SummaryKind::Count => Size {

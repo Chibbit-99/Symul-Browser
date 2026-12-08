@@ -302,7 +302,7 @@ def badge_bounds(rows):
         raise SystemExit("count is not an isolated complete native badge")
     for y, inset in enumerate(BADGE_INSETS):
         row = rows[ty + y][lx:rx]
-        if (row[:inset] + row[BADGE_SIZE-inset:] != [0xDADCE0] * (2*inset)
+        if (row[:inset] + row[BADGE_SIZE-inset:] != [0xDEE1E6] * (2*inset)
                 or row[inset] != 0x1A73E8 or row[BADGE_SIZE-1-inset] != 0x1A73E8):
             raise SystemExit("native tab counter is not rounded")
     return lx, rx, ty, by
@@ -479,6 +479,19 @@ try:
                 if not all(all(c == 0x0B57D0 for row in pixels(*band) for c in row)
                            for band in bands):
                     raise SystemExit("the exact native title card focus ring did not return")
+        if mode == "rounded-card":
+            _, rx, _, _ = badge_bounds(pixels(225, 5, 39, 26))
+            left, right = 140, 225 + rx + 4
+            card = pixels(left, 4, right-left, 28)
+            insets = (5, 3, 2, 1, 1) + (0,) * 18 + (1, 1, 2, 3, 5)
+            neutral, outline = 0xDEE1E6, 0xDADCE0
+            for y, (row, inset) in enumerate(zip(card, insets)):
+                if row[:inset] + row[len(row)-inset:] != [neutral] * (2*inset):
+                    raise SystemExit("title and count frame has square corners")
+                if row[inset] != outline or row[len(row)-1-inset] != outline:
+                    raise SystemExit("title and count frame has an open outline")
+                if y in (0, 27) and any(c != outline for c in row[inset:len(row)-inset]):
+                    raise SystemExit("title and count frame is not one continuous border")
         if mode == "badge-hit":
             lx, rx, ty, by = badge_bounds(pixels(225, 5, 39, 26))
             print(225 + (lx + rx) // 2, 5 + (ty + by) // 2)
@@ -742,6 +755,9 @@ wait_for 8 row_hit "$primary" 900 1 betapage && point "$primary" "$hit_x" "$hit_
 phase='wide Alpha paint before physical Menu press'
 wait_for 8 probe "$primary" 900 wide alphapage >/dev/null ||
   diagnostic_failure 'The full active card did not settle before the Menu gesture.'
+phase='one rounded frame around the title and tab count'
+wait_for 8 probe "$primary" 900 rounded-card >/dev/null ||
+  diagnostic_failure 'The title and counter do not share a rounded native outline.'
 phase='physical press of the measured right-side Menu control'
 # Exact owned 900px raster: Menu at x860–891/y44–73, title card at x141–261/y4–31.
 point "$primary" 876 59 || diagnostic_failure 'The physical Menu click lost the owned foreground client.'
