@@ -1423,12 +1423,7 @@ impl Tabs {
         self.find_bar.borrow().clone()
     }
 
-    pub(super) fn step_live_find(
-        &self,
-        window: &Window,
-        field: &Textfield,
-        forward: bool,
-    ) -> bool {
+    pub(super) fn step_live_find(&self, window: &Window, field: &Textfield, forward: bool) -> bool {
         let step = || -> Option<()> {
             let bar = self.find_bar()?;
             if !bar.is_open() {

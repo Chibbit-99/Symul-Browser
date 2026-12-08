@@ -25,12 +25,7 @@ const CASE_WIDTH: i32 = 144;
 const CASE_HEIGHT: i32 = 24;
 const MAX_QUERY_CHARS: usize = 256;
 
-fn live_step_key(
-    kind: KeyEventType,
-    key: i32,
-    modifiers: u32,
-    system: i32,
-) -> Option<bool> {
+fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> Option<bool> {
     use sys::cef_event_flags_t as Flag;
     const SHIFT: u32 = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
     const ALLOWED: u32 = SHIFT
