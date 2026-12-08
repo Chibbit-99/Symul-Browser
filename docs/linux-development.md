@@ -1,5 +1,22 @@
 # Linux development and launch
 
+The per-user launcher must set `SYMUL_PROFILE_DIR` on every normal installed
+launch. It points to the same profile directory across browser restarts and
+bundle updates. The launcher provisions this directory on a local filesystem
+under trusted parents, separate from the binary and CEF runtime. The path must
+exist, be canonical, absolute and UTF-8, and be owned by the current user with
+mode `0700`. A configured path that cannot be opened stops the launch.
+
+The developer preview helper and native test fixtures use disposable profiles.
+A direct developer launch without `SYMUL_PROFILE_DIR` also uses a disposable
+profile.
+
+The browser takes an exclusive `flock` on the persistent profile directory
+before initializing CEF and holds it through CEF shutdown. A future launcher
+can use the same directory lock when preparing a snapshot after the browser
+and its subprocesses have exited. Keep the directory in place while it is
+locked. A crashed browser still needs recovery checks before taking a snapshot.
+
 The current native target is the Ubuntu 22.04 Actions runner. The [foundation smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47285325205/job/144880504996) uses the locked Rust dependency graph, a fresh local CEF download directory, a disposable profile, Xvfb and Openbox. It waits for a visible window showing a local HTTP fixture, then closes it normally. It is not a Windows desktop check or an installer test.
 
 ## Reproduce the developer smoke
@@ -20,11 +37,11 @@ runtime=/absolute/path/to/the/locked/cef/runtime
 
 Point at the directory that contains `libcef.so`, `archive.json` and the resource files, not the parent CEF cache. The helper requires system Python 3 and a private build path; it refuses inherited loader/sandbox overrides and ambiguous loader paths. `--check` does not run the browser. The archive name and SHA-1 are compared to the [locked CEF download receipt](https://github.com/tauri-apps/cef-rs/actions/runs/45964142721/job/140388680820). This checks local metadata consistency, not the current ELF digest, authenticity, or ABI compatibility. Use a trusted shell and the runtime from your own locked build. The helper installs and downloads nothing and does not disable the CEF sandbox.
 
-The unchanged manual invocation is:
+To run the preview directly with a disposable profile:
 
 ```bash
 runtime=/absolute/path/to/the/locked/cef/runtime
-SYMUL_CEF_RESOURCES="$runtime" LD_LIBRARY_PATH="$runtime" \
+env -u SYMUL_PROFILE_DIR SYMUL_CEF_RESOURCES="$runtime" LD_LIBRARY_PATH="$runtime" \
   LD_PRELOAD="$runtime/libcef.so" ./target/debug/symul
 ```
 

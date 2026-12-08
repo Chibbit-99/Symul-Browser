@@ -186,6 +186,7 @@ def main():
     if not os.environ.get("DISPLAY"):
         reject("An X11 display is required for the current preview launch (or use --check).")
     env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+    env.pop("SYMUL_PROFILE_DIR", None)
     env["SYMUL_CEF_RESOURCES"] = os.fspath(runtime)
     env["LD_LIBRARY_PATH"] = os.fspath(runtime)
     env["LD_PRELOAD"] = os.fspath(library)
