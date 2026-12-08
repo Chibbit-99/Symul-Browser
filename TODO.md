@@ -44,10 +44,10 @@ A checked box means only the named scope is complete. Unless otherwise noted, ve
 - [ ] Scope parity for reading lists, site shortcuts and web apps, file/PDF tools, timers, highlights, and page watches. Split this row into independently testable features as work starts.
 - [ ] Keep optional translation and assistant support separate from core browsing. Define provider consent and page-data permissions and verify with synthetic data before enabling network access. Legacy-only projects and VPN are not assumed migration requirements.
 
-## P3 · Linux installers, updates, and performance
+## P3 · Custom installers, automatic updates, and performance
 
-- [ ] Build and install disposable Ubuntu/Debian packages. Verify runtime integrity, clean launch, upgrade/rollback, uninstall, and profile preservation. Test AppImage mount separately from extract-and-run. No public release without separate approval.
-- [ ] Prepare authenticated update manifests and safe installer rollback before live auto-update. Test target/channel matching, stale/replayed metadata, integrity, and preservation of the owner’s data. A staging check is not an enabled updater.
+- [ ] Build custom Symul installers for Windows and Linux, including Ubuntu/Debian. Offer a per-user install that can update without sudo, UAC, or an administrator password. Verify install, launch, uninstall, profile preservation, and rollback on both platforms. Test AppImage mounting separately from extract-and-run; leave system-wide packages under the OS package manager. No public release without separate approval.
+- [ ] Once GitHub Releases is set up, auto-update per-user installs from the newest eligible Symul release for the installed OS, architecture, and channel (stable by default, never silently switch to preview). Use signed update metadata and verify the exact payload before applying it. Stage updates in user-owned files only, apply on restart, and keep the last working version and profile recoverable. Test no sudo/UAC prompts, stale or replayed metadata, interrupted updates, and rollback. No privileged updater service, permission bypass, or password storage. A staging check is not an enabled updater.
 - [ ] Measure startup, one-tab and six-tab RAM, and binary, runtime, and installed sizes on named machines with repeatable workloads.
 
 ## Closing a row
