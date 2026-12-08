@@ -1,0 +1,75 @@
+name: Capture Symul with its purple shortcut and two live tabs (temporary)
+
+on:
+  push:
+    branches: [dot/native-dark-purple-two-tabs]
+    paths:
+      - '.github/workflows/native-dark-eb246b9.yml'
+      - 'scripts/linux-native-dark-eb246b9.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-native-dark-purple-two-tabs
+  cancel-in-progress: true
+
+jobs:
+  capture:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/native-dark-purple-two-tabs'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Require exact product parent and only two capture-fixture additions
+        run: |
+          set -euo pipefail
+          base=55552297c7f5a40ebc7999b1eb5cebf0b147113c
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff --name-status --no-renames "$base" HEAD)" = \
+            "$(printf 'A\t%s\n' .github/workflows/native-dark-eb246b9.yml scripts/linux-native-dark-eb246b9.py)"
+          test "$(git rev-parse HEAD:scripts/linux-native-dark-eb246b9.py)" = c5fe05ee002616b60e8709419dce73d581254d61
+          test -z "$(git status --porcelain=1 --untracked-files=all)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the existing authenticated Linux fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the exact pinned native browser
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture one 1920x1152 verified owned dark client
+        run: |
+          set -euo pipefail
+          umask 077
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          output="$RUNNER_TEMP/symul-native-dark"
+          mkdir -m 700 -- "$output"
+          timeout -k 10s 210s xvfb-run -a -s "-screen 0 2048x1280x24 -nolisten tcp -dpi 96" \
+            python3 -IB scripts/linux-native-dark-eb246b9.py \
+            "$(realpath -e target/debug/symul)" "$(realpath -e "${libraries[0]}")" "$(realpath -e "$output")"
+          test "$(find "$output" -mindepth 1 -maxdepth 1 -type f -printf '%f\n')" = 'symul-linux-dark-1920x1152.png'
+          test "$(find "$output" -mindepth 1 -maxdepth 1 | wc -l)" -eq 1
+      - name: Document what this image does and does not show
+        run: |
+          {
+            echo '### Native Symul dark client, 1920 × 1152'
+            echo 'Exact product parent: 55552297c7f5a40ebc7999b1eb5cebf0b147113c (Ubuntu 22.04 / pinned CEF 158.0.6).'
+            echo 'Real client pixels, two live tabs on synthetic neutral loopback pages, fresh private test home. The exact owned client closed normally; no extra loopback requests.'
+            echo 'Compare browser chrome only, not the concept site body. OS titlebar/decorations are outside this X11 client raster, and are not claimed absent. No Windows, Wayland or full parity claim.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only the native PNG for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-purple-toolbar-two-tabs-native-1920x1152
+          path: ${{ runner.temp }}/symul-native-dark/symul-linux-dark-1920x1152.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
