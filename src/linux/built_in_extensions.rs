@@ -17,6 +17,7 @@ const CLOSE: i32 = 6205;
 const READOUT: i32 = 6206;
 const MAX_NATIVE_DIMENSION: i32 = 16_384;
 const ROW_HEIGHT: i32 = 28;
+const BEFORE_PANEL_UNAVAILABLE: &str = "Viewport before panel: unavailable";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) struct ViewportSize {
@@ -32,6 +33,13 @@ impl ViewportSize {
 
     fn label(self) -> String {
         format!("Viewport: {} × {} DIP", self.width, self.height)
+    }
+
+    fn before_panel_label(size: Option<Self>) -> String {
+        size.map_or_else(
+            || BEFORE_PANEL_UNAVAILABLE.to_owned(),
+            |size| format!("Viewport before panel: {} × {} DIP", size.width, size.height),
+        )
     }
 }
 
@@ -85,6 +93,7 @@ struct Driver {
     restore_focus: Box<RestoreFocus>,
     appearance: ChromeAppearance,
     registry: RefCell<Registry>,
+    detail: LabelButton,
     readout: RefCell<Option<LabelButton>>,
     last_text: RefCell<Option<String>>,
     generation: Cell<u64>,
@@ -108,7 +117,7 @@ impl BuiltInExtensions {
     ) -> Option<Self> {
         let panel = column(PANEL, appearance)?;
         let provenance = display("Built-in Symul extension", appearance)?;
-        let detail = display("Native content-view size in DIP", appearance)?;
+        let detail = display(BEFORE_PANEL_UNAVAILABLE, appearance)?;
         let unsupported = display("Chrome extensions aren't supported", appearance)?;
         let actions = panel_create(None)?;
         actions.set_id(ACTIONS);
@@ -133,6 +142,7 @@ impl BuiltInExtensions {
                 restore_focus: Box::new(restore_focus),
                 appearance,
                 registry: RefCell::new(Registry::default()),
+                detail,
                 readout: RefCell::new(None),
                 last_text: RefCell::new(None),
                 generation: Cell::new(0),
@@ -204,6 +214,17 @@ impl BuiltInExtensions {
         let Some(title) = display(BUNDLED[0].name, self.driver.appearance) else {
             return false;
         };
+        // Capture once before this panel changes the measured BrowserView.
+        // The host measure verifies the exact active, drawn BrowserView.
+        let before_panel = if self.panel.is_visible() == 0 {
+            (self.driver.measure)(window)
+        } else {
+            None
+        };
+        show_label(
+            &self.driver.detail,
+            &ViewportSize::before_panel_label(before_panel),
+        );
         let mut title_view = View::from(&title);
         actions.add_child_view(Some(&mut title_view));
         self.actions_layout
@@ -344,6 +365,7 @@ impl Driver {
         if let Some(panel) = window.view_for_id(PANEL) {
             panel.set_visible(0);
         }
+        show_label(&self.detail, BEFORE_PANEL_UNAVAILABLE);
         if let Some(actions) = registered_child(window, ACTIONS, PANEL) {
             actions.remove_all_child_views();
         }
@@ -508,6 +530,18 @@ mod tests {
         assert_eq!(other.readout(two), None);
         first.toggle(BUNDLED[0].id);
         assert_eq!(first.readout(two), None);
+    }
+
+    #[test]
+    fn the_panel_snapshot_label_never_claims_a_missing_size() {
+        assert_eq!(
+            ViewportSize::before_panel_label(ViewportSize::from_native(648, 537)),
+            "Viewport before panel: 648 × 537 DIP"
+        );
+        assert_eq!(
+            ViewportSize::before_panel_label(ViewportSize::from_native(0, 537)),
+            "Viewport before panel: unavailable"
+        );
     }
 
     #[test]

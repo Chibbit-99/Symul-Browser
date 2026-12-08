@@ -145,7 +145,18 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             observations.append(text[:64])
         return text == wanted
 
+    def opening_snapshot(xid, caption, w, h, closed):
+        wanted = f"viewportbeforepanel{w-252}x{h-closed}dip"
+        wait(lambda: focused(xid, proc.pid) and title(xid, caption) and
+             recognized(xid, w, 8, 146, 306, 28, wanted))
+
     def show_picker(xid, caption, w, h, closed):
+        # Observe actual pre-panel width and height, independently of text.
+        assert wait(lambda: edge(xid, caption, w, h)) == closed
+        seam = frame.capture(xid, w, 248, closed+34, 8, 1)[0]
+        assert all(pixel != GREEN for pixel in seam[:4])
+        assert all(pixel == GREEN for pixel in seam[4:])
+        assert frame.pixel(xid, w, w//2, h-2) == GREEN
         # Exact installed toolbar coordinate plus a nonempty physical glyph.
         tx = w - toolbar_right
         probe = frame.capture(xid, w, tx-10, toolbar_y-10, 20, 20)
@@ -157,6 +168,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         wait(lambda: recognized(xid, w, 8, 86, 210, 28, "builtinsymulextension"))
         wait(lambda: recognized(xid, w, 8, 116, 182, 28, "viewportsize"))
         wait(lambda: recognized(xid, w, 8, 176, 285, 28, "chromeextensionsarentsupported"))
+        opening_snapshot(xid, caption, w, h, closed)
         traffic()
         return opened
 
@@ -203,6 +215,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         panel_top = show_picker(first, caption, 900, 620, baseline)
         toggle(first, caption, 900, "enable")
         readout(first, caption, 900, 620, panel_top)
+        opening_snapshot(first, caption, 900, 620, baseline)
         key(first, "Escape")
         readout(first, caption, 900, 620, baseline)
 
@@ -216,13 +229,13 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         other = wait(start)
         assert other != first
         front(other, "Start")
-        resize(other, 900, 620)
+        resize(other, 860, 580)
         go(other, "/second")
-        assert wait(lambda: edge(other, "Viewport Second", 900, 620)) == baseline
-        show_picker(other, "Viewport Second", 900, 620, baseline)
-        wait(lambda: recognized(other, 900, 726, 116, 80, 28, "enable"))
+        assert wait(lambda: edge(other, "Viewport Second", 860, 580)) == baseline
+        show_picker(other, "Viewport Second", 860, 580, baseline)
+        wait(lambda: recognized(other, 860, 686, 116, 80, 28, "enable"))
         key(other, "Escape")
-        assert wait(lambda: edge(other, "Viewport Second", 900, 620)) == baseline
+        assert wait(lambda: edge(other, "Viewport Second", 860, 580)) == baseline
 
         PHASE = "original-readout-untouched-and-disable"
         front(first, caption)
@@ -230,6 +243,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         show_picker(first, caption, 780, 560, baseline+34)
         toggle(first, caption, 780, "disable")
         wait(lambda: edge(first, caption, 780, 560) == baseline+124)
+        opening_snapshot(first, caption, 780, 560, baseline+34)
         key(first, "Escape")
         wait(lambda: edge(first, caption, 780, 560) == baseline)
         point(first, caption, 460, baseline+125)
@@ -278,7 +292,7 @@ def main(argv):
         stack.callback(worker.join, 2)
         stack.callback(server.shutdown)
         exercise(browser, lib, root, frame, server, toolbar_right, toolbar_y)
-    print("Native Viewport Size: real toolbar, mount/resize/unmount, isolated second window, retained draft and exact ledger.")
+    print("Native Viewport Size: pre-panel snapshot, live resize, isolated windows, retained draft and exact ledger.")
 
 
 if __name__ == "__main__":
