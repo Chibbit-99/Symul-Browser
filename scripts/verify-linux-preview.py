@@ -52,7 +52,7 @@ HARNESS_SHA256 = {
     # Bound-port fixture only, reviewed Git blob 4108ef4f3ab7e10855588eeb45dea669c7c83ea9.
     "linux-session-bulk-smoke.sh": "07a4918b34b64841ed38d54e16790cd582bf5194dfe866a289cb416aeebc3e29",
     "linux-deck-paint.py": "caf32bbefb4870e7033b3c9e22858a551836b165298503017299694b7128b462",
-    "linux-history-text.py": "45e92351a018ee26ce4faca47bfc2c63b7b863bb1dd8604a0c9aa0c367607227",
+    "linux-history-text.py": "658bb1d341b10f794c78a6ac2f502c09a8d3616bbae9748bbdb453bec9f2f7c1",
 }
 MAX_HARNESS_SCRIPT = 128 * 1024
 MAX_FILE = 2 * 1024**3
