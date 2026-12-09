@@ -296,64 +296,7 @@ def word_box(rows, left, top, label):
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
-def tooltip_ocr_observations(rows, expected):
-    # These are one-shot observations after the original assertion fails.
-    # None can pass the fixture. Use the same captured popup and vary one
-    # recognition input at a time; log only geometry/counts and categories.
-    names = ("local", "browser", "fixture", "with", "a", "very", "long", "title", expected)
-    want = "".join(names)
-    width, height = len(rows[0]), len(rows)
-    result = []
-    for psm, scale, inset in ((7, 4, 0), (6, 4, 0), (7, 2, 0), (7, 4, 2)):
-        w, h = width - 2*inset, height - 2*inset
-        case = f"psm={psm} scale={scale} inset={inset} popup={width}x{height}"
-        try:
-            if w < 1 or h < 1:
-                raise ValueError("empty")
-            raster = rows[inset:height-inset]
-            data = b"".join(
-                bytes(v for p in row[inset:width-inset]
-                      for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
-                for row in raster
-            )
-            ppm = f"P6\n{w*scale} {h*scale}\n255\n".encode("ascii") + data
-            ocr = subprocess.run(["tesseract", "stdin", "stdout", "--psm", str(psm), "tsv"],
-                                 input=ppm, capture_output=True, timeout=0.9, check=True)
-            words = [f for line in ocr.stdout.decode().splitlines()
-                     if len(f := line.split("\t")) == 12 and f[0] == "5"]
-            tokens = tuple(re.sub(r"[^a-z0-9]", "", f[11].casefold()) for f in words)
-            if not words or not any(tokens):
-                result.append(f"{case} no-words")
-                continue
-            joined = "".join(tokens)
-            boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
-            lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
-            rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
-            lines = len({tuple(f[1:5]) for f in words})
-            fit = 2*scale <= lx < rx <= (w-2)*scale and scale <= ty < by <= (h-1)*scale
-            if joined == want:
-                category = "exact-tokenization" if tokens == names else "exact-joined-mixed-tokenization"
-            elif joined and want.startswith(joined):
-                category = "prefix-only"
-            elif joined.startswith("".join(names[:-1])):
-                category = "prefix-with-wrong-suffix"
-            elif joined.endswith(expected):
-                category = "suffix-with-wrong-prefix"
-            else:
-                category = "non-exact-text"
-            # Report coordinates in physical pixels plus offsets relative to
-            # the measured popup, not absolute screen geometry or OCR text.
-            bounds = (lx//scale + inset, ty//scale + inset,
-                      (rx+scale-1)//scale + inset, (by+scale-1)//scale + inset)
-            result.append(f"{case} {category} words={len(words)} lines={lines} box={bounds} margins={fit}")
-        except subprocess.TimeoutExpired:
-            result.append(f"{case} ocr-timeout")
-        except (OSError, ValueError, subprocess.SubprocessError):
-            result.append(f"{case} ocr-unavailable")
-    return result
-
-
-def tooltip_words(root, aim_x, aim_y, expected, pid, diagnose=False):
+def tooltip_words(root, aim_x, aim_y, expected, pid):
     # Read only one mapped, unoccluded tooltip with this private process's
     # identity. QueryTree includes override-redirect children; a WM list or
     # a root crop would not establish popup ownership or readable paint.
@@ -521,24 +464,15 @@ def tooltip_words(root, aim_x, aim_y, expected, pid, diagnose=False):
         width, height = box[2] - box[0], box[3] - box[1]
         rows = pixels(0, 0, width, height, path[-1])
         allowed = ("amber", "green", "violet")
-        observations = []
-        if diagnose:
-            observations = tooltip_ocr_observations(rows, expected)
-        else:
-            try:
-                prefix = "localbrowserfixturewithaverylongtitle"
-                # The original exact normalized title and margin gate is unchanged.
-                # Suppress its ordinary OCR text dump here.
-                word_box(rows, 0, 0, prefix + expected)
-            except (SystemExit, OSError, subprocess.SubprocessError):
-                raise ValueError("owned-popup-text-not-exact") from None
+        try:
+            # Preserve the exact normalized title and contained bounds, without
+            # printing the OCR text when the observation does not match.
+            word_box(rows, 0, 0, "localbrowserfixturewithaverylongtitle" + expected)
+        except (SystemExit, OSError, subprocess.SubprocessError):
+            raise ValueError("owned-popup-text-not-exact") from None
         if expected not in allowed or inspect() != (candidates, False) or \
                 not clear_stack(path, box) or not pointer_at_anchor() or errors:
             raise ValueError("popup-changed-during-capture")
-        if diagnose:
-            for observation in observations:
-                print("TOOLTIP_OBSERVATION", observation, file=sys.stderr)
-            raise ValueError("diagnostic-only-original-gate-failed")
         print("TOOLTIP_SURFACE exact-owned-visible-popup", file=sys.stderr)
         return expected
     except (ValueError, SystemExit) as reason:
@@ -803,6 +737,16 @@ try:
                 current = child.value
             else:
                 raise SystemExit("minimum pointer ancestry exceeds its bound")
+        if mode == "long-row-fit":
+            if expected_width != 900:
+                raise SystemExit("invalid long-row fit client")
+            # Two populated rail rows must leave their existing right gutter
+            # and the independently painted page edge untouched.
+            for ordinal in (0, 1):
+                top = edge + 8 + 36*ordinal
+                if any(line[:4] != [0xDEE1E6]*4 or line[4:] != [0x1D7358]*4
+                       for line in pixels(expected_rail-4, top+4, 8, 24)):
+                    raise SystemExit("long titles lost the exact rail/page seam")
         if mode == "row":
             ordinal, label = int(sys.argv[4]), sys.argv[5]
             if not 0 <= ordinal < 3 or not re.fullmatch("[a-z]{1,24}", label):
@@ -818,25 +762,16 @@ try:
             word_box(pixels(right, 88, 116, 32), right, 88, "recentlyclosed")
         if mode not in ("menu", "picker") and not 78 <= edge <= 96:
             raise SystemExit(f"unexpected closed wide deck boundary: {edge}")
-    elif mode not in ("compact", "tooltip") or not 85 <= edge <= 88:
+    elif mode != "compact" or not 85 <= edge <= 88:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
     if mode == "tooltip":
         aim_x, aim_y = map(int, sys.argv[4:6])
         expected, owner_pid = sys.argv[6:8]
         if expected not in ("none", "amber", "green", "violet") or not owner_pid.isdecimal():
             raise SystemExit("invalid tooltip phase/owner")
-        modifiers = sys.argv[8:]
-        if modifiers not in ([], ["diagnose"], ["inset-ab"]):
-            raise SystemExit("invalid tooltip observation mode")
-        if modifiers == ["inset-ab"]:
-            # Same first 32px row. x12 is inside the select button (starts at
-            # x8) but left of its x16 native content inset and child label.
-            if not (expected_width == 900 and aim_x == 12 and aim_y == edge+24 and expected == "amber"):
-                raise SystemExit("invalid isolated inset observation")
-        elif not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
-                  expected_width == 320 and aim_x == 76 and aim_y == edge-18):
-            raise SystemExit("invalid tooltip control bounds")
-        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid), modifiers == ["diagnose"]))
+        if len(sys.argv) != 8 or expected_width != 900 or aim_x != 76 or aim_y not in (edge+24, edge+60):
+            raise SystemExit("invalid wide text-center tooltip bounds")
+        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid)))
     elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
@@ -1017,8 +952,8 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
   visit "$primary" /alpha "$amber" &&
     key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
     visit "$primary" /beta "$green" &&
-    wait_for 8 probe "$primary" 900 plain >/dev/null ||
-    diagnostic_failure 'The two mounted native tabs or closed chrome did not settle.'
+    wait_for 8 probe "$primary" 900 long-row-fit >/dev/null ||
+    diagnostic_failure 'The mounted tabs or original 252px rail boundary did not settle.'
   edge=$(probe "$primary" 900 plain)
   x=76
   first=$((edge+24))
@@ -1069,50 +1004,9 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
     tooltip_failure 'The neutral wide baseline was not verified.'
   tooltip_phase 'wide first row pointer enter'
   move_to "$first" || tooltip_failure 'The first wide pointer move lost the owned client.'
-  inset_tooltip_ab() {
-    local got
-    # Start from observed disappearance of the typed popup, not an OCR
-    # miss or an elapsed delay. No input is delivered to a tooltip.
-    if ! away || ! wait_for 8 tooltip_is 900 "$first" none "$green"; then
-      printf '%s\n' 'TOOLTIP_AB inset not-attempted-neutral-unproved' >&2
-      return
-    fi
-    printf '%s\n' 'TOOLTIP_AB neutral no-owned-typed-popup' >&2
-    if ! at "$primary" ||
-       ! xdo mousemove --window "$primary" 12 "$first" ||
-       ! at "$primary"; then
-      printf '%s\n' 'TOOLTIP_AB inset owner-lost-before-observation' >&2
-      return
-    fi
-    inset_exact() {
-      got=$(probe "$primary" 900 tooltip 12 "$first" amber "$browser" inset-ab) &&
-        [[ $got == amber ]] && at "$primary" && title "$primary" "$green" && requests_exact
-    }
-    if wait_for 8 inset_exact; then
-      printf '%s\n' 'TOOLTIP_AB inset exact-owned-suffix' >&2
-    elif at "$primary" && title "$primary" "$green" && requests_exact; then
-      # The probe logs only bounded surface categories, never OCR text.
-      printf '%s\n' 'TOOLTIP_AB inset owned-suffix-unproved' >&2
-      grep -E '^TOOLTIP_SURFACE [a-z-]+$' "$scratch/paint-class.log" >&2 || :
-    else
-      printf '%s\n' 'TOOLTIP_AB inset owner-title-or-ledger-changed' >&2
-    fi
-  }
   tooltip_phase 'wide first row exact hover title'
-  if ! wait_for 8 tooltip_is 900 "$first" amber "$green"; then
-    if grep -Fxq 'TOOLTIP_SURFACE owned-popup-text-not-exact' "$scratch/paint-class.log"; then
-      # Both paths are non-accepting. Preserve the centered report before
-      # probing a second location, then return the original failure.
-      printf '%s\n' 'TOOLTIP_AB center owned-popup-text-not-exact' >&2
-      probe "$primary" 900 tooltip "$x" "$first" amber "$browser" diagnose >/dev/null || :
-      cp -- "$scratch/paint-class.log" "$scratch/center-paint-class.log"
-      cp -- "$scratch/tooltip-check.log" "$scratch/center-tooltip-check.log"
-      inset_tooltip_ab
-      mv -- "$scratch/center-paint-class.log" "$scratch/paint-class.log"
-      mv -- "$scratch/center-tooltip-check.log" "$scratch/tooltip-check.log"
-    fi
-    tooltip_failure 'The first wide full title was not verified.'
-  fi
+  wait_for 8 tooltip_is 900 "$first" amber "$green" ||
+    tooltip_failure 'The first wide full title was not verified over the native text.'
   tooltip_phase 'wide first row pointer departure'
   away && wait_for 8 tooltip_is 900 "$first" none "$green" ||
     tooltip_failure 'Wide first-row departure was not verified.'
@@ -1122,28 +1016,30 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
   wait_for 8 tooltip_is 900 "$second" green "$green" ||
     tooltip_failure 'The second wide full title was not verified.'
 
-  tooltip_phase 'same active document renames and enters compact mode'
+  tooltip_phase 'same active wide document renames, without replacing the tab'
   point "$primary" 310 360 && key "$primary" k && wait_for 8 title "$primary" "$violet" &&
+    away && wait_for 8 tooltip_is 900 "$second" none "$violet" &&
+    wait_for 8 probe "$primary" 900 long-row-fit >/dev/null ||
+    diagnostic_failure 'The same wide synthetic tab did not rename with its original rail geometry.'
+  tooltip_phase 'wide second text center discloses the new title'
+  move_to "$second" && wait_for 8 tooltip_is 900 "$second" violet "$violet" ||
+    tooltip_failure 'The mounted wide tab did not replace its old tooltip title.'
+  tooltip_phase 'wide pointer leaves before the unchanged compact layout check'
+  away && wait_for 8 tooltip_is 900 "$second" none "$violet" &&
     width_is "$primary" 320 compact ||
-    diagnostic_failure 'The running synthetic tab did not rename or enter compact mode.'
-  edge=$(probe "$primary" 320 compact)
-  summary=$((edge-18))
-  tooltip_phase 'compact summary neutral baseline'
-  away && tooltip_is 320 "$summary" none "$violet" ||
-    tooltip_failure 'The neutral compact baseline was not verified.'
-  tooltip_phase 'compact summary pointer enter'
-  move_to "$summary" || tooltip_failure 'The compact pointer move lost the owned client.'
-  tooltip_phase 'compact summary exact current hover title'
-  wait_for 8 tooltip_is 320 "$summary" violet "$violet" ||
-    tooltip_failure 'The renamed compact title was not verified.'
-  tooltip_phase 'compact summary pointer departure'
-  away && wait_for 8 tooltip_is 320 "$summary" none "$violet" ||
-    tooltip_failure 'Compact departure was not verified.'
+    tooltip_failure 'The wide popup did not dismiss or the stock compact layout changed.'
   tooltip_phase 'compact keyboard tab search'
   key "$primary" ctrl+shift+a && xdo type --clearmodifiers amber &&
     key "$primary" Down Return && wait_for 8 title "$primary" "$amber" &&
     wait_for 8 probe "$primary" 320 compact >/dev/null && requests_exact ||
     diagnostic_failure 'Keyboard-only tab search did not select the earlier mounted page.'
+
+  phase='long title keeps the same selected rail close slot'
+  width_is "$primary" 900 long-row-fit &&
+    edge=$(probe "$primary" 900 long-row-fit) &&
+    point "$primary" 231 "$((edge+24))" &&
+    wait_for 8 title "$primary" "$violet" && requests_exact ||
+    diagnostic_failure 'The first selected row did not close through its original native slot.'
 
   phase='normal tooltip fixture close'
   front "$primary" && key "$primary" alt+F4 && wait_for 16 browser_gone &&
@@ -1151,7 +1047,7 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
     fail 'The isolated native browser did not close cleanly.'
   browser=''
   requests_exact || fail 'Tooltip fixture changed the request ledger.'
-  printf '%s\n' 'Native long titles: two wide rows and the live compact title disclose the correct suffix without navigation.'
+  printf '%s\n' 'Native wide long titles: two text centers and the renamed mounted tab disclose exact suffixes; fixed close slot, stock compact keyboard and exact request ledger.'
   exit 0
 fi
 phase='first loopback page'
