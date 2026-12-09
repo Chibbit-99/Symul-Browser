@@ -148,7 +148,15 @@ slot() { point "$1" "$2" "$(($3 + 17 + 28 * $4))"; }
 links() {
   menu "$1" "$2" && point "$1" 265 "$(($2 + 51))" && wait_for 8 edge "$1" "$(($2 + 146))"
 }
-add() { slot "$1" 80 "$2" 1 && key "$1" ctrl+a && fill "$1" "$3" && slot "$1" 280 "$2" 1; }
+draft() { slot "$1" 80 "$2" 1 && key "$1" ctrl+a && fill "$1" "$3"; }
+add() { draft "$1" "$2" "$3" && slot "$1" 280 "$2" 1; }
+status() { seen "$1" 8 "$(($2 + 62))" 304 "$3" all; }
+held_return() {
+  at "$1" && xdo keydown Return || return 1
+  # Wait across the normal X autorepeat delay, then always release the key.
+  sleep 1
+  xdo keyup Return && at "$1"
+}
 choose_edge() { edge "$1" "$(($2 + 34 + 28 * $3))"; }
 
 # Read only known synthetic glyphs in the exact focused client. Nothing is saved.
@@ -454,8 +462,24 @@ add "$first" "$base" "$root/u?mark=unfiled" &&
   read_heading "$first" "$base" 155 "$unfiled_heading" ||
   fail 'Could not prove the empty folder and its distinct complete native heading.'
 folder_heading=$current_heading
-add "$first" "$base" "$root/a?mark=first#section" &&
-  add "$first" "$base" "$root/b?mark=mid" &&
+phase='plain Return adds an exact in-folder link without opening it'
+draft "$first" "$base" 'not a URL' && key "$first" Return &&
+  wait_for 8 status "$first" "$base" enterafullhttporhttpsurl &&
+  wait_for 8 seen "$first" 65 "$((base + 90))" 190 nosessionlinks all &&
+  draft "$first" "$base" "$root/a?mark=first#section" &&
+  key "$first" shift+Return && key "$first" KP_Enter &&
+  wait_for 8 seen "$first" 65 "$((base + 90))" 190 nosessionlinks all &&
+  held_return "$first" && wait_for 8 status "$first" "$base" linkadded &&
+  title "$first" 'Choice Source' && title "$other" 'Choice Second' &&
+  requests_are "$baseline" ||
+  fail 'The key filter failed, Return did not add once, or the shelf navigated.'
+# Without moving focus, retype the exact link. It must take the same duplicate
+# path as clicking Add, not create a second record or retain the draft.
+fill "$first" "$root/a?mark=first#section" && key "$first" Return &&
+  wait_for 8 status "$first" "$base" linkalreadyadded && requests_are "$baseline" ||
+  fail 'Return lost URL-field focus, failed exact deduplication, or fetched.'
+phase='finish the original pointer and chooser coverage'
+add "$first" "$base" "$root/b?mark=mid" &&
   add "$first" "$base" "$root/c?mark=last" &&
   read_selection "$first" "$base" '' &&
   wait_for 8 same_heading "$first" "$base" 105 "$folder_heading" &&
