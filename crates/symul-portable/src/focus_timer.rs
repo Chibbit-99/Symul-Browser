@@ -8,6 +8,21 @@ use std::{num::NonZeroU64, time::Duration};
 
 pub const FOCUS_DURATION: Duration = Duration::from_secs(25 * 60);
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Preset {
+    ShortBreak,
+    DeepFocus,
+}
+
+impl Preset {
+    fn duration(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::ShortBreak => 5 * 60,
+            Self::DeepFocus => 50 * 60,
+        })
+    }
+}
+
 /// Opaque identity of the owner and the currently rendered transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
@@ -94,12 +109,31 @@ impl FocusTimer {
 
     /// Start a fresh 25-minute period. Only Stop resets a running or paused timer.
     pub fn start(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
+        self.start_duration(receipt, now, FOCUS_DURATION)
+    }
+
+    /// Start one alternate countdown without changing the default duration.
+    pub fn start_preset(
+        &mut self,
+        receipt: Receipt,
+        now: Duration,
+        preset: Preset,
+    ) -> Result<(), Rejection> {
+        self.start_duration(receipt, now, preset.duration())
+    }
+
+    fn start_duration(
+        &mut self,
+        receipt: Receipt,
+        now: Duration,
+        duration: Duration,
+    ) -> Result<(), Rejection> {
         self.check(receipt, now)?;
         if !matches!(self.phase, Phase::Ready | Phase::Finished) {
             return Err(Rejection::NotReadyToStart);
         }
         let deadline = now
-            .checked_add(FOCUS_DURATION)
+            .checked_add(duration)
             .ok_or(Rejection::DeadlineOverflow)?;
         // Keep enough revisions for this start, a later expiry, and an
         // explicit reset after expiry. A live countdown cannot get stuck on
@@ -191,6 +225,60 @@ fn ceiling_seconds(time: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_shot_presets_do_not_replace_the_default_or_a_running_countdown() {
+        for (preset, seconds) in [(Preset::ShortBreak, 300), (Preset::DeepFocus, 3000)] {
+            let mut timer = FocusTimer::new(NonZeroU64::MIN);
+            let started = Duration::from_secs(7);
+            timer
+                .start_preset(timer.view().receipt, started, preset)
+                .unwrap();
+            let running = timer.view();
+            assert_eq!(
+                running.state,
+                State::Running {
+                    remaining_seconds: seconds,
+                }
+            );
+            assert_eq!(
+                timer.start_preset(running.receipt, started, preset),
+                Err(Rejection::NotReadyToStart)
+            );
+            timer
+                .pause(running.receipt, started + Duration::from_millis(500))
+                .unwrap();
+            let paused = timer.view();
+            assert_eq!(
+                paused.state,
+                State::Paused {
+                    remaining_seconds: seconds,
+                }
+            );
+            let resumed = started + Duration::from_secs(11);
+            assert_eq!(
+                timer.start_preset(paused.receipt, resumed, preset),
+                Err(Rejection::NotReadyToStart)
+            );
+            timer.resume(paused.receipt, resumed).unwrap();
+            let running = timer.view().receipt;
+            let deadline = resumed + Duration::from_millis(seconds * 1000 - 500);
+            assert_eq!(
+                timer.observe(running, deadline - Duration::from_nanos(1)),
+                Ok(Observation::Sampled)
+            );
+            assert_eq!(timer.observe(running, deadline), Ok(Observation::Expired));
+            timer.stop(timer.view().receipt, deadline).unwrap();
+            assert_eq!(timer.view().state, State::Ready);
+            timer.start(timer.view().receipt, deadline).unwrap();
+            assert_eq!(
+                timer.view().state,
+                State::Running {
+                    remaining_seconds: 1500,
+                }
+            );
+        }
+    }
 
     #[test]
     fn pause_freezes_the_exact_press_remainder_and_resume_reuses_it() {
