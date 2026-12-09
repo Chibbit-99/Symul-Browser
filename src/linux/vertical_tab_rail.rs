@@ -9,7 +9,7 @@ use std::{
 use cef::*;
 use symul_chrome::TabId;
 
-use super::{appearance::ConceptColors, tab_switcher::disclosure_title, tabs::Tabs};
+use super::{appearance::ConceptColors, tabs::Tabs};
 
 pub(super) const WIDTH: i32 = 252;
 const ROW_HEIGHT: i32 = 32;
@@ -366,15 +366,20 @@ impl Rail {
             let attached = row.id == *id && self.row_at(pos as i32, row);
             let selected = attached && Some(*id) == active;
             let disclosed = disclosure_title(if attached { title } else { "" });
-            let caption = caption(&disclosed);
             let name = accessible_name(&disclosed, selected);
-            let tooltip = CefString::from(if attached { disclosed.as_str() } else { "" });
-            row.select.set_tooltip_text(Some(&tooltip));
+            let title_text = CefString::from(disclosed.as_str());
+            // Chromium's clickable LabelButton has a native child label. Its
+            // own tooltip can win over the button's on a text hover; put the
+            // full bounded title in both and let native elision fit the row.
+            row.select.set_text(Some(&title_text));
+            if attached {
+                row.select.set_tooltip_text(Some(&title_text));
+            } else {
+                row.select.set_tooltip_text(Some(&CefString::from("")));
+            }
             let paint = RowPaint { colors, selected };
             row.paint.current.set(Some(paint));
             row.slot.set_background_color(colors.titlebar);
-            row.select
-                .set_text(Some(&CefString::from(caption.as_str())));
             let icon_key = (colors.text, selected);
             if row.paint.icon_key.get() != Some(icon_key)
                 || row.select.image(ButtonState::NORMAL).is_none()
@@ -527,12 +532,23 @@ fn page_mark(color: u32, opacity: u8) -> Option<Image> {
     Some(image)
 }
 
-fn caption(disclosed: &str) -> String {
-    let text: String = disclosed.chars().take(42).collect();
-    if text.trim().is_empty() {
+fn disclosure_title(title: &str) -> String {
+    let title: String = title
+        .chars()
+        .filter(|ch| {
+            !ch.is_control()
+                && !matches!(
+                    ch,
+                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
+                        | '\u{2066}'..='\u{2069}'
+                )
+        })
+        .take(120)
+        .collect();
+    if title.trim().is_empty() {
         "Untitled tab".to_owned()
     } else {
-        text
+        title
     }
 }
 
@@ -768,7 +784,8 @@ mod tests {
         assert_eq!(disclosure_title(" \u{061c}\t\u{2069}"), "Untitled tab");
         let title = format!("{} tail", "界".repeat(42));
         let disclosed = disclosure_title(&title);
-        assert_eq!(caption(&disclosed), "界".repeat(42));
+        assert_eq!(disclosed, title);
+        assert!(disclosed.ends_with(" tail"));
         assert_eq!(
             accessible_name(&disclosed, true),
             format!("{title}, selected tab")
