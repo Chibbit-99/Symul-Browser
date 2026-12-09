@@ -441,6 +441,69 @@ try:
                 if mode == "parked-ready" and local_pointer() != (48, 420):
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
+            elif mode == "focus-audit":
+                if expected_width != 560 or local_pointer() != (48, 420):
+                    raise SystemExit("focus audit requires exact owned geometry and parked pointer")
+                expect_label(9, top, 186, 28, "focustimer2500ready")
+
+                def marks(left, width, padding):
+                    # FocusRing can extend beyond its host View. Measure equal
+                    # contiguous rails from each capture, never show pixels.
+                    height, margin = 30 + 2*padding, padding
+                    raster = pixels(left-padding, top-1-padding, width+2*padding, height)
+
+                    def qualifies(pixel, blue_only):
+                        red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+                        return (
+                            blue > red + 55 and blue > green + 25 if blue_only
+                            else max(red, green, blue) - min(red, green, blue) >= 38
+                        )
+
+                    def runs(row):
+                        first = 0
+                        for end in range(1, len(row)+1):
+                            if end == len(row) or row[end] != row[first]:
+                                yield row[first], first, end
+                                first = end
+
+                    def rails(blue_only):
+                        # Exclude the center text. Report only positions with
+                        # two matching strokes enclosing the button's center.
+                        before, after = range(margin+5), range(height-margin-5, height)
+                        minimum = width//2
+                        caps = {
+                            y: [(p, lo, hi) for p, lo, hi in runs(raster[y])
+                                if lo < width//2+margin < hi and hi-lo >= minimum
+                                and qualifies(p, blue_only)]
+                            for y in (*before, *after)
+                        }
+                        best = (0, 0)
+                        for upper in before:
+                            for lower in after:
+                                for color, x0, x1 in caps[upper]:
+                                    for check, y0, y1 in caps[lower]:
+                                        if check != color or abs(x0-y0) > 4 or abs(x1-y1) > 4:
+                                            continue
+                                        span = range(upper+5, lower-4)
+                                        sides = [
+                                            max((sum(raster[row][col] == color for row in span)
+                                                 for col in columns), default=0)
+                                            for columns in (range(max(x0-9, 0), x0+2),
+                                                            range(x1-2, min(x1+9, len(raster[0]))))
+                                        ]
+                                        best = max(best, (min(sides), min(x1-x0, y1-y0)))
+                        return best
+
+                    return rails(True), rails(False)
+
+                # Bounds are the existing paint crops, independently checked here
+                # by the exact Ready and button labels, not raw click positions.
+                for label, left, width in (("start", 202, 65), ("done", 339, 65),
+                                           ("5min", 410, 64), ("50min", 480, 64)):
+                    expect_label(left+2, top, width-4, 28, label)
+                    inner, expanded = marks(left, width, 0), marks(left, width, 4)
+                    print(f"focus-audit {label}: inner-blue={inner[0]} inner-color={inner[1]}"
+                          f" expanded-blue={expanded[0]} expanded-color={expanded[1]}")
             elif mode in ("short", "long", "short-focused"):
                 if expected_width != 560:
                     raise SystemExit("preset label requires the exact wide test width")
@@ -896,8 +959,24 @@ preset_range() {
 phase='wide one-shot presets paint without changing the old 25-minute start'
 xdo windowsize "$primary" 560 620 && open_timer "$primary" 560 &&
   park_pointer "$primary" && wait_for 8 probe "$primary" 560 "$base" ready &&
-  wait_for 8 hit_label "$primary" 560 short && wait_for 8 hit_label "$primary" 560 long &&
-  key "$primary" Tab && key "$primary" Tab && wait_for 8 hit_label "$primary" 560 short-focused ||
+  wait_for 8 hit_label "$primary" 560 short && wait_for 8 hit_label "$primary" 560 long ||
+  fail 'No exact wide Ready row with both visible preset labels.'
+focus_audit_step() {
+  local step=$1 first second
+  first=$(probe "$primary" 560 "$base" focus-audit) && at "$primary" || return 1
+  sleep 0.4
+  second=$(probe "$primary" 560 "$base" focus-audit) && at "$primary" || return 1
+  printf 'Focus audit: %s\n%s\n' "$step" "$second"
+  if [[ "$first" != "$second" ]]; then
+    printf 'Earlier sample from the same step:\n%s\n' "$first"
+  fi
+}
+focus_audit_step before-Tab || fail 'Could not audit the exact initial Ready controls.'
+key "$primary" Tab || fail 'Could not send the first owned Tab.'
+focus_audit_step one-Tab || fail 'Could not audit the first owned Tab.'
+key "$primary" Tab || fail 'Could not send the second owned Tab.'
+focus_audit_step two-Tabs || fail 'Could not audit the second owned Tab.'
+wait_for 8 hit_label "$primary" 560 short-focused ||
   fail 'No exact wide ready row with focused five-minute action.'
 
 phase='narrowing the focused preset retires it without redirecting Return'
