@@ -2755,8 +2755,8 @@ wrap_task! {
 }
 
 fn link_url_submit_key(event: &KeyboardInputEvent) -> bool {
-    const LOCKS: u32 =
-        EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0;
+    use sys::cef_event_flags_t as Flag;
+    const LOCKS: u32 = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0;
     event.type_ == KeyEventType::RAWKEYDOWN
         && event.dom_code == *DomCode::ENTER.as_ref() as u32
         && event.dom_key == *DomKey::ENTER.as_ref() as u32
@@ -2848,8 +2848,8 @@ mod tests {
             ..Default::default()
         };
         assert!(link_url_submit_key(&event));
-        event.modifiers =
-            EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0;
+        use sys::cef_event_flags_t as Flag;
+        event.modifiers = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0;
         assert!(link_url_submit_key(&event));
 
         for flag in [
