@@ -142,8 +142,13 @@ go() {
 requests_are() { printf '%s\n' "$1" | cmp -s - "$scratch/requests"; }
 deck() {
   local out
-  at "$1" && out=$(timeout -k 1s 3s python3 "$here/linux-deck-paint.py" "$1" 320 one \
-    2>"$scratch/paint.log") || return 1
+  at "$1" || return 1
+  if [[ ${2:-} == 3 ]]; then
+    out=$(observe "$1" three-row-edge 86 2>"$scratch/paint.log") || return 1
+  else
+    out=$(timeout -k 1s 3s python3 "$here/linux-deck-paint.py" "$1" 320 one \
+      2>"$scratch/paint.log") || return 1
+  fi
   [[ "$out" =~ ^([0-9]{2,3})\ ([0-9]{3})$ ]] || return 1
   top=${BASH_REMATCH[1]}
   extent=${BASH_REMATCH[2]}
@@ -157,7 +162,7 @@ open_tab() { key "$1" ctrl+t && wait_for 8 title "$1" Start && go "$1" "$2"; }
 
 page_click() { wait_for 8 closed "$1" && point "$1" 160 290 && at "$1"; }
 owned_picker() {
-  deck "$1" && [[ "$2" =~ ^[1-3]$ ]] &&
+  [[ "$2" =~ ^[1-3]$ ]] && deck "$1" "$2" &&
     (( top - 44 - 32 * $2 == 86 || top - 44 - 32 * $2 == 87 ))
 }
 observe() {
@@ -199,6 +204,27 @@ def pixels(left, top, width, height):
                 for row in range(height)]
     finally:
         x.XDestroyImage(image)
+
+def three_row_edge():
+    # Stock scan ends at row 219, before this picker can expose any page.
+    # Reuse its exact edge classifier, with room for the later of the two
+    # allowed closed origins plus the full confirmation stripe.
+    probe = runpy.run_path(os.path.join(os.path.dirname(path), "linux-deck-paint.py"))
+    left, right, center = probe["viewport_columns"](320, 0)
+    width = probe["X_OFFSETS"]
+    color = probe["PALETTES"]["one"]
+    expected = origin + 44 + 32*3
+    depth = expected + 1 + probe["CONFIRM_ROWS"]
+    sides = [pixels(col, 0, width, depth) for col in (left, right)]
+    starts = [probe["viewport_top"](stripe, stripe, color) for stripe in sides]
+    start = probe["viewport_top"](*sides, color)
+    if start not in (expected, expected+1):
+        raise SystemExit(f"wrong owned three-row deck edge: left={starts[0]}, right={starts[1]}")
+    for col in (left, right, center):
+        for top in (start + 12, 620 - 12):
+            if any(p != color for row in pixels(col, top, width, 8) for p in row):
+                raise SystemExit(f"partial owned three-row deck: x={col} y={top}")
+    print(start, 620 - start)
 
 def menu_hit():
     left, top, width, height, factor = 244, origin + 4, 63, 28, 4
@@ -276,6 +302,8 @@ try:
         raise SystemExit("not the exact expected client")
     if mode == "menu" and expectations in (["mute"], ["unmute"]):
         menu_hit()
+    elif mode == "three-row-edge" and origin == 86 and not expectations:
+        three_row_edge()
     elif mode == "rows" and 1 <= len(expectations) <= 3:
         rows_selected()
     elif mode == "pin-edge" and expectations in (["closed"], ["2"], ["3"]):
