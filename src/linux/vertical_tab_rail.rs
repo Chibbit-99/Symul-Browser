@@ -323,9 +323,10 @@ impl Rail {
             let text_color = Rc::new(Cell::new(colors.text));
             let mut delegate = RailNewTabButton::new(self.tabs.clone(), text_color.clone());
             let title = CefString::from("New tab");
+            let mut spacer_delegate = TransparentRailControls::new();
             if let (Some(button), Some(spacer)) = (
                 label_button_create(Some(&mut delegate), Some(&title)),
-                panel_create(None),
+                panel_create(Some(&mut spacer_delegate)),
             ) {
                 let hint = if enabled {
                     "New tab"
@@ -339,8 +340,9 @@ impl Rail {
                 button.set_enabled_text_colors(colors.text);
                 button.set_focusable(i32::from(enabled));
                 button.set_enabled(i32::from(enabled));
-                // Keep the command at the foot, not in the next empty tab
-                // slot. Existing rows and their inactive space stay intact.
+                // The spacer also covers vacated row slots. Keep the rail
+                // canvas visible on attach and after native theme changes.
+                spacer.set_background_color(0);
                 spacer.set_focusable(0);
                 spacer.set_enabled(0);
                 let mut spacer_view = View::from(&spacer);
