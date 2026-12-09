@@ -892,7 +892,7 @@ impl LinkShelf {
         let driver = Rc::new_cyclic(|weak_self| Driver {
             undo_owner: Cell::new(
                 NEXT_UNDO_OWNER
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
                     .ok(),
             ),
             undo_generation: Cell::new(0),
