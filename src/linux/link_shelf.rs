@@ -63,6 +63,11 @@ const NAME_INPUT: i32 = 224;
 const NAME_APPLY: i32 = 225;
 const NAME_CANCEL: i32 = 226;
 const OPEN_EMPTY: i32 = 227;
+const CHOICE_ORDER: i32 = 228;
+const MOVE_EARLIER: i32 = 229;
+const MOVE_LATER: i32 = 230;
+const CHOICE_HEADER: i32 = 231;
+const MOVE_WIDTH: i32 = 27;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
 const ROOT_LINE_BYTES: usize = 24;
@@ -87,6 +92,7 @@ enum Status {
     FolderNameUnchanged,
     LinkNamed,
     LinkNameCleared,
+    LinkMoved,
     InvalidName,
     FolderMissing,
     InvalidFolder,
@@ -116,6 +122,7 @@ impl Status {
             Self::FolderNameUnchanged => "Name unchanged",
             Self::LinkNamed => "Link name saved",
             Self::LinkNameCleared => "Link name cleared",
+            Self::LinkMoved => "Link order updated",
             Self::InvalidName => "Use up to 20 plain characters",
             Self::FolderMissing => "No session folder",
             Self::InvalidFolder => "Use 1–20 plain characters",
@@ -456,6 +463,20 @@ struct ChoiceTarget {
     id: BookmarkId,
 }
 
+#[derive(Clone, Copy)]
+enum ChoiceCommand {
+    Select,
+    Move { earlier: bool, neighbor: BookmarkId },
+}
+
+fn adjacent(index: usize, earlier: bool) -> Option<usize> {
+    if earlier {
+        index.checked_sub(1)
+    } else {
+        index.checked_add(1)
+    }
+}
+
 struct ChoiceView {
     scope: Scope,
     epoch: u64,
@@ -484,6 +505,52 @@ impl ChoiceView {
             .eq(self.order.iter().copied())
             .then_some(())?;
         self.order.iter().position(|id| *id == hit.id)
+    }
+
+    fn position_for(
+        &self,
+        window: &WindowKey,
+        links: &SessionLinks,
+        hit: &ChoiceTarget,
+        command: ChoiceCommand,
+    ) -> Option<usize> {
+        let current = self.resolve(window, links, hit)?;
+        match command {
+            ChoiceCommand::Select => Some(current),
+            ChoiceCommand::Move { earlier, neighbor } => {
+                if current != links.selected {
+                    return None;
+                }
+                let destination = adjacent(current, earlier)?;
+                (self.order.get(destination) == Some(&neighbor)).then_some(destination)
+            }
+        }
+    }
+
+    fn apply(
+        &self,
+        window: &WindowKey,
+        links: &mut SessionLinks,
+        hit: &ChoiceTarget,
+        command: ChoiceCommand,
+    ) -> Option<()> {
+        let destination = self.position_for(window, links, hit, command)?;
+        if let ChoiceCommand::Move { neighbor, .. } = command {
+            let parent = links.parent;
+            let index = |id| {
+                links
+                    .records
+                    .iter()
+                    .position(|row| row.id == id && row.parent == parent)
+            };
+            let current = index(hit.id)?;
+            let adjacent = index(neighbor)?;
+            let orders = (links.records[adjacent].order, links.records[current].order);
+            (links.records[current].order, links.records[adjacent].order) = orders;
+            links.status = Status::LinkMoved;
+        }
+        links.selected = destination;
+        Some(())
     }
 }
 
@@ -748,6 +815,7 @@ impl LinkShelf {
         }))?;
         appearance.apply_tab_strip(&panel);
         let (header, header_layout) = row()?;
+        header.set_id(CHOICE_HEADER);
         let heading = control(
             &driver,
             appearance,
@@ -773,6 +841,10 @@ impl LinkShelf {
         choose.set_visible(0);
         choose.set_enabled(0);
         header.add_child_view(Some(&mut View::from(&choose)));
+        let (ordering, _) = row()?;
+        ordering.set_id(CHOICE_ORDER);
+        ordering.set_visible(0);
+        header.add_child_view(Some(&mut View::from(&ordering)));
         let mode = control(
             &driver,
             appearance,
@@ -1077,9 +1149,11 @@ fn clear_choice(window: &Window, driver: &Driver) {
     if retired.is_none() {
         return;
     }
-    if let Some(panel) = choice_panel(window) {
-        panel.set_visible(0);
-        panel.remove_all_child_views();
+    for id in [CHOICE_ORDER, CHOICE_PANEL] {
+        if let Some(panel) = window.view_for_id(id).and_then(|view| view.as_panel()) {
+            panel.set_visible(0);
+            panel.remove_all_child_views();
+        }
     }
 }
 
@@ -1270,8 +1344,11 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
     {
         return;
     }
-    let (Some(panel), Some(epoch)) = (
+    let (Some(panel), Some(ordering), Some(epoch)) = (
         choice_panel(window),
+        window
+            .view_for_id(CHOICE_ORDER)
+            .and_then(|view| view.as_panel()),
         driver.choice_epoch.get().checked_add(1),
     ) else {
         return;
@@ -1304,7 +1381,8 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
             epoch,
             id: *id,
         };
-        let mut delegate = ChoiceRow::new(Rc::clone(driver), target, view_id);
+        let mut delegate =
+            ChoiceRow::new(Rc::clone(driver), target, view_id, ChoiceCommand::Select);
         let Some(control) = label_button_create(
             Some(&mut delegate),
             Some(&CefString::from(caption.as_str())),
@@ -1324,6 +1402,59 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
         driver.appearance.apply_tab(&control, index == selected);
         controls.push(control);
     }
+    // Two 27px controls plus a 6px gap leave 92px for the heading at 320px.
+    // The existing Back/Close and six record rows never change position.
+    let mut order_controls = Vec::with_capacity(2);
+    for (earlier, id, glyph, name) in [
+        (true, MOVE_EARLIER, "↑", "Move selected link earlier"),
+        (false, MOVE_LATER, "↓", "Move selected link later"),
+    ] {
+        let neighbor = adjacent(selected, earlier).and_then(|index| rows.get(index));
+        let available = neighbor.is_some();
+        let control = if let Some((neighbor, _, _)) = neighbor {
+            let target = ChoiceTarget {
+                scope: scope.clone(),
+                epoch,
+                id: rows[selected].0,
+            };
+            let mut delegate = ChoiceRow::new(
+                Rc::clone(driver),
+                target,
+                id,
+                ChoiceCommand::Move {
+                    earlier,
+                    neighbor: *neighbor,
+                },
+            );
+            let Some(button) =
+                label_button_create(Some(&mut delegate), Some(&CefString::from(glyph)))
+            else {
+                return;
+            };
+            button.set_id(id);
+            button.set_focusable(1);
+            driver.appearance.apply_tab(&button, false);
+            button
+        } else {
+            let Some(button) = control(
+                driver,
+                driver.appearance,
+                Action::Display,
+                id,
+                glyph,
+                MOVE_WIDTH,
+            ) else {
+                return;
+            };
+            button
+        };
+        let name = CefString::from(name);
+        control.set_accessible_name(Some(&name));
+        control.set_tooltip_text(Some(&name));
+        // Don't expose either keyboard action before actual layout is proved.
+        control.set_enabled(0);
+        order_controls.push((control, available));
+    }
     driver.choice_epoch.set(epoch);
     let _ = driver.choice.replace(Some(ChoiceView {
         scope,
@@ -1337,19 +1468,46 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
             .as_ref()
             .is_some_and(|choice| choice.epoch == epoch)
     };
-    for control in &controls {
-        panel.add_child_view(Some(&mut View::from(control)));
+    for (host, mut child) in controls
+        .iter()
+        .map(|control| (&panel, View::from(control)))
+        .chain(
+            order_controls
+                .iter()
+                .map(|(control, _)| (&ordering, View::from(control))),
+        )
+    {
+        host.add_child_view(Some(&mut child));
         if !still_current() {
             // Destruction/close callbacks can retire the view while children
             // attach. Never reveal the incomplete retired chooser.
-            if panel.is_valid() != 0 {
-                panel.remove_all_child_views();
+            for host in [&panel, &ordering] {
+                if host.is_valid() != 0 {
+                    host.remove_all_child_views();
+                }
             }
             return;
         }
     }
     render_choice(window, driver);
+    ordering.set_visible(1);
     window.layout();
+    if !still_current() {
+        return;
+    }
+    if order_controls
+        .iter()
+        .all(|(control, _)| move_contained(window, &View::from(control), &View::from(&ordering)))
+    {
+        for (control, available) in order_controls {
+            control.set_enabled(i32::from(available));
+        }
+    } else {
+        // Do not leave clipped commands in the traversal, or change normal
+        // chooser layout if the native platform could not contain the group.
+        ordering.set_visible(0);
+        window.layout();
+    }
     if still_current() && controls[selected].is_drawn() != 0 {
         controls[selected].request_focus();
     }
@@ -1367,15 +1525,57 @@ fn finish_choice(window: &Window, driver: &Driver) {
     focus_button(window, CHOOSE_LINK);
 }
 
-fn choice_index(driver: &Driver, hit: &ChoiceTarget) -> Option<usize> {
+fn choice_index(driver: &Driver, hit: &ChoiceTarget, command: ChoiceCommand) -> Option<usize> {
     let choice = driver.choice.try_borrow().ok()?;
     let links = driver.links.try_borrow().ok()?;
-    choice.as_ref()?.resolve(&driver.window_key, &links, hit)
+    choice
+        .as_ref()?
+        .position_for(&driver.window_key, &links, hit, command)
 }
 
 fn attached_to(view: &View, window: &Window) -> bool {
     view.window()
         .is_some_and(|actual| actual.is_same(Some(&mut View::from(window))) != 0)
+}
+
+fn contains(outer: &Rect, inner: &Rect) -> bool {
+    fn axis(start: i32, size: i32, offset: i32, length: i32) -> bool {
+        size > 0
+            && length > 0
+            && offset >= start
+            && i64::from(offset) + i64::from(length) <= i64::from(start) + i64::from(size)
+    }
+    axis(outer.x, outer.width, inner.x, inner.width)
+        && axis(outer.y, outer.height, inner.y, inner.height)
+}
+
+fn move_contained(window: &Window, source: &View, order: &View) -> bool {
+    let (Some(shelf), Some(header)) = (visible_panel(window), window.view_for_id(CHOICE_HEADER))
+    else {
+        return false;
+    };
+    if order.is_drawn() == 0
+        || source.is_drawn() == 0
+        || !order
+            .parent_view()
+            .is_some_and(|mut parent| header.is_same(Some(&mut parent)) != 0)
+        || !header
+            .parent_view()
+            .is_some_and(|mut parent| shelf.is_same(Some(&mut parent)) != 0)
+    {
+        return false;
+    }
+    let (header, order, action) = (
+        header.bounds_in_screen(),
+        order.bounds_in_screen(),
+        source.bounds_in_screen(),
+    );
+    action.width >= MOVE_WIDTH
+        && action.height >= ROW_HEIGHT
+        && contains(&window.client_area_bounds_in_screen(), &header)
+        && contains(&shelf.bounds_in_screen(), &header)
+        && contains(&header, &order)
+        && contains(&order, &action)
 }
 
 fn choice_source(window: &Window, source: &View, view_id: i32) -> bool {
@@ -1397,9 +1597,17 @@ fn choice_source(window: &Window, source: &View, view_id: i32) -> bool {
     ) else {
         return false;
     };
-    panel.is_drawn() != 0
-        && panel.is_same(Some(&mut parent)) != 0
-        && registered.is_same(Some(&mut source.clone())) != 0
+    if panel.is_drawn() == 0 || registered.is_same(Some(&mut source.clone())) == 0 {
+        return false;
+    }
+    if matches!(view_id, MOVE_EARLIER | MOVE_LATER) {
+        let Some(order) = window.view_for_id(CHOICE_ORDER) else {
+            return false;
+        };
+        // Re-prove native containment both on press and at deferred commit.
+        return order.is_same(Some(&mut parent)) != 0 && move_contained(window, source, &order);
+    }
+    panel.is_same(Some(&mut parent)) != 0
 }
 
 fn current_choice_page(window: &Window) -> Option<(View, i32)> {
@@ -2373,11 +2581,18 @@ wrap_button_delegate! {
         driver: Rc<Driver>,
         target: ChoiceTarget,
         view_id: i32,
+        command: ChoiceCommand,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 128, height: ROW_HEIGHT }
+            Size {
+                width: match self.command {
+                    ChoiceCommand::Select => 128,
+                    ChoiceCommand::Move { .. } => MOVE_WIDTH,
+                },
+                height: ROW_HEIGHT,
+            }
         }
     }
 
@@ -2392,7 +2607,7 @@ wrap_button_delegate! {
             let Some(window) = button.window() else { return };
             let source = View::from(&*button);
             if !choice_source(&window, &source, self.view_id)
-                || choice_index(&self.driver, &self.target).is_none()
+                || choice_index(&self.driver, &self.target, self.command).is_none()
             {
                 return;
             }
@@ -2406,6 +2621,7 @@ wrap_button_delegate! {
                 Rc::downgrade(&self.driver),
                 self.target.clone(),
                 self.view_id,
+                self.command,
                 window,
                 source,
                 page,
@@ -2425,6 +2641,7 @@ wrap_task! {
         driver: Weak<Driver>,
         target: ChoiceTarget,
         view_id: i32,
+        command: ChoiceCommand,
         window: Window,
         source: View,
         page: View,
@@ -2450,14 +2667,14 @@ wrap_task! {
             {
                 return;
             }
-            let Some(index) = choice_index(&driver, &self.target) else {
-                return;
-            };
-            let Ok(mut links) = driver.links.try_borrow_mut() else {
-                return;
-            };
-            links.selected = index;
-            drop(links);
+            {
+                let Ok(choice) = driver.choice.try_borrow() else { return };
+                let Some(choice) = choice.as_ref() else { return };
+                let Ok(mut links) = driver.links.try_borrow_mut() else { return };
+                if choice.apply(&driver.window_key, &mut links, &self.target, self.command).is_none() {
+                    return;
+                }
+            }
             finish_choice(&self.window, &driver);
         }
     }
@@ -2653,6 +2870,152 @@ mod tests {
         assert!(links.choose_scope(true));
         links.remove();
         assert_eq!(active.resolve(&owner, &links, &chosen), None);
+    }
+
+    #[test]
+    fn order_controls_fit_the_minimum_client_without_a_footer() {
+        let rect = |x, y, width, height| Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        // Use screen coordinates so a negative-positioned client is not
+        // confused with its local origin.
+        let client = rect(-500, -100, 320, 300);
+        for base in [86, 87] {
+            let header = rect(-492, -100 + base + 4, 304, 26);
+            let order = rect(header.x + 98, header.y, 60, 26);
+            let later = rect(order.x + 33, order.y, MOVE_WIDTH, ROW_HEIGHT);
+            assert!(contains(&client, &header));
+            assert!(contains(&header, &order));
+            assert!(contains(&order, &later));
+            let sixth = rect(header.x, header.y + 6 * 28, 304, 26);
+            let rejected_footer = rect(header.x, sixth.y + 28, 304, 26);
+            assert!(contains(&client, &sixth));
+            assert!(!contains(&client, &rejected_footer));
+            assert!(!contains(
+                &order,
+                &rect(later.x + 1, later.y, later.width, later.height)
+            ));
+            assert!(!contains(&order, &rect(later.x, later.y, 0, later.height)));
+        }
+    }
+
+    #[test]
+    fn chooser_move_retains_identity_and_refuses_stale_edges_or_other_scopes() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.add("https://x.test/unfiled"), Status::Added);
+        assert_eq!(links.create_folder("Plan"), Status::FolderCreated);
+        assert!(links.choose_scope(true));
+        for url in [
+            "https://x.test/a",
+            "https://x.test/b?keep=exact#here",
+            "https://x.test/c",
+        ] {
+            assert_eq!(links.add(url), Status::Added);
+        }
+        let ids =
+            |links: &SessionLinks| links.scoped().iter().map(|row| row.id).collect::<Vec<_>>();
+        let original = ids(&links);
+        let scope = Scope::new(&owner, links.parent);
+        let view = ChoiceView {
+            scope: scope.clone(),
+            epoch: 7,
+            order: original.clone(),
+        };
+        let selected = ChoiceTarget {
+            scope,
+            epoch: 7,
+            id: original[2],
+        };
+        let earlier = ChoiceCommand::Move {
+            earlier: true,
+            neighbor: original[1],
+        };
+        let edge = ChoiceCommand::Move {
+            earlier: false,
+            neighbor: original[0],
+        };
+        let wrong_neighbor = ChoiceCommand::Move {
+            earlier: true,
+            neighbor: original[0],
+        };
+        assert_eq!(view.apply(&other, &mut links, &selected, earlier), None);
+        assert_eq!(view.apply(&owner, &mut links, &selected, edge), None);
+        assert_eq!(
+            view.apply(&owner, &mut links, &selected, wrong_neighbor),
+            None
+        );
+        assert_eq!(
+            view.apply(
+                &owner,
+                &mut links,
+                &ChoiceTarget {
+                    epoch: 6,
+                    ..selected.clone()
+                },
+                earlier
+            ),
+            None
+        );
+        links.step(false);
+        assert_eq!(view.apply(&owner, &mut links, &selected, earlier), None);
+        links.step(true);
+        assert_eq!(ids(&links), original);
+        links.records[3].name = Some("Notes".to_owned());
+        let before = links
+            .records
+            .iter()
+            .map(|row| (row.id, row.parent, row.address.clone(), row.name.clone()))
+            .collect::<Vec<_>>();
+        let highest = links.next_order;
+        assert_eq!(view.apply(&owner, &mut links, &selected, earlier), Some(()));
+        assert_eq!(ids(&links), [original[0], original[2], original[1]]);
+        assert_eq!(links.selected, 1);
+        assert_eq!(links.status, Status::LinkMoved);
+        assert_eq!(links.next_order, highest);
+        assert_eq!(
+            links
+                .records
+                .iter()
+                .map(|row| (row.id, row.parent, row.address.clone(), row.name.clone()))
+                .collect::<Vec<_>>(),
+            before
+        );
+        assert_eq!(view.apply(&owner, &mut links, &selected, earlier), None);
+        let fresh = ChoiceView {
+            scope: selected.scope.clone(),
+            epoch: 8,
+            order: ids(&links),
+        };
+        let fresh_hit = ChoiceTarget {
+            epoch: 8,
+            ..selected
+        };
+        let later = ChoiceCommand::Move {
+            earlier: false,
+            neighbor: original[1],
+        };
+        assert!(links.choose_scope(false));
+        assert_eq!(fresh.apply(&owner, &mut links, &fresh_hit, later), None);
+        assert_eq!(links.scoped()[0].address.as_str(), "https://x.test/unfiled");
+        assert!(links.choose_scope(true));
+        links.step(true);
+        let reopened = ChoiceView { epoch: 9, ..fresh };
+        assert_eq!(reopened.apply(&owner, &mut links, &fresh_hit, later), None);
+        let later_hit = ChoiceTarget {
+            epoch: 9,
+            ..fresh_hit
+        };
+        assert_eq!(
+            reopened.apply(&owner, &mut links, &later_hit, later),
+            Some(())
+        );
+        assert_eq!(ids(&links), original);
+        assert_eq!(links.selected, 2);
     }
 
     #[test]
