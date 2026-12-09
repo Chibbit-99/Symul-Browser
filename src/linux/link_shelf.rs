@@ -2324,7 +2324,10 @@ fn offer_undo(window: &Window, driver: &Driver, record: LinkRecord) {
     let Some(status) = window.view_for_id(STATUS).and_then(|view| view.as_panel()) else {
         return;
     };
-    let Some(layout) = status.get_layout().and_then(|layout| layout.as_box_layout()) else {
+    let Some(layout) = status
+        .get_layout()
+        .and_then(|layout| layout.as_box_layout())
+    else {
         return;
     };
     let (Some(owner), Some(generation)) = (
