@@ -28,7 +28,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
       - name: Build the native executable
         run: cargo +stable build --locked --bin symul --features desktop
-      - name: Compare original and parked-pointer Focus checks on one build
+      - name: Run the unchanged Focus check twice without the redundant Stop tooltip
         run: |
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
           if [[ "${#libraries[@]}" != 1 ]]; then
@@ -41,13 +41,11 @@ jobs:
           export SYMUL_CEF_RESOURCES="$runtime"
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           diagnostic_failed=0
-          for specimen in ordinary-before park-before-first-pause ordinary-after; do
-            selector=''
-            if [[ "$specimen" == "park-before-first-pause" ]]; then selector=$specimen; fi
-            printf 'Focus comparison start: %s\n' "$specimen"
+          for specimen in ordinary-one ordinary-two; do
+            printf 'Stop-tooltip comparison start: %s\n' "$specimen"
             status=0
-            SYMUL_TEST_FOCUS_POINTER_ABLATION="$selector" xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" || status=$?
-            printf 'Focus comparison exit: %s %s\n' "$specimen" "$status"
+            xvfb-run -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" || status=$?
+            printf 'Stop-tooltip comparison exit: %s %s\n' "$specimen" "$status"
             if (( status != 0 )) && (( diagnostic_failed == 0 )); then diagnostic_failed=$status; fi
           done
           exit "$diagnostic_failed"
