@@ -54,66 +54,17 @@ class Source(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
 
-def snapshot_category(text, width, height):
-    """Summarize the synthetic OCR label without logging texts or pixels."""
-    if not text:
-        return "empty"
-    if text == "viewportbeforepanelunavailable":
-        return "unavailable-label"
-    match = re.fullmatch(r"viewportbeforepanel([1-9][0-9]{0,4})x([1-9][0-9]{0,4})dip", text)
-    if not match:
-        return "other-text"
-    seen_width, seen_height = map(int, match.groups())
-    if seen_width != width:
-        return "wrong-width-and-height" if seen_height != height else "wrong-width"
-    if seen_height == height:
-        return "exact-dimensions"
-    # The real +124px dock is already required before opening_snapshot.
-    if seen_height == height - 124:
-        return "matches-post-dock-height"
-    return "wrong-height"
-
-
-def snapshot_row_category(words, width, height):
-    plain = words.lower().replace("×", "x")
-    token = re.sub(r"[^a-z0-9]+", "", plain)
-    known = {
-        "viewportsize": "stock-action-title",
-        "nativecontentviewsizeindip": "stock-detail-label",
-        "chromeextensionsarentsupported": "stock-compatibility-label",
-    }
-    category = snapshot_category(token, width, height)
-    if category != "other-text":
-        return category
-    if token in known:
-        return known[token]
-    if re.findall(r"\d+", plain) == [str(width), str(height)]:
-        return "expected-digits-ocr-form-mismatch"
-    if token.startswith("viewportbeforepanel"):
-        return "snapshot-prefix-only-or-malformed"
-    return "other-text"
-
-
-def snapshot_row_bands(tsv, width, height):
-    """Assign synthetic TSV words to their physical panel rows; don't log words."""
-    bands = [[] for _ in range(3)]
-    cross = False
-    for line in tsv.splitlines()[1:]:
-        fields = line.split("\t", 11)
-        if len(fields) != 12 or fields[0] != "5" or not fields[11].strip():
-            continue
-        y, span = int(fields[7]), int(fields[9])
-        if y < 0 or span <= 0:
-            raise ValueError("invalid OCR row bounds")
-        # The capture starts at y116; each CEF row is 28px with 2px gaps.
-        # Scale is 3×. A glyph crossing a row cannot become a row label.
-        index = y // 90
-        if index < 3 and y + span <= index * 90 + 84:
-            bands[index].append(fields[11])
-        else:
-            cross = True
-    labels = [snapshot_row_category(" ".join(words), width, height) for words in bands]
-    return ",".join(labels) + ("; cross-band" if cross else "")
+def opening_snapshot_matches(text, width, height):
+    # Tesseract can read Chromium's multiplication sign as x, =, « or ».
+    # Only those glyphs are aliases; the label, decimal values, units and
+    # single physical detail band remain exact.
+    match = re.fullmatch(
+        r"Viewport[ \t]+before[ \t]+panel[ \t]*:[ \t]*"
+        r"([0-9]+)[ \t]*[×x=«»][ \t]*([0-9]+)[ \t]+DIP",
+        text.strip(),
+        re.IGNORECASE | re.ASCII,
+    )
+    return match is not None and match.groups() == (str(width), str(height))
 
 
 def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
@@ -189,7 +140,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             return None
         return 72 + first
 
-    def recognized(xid, w, x, y, cols, rows, wanted, observations=None, *, snapshot=False):
+    def recognized(xid, w, x, y, cols, rows, wanted, observations=None, *, snapshot=None):
         pixels = frame.capture(xid, w, x, y, cols, rows)
         scale = 3
         raw = bytearray()
@@ -203,66 +154,18 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             input=pnm, capture_output=True, check=True, timeout=4,
             env={**os.environ, "OMP_THREAD_LIMIT": "1"},
         )
-        decoded = proc_ocr.stdout.decode("utf-8").lower()
-        if snapshot:
-            # OCR may preserve the very multiplication glyph this label paints.
-            decoded = decoded.replace("×", "x")
-        text = re.sub(r"[^a-z0-9]+", "", decoded)
+        decoded = proc_ocr.stdout.decode("utf-8")
+        if snapshot is not None:
+            return opening_snapshot_matches(decoded, *snapshot)
+        text = re.sub(r"[^a-z0-9]+", "", decoded.lower())
         if observations is not None and len(observations) < 8 and text not in observations:
             observations.append(text[:64])
         return text == wanted
 
-    def diagnostic_panel_rows(xid, w, width, height):
-        # One diagnostic-only OCR of the three bounded, synthetic label rows
-        # together. Physical y bounds distinguish a shifted or mixed capture.
-        pixels = frame.capture(xid, w, 8, 116, 512, 88)
-        raw = bytearray()
-        for row in pixels:
-            data = bytes(v for p in row for v in
-                         ((p>>16)&255, (p>>8)&255, p&255)*3)
-            raw.extend(data*3)
-        pnm = b"P6\n1536 264\n255\n" + raw
-        proc_ocr = subprocess.run(
-            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "6", "tsv"],
-            input=pnm, capture_output=True, check=True, timeout=4,
-            env={**os.environ, "OMP_THREAD_LIMIT": "1"},
-        )
-        return snapshot_row_bands(proc_ocr.stdout.decode("utf-8"), width, height)
-
     def opening_snapshot(xid, caption, w, h, closed):
         width, height = w - 252, h - closed
-        wanted = f"viewportbeforepanel{width}x{height}dip"
-        observed = set()
-
-        def matches():
-            if not focused(xid, proc.pid) or not title(xid, caption):
-                return False
-            sample = []
-            matched = recognized(xid, w, 8, 146, 306, 28, wanted, sample, snapshot=True)
-            if sample:
-                observed.add(snapshot_category(sample[0], width, height))
-            return matched
-
-        try:
-            wait(matches)
-        except (RuntimeError, subprocess.SubprocessError):
-            alternate = "no-owned-window"
-            try:
-                if (focused(xid, proc.pid) and title(xid, caption)
-                        and frame.bounds(xid) == (w, h, 24)):
-                    rows = diagnostic_panel_rows(xid, w, width, height)
-                    if (focused(xid, proc.pid) and title(xid, caption)
-                            and frame.bounds(xid) == (w, h, 24)):
-                        alternate = rows
-                    else:
-                        alternate = "lost-owned-window"
-            except (AssertionError, RuntimeError, ValueError, subprocess.SubprocessError):
-                alternate = "observation-failed"
-            categories = ",".join(sorted(observed)) or "no-eligible-sample"
-            print(f"Viewport snapshot OCR categories: primary={categories}; "
-                  f"panel rows (action,detail,compatibility)={alternate}", file=sys.stderr)
-            # The diagnostic is not an alternate pass path.
-            raise
+        wait(lambda: focused(xid, proc.pid) and title(xid, caption)
+             and recognized(xid, w, 8, 146, 306, 28, None, snapshot=(width, height)))
 
     def show_picker(xid, caption, w, h, closed):
         global CHECKPOINT
