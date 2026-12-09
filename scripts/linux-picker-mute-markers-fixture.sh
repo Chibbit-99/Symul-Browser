@@ -116,7 +116,7 @@ port=$(cat -- "$scratch/port")
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$port <= 65535 )) || fail 'Invalid loopback port.'
 root="http://127.0.0.1:$port"
 env -u LD_PRELOAD -u LD_LIBRARY_PATH SYMUL_CHROME_THEME=light \
-  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" "--start-url=$root/a" \
+  "$here/run-linux-preview.sh" "$1" "$(dirname -- "$2")" \
   >"$scratch/browser.log" 2>&1 &
 browser=$!
 
@@ -367,9 +367,12 @@ gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
 phase='create two tabs and an independent ordinary window'
-wait_for 25 find_title 'Harbor Alpha' || fail 'Missing the unique source.'
+wait_for 25 find_title Start || fail 'Missing the unique offline launch client.'
 first=$found
-front "$first" && xdo windowsize "$first" 320 620 && page_click "$first" &&
+# Navigate from a live Start document so A can earn the same fresh host
+# receipt as Twin. A process startup URL may have no prior frame token.
+front "$first" && xdo windowsize --sync "$first" 320 620 && go "$first" a &&
+  wait_for 8 title "$first" 'Harbor Alpha' && page_click "$first" &&
   open_tab "$first" b && wait_for 8 title "$first" 'Ridge Beta' ||
   fail 'Could not create the exact narrow two-tab source.'
 audio_menu "$first" mute && point "$first" 64 "$((menu_origin + 18))" &&
