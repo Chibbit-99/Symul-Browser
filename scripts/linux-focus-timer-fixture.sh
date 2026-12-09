@@ -321,6 +321,50 @@ def expect_label(left, top, wide, tall, label):
         )
     return hit
 
+def blue_focus_halo(raster, width):
+    # Pinned CEF paints the native two-DIP halo outside the View slot.
+    # Native observations at 560px had 28-pixel sides and 58/59-pixel rails.
+    height, full_width = len(raster), width + 8
+    if height != 38 or any(len(row) != full_width for row in raster):
+        return False
+
+    def blue(pixel):
+        red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
+        return blue > red + 55 and blue > green + 25
+
+    def caps(row):
+        left = 0
+        for right in range(1, full_width+1):
+            if right != full_width and row[right] == row[left]:
+                continue
+            if (right-left >= width-10 and abs(left+right-full_width) <= 4
+                    and blue(row[left])):
+                yield row[left], left, right
+            left = right
+
+    def contiguous(color, column, first, last):
+        longest = current = 0
+        for y in range(first, last):
+            current = current+1 if raster[y][column] == color else 0
+            longest = max(longest, current)
+        return longest >= 22
+
+    for upper in range(8):
+        for color, left, right in caps(raster[upper]):
+            for lower in range(height-8, height):
+                for other, lower_left, lower_right in caps(raster[lower]):
+                    if (other != color or lower-upper < 31 or abs(left-lower_left) > 3
+                            or abs(right-lower_right) > 3):
+                        continue
+                    left_side = [x for x in range(9) if x <= left+1
+                                 and contiguous(color, x, upper+5, lower-4)]
+                    right_side = [x for x in range(full_width-9, full_width) if x >= right-2
+                                  and contiguous(color, x, upper+5, lower-4)]
+                    if any(abs(a+b-(full_width-1)) <= 4 for a in left_side for b in right_side):
+                        return True
+    return False
+
+
 def about_caption(crop):
     # The stock disclosure is a disabled, left-aligned full-row label. Use its
     # existing full-row contrast witness instead of a centered button ink box.
@@ -441,89 +485,37 @@ try:
                 if mode == "parked-ready" and local_pointer() != (48, 420):
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
-            elif mode == "focus-audit":
-                if expected_width != 560 or local_pointer() != (48, 420):
-                    raise SystemExit("focus audit requires exact owned geometry and parked pointer")
-                expect_label(9, top, 186, 28, "focustimer2500ready")
-
-                def marks(left, width, padding):
-                    # FocusRing can extend beyond its host View. Measure equal
-                    # contiguous rails from each capture, never show pixels.
-                    height, margin = 30 + 2*padding, padding
-                    raster = pixels(left-padding, top-1-padding, width+2*padding, height)
-
-                    def qualifies(pixel, blue_only):
-                        red, green, blue = (pixel >> 16) & 255, (pixel >> 8) & 255, pixel & 255
-                        return (
-                            blue > red + 55 and blue > green + 25 if blue_only
-                            else max(red, green, blue) - min(red, green, blue) >= 38
-                        )
-
-                    def runs(row):
-                        first = 0
-                        for end in range(1, len(row)+1):
-                            if end == len(row) or row[end] != row[first]:
-                                yield row[first], first, end
-                                first = end
-
-                    def rails(blue_only):
-                        # Exclude the center text. Report only positions with
-                        # two matching strokes enclosing the button's center.
-                        before, after = range(margin+5), range(height-margin-5, height)
-                        minimum = width//2
-                        caps = {
-                            y: [(p, lo, hi) for p, lo, hi in runs(raster[y])
-                                if lo < width//2+margin < hi and hi-lo >= minimum
-                                and qualifies(p, blue_only)]
-                            for y in (*before, *after)
-                        }
-                        best = (0, 0)
-                        for upper in before:
-                            for lower in after:
-                                for color, x0, x1 in caps[upper]:
-                                    for check, y0, y1 in caps[lower]:
-                                        if check != color or abs(x0-y0) > 4 or abs(x1-y1) > 4:
-                                            continue
-                                        span = range(upper+5, lower-4)
-                                        sides = [
-                                            max((sum(raster[row][col] == color for row in span)
-                                                 for col in columns), default=0)
-                                            for columns in (range(max(x0-9, 0), x0+2),
-                                                            range(x1-2, min(x1+9, len(raster[0]))))
-                                        ]
-                                        best = max(best, (min(sides), min(x1-x0, y1-y0)))
-                        return best
-
-                    return rails(True), rails(False)
-
-                # Bounds are the existing paint crops, independently checked here
-                # by the exact Ready and button labels, not raw click positions.
-                for label, left, width in (("start", 202, 65), ("done", 339, 65),
-                                           ("5min", 410, 64), ("50min", 480, 64)):
-                    expect_label(left+2, top, width-4, 28, label)
-                    inner, expanded = marks(left, width, 0), marks(left, width, 4)
-                    print(f"focus-audit {label}: inner-blue={inner[0]} inner-color={inner[1]}"
-                          f" expanded-blue={expanded[0]} expanded-color={expanded[1]}")
-            elif mode in ("short", "long", "short-focused"):
+            elif mode in ("short", "long", "focused-start", "focused-done", "short-focused"):
                 if expected_width != 560:
                     raise SystemExit("preset label requires the exact wide test width")
-                short = mode != "long"
-                left = 410 if short else 480
-                point = expect_label(left+2, top, 60, 28, "5min" if short else "50min")
-                if mode == "short-focused":
-                    rows = pixels(left, top-1, 64, 30)
-                    blue = lambda p: (
-                        (p & 255) > ((p >> 16) & 255) + 55
-                        and (p & 255) > ((p >> 8) & 255) + 25
+                if mode in ("short", "long"):
+                    left, label = (410, "5min") if mode == "short" else (480, "50min")
+                    print(*expect_label(left+2, top, 60, 28, label))
+                else:
+                    if local_pointer() != (48, 420):
+                        raise SystemExit("focus witness requires a parked pointer in the owned page")
+                    slots = (("start", 202, 65), ("done", 339, 65),
+                             ("5min", 410, 64), ("50min", 480, 64))
+                    wanted = {"focused-start": "start", "focused-done": "done",
+                              "short-focused": "5min"}[mode]
+                    origin, padding = slots[0][1]-4, 4
+                    right = slots[-1][1] + slots[-1][2] + padding
+                    frame = pixels(origin, top-1-padding, right-origin, 30+2*padding)
+                    focused = tuple(
+                        name for name, left, wide in slots
+                        if blue_focus_halo(
+                            [row[left-padding-origin:left+wide+padding-origin] for row in frame],
+                            wide,
+                        )
                     )
-                    horizontal = max(sum(map(blue, row)) for row in rows[:6] + rows[-6:])
-                    sides = [
-                        max(sum(blue(row[col]) for row in rows) for col in cols)
-                        for cols in (range(8), range(56, 64))
-                    ]
-                    if horizontal < 30 or min(sides) < 6:
-                        raise SystemExit("short preset had no exact visible focus ring")
-                print(*point)
+                    if focused != (wanted,):
+                        raise SystemExit(f"expected exclusive painted focus on {wanted}; saw {focused}")
+                    _, left, wide = next(slot for slot in slots if slot[0] == wanted)
+                    # Confirm the caption from the same immutable focus frame.
+                    body = [row[left+2-origin:left+wide-2-origin] for row in frame[5:33]]
+                    name, _ = caption(body, left+2, top)
+                    if name != wanted:
+                        raise SystemExit("native focus ring did not surround the exact caption")
             elif mode == "preset-slots-blank":
                 if expected_width not in (432, 560):
                     raise SystemExit("preset absence requires an exact timer width")
@@ -961,23 +953,12 @@ xdo windowsize "$primary" 560 620 && open_timer "$primary" 560 &&
   park_pointer "$primary" && wait_for 8 probe "$primary" 560 "$base" ready &&
   wait_for 8 hit_label "$primary" 560 short && wait_for 8 hit_label "$primary" 560 long ||
   fail 'No exact wide Ready row with both visible preset labels.'
-focus_audit_step() {
-  local step=$1 first second
-  first=$(probe "$primary" 560 "$base" focus-audit) && at "$primary" || return 1
-  sleep 0.4
-  second=$(probe "$primary" 560 "$base" focus-audit) && at "$primary" || return 1
-  printf 'Focus audit: %s\n%s\n' "$step" "$second"
-  if [[ "$first" != "$second" ]]; then
-    printf 'Earlier sample from the same step:\n%s\n' "$first"
-  fi
-}
-focus_audit_step before-Tab || fail 'Could not audit the exact initial Ready controls.'
-key "$primary" Tab || fail 'Could not send the first owned Tab.'
-focus_audit_step one-Tab || fail 'Could not audit the first owned Tab.'
-key "$primary" Tab || fail 'Could not send the second owned Tab.'
-focus_audit_step two-Tabs || fail 'Could not audit the second owned Tab.'
-wait_for 8 hit_label "$primary" 560 short-focused ||
-  fail 'No exact wide ready row with focused five-minute action.'
+# One positive frame per physical step. Transient paint can go blank, so
+# don't require the ring to persist in a second frame or send another key.
+wait_for 5 probe "$primary" 560 "$base" focused-start && at "$primary" &&
+  key "$primary" Tab && wait_for 5 probe "$primary" 560 "$base" focused-done && at "$primary" &&
+  key "$primary" Tab && wait_for 5 probe "$primary" 560 "$base" short-focused && at "$primary" ||
+  fail 'No visible exclusive Start → Done → 5 min focus in the exact owned 560px Ready row.'
 
 phase='narrowing the focused preset retires it without redirecting Return'
 xdo windowsize "$primary" 432 620 && wait_for 8 ready "$primary" &&
