@@ -27,6 +27,7 @@ type RowButtons = [LabelButton; MAX_ROWS];
 pub(super) enum Key {
     Down,
     Up,
+    ClearHighlight,
     Enter,
     Escape,
 }
@@ -319,6 +320,19 @@ impl SuggestionList {
     }
 
     pub(super) fn key(&self, window: &Window, key: Key) -> Outcome {
+        if key == Key::ClearHighlight {
+            if self.live_rows_enabled.get()
+                && self.calculator_row.is_visible() == 0
+                && self.belongs_to_window(window)
+            {
+                let changed = self.state.borrow_mut().clear_highlight();
+                if changed {
+                    self.render(window);
+                }
+            }
+            // Never consume a caret key. The Textfield still edits normally.
+            return Outcome::Continue;
+        }
         if self.calculator_row.is_visible() != 0 {
             return match key {
                 Key::Escape => {
@@ -328,7 +342,7 @@ impl SuggestionList {
                     Outcome::Consumed
                 }
                 Key::Enter => Outcome::Consumed,
-                Key::Down | Key::Up => Outcome::Continue,
+                Key::Down | Key::Up | Key::ClearHighlight => Outcome::Continue,
             };
         }
         if !self.live_rows_enabled.get() {
@@ -340,6 +354,7 @@ impl SuggestionList {
             let outcome = match key {
                 Key::Down => stepped(&mut state, Step::Down),
                 Key::Up => stepped(&mut state, Step::Up),
+                Key::ClearHighlight => Outcome::Continue,
                 Key::Enter => match state.enter() {
                     Enter::SwitchTo(id) => Outcome::SwitchTo(id),
                     Enter::SubmitTyped => Outcome::Continue,

@@ -112,6 +112,12 @@ impl AddressSuggestions {
         self.visible = false;
     }
 
+    /// Clear the pending row choice without editing the query or hiding rows.
+    /// Returns true only when there was a visible highlight to clear.
+    pub fn clear_highlight(&mut self) -> bool {
+        self.selection.take().is_some() && self.visible
+    }
+
     /// Steps through `None ↔ 0 .. len - 1`. Returns false when no list is shown.
     pub fn step(&mut self, step: Step) -> bool {
         if !self.visible || self.rows.is_empty() {

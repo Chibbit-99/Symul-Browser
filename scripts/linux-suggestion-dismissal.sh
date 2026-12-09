@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
-# Test-only Ubuntu CEF check: open-tab address suggestions are dismissed when
-# the native Menu opens, and closing the Menu does not reopen them. It also
-# records, without asserting a design, what Ctrl+F does while the address
-# field has focus. Run inside a private Xvfb display; no external site or
-# existing profile is used.
+# Test-only Ubuntu CEF check: open-tab suggestions lose their highlight on
+# plain Left/Right, disappear when the native Menu opens, and stay hidden
+# when it closes. Also records Ctrl+F behavior with address focus. Run inside
+# a private Xvfb display; no external site or existing profile is used.
 set -euo pipefail
 if [[ $# != 2 || ! -x "${1:-}" || "${2:-}" != /*/libcef.so || ! -f "${2:-}" || -z "${DISPLAY:-}" ]]; then
   echo "Requires a built Symul binary, an absolute libcef.so path, and an X11 DISPLAY." >&2
@@ -413,6 +412,76 @@ done
 raw_hits="$(grep -cF '"GET /symul-omni- HTTP/' "$scratch/fixture.log" || true)"
 unexpected_hits="$(grep -cE '"GET /symul-omni-[^ ]* HTTP/[0-9.]+" 404' "$scratch/fixture.log" || true)"
 report "After Ctrl+F, Escape then Enter submitted: '$submitted' (raw address requests: $raw_hits, unexpected addresses: $unexpected_hits)."
+
+# 4. Establish a known owner after the advisory, without assuming its result.
+caret_input() {
+  [[ "$(xdotool getwindowpid "$window")" == "$browser_pid" &&
+     "$(xdotool getactivewindow)" == "$window" ]] || {
+    printf 'Caret fixture lost its exact foreground browser window.\n' >&2
+    return 1
+  }
+  xdotool "$@"
+}
+caret_key() { caret_input key --clearmodifiers "$@"; }
+two_rows_unhighlighted() { closed_with_two_rows && (( state_highlighted <= 2 )); }
+two_rows_highlighted() {
+  closed_with_two_rows && (( state_highlighted >= 22 && state_highlighted <= 30 ))
+}
+# A favicon is not a navigation. Before Enter even favicon requests are forbidden.
+navigation_requests() {
+  awk '/"GET \// && ! /"GET \/favicon\.ico HTTP\// { ++n } END { print n+0 }' "$scratch/fixture.log"
+}
+raw_requests() { grep -cF '"GET /symul-omni- HTTP/' "$scratch/fixture.log" || true; }
+
+timeout 5 xdotool windowactivate --sync "$window"
+caret_key ctrl+l ctrl+a
+caret_input type --clearmodifiers "http://127.0.0.1:$port/symul-omni-charlie"
+caret_key Return
+wait_title 'Omni Charlie Ready'
+wait_state settled_closed
+caret_quiet="$(settled_requests)"
+caret_navigations="$(navigation_requests)"
+caret_raw="$(raw_requests)"
+
+caret_key ctrl+l ctrl+a
+caret_input type --clearmodifiers "$raw"
+wait_state two_rows_unhighlighted
+caret_key Down
+wait_state two_rows_highlighted
+caret_key shift+Left
+wait_state two_rows_highlighted
+caret_key shift+Right
+wait_state two_rows_highlighted
+caret_key Left
+wait_state two_rows_unhighlighted
+# This replaces the trailing dash only if the plain Left moved the caret.
+caret_key shift+Right
+caret_input type --clearmodifiers -- '-'
+wait_state two_rows_unhighlighted
+
+caret_key Left
+caret_key Up
+wait_state two_rows_highlighted
+caret_key Right
+wait_state two_rows_unhighlighted
+# This also replaces the trailing dash only if the plain Right moved the caret.
+caret_key shift+Left
+caret_input type --clearmodifiers -- '-'
+wait_state two_rows_unhighlighted
+still_title 'Omni Charlie Ready'
+expect_requests "$caret_quiet"
+
+caret_key Return
+wait_title 'Omni Raw Submitted'
+wait_state settled_closed
+settled_requests >/dev/null
+still_title 'Omni Raw Submitted'
+[[ "$(raw_requests)" == "$((caret_raw + 1))" &&
+   "$(navigation_requests)" == "$((caret_navigations + 1))" ]] || {
+  printf 'Enter did not issue exactly one navigation to the original typed URL.\n' >&2
+  exit 1
+}
+report 'Plain Left and Right cleared the highlight and moved the caret; modified arrows did not clear it. Only Enter loaded the exact draft.'
 
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do

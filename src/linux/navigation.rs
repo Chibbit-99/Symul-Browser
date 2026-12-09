@@ -48,7 +48,9 @@ const KEY_ENTER: i32 = 13;
 const KEY_ESCAPE: i32 = 27;
 const KEY_PAGE_UP: i32 = 33;
 const KEY_PAGE_DOWN: i32 = 34;
+const KEY_LEFT: i32 = 37;
 const KEY_UP: i32 = 38;
+const KEY_RIGHT: i32 = 39;
 const KEY_DOWN: i32 = 40;
 const KEY_ONE: i32 = 0x31;
 const KEY_SIX: i32 = 0x36;
@@ -725,7 +727,7 @@ impl CalculatorDraft {
     }
 }
 
-fn owns_calculator_field(tabs: &Tabs, window: &Window, field: &Textfield) -> bool {
+fn owns_address_field(tabs: &Tabs, window: &Window, field: &Textfield) -> bool {
     if field.is_valid() == 0
         || field.is_attached() == 0
         || field.is_drawn() == 0
@@ -744,8 +746,8 @@ fn owns_calculator_field(tabs: &Tabs, window: &Window, field: &Textfield) -> boo
             .is_some_and(|registered| registered.is_same(Some(&mut actual_field)) != 0)
 }
 
-/// Plain arrow keys step through visible suggestions; modified arrows keep
-/// their ordinary text-editing meaning.
+/// Vertical arrows step through visible suggestions. A plain physical
+/// horizontal arrow drops the highlight without claiming the caret key.
 fn suggestion_key(event: &KeyEvent) -> Option<SuggestionKey> {
     const MODIFIERS: u32 = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
         | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
@@ -755,6 +757,13 @@ fn suggestion_key(event: &KeyEvent) -> Option<SuggestionKey> {
     match event.windows_key_code {
         KEY_DOWN if event.modifiers & MODIFIERS == 0 => Some(SuggestionKey::Down),
         KEY_UP if event.modifiers & MODIFIERS == 0 => Some(SuggestionKey::Up),
+        KEY_LEFT | KEY_RIGHT
+            if event.type_ == KeyEventType::RAWKEYDOWN
+                && event.is_system_key == 0
+                && event.modifiers & (MODIFIERS | EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0) == 0 =>
+        {
+            Some(SuggestionKey::ClearHighlight)
+        }
         KEY_ENTER => Some(SuggestionKey::Enter),
         KEY_ESCAPE => Some(SuggestionKey::Escape),
         _ => None,
@@ -1333,7 +1342,7 @@ wrap_textfield_delegate! {
             let Some(window) = field.window() else { return };
             if let Some(draft) = with_address_units(field, CalculatorDraft::capture) {
                 let Some(tabs) = self.tabs.upgrade() else { return };
-                if !owns_calculator_field(&tabs, &window, field) {
+                if !owns_address_field(&tabs, &window, field) {
                     return;
                 }
                 // Selection changes can also call OnAfterUserAction. In
@@ -1384,11 +1393,13 @@ wrap_textfield_delegate! {
                 }
                 return 1;
             }
-            // A visible suggestion list claims plain arrows, Enter on a
-            // highlighted row, and the first Escape before the usual paths.
+            // A visible list claims vertical arrows, highlighted Enter and
+            // the first Escape. Caret keys only clear an owned editor's highlight.
             if field.has_focus() != 0
                 && let Some(key) = suggestion_key(event)
                 && let Some(tabs) = self.tabs.upgrade()
+                && (key != SuggestionKey::ClearHighlight
+                    || owns_address_field(&tabs, &window, field))
                 && tabs.address_key(&window, key)
             {
                 return 1;
@@ -1926,6 +1937,43 @@ mod tests {
         let mut no_control = shortcut_event(KEY_NINE);
         no_control.modifiers = 0;
         assert_eq!(page_shortcut(&no_control, false), None);
+    }
+
+    #[test]
+    fn only_plain_physical_horizontal_arrows_clear_the_address_highlight() {
+        for key in [KEY_LEFT, KEY_RIGHT] {
+            let mut event = KeyEvent {
+                type_: KeyEventType::RAWKEYDOWN,
+                windows_key_code: key,
+                ..KeyEvent::default()
+            };
+            assert_eq!(suggestion_key(&event), Some(SuggestionKey::ClearHighlight));
+            event.modifiers = EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+            assert_eq!(suggestion_key(&event), Some(SuggestionKey::ClearHighlight));
+            for flag in [
+                EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+                EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0,
+            ] {
+                event.modifiers = flag;
+                assert_eq!(suggestion_key(&event), None);
+            }
+            event.modifiers = 0;
+            event.is_system_key = 1;
+            assert_eq!(suggestion_key(&event), None);
+            event.is_system_key = 0;
+            for kind in [
+                KeyEventType::KEYDOWN,
+                KeyEventType::KEYUP,
+                KeyEventType::CHAR,
+            ] {
+                event.type_ = kind;
+                assert_eq!(suggestion_key(&event), None);
+            }
+        }
     }
 
     #[test]
