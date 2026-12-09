@@ -3,6 +3,12 @@
 set -euo pipefail
 phase='startup'
 fail() { printf 'Focus timer (%s): %s\n' "$phase" "$*" >&2; exit 1; }
+case "${SYMUL_TEST_FOCUS_POINTER_ABLATION:-}" in
+  '') pointer_ablation=0 ;;
+  park-before-first-pause) pointer_ablation=1 ;;
+  *) fail 'Unknown private Focus pointer selector.' ;;
+esac
+unset SYMUL_FOCUS_ABLATION_EXPECT_PARKED
 [[ $# == 2 && "$1" == /* && -x "$1" && "$2" == /*/libcef.so && -r "$2" ]] ||
   fail 'Pass the ordinary Symul executable and pinned libcef.so.'
 [[ "$UID" != 0 && ${DISPLAY:-} =~ ^:[0-9]{1,6}(\.[0-9]{1,2})?$ && -n ${XAUTHORITY:-} ]] ||
@@ -210,6 +216,7 @@ probe() {
   timeout -k 1s 6s python3 - "$@" "$version" "$surface" 2>"$scratch/paint.log" <<'PROBE'
 from collections import Counter
 import ctypes as c
+import os
 import re
 import subprocess
 import sys
@@ -360,6 +367,8 @@ try:
         raise SystemExit("missing exact client geometry")
     if (width.value, height.value, depth.value) != (expected_width, 620, 24):
         raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
+    if os.environ.get("SYMUL_FOCUS_ABLATION_EXPECT_PARKED") == "1" and local_pointer() != (48, 420):
+        raise SystemExit("Focus pointer experiment did not witness the exact inert point")
     sample = pixels(4, 608, 8, 8)
     color = sample[0][0]
     if surface == "solid-primary":
@@ -799,8 +808,14 @@ xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
 phase='painted Pause freezes the owned timer and repeated activation is inert'
 # The existing reopen focuses Stop. Go back across distinct fixed Resume
 # and Pause controls; confirm the initial action via its own painted caption.
-clock_close_enough "$primary" "$before_resize" &&
-  pause_caption "$primary" &&
+if (( pointer_ablation )); then
+  printf '%s\n' 'Focus pointer experiment: pre-input no-click park only (not the ordinary gate).'
+  requests_are '/primary' && park_pointer "$primary" && requests_are '/primary' ||
+    fail 'Focus pointer experiment changed the owned focus or exact loopback ledger.'
+fi
+SYMUL_FOCUS_ABLATION_EXPECT_PARKED="$pointer_ablation" clock_close_enough "$primary" "$before_resize" &&
+  SYMUL_FOCUS_ABLATION_EXPECT_PARKED="$pointer_ablation" pause_caption "$primary" &&
+  { (( ! pointer_ablation )) || requests_are '/primary'; } &&
   key "$primary" shift+Tab && key "$primary" shift+Tab &&
   repeat_return "$primary" && wait_for 8 paused_at "$primary" "$clock_seconds" &&
   wait_for 8 hit_label "$primary" 432 resume ||
