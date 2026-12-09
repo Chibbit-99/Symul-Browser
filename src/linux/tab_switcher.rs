@@ -101,24 +101,7 @@ fn bidi_format(ch: char) -> bool {
     )
 }
 
-/// The native control can disclose more than its painted label. Keep that
-/// same tab title bounded and strip controls and explicit direction changes.
-pub(super) fn disclosure_title(title: &str) -> String {
-    // Match the upper bound on live title changes in Tabs::title_changed.
-    let title: String = title
-        .chars()
-        .filter(|&ch| !ch.is_control() && !bidi_format(ch))
-        .take(120)
-        .collect();
-    if title.trim().is_empty() {
-        "Untitled tab".to_owned()
-    } else {
-        title
-    }
-}
-
 pub(super) struct Projection {
-    tooltip_title: Option<String>,
     caption: String,
     summary_name: String,
     concept_title: String,
@@ -141,8 +124,8 @@ pub(super) fn project(
     muted_rows: &[TabId],
 ) -> Projection {
     let chrome = model.view(u32::MAX);
-    let current_title = disclosure_title(chrome.active_title);
-    let (caption, summary_name) = tab_audio::summary(&current_title, chrome.tab_count, sound_muted);
+    let (caption, summary_name) =
+        tab_audio::summary(chrome.active_title, chrome.tab_count, sound_muted);
     let switcher = model.switcher_view();
     let expanded = switcher.is_some();
     let rows = switcher.map_or_else(Vec::new, |view| {
@@ -196,8 +179,7 @@ pub(super) fn project(
     Projection {
         caption,
         summary_name,
-        concept_title: current_title.chars().take(42).collect(),
-        tooltip_title: chrome.active.map(|_| current_title),
+        concept_title: chrome.active_title.chars().take(42).collect(),
         tab_count: chrome.tab_count,
         expanded,
         muted: sound_muted == Some(true),
@@ -644,9 +626,6 @@ impl Picker {
             let _ = self.recent.borrow_mut().take();
         }
         let is_recent = self.recent_mode();
-        let tooltip_title = CefString::from(view.tooltip_title.as_deref().unwrap_or_default());
-        self.summary.set_tooltip_text(Some(&tooltip_title));
-        self.concept_summary.set_tooltip_text(Some(&tooltip_title));
         self.summary
             .set_text(Some(&CefString::from(view.caption.as_str())));
         self.summary
@@ -1176,35 +1155,6 @@ mod tests {
         );
         assert!(!view.expanded);
         assert!(view.rows.is_empty());
-    }
-
-    #[test]
-    fn title_disclosure_stays_on_the_active_tab_and_updates_in_place() {
-        let mut model = Chrome::default();
-        assert_eq!(project(&model, None, &[]).tooltip_title, None);
-        let prefix = "An identical title beginning ".repeat(2);
-        let first = format!("{prefix}First ending");
-        let second = format!("{prefix}Second ending");
-        let renamed = format!("{prefix}Renamed ending");
-        let first_id = model.open_tab(&first).unwrap();
-        let second_id = model.open_tab(&second).unwrap();
-
-        let current = project(&model, None, &[]);
-        assert_eq!(current.tooltip_title.as_deref(), Some(second.as_str()));
-        assert!(current.summary_name.contains(&second));
-        assert!(!current.concept_title.contains("Second ending"));
-
-        assert!(model.set_title(second_id, &format!("\u{202e}{renamed}\n")));
-        let current = project(&model, Some(true), &[]);
-        assert_eq!(current.tooltip_title.as_deref(), Some(renamed.as_str()));
-        assert!(current.summary_name.contains(&renamed));
-        assert!(current.summary_name.contains("sound muted"));
-        assert!(!current.summary_name.contains('\u{202e}'));
-
-        assert!(model.activate_tab(first_id));
-        let current = project(&model, None, &[]);
-        assert_eq!(current.tooltip_title.as_deref(), Some(first.as_str()));
-        assert!(!current.summary_name.contains(&renamed));
     }
 
     #[test]
