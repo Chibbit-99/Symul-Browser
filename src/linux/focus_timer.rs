@@ -656,7 +656,9 @@ fn control(
     button.set_id(id);
     button.set_focusable(1);
     button.set_accessible_name(Some(&name));
-    button.set_tooltip_text(Some(&name));
+    if action != Action::Stop {
+        button.set_tooltip_text(Some(&name));
+    }
     Some(button)
 }
 
