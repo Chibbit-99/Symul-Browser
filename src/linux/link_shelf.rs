@@ -2611,7 +2611,7 @@ wrap_button_delegate! {
             {
                 return;
             }
-            let Some((page, browser_id)) = current_choice_page(&window) else {
+            let Some(page_identity) = current_choice_page(&window) else {
                 return;
             };
             if !self.driver.pending_choice.offer(self.target.epoch) {
@@ -2624,8 +2624,7 @@ wrap_button_delegate! {
                 self.command,
                 window,
                 source,
-                page,
-                browser_id,
+                page_identity,
             );
             // CEF still uses this native button after its press delegate
             // returns. Do not hide, reorder or remove its views on this stack.
@@ -2644,8 +2643,7 @@ wrap_task! {
         command: ChoiceCommand,
         window: Window,
         source: View,
-        page: View,
-        browser_id: i32,
+        page_identity: (View, i32),
     }
 
     impl Task {
@@ -2662,8 +2660,9 @@ wrap_task! {
             let Some((page, browser_id)) = current_choice_page(&self.window) else {
                 return;
             };
-            if browser_id != self.browser_id
-                || page.is_same(Some(&mut self.page.clone())) == 0
+            let (expected_page, expected_browser_id) = &self.page_identity;
+            if browser_id != *expected_browser_id
+                || page.is_same(Some(&mut expected_page.clone())) == 0
             {
                 return;
             }
