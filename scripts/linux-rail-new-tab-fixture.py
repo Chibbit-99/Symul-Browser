@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the native wide rail New tab control in authenticated Ubuntu Xvfb."""
 
+import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -172,6 +173,70 @@ def exercise(binary, lib, home, frame, server):
             time.sleep(0.08)
         raise AssertionError("native footer focus ring not observed")
 
+    def pointer_mask(win, point=None):
+        # Inspect the real X state, not xdotool's exit status. Before the
+        # press and after growing, require the pointer over this window's
+        # own framed ancestor at the exact native footer point.
+        x = frame.x
+        wid, ii, uu, ptr = c.c_ulong, c.c_int, c.c_uint, c.c_void_p
+        x.XQueryPointer.argtypes = [
+            ptr, wid, c.POINTER(wid), c.POINTER(wid), *([c.POINTER(ii)] * 4), c.POINTER(uu),
+        ]
+        x.XQueryPointer.restype = ii
+        x.XQueryTree.argtypes = [
+            ptr, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(ptr), c.POINTER(uu),
+        ]
+        x.XQueryTree.restype = ii
+        x.XFree.argtypes = [ptr]
+        x.XFree.restype = ii
+
+        def sample(target):
+            root, child, rx, ry, lx, ly, mask = wid(), wid(), ii(), ii(), ii(), ii(), uu()
+            assert x.XQueryPointer(frame.display, target, *(
+                c.byref(value) for value in (root, child, rx, ry, lx, ly, mask)
+            )), "could not sample the private native pointer"
+            return root.value, child.value, (lx.value, ly.value), bool(mask.value & 0x100)
+
+        assert focused(win, proc.pid), "native pointer receipt lost the foreground source"
+        root, _, here, held = sample(win)
+        if point is not None:
+            assert here == point, f"wrong local pointer position: {here}"
+            ancestor = win
+            for _ in range(6):
+                tree_root, parent, children, count = wid(), wid(), ptr(), uu()
+                assert x.XQueryTree(frame.display, ancestor, *(
+                    c.byref(value) for value in (tree_root, parent, children, count)
+                )), "cannot identify the owned pointer ancestor"
+                if children:
+                    x.XFree(children)
+                assert tree_root.value == root and parent.value, "wrong native ancestor root"
+                if parent.value == root:
+                    break
+                ancestor = parent.value
+            else:
+                raise AssertionError("unexpected native pointer ancestry depth")
+            tracked_root, child, _, check_held = sample(root)
+            assert (tracked_root, child, check_held) == (root, ancestor, held), (
+                "root pointer lies over another window or changed state"
+            )
+        return held
+
+    def trace_held_failure(win):
+        if not owned(win, proc.pid):
+            return "source ownership lost; no pixels sampled"
+        geometry = frame.bounds(win)
+        front = xdo("getactivewindow") == str(win)
+        focus = xdo("getwindowfocus", "-f") == str(win)
+        detail = f"geometry={geometry}, foreground={front}, input-focus={focus}"
+        if not (front and focus) or geometry not in ((900, 300, 24), (900, 620, 24)):
+            return detail
+        height = geometry[1]
+        samples = tuple(f"{frame.pixel(win, 900, x, height-10):06x}" for x in (251, 252))
+        row_text = text(frame.capture(win, 900, 34, 95, 98, 24))
+        footer_text = text(frame.capture(win, 900, 75, height-32, 102, 30))
+        return (f"{detail}, seam={samples}, exact-source-title={exact(win, 'Source Page')}, "
+                f"source-row={row_text!r}, footer-band={footer_text!r}, held={pointer_mask(win)}")
+
     def stable(win, caption):
         for _ in range(4):
             assert focused(win, proc.pid) and exact(win, caption)
@@ -189,18 +254,37 @@ def exercise(binary, lib, home, frame, server):
         deliver(win, proc.pid, "click", 1)
         deliver(win, proc.pid, "type", "--clearmodifiers", "keep my draft")
 
-        PHASE = "held footer click revoked by same-width height change"
-        pointer(win, 126, 604)
+        PHASE = "held resize: authentic pointer down on the old footer"
+        hit = (126, 604)
+        pointer(win, *hit)
+        assert footer(win) and exact(win, "Source Page") and traffic()
+        assert not pointer_mask(win, hit)
         deliver(win, proc.pid, "mousedown", 1)
+        # On failure, do not release onto an unqualified view. The outer
+        # cleanup stops this owned browser and ends the isolated X session.
         try:
+            assert pointer_mask(win, hit)
+            PHASE = "held resize: short same-width geometry and foreground focus"
             resize(win, 900, 300)
+            PHASE = "held resize: short source row and blank retired footer band"
             wait(lambda: row(win, 0, "Source Page", h=300))
             assert all(p == RAIL for line in frame.capture(win, 900, 65, 268, 120, 26)
-                       for p in line)
+                       for p in line), "short footer band is not bare rail"
+            assert exact(win, "Source Page") and traffic() and pointer_mask(win)
+            PHASE = "held resize: restored geometry and foreground focus"
             resize(win, 900, 620)
+            PHASE = "held resize: exact restored footer and old owned pointer point"
             wait(lambda: footer(win))
-        finally:
-            xdo("mouseup", 1)
+            assert exact(win, "Source Page") and traffic() and pointer_mask(win, hit)
+        except (RuntimeError, AssertionError, subprocess.SubprocessError) as err:
+            try:
+                detail = trace_held_failure(win)
+            except (RuntimeError, AssertionError, subprocess.SubprocessError) as trace_err:
+                detail = f"bounded trace unavailable ({type(trace_err).__name__})"
+            raise RuntimeError(f"{err}; {detail}") from err
+        PHASE = "held resize: one release is ignored on the verified restored footer"
+        deliver(win, proc.pid, "mouseup", 1)
+        assert not pointer_mask(win, hit)
         stable(win, "Source Page")
 
         PHASE = "hiding the focused footer returns input to the same live page"
