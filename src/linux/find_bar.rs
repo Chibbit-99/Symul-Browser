@@ -12,6 +12,7 @@ use super::{navigation::ACTIVE_VIEW_ID, tabs::Tabs};
 
 pub(super) const OPEN_FIND: i32 = 131;
 const KEY_F: i32 = 70;
+const KEY_G: i32 = 71;
 const KEY_F3: i32 = 114;
 const FIELD_ID: i32 = 132;
 const STATUS_ID: i32 = 133;
@@ -28,13 +29,20 @@ const MAX_QUERY_CHARS: usize = 256;
 fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> Option<bool> {
     use sys::cef_event_flags_t as Flag;
     const SHIFT: u32 = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const CTRL: u32 = Flag::CEF_EVENTFLAG_CONTROL_DOWN.0;
     const ALLOWED: u32 = SHIFT
+        | CTRL
         | Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
         | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
         | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
     // The native Find textfield accepts one press, not releases or repeats.
-    (kind == KeyEventType::RAWKEYDOWN && key == KEY_F3 && system == 0 && modifiers & !ALLOWED == 0)
-        .then_some(modifiers & SHIFT == 0)
+    if kind != KeyEventType::RAWKEYDOWN || system != 0 || modifiers & !ALLOWED != 0 {
+        return None;
+    }
+    match (key, modifiers & CTRL) {
+        (KEY_F3, 0) | (KEY_G, CTRL) => Some(modifiers & SHIFT == 0),
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -965,6 +973,39 @@ mod tests {
         }
         assert_eq!(live_step_key(raw, KEY_F3, 0, 1), None);
         assert_eq!(live_step_key(raw, 13, 0, 0), None);
+    }
+
+    #[test]
+    fn live_step_key_accepts_control_g_only_for_a_nonrepeating_raw_press() {
+        use sys::cef_event_flags_t as Flag;
+        let raw = KeyEventType::RAWKEYDOWN;
+        let ctrl = Flag::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        let shift = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        let locks = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+        assert_eq!(live_step_key(raw, KEY_G, ctrl, 0), Some(true));
+        assert_eq!(live_step_key(raw, KEY_G, ctrl | shift, 0), Some(false));
+        assert_eq!(live_step_key(raw, KEY_G, ctrl | locks, 0), Some(true));
+        assert_eq!(live_step_key(raw, KEY_G, 0, 0), None);
+        assert_eq!(live_step_key(raw, KEY_G, shift, 0), None);
+        assert_eq!(live_step_key(raw, KEY_G, ctrl, 1), None);
+        for flag in [
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+            Flag::CEF_EVENTFLAG_IS_KEY_PAD,
+            Flag::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            assert_eq!(live_step_key(raw, KEY_G, ctrl | flag.0, 0), None);
+        }
+        for event in [
+            KeyEventType::CHAR,
+            KeyEventType::KEYUP,
+            KeyEventType::KEYDOWN,
+        ] {
+            assert_eq!(live_step_key(event, KEY_G, ctrl, 0), None);
+        }
     }
 
     #[test]
