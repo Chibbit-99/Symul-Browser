@@ -116,12 +116,36 @@ fn typing_resets_the_highlight_and_unchanged_text_is_not_an_edit() {
     suggestions.observe_input("omni", None, &tabs.open());
     assert!(suggestions.step(Step::Down));
     assert_eq!(suggestions.selection(), Some(0));
-    // A caret move reports the same text; the highlight and list survive.
+    // An unchanged-text notification alone does not clear the highlight.
     assert!(!suggestions.observe_input("omni", None, &tabs.open()));
     assert_eq!(suggestions.selection(), Some(0));
     assert!(suggestions.observe_input("omni ", None, &tabs.open()));
     assert_eq!(suggestions.selection(), None);
     assert_eq!(suggestions.query(), "omni ");
+}
+
+#[test]
+fn clearing_the_highlight_keeps_the_query_rows_and_normal_enter_escape() {
+    let tabs = three();
+    let mut suggestions = AddressSuggestions::default();
+    suggestions.observe_input("omni", None, &tabs.open());
+    assert!(suggestions.step(Step::Down));
+    assert!(suggestions.clear_highlight());
+    assert!(!suggestions.clear_highlight());
+    assert!(!suggestions.observe_input("omni", None, &tabs.open()));
+    assert!(suggestions.is_visible());
+    assert_eq!(suggestions.selection(), None);
+    assert_eq!(suggestions.query(), "omni");
+    assert_eq!(tabs.ids(&suggestions), tabs.ids);
+    assert_eq!(suggestions.enter(), Enter::SubmitTyped);
+
+    suggestions.observe_input("omni ", None, &tabs.open());
+    assert!(suggestions.step(Step::Up));
+    assert!(suggestions.clear_highlight());
+    assert_eq!(suggestions.escape(), Escape::Hidden);
+    assert!(!suggestions.clear_highlight());
+    assert!(!suggestions.observe_input("omni ", None, &tabs.open()));
+    assert_eq!(suggestions.escape(), Escape::Revert);
 }
 
 #[test]
