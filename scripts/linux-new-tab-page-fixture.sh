@@ -10,6 +10,11 @@ fail() { printf 'New-tab mode (%s): %s\n' "$phase" "$*" >&2; exit 1; }
   fail 'Run in an authenticated private Xvfb as an ordinary user.'
 for tool in python3 xdotool openbox timeout; do command -v "$tool" >/dev/null; done
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# The rail fixture owns and stops a separate native browser and Openbox
+# session before this fixture starts its own processes on the same Xvfb.
+phase=rail-new-tab
+env -u LD_PRELOAD -u LD_LIBRARY_PATH python3 -IB "$here/linux-rail-new-tab-fixture.py" "$@"
+phase=startup
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-new-tab-mode.XXXXXX")
 export TMPDIR="$scratch"
 wm='' server='' browser=''

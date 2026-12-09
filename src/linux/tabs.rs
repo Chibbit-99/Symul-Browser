@@ -297,6 +297,7 @@ pub(super) struct Tabs {
     concept_titlebar: RefCell<Option<Titlebar>>,
     vertical_rail: RefCell<Option<Rc<Rail>>>,
     rail_close_pending: Cell<bool>,
+    rail_new_tab_pending: Cell<bool>,
     concept_painted: Cell<bool>,
     address_suggestions: RefCell<Option<Rc<SuggestionList>>>,
     app_menu: RefCell<Option<AppMenu>>,
@@ -2194,6 +2195,55 @@ impl Tabs {
         }
     }
 
+    fn rail_new_tab_owner(&self, window: &Window, hit: &Button) -> Option<(ToolbarReceipt, u64)> {
+        if !self.can_open_tab()
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+        {
+            return None;
+        }
+        if self.model.try_borrow().ok()?.switcher_view().is_some() {
+            return None;
+        }
+        let (receipt, _) = self.toolbar_live(window)?;
+        let generation = self.link_generation.get();
+        (generation != u64::MAX
+            && self
+                .vertical_rail
+                .try_borrow()
+                .ok()?
+                .as_ref()?
+                .owns_new_tab(window, receipt.tab, hit))
+        .then_some((receipt, generation))
+    }
+
+    pub(super) fn request_rail_new_tab(self: &Rc<Self>, window: &Window, hit: &Button) {
+        let Some(receipt) = self.rail_new_tab_owner(window, hit) else {
+            return;
+        };
+        if !self.rail_new_tab_pending.replace(true) {
+            // Creating Start replaces native controls. Do not do this in the
+            // original button callback, or accept a second press while queued.
+            let mut task = OpenRailNewTab::new(Rc::downgrade(self), hit.clone(), receipt);
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                self.rail_new_tab_pending.set(false);
+            }
+        }
+    }
+
+    fn finish_rail_new_tab(self: &Rc<Self>, hit: &Button, receipt: (ToolbarReceipt, u64)) {
+        if self.rail_new_tab_pending.get()
+            && let Some(window) = hit.window()
+            && self.rail_new_tab_owner(&window, hit) == Some(receipt)
+        {
+            self.on_accelerator(&window, NEW_TAB);
+        }
+        self.rail_new_tab_pending.set(false);
+    }
+
     pub(super) fn move_active_tab(
         &self,
         window: &Window,
@@ -3211,6 +3261,7 @@ impl Tabs {
                 self.appearance.get(),
             );
         }
+        self.sync_rail_new_tab(window);
     }
 
     fn reopen_closed_page(self: &Rc<Self>, window: &Window) {
@@ -3947,6 +3998,8 @@ impl Tabs {
             // The disposable preview's visible row cap also depends on height.
             menu.sync_bookmark_preview(window);
         }
+        let rail = self.vertical_rail.borrow().clone();
+        let footer_had_focus = rail.as_ref().is_some_and(|rail| rail.new_tab_has_focus());
         if self.strip_width.get() != client_width(window) && window.view_for_id(TAB_STRIP).is_some()
         {
             if let Some(menu) = self.menu() {
@@ -3955,6 +4008,14 @@ impl Tabs {
                 menu.sync_tab_order(window);
             }
             self.update_labels(window);
+        } else {
+            self.sync_rail_new_tab(window);
+        }
+        if footer_had_focus
+            && rail.is_some_and(|rail| !rail.new_tab_has_focus())
+            && let Some((_, page)) = self.toolbar_live(window)
+        {
+            page.request_focus();
         }
         navigation::window_resized(window);
         if let Some(menu) = self.menu() {
@@ -3967,6 +4028,26 @@ impl Tabs {
             self.dismiss_toolbar_panels(window);
         }
         self.sync_toolbar(window);
+    }
+
+    fn sync_rail_new_tab(&self, window: &Window) {
+        let active = {
+            let model = self.model.borrow();
+            if model.switcher_view().is_some() {
+                None
+            } else {
+                model.view(u32::MAX).active
+            }
+        };
+        let rail = self.vertical_rail.borrow().clone();
+        if let Some(rail) = rail {
+            rail.sync_new_tab(
+                window,
+                active,
+                self.can_open_tab(),
+                self.appearance.get().concept(),
+            );
+        }
     }
 
     fn update_labels(&self, window: &Window) {
@@ -4057,6 +4138,22 @@ impl Tabs {
             }
         }
         self.render_switcher(window);
+    }
+}
+
+wrap_task! {
+    struct OpenRailNewTab {
+        tabs: Weak<Tabs>,
+        hit: Button,
+        receipt: (ToolbarReceipt, u64),
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_rail_new_tab(&self.hit, self.receipt);
+            }
+        }
     }
 }
 
