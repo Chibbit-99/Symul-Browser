@@ -3,11 +3,13 @@
 
 from contextlib import contextmanager
 import ctypes as c
+import fcntl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 from queue import Queue
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -97,13 +99,21 @@ def test_trial(binary, runtime, scratch, server, receipts):
     )
     assert rejected.returncode != 0 and b"did not load the expected bundled CEF library" in rejected.stderr
 
-    for phase, expected in (("write", "/receipt/write"), ("read", "/receipt/survived")):
+    snapshot = scratch / "snapshot"
+    phases = (
+        ("write", "write", profile, "/receipt/write"),
+        ("new", "write-new", profile, "/receipt/write-new"),
+        ("recover", "read", snapshot, "/receipt/survived"),
+        ("original", "read", profile, "/receipt/new-data"),
+    )
+    for phase, page, selected, expected in phases:
+        env["SYMUL_PROFILE_DIR"] = str(selected)
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
             listener.settimeout(15)
             env["SYMUL_TRIAL_SOCKET"] = str(scratch / f"{phase}.sock")
             listener.bind(env["SYMUL_TRIAL_SOCKET"])
             listener.listen(1)
-            with trial_child(command(phase), env) as browser:
+            with trial_child(command(page), env) as browser:
                 conn, _ = listener.accept()
                 with conn, conn.makefile("rb") as status:
                     conn.settimeout(15)
@@ -118,6 +128,13 @@ def test_trial(binary, runtime, scratch, server, receipts):
                     close_owned_window(browser.pid)
                     assert status.readline(32) == b"SYMUL-TRIAL/1 STOPPED\n"
                     assert browser.wait(timeout=15) == 0 and status.read(1) == b""
+        if phase == "write":
+            fd = os.open(profile, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                shutil.copytree(profile, snapshot, symlinks=True)
+            finally:
+                os.close(fd)
 
 
 def main():
@@ -138,6 +155,9 @@ def main():
                 return
             script = {
                 "/write": "localStorage.setItem('symul-fixture','survived'); fetch('/receipt/write');",
+                "/write-new": (
+                    "localStorage.setItem('symul-fixture','new-data'); fetch('/receipt/write-new');"
+                ),
                 "/read": "fetch('/receipt/' + (localStorage.getItem('symul-fixture') || 'missing'));",
             }.get(self.path, "")
             body = f"<!doctype html><title>Trial fixture</title><script>{script}</script>".encode()
@@ -156,7 +176,7 @@ def main():
             finally:
                 server.shutdown()
                 thread.join()
-    print("Linux trial verified readiness, clean shutdown, profile locking and persistence on restart.")
+    print("Linux trial and snapshot recovery verified; the original profile retained newer site data.")
 
 
 if __name__ == "__main__":

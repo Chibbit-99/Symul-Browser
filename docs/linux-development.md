@@ -42,6 +42,13 @@ waits for the browser and its subprocesses to exit and acquires the profile
 lock before taking a snapshot. The ordinary developer preview ignores the
 trial socket and continues to use a disposable profile.
 
+The [native trial fixture](../scripts/linux-launcher-trial-fixture.py) checks
+the exact socket peer, rejects a mismatched runtime and a competing profile
+user, and takes a snapshot under the profile lock after a clean shutdown.
+It reopens both the saved copy and the original profile and checks their
+different site data. The rehearsal uses one browser build. Cross-version
+compatibility and launcher-managed recovery are separate acceptance checks.
+
 The current native target is the Ubuntu 22.04 Actions runner. The [foundation smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47285325205/job/144880504996) uses the locked Rust dependency graph, a fresh local CEF download directory, a disposable profile, Xvfb and Openbox. It waits for a visible window showing a local HTTP fixture, then closes it normally. It is not a Windows desktop check or an installer test.
 
 ## Reproduce the developer smoke
