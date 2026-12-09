@@ -7,8 +7,10 @@ fail() { printf 'Concept chrome (%s): %s\n' "$phase" "$*" >&2; exit 1; }
 fixture_mode=wide
 if (( $# == 3 )) && [[ $3 == --minimum-six-behavior ]]; then
   fixture_mode=minimum-six-behavior
+elif (( $# == 3 )) && [[ $3 == --long-title-tooltip ]]; then
+  fixture_mode=long-title-tooltip
 elif (( $# != 2 )); then
-  fail 'Pass the ordinary Symul executable, exact pinned libcef.so, and optional --minimum-six-behavior.'
+  fail 'Pass Symul, exact libcef.so, and optional --minimum-six-behavior or --long-title-tooltip.'
 fi
 [[ $UID != 0 && "$UID" == "$EUID" && $(id -g) == "$(id -rg)" ]] ||
   fail 'Run with the ordinary unprivileged user.'
@@ -169,6 +171,12 @@ lock = Lock()
 routes = {"/alpha": "Alpha Page", "/beta": "Beta Page", "/cedar": "Cedar Page"}
 if sys.argv[2] == "minimum-six-behavior":
     routes.update({"/delta": "Delta Page", "/echo": "Echo Page", "/fox": "Fox Page"})
+elif sys.argv[2] == "long-title-tooltip":
+    routes.clear()
+    routes.update({
+        "/alpha": "Local browser fixture with a very long title Amber",
+        "/beta": "Local browser fixture with a very long title Green",
+    })
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *_):
@@ -187,6 +195,9 @@ class Handler(BaseHTTPRequestHandler):
 document.addEventListener("keydown", event => {{
     if (event.isTrusted && event.key === "k" && document.title === "Beta Page")
         document.title = "Beta Focus";
+    if (event.isTrusted && event.key === "k" &&
+        document.title === "Local browser fixture with a very long title Green")
+        document.title = "Local browser fixture with a very long title Violet";
 }});
 </script></body>""".encode("ascii")
         self.send_response(200 if title else 409)
@@ -246,8 +257,8 @@ d = x.XOpenDisplay(None)
 if not d:
     raise SystemExit("no dedicated display")
 
-def pixels(left, top, width, height):
-    img = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
+def pixels(left, top, width, height, window=xid):
+    img = x.XGetImage(d, window, left, top, width, height, wid(-1), 2)
     if not img:
         raise SystemExit("could not read exact synthetic pixels")
     try:
@@ -284,6 +295,195 @@ def word_box(rows, left, top, label):
             f"glyphs4x={lx},{ty},{rx},{by}"
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
+
+def tooltip_words(root, aim_x, aim_y, expected, pid):
+    # Read only one mapped, unoccluded tooltip with this private process's
+    # identity. QueryTree includes override-redirect children; a WM list or
+    # a root crop would not establish popup ownership or readable paint.
+    class Attr(c.Structure):
+        _fields_ = (
+            [(k, ii) for k in ("x", "y", "width", "height", "border_width", "depth")] +
+            [("visual", ptr), ("root", wid), ("window_class", ii), ("bit_gravity", ii),
+             ("win_gravity", ii), ("backing_store", ii), ("backing_planes", wid),
+             ("backing_pixel", wid), ("save_under", ii), ("colormap", wid),
+             ("map_installed", ii), ("map_state", ii), ("all_event_masks", c.c_long),
+             ("your_event_mask", c.c_long), ("do_not_propagate_mask", c.c_long),
+             ("override_redirect", ii), ("screen", ptr)]
+        )
+
+    x.XGetWindowAttributes.argtypes, x.XGetWindowAttributes.restype = [ptr, wid, c.POINTER(Attr)], ii
+    x.XTranslateCoordinates.argtypes = [ptr, wid, wid, ii, ii, c.POINTER(ii), c.POINTER(ii), c.POINTER(wid)]
+    x.XTranslateCoordinates.restype = ii
+    x.XQueryTree.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(c.POINTER(wid)), c.POINTER(uu)]
+    x.XQueryTree.restype = ii
+    x.XInternAtom.argtypes, x.XInternAtom.restype = [ptr, c.c_char_p, ii], wid
+    x.XGetWindowProperty.argtypes = [ptr, wid, wid, c.c_long, c.c_long, ii, wid, c.POINTER(wid),
+                                    c.POINTER(ii), c.POINTER(wid), c.POINTER(wid), c.POINTER(ptr)]
+    x.XGetWindowProperty.restype = ii
+    x.XFree.argtypes, x.XFree.restype = [ptr], ii
+    x.XSetErrorHandler.argtypes, x.XSetErrorHandler.restype = [ptr], ptr
+    x.XSync.argtypes, x.XSync.restype = [ptr, ii], ii
+    errors = []
+
+    @c.CFUNCTYPE(ii, ptr, ptr)
+    def x_error(_display, _event):
+        # Popup windows can unmap between two requests. Refuse that sample
+        # without logging server-generated XIDs or other window properties.
+        errors.append(True)
+        return 0
+
+    previous = x.XSetErrorHandler(c.cast(x_error, ptr))
+
+    def atom(name):
+        return x.XInternAtom(d, name, 1)
+
+    def property_values(w, name, kind):
+        actual, bits, count, remaining, result = wid(), ii(), wid(), wid(), ptr()
+        try:
+            status = x.XGetWindowProperty(d, w, name, 0, 8, 0, kind, c.byref(actual),
+                                          c.byref(bits), c.byref(count), c.byref(remaining), c.byref(result))
+            if status or actual.value != kind or bits.value != 32 or remaining.value or not result:
+                return ()
+            items = c.cast(result, c.POINTER(wid))
+            return tuple(items[i] for i in range(count.value))
+        finally:
+            if result:
+                x.XFree(result)
+
+    def attrs(w):
+        result = Attr()
+        return result if x.XGetWindowAttributes(d, w, c.byref(result)) else None
+
+    def origin(w, u=0, v=0):
+        left, top, child = ii(), ii(), wid()
+        if x.XTranslateCoordinates(d, w, root, u, v, c.byref(left), c.byref(top), c.byref(child)):
+            return left.value, top.value
+        raise ValueError("geometry-unavailable")
+
+    def children(w):
+        base, parent, values, count = wid(), wid(), c.POINTER(wid)(), uu()
+        try:
+            if not x.XQueryTree(d, w, c.byref(base), c.byref(parent), c.byref(values), c.byref(count)):
+                raise ValueError("tree-unavailable")
+            if count.value > 96:
+                raise ValueError("tree-limit")
+            return [values[i] for i in range(count.value)]
+        finally:
+            if values:
+                x.XFree(values)
+
+    def rect(w, a):
+        a_left, a_top = origin(w)
+        return a_left, a_top, a_left + a.width, a_top + a.height
+
+    def overlap(a, b):
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    def visible(a):
+        return a is not None and a.window_class == 1 and a.map_state == 2
+
+    try:
+        a_pid, a_kind, a_tooltip = (atom(n) for n in (b"_NET_WM_PID", b"_NET_WM_WINDOW_TYPE",
+                                                     b"_NET_WM_WINDOW_TYPE_TOOLTIP"))
+        screen = attrs(root)
+        anchor = origin(xid, aim_x, aim_y)
+        if not (a_pid and a_kind and screen and property_values(xid, a_pid, 6) == (pid,)):
+            raise ValueError("owner-unavailable")
+
+        def inspect():
+            stack = [((root,), 0)]
+            candidates = []
+            unknown = False
+            count = 0
+            while stack:
+                parent, depth = stack.pop()
+                for w in children(parent[-1]):
+                    count += 1
+                    if count > 96:
+                        raise ValueError("tree-limit")
+                    a = attrs(w)
+                    if not visible(a):
+                        continue
+                    # Include root popups, reparented WM frames and (if
+                    # present) a separate window below the exact client.
+                    if depth < 3:
+                        stack.append((parent + (w,), depth + 1))
+                    if w == xid:
+                        continue
+                    is_tooltip = a_tooltip != 0 and a_tooltip in property_values(w, a_kind, 4)
+                    plausible_size = 45 <= a.width <= 640 and 12 <= a.height <= 112
+                    if not (is_tooltip or (a.override_redirect and plausible_size)):
+                        continue
+                    bounds = rect(w, a)
+                    near = abs(bounds[0] - anchor[0]) <= 48 and abs(bounds[1] - anchor[1]) <= 48
+                    if is_tooltip and property_values(w, a_pid, 6) == (pid,):
+                        candidates.append((parent + (w,), bounds, a.depth, near, plausible_size))
+                    elif near:
+                        unknown = True
+            return candidates, unknown
+
+        def clear_stack(path, bounds):
+            for parent, current in zip(path, path[1:]):
+                stacking = children(parent)  # bottom to top
+                if current not in stacking:
+                    raise ValueError("popup-tree-changed")
+                for higher in stacking[stacking.index(current)+1:]:
+                    a = attrs(higher)
+                    if visible(a) and overlap(rect(higher, a), bounds):
+                        return False
+            return True
+
+        candidates, unknown = inspect()
+        if errors:
+            raise ValueError("window-sample-changed")
+        if not candidates:
+            if unknown:
+                raise ValueError("unverified-popup-near-anchor")
+            print("TOOLTIP_SURFACE no-owned-typed-popup", file=sys.stderr)
+            return "none"
+        if len(candidates) != 1 or unknown:
+            raise ValueError("ambiguous-popup")
+        path, box, depth, near, plausible_size = candidates[0]
+        if not near:
+            raise ValueError("owned-popup-outside-anchor")
+        if expected == "none":
+            raise ValueError("owned-popup-still-mapped")
+        if not plausible_size:
+            raise ValueError("owned-popup-outside-size-envelope")
+        def pointer_at_anchor():
+            pointer_root, child, rx, ry, wx, wy, flags = wid(), wid(), ii(), ii(), ii(), ii(), uu()
+            return x.XQueryPointer(d, xid, c.byref(pointer_root), c.byref(child),
+                                   *(c.byref(v) for v in (rx, ry, wx, wy, flags))) and \
+                (wx.value, wy.value) == (aim_x, aim_y) and pointer_root.value == root
+
+        if not pointer_at_anchor():
+            raise ValueError("pointer-not-at-exact-anchor")
+        if not (depth in (24, 32) and 0 <= box[0] < box[2] <= screen.width and
+                0 <= box[1] < box[3] <= screen.height and clear_stack(path, box)):
+            raise ValueError("popup-not-wholly-visible")
+        width, height = box[2] - box[0], box[3] - box[1]
+        rows = pixels(0, 0, width, height, path[-1])
+        try:
+            prefix = "localbrowserfixturewithaverylongtitle"
+            allowed = ("amber", "green", "violet")
+            # word_box authenticates the complete normalized label and its
+            # contained bounds. Suppress its ordinary OCR text dump here.
+            word_box(rows, 0, 0, prefix + expected)
+        except (SystemExit, OSError, subprocess.SubprocessError):
+            raise ValueError("owned-popup-text-not-exact") from None
+        if expected not in allowed or inspect() != (candidates, False) or \
+                not clear_stack(path, box) or not pointer_at_anchor() or errors:
+            raise ValueError("popup-changed-during-capture")
+        print("TOOLTIP_SURFACE exact-owned-visible-popup", file=sys.stderr)
+        return expected
+    except (ValueError, SystemExit) as reason:
+        if isinstance(reason, ValueError):
+            raise SystemExit("TOOLTIP_SURFACE " + str(reason)) from None
+        raise SystemExit("TOOLTIP_SURFACE target-capture-unavailable") from None
+    finally:
+        x.XSync(d, 0)
+        x.XSetErrorHandler(previous)
+
 
 BADGE_SIZE = 20
 BADGE_INSETS = (5, 3, 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 5)
@@ -553,9 +753,18 @@ try:
             word_box(pixels(right, 88, 116, 32), right, 88, "recentlyclosed")
         if mode not in ("menu", "picker") and not 78 <= edge <= 96:
             raise SystemExit(f"unexpected closed wide deck boundary: {edge}")
-    elif mode != "compact" or not 85 <= edge <= 88:
+    elif mode not in ("compact", "tooltip") or not 85 <= edge <= 88:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
-    if mode not in ("row", "minimum-row", "minimum-focus-trace"):
+    if mode == "tooltip":
+        aim_x, aim_y = map(int, sys.argv[4:6])
+        if not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
+                expected_width == 320 and aim_x == 76 and aim_y == edge-18):
+            raise SystemExit("invalid tooltip control bounds")
+        expected, owner_pid = sys.argv[6:8]
+        if expected not in ("none", "amber", "green", "violet") or not owner_pid.isdecimal():
+            raise SystemExit("invalid tooltip phase/owner")
+        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid)))
+    elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
     x.XCloseDisplay(d)
@@ -727,6 +936,110 @@ if [[ "$fixture_mode" == minimum-six-behavior ]]; then
 fi
 front "$primary" && xdo windowsize "$primary" 900 620 ||
   diagnostic_failure 'Could not resize the owned native client.'
+if [[ "$fixture_mode" == long-title-tooltip ]]; then
+  phase='owned two-tab tooltip baseline'
+  amber='Local browser fixture with a very long title Amber'
+  green='Local browser fixture with a very long title Green'
+  violet='Local browser fixture with a very long title Violet'
+  visit "$primary" /alpha "$amber" &&
+    key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
+    visit "$primary" /beta "$green" &&
+    wait_for 8 probe "$primary" 900 plain >/dev/null ||
+    diagnostic_failure 'The two mounted native tabs or closed chrome did not settle.'
+  edge=$(probe "$primary" 900 plain)
+  x=76
+  first=$((edge+24))
+  second=$((edge+60))
+  tooltip_outcome() {
+    printf 'TOOLTIP_CHECK %s\n' "$1" >"$scratch/tooltip-check.log"
+    return 1
+  }
+  tooltip_is() {
+    local got
+    : >"$scratch/paint-class.log"
+    if ! got=$(probe "$primary" "$1" tooltip "$x" "$2" "$3" "$browser"); then
+      if at "$primary"; then
+        tooltip_outcome probe-unavailable-owner-present
+      else
+        tooltip_outcome probe-unavailable-owner-not-confirmed
+      fi
+      return 1
+    fi
+    if [[ $got != "$3" ]]; then
+      if [[ $got == none ]]; then
+        tooltip_outcome expected-title-not-recognized
+      elif [[ $3 == none ]]; then
+        tooltip_outcome fixture-title-still-recognized
+      else
+        tooltip_outcome different-fixture-title-recognized
+      fi
+      return 1
+    fi
+    at "$primary" || { tooltip_outcome owner-not-confirmed; return 1; }
+    title "$primary" "$4" || { tooltip_outcome active-title-mismatch; return 1; }
+    requests_exact || { tooltip_outcome request-ledger-mismatch; return 1; }
+  }
+  tooltip_phase() {
+    phase=$1
+    : >"$scratch/tooltip-check.log"
+    : >"$scratch/paint-class.log"
+  }
+  tooltip_failure() {
+    [[ ! -s $scratch/tooltip-check.log ]] || cat -- "$scratch/tooltip-check.log" >&2
+    diagnostic_failure "$*"
+  }
+  move_to() { at "$primary" && xdo mousemove --window "$primary" "$x" "$1" && at "$primary"; }
+  away() { at "$primary" && xdo mousemove --window "$primary" 290 410 && at "$primary"; }
+
+  tooltip_phase 'wide first row neutral baseline'
+  away && tooltip_is 900 "$first" none "$green" ||
+    tooltip_failure 'The neutral wide baseline was not verified.'
+  tooltip_phase 'wide first row pointer enter'
+  move_to "$first" || tooltip_failure 'The first wide pointer move lost the owned client.'
+  tooltip_phase 'wide first row exact hover title'
+  wait_for 8 tooltip_is 900 "$first" amber "$green" ||
+    tooltip_failure 'The first wide full title was not verified.'
+  tooltip_phase 'wide first row pointer departure'
+  away && wait_for 8 tooltip_is 900 "$first" none "$green" ||
+    tooltip_failure 'Wide first-row departure was not verified.'
+  tooltip_phase 'wide second row pointer enter'
+  move_to "$second" || tooltip_failure 'The second wide pointer move lost the owned client.'
+  tooltip_phase 'wide second row exact hover title'
+  wait_for 8 tooltip_is 900 "$second" green "$green" ||
+    tooltip_failure 'The second wide full title was not verified.'
+
+  tooltip_phase 'same active document renames and enters compact mode'
+  point "$primary" 310 360 && key "$primary" k && wait_for 8 title "$primary" "$violet" &&
+    width_is "$primary" 320 compact ||
+    diagnostic_failure 'The running synthetic tab did not rename or enter compact mode.'
+  edge=$(probe "$primary" 320 compact)
+  summary=$((edge-18))
+  tooltip_phase 'compact summary neutral baseline'
+  away && tooltip_is 320 "$summary" none "$violet" ||
+    tooltip_failure 'The neutral compact baseline was not verified.'
+  tooltip_phase 'compact summary pointer enter'
+  move_to "$summary" || tooltip_failure 'The compact pointer move lost the owned client.'
+  tooltip_phase 'compact summary exact current hover title'
+  wait_for 8 tooltip_is 320 "$summary" violet "$violet" ||
+    tooltip_failure 'The renamed compact title was not verified.'
+  tooltip_phase 'compact summary pointer departure'
+  away && wait_for 8 tooltip_is 320 "$summary" none "$violet" ||
+    tooltip_failure 'Compact departure was not verified.'
+  tooltip_phase 'compact keyboard tab search'
+  key "$primary" ctrl+shift+a && xdo type --clearmodifiers amber &&
+    key "$primary" Down Return && wait_for 8 title "$primary" "$amber" &&
+    wait_for 8 probe "$primary" 320 compact >/dev/null && requests_exact ||
+    diagnostic_failure 'Keyboard-only tab search did not select the earlier mounted page.'
+
+  phase='normal tooltip fixture close'
+  front "$primary" && key "$primary" alt+F4 && wait_for 16 browser_gone &&
+    owns_wm && gone "$primary" && wait "$browser" ||
+    fail 'The isolated native browser did not close cleanly.'
+  browser=''
+  requests_exact || fail 'Tooltip fixture changed the request ledger.'
+  printf '%s\n' 'Native long titles: two wide rows and the live compact title disclose the correct suffix without navigation.'
+  exit 0
+fi
 phase='first loopback page'
 visit "$primary" /alpha 'Alpha Page' || diagnostic_failure 'First visit/title/no-extra-request gate failed.'
 phase='new tab after first loopback page'
