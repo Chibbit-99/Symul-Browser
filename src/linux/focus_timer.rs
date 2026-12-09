@@ -8,7 +8,7 @@ use std::{
 };
 
 use cef::*;
-use symul_portable::focus_timer::{FocusTimer, Observation, Receipt, State, View as TimerView};
+use symul_portable::focus_timer::{FocusTimer, Observation, Preset, Receipt, State, View as TimerView};
 
 use super::{
     appearance::ChromeAppearance,
@@ -19,6 +19,8 @@ use super::{
 
 pub(super) const MENU_WIDTH: i32 = 112;
 pub(super) const CLIENT_MIN: i32 = 432;
+// The existing 412px Ready row plus two 64px buttons and two 6px gaps.
+const PRESET_CLIENT_MIN: i32 = 560;
 const MENU_BUTTON: i32 = 9020;
 const PANEL: i32 = 9021;
 const START: i32 = 9022;
@@ -26,6 +28,8 @@ const STOP: i32 = 9023;
 const DONE: i32 = 9024;
 const PAUSE: i32 = 9025;
 const RESUME: i32 = 9026;
+const SHORT_BREAK: i32 = 9027;
+const DEEP_FOCUS: i32 = 9028;
 const STATUS_WIDTH: i32 = 188;
 const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
@@ -128,6 +132,7 @@ pub(super) struct FocusPanel {
     presentation: Cell<u64>,
     shown: Cell<Option<Receipt>>,
     wake: WakeQueue,
+    preset_layout_queued: Cell<Option<u64>>,
     panel: Panel,
     status: LabelButton,
     status_width: Rc<Cell<i32>>,
@@ -137,6 +142,7 @@ pub(super) struct FocusPanel {
     resume: LabelButton,
     stop: LabelButton,
     done: LabelButton,
+    presets: [LabelButton; 2],
     appearance: ChromeAppearance,
 }
 
@@ -149,7 +155,7 @@ impl FocusPanel {
         let id = u64::try_from(owner.native_view_id()?).ok()?;
         let model = FocusTimer::new(NonZeroU64::new(id)?);
         let theme_dirty = Rc::new(Cell::new(true));
-        let mut theme = FocusTheme::new(Rc::clone(&theme_dirty));
+        let mut theme = FocusTheme::new(Rc::clone(&theme_dirty), owner);
         let panel = panel_create(Some(&mut theme))?;
         panel.set_id(PANEL);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -218,6 +224,29 @@ impl FocusPanel {
         for button in [&status, &start, &pause, &resume, &stop, &done] {
             panel.add_child_view(Some(&mut View::from(button)));
         }
+        let presets = [
+            control(
+                &tabs,
+                Action::Preset(Preset::ShortBreak),
+                SHORT_BREAK,
+                "5 min",
+                "Start a five-minute break",
+                64,
+            )?,
+            control(
+                &tabs,
+                Action::Preset(Preset::DeepFocus),
+                DEEP_FOCUS,
+                "50 min",
+                "Start a 50-minute focus timer",
+                64,
+            )?,
+        ];
+        for button in &presets {
+            button.set_enabled(0);
+            button.set_visible(0);
+            panel.add_child_view(Some(&mut View::from(button)));
+        }
         panel.set_visible(0);
         Some(Self {
             owner,
@@ -226,6 +255,7 @@ impl FocusPanel {
             presentation: Cell::new(0),
             shown: Cell::new(None),
             wake: WakeQueue::default(),
+            preset_layout_queued: Cell::new(None),
             panel,
             status,
             status_width,
@@ -235,6 +265,7 @@ impl FocusPanel {
             resume,
             stop,
             done,
+            presets,
             appearance,
         })
     }
@@ -318,7 +349,8 @@ impl FocusPanel {
             &self.stop,
             &self.done,
         ]
-        .iter()
+        .into_iter()
+        .chain(self.presets.iter())
         .any(|control| control.has_focus() != 0)
     }
 
@@ -328,6 +360,7 @@ impl FocusPanel {
         }
         // Hide invalidates rendering without creating a second pending task.
         self.shown.set(None);
+        self.preset_layout_queued.set(None);
         self.panel.set_visible(0);
         let empty = CefString::from("");
         self.status.set_text(Some(&empty));
@@ -345,24 +378,51 @@ impl FocusPanel {
     fn invoke(&self, tabs: &Tabs, window: &Window, pressed: &Button, action: Action) -> bool {
         let expected = match action {
             Action::Start => &self.start,
+            Action::Preset(Preset::ShortBreak) => &self.presets[0],
+            Action::Preset(Preset::DeepFocus) => &self.presets[1],
             Action::Pause => &self.pause,
             Action::Resume => &self.resume,
             Action::Stop => &self.stop,
             Action::Done => &self.done,
             Action::Menu => return false,
         };
-        if !self.can_update(tabs, window)
-            || !exact_control(window, expected, pressed)
-            || !pressed
-                .parent_view()
-                .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
-        {
+        let owns_press = || {
+            self.can_update(tabs, window)
+                && exact_control(window, expected, pressed)
+                && pressed
+                    .parent_view()
+                    .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
+        };
+        if !owns_press() {
             return false;
+        }
+        let presentation = self.presentation.get();
+        let shown = self.shown.get();
+        if matches!(action, Action::Preset(_)) {
+            let current = self.model.borrow().view();
+            if !self.presets_fit(window)
+                || self.start.is_enabled() == 0
+                || shown != Some(current.receipt)
+                || !matches!(current.state, State::Ready | State::Finished)
+            {
+                return false;
+            }
+            // A repeat after the preset disappears must never become Stop.
+            if pressed.has_focus() != 0 && !self.focus_inert_status() {
+                return false;
+            }
+            if !owns_press()
+                || self.presentation.get() != presentation
+                || self.shown.get() != shown
+                || !self.presets_fit(window)
+            {
+                return false;
+            }
         }
         if action == Action::Done {
             return self.hide(window);
         }
-        let Some(receipt) = self.shown.get() else {
+        let Some(receipt) = shown else {
             return false;
         };
         let now = self.origin.elapsed();
@@ -370,6 +430,7 @@ impl FocusPanel {
             let mut timer = self.model.borrow_mut();
             let changed = match action {
                 Action::Start => timer.start(receipt, now),
+                Action::Preset(preset) => timer.start_preset(receipt, now, preset),
                 Action::Pause => timer.pause(receipt, now),
                 Action::Resume => timer.resume(receipt, now),
                 Action::Stop => timer.stop(receipt, now),
@@ -508,7 +569,82 @@ impl FocusPanel {
             inactive,
         );
         self.shown.set(Some(view.receipt));
-        if layout_changed {
+        let presets_changed = self.sync_presets(window);
+        if layout_changed || presets_changed {
+            window.layout();
+        }
+    }
+
+    fn focus_inert_status(&self) -> bool {
+        self.status.set_enabled(1);
+        self.status.set_focusable(1);
+        self.status.request_focus();
+        if self.status.has_focus() != 0 {
+            return true;
+        }
+        self.status.set_focusable(0);
+        self.status.set_enabled(0);
+        false
+    }
+
+    fn presets_fit(&self, window: &Window) -> bool {
+        window.client_area_bounds_in_screen().width >= PRESET_CLIENT_MIN
+            && self.panel.bounds().width >= PRESET_CLIENT_MIN
+    }
+
+    fn sync_presets(&self, window: &Window) -> bool {
+        let show = self.start.is_enabled() != 0 && self.presets_fit(window);
+        if self.presets[0].is_visible() == i32::from(show) {
+            return false;
+        }
+        let presentation = self.presentation.get();
+        let shown = self.shown.get();
+        if !show && self.presets.iter().any(|control| control.has_focus() != 0) {
+            self.focus_inert_status();
+            if self.presentation.get() != presentation
+                || self.shown.get() != shown
+                || !self.registered(window)
+                || self.panel.is_drawn() == 0
+                || window.is_active() == 0
+            {
+                return false;
+            }
+        }
+        for control in &self.presets {
+            if show {
+                self.appearance.apply_tab(control, false);
+            }
+            control.set_enabled(i32::from(show));
+            control.set_visible(i32::from(show));
+        }
+        true
+    }
+
+    fn queue_preset_layout(&self, width: i32) {
+        let show = self.start.is_enabled() != 0 && width >= PRESET_CLIENT_MIN;
+        if self.panel.is_visible() == 0 || self.presets[0].is_visible() == i32::from(show) {
+            return;
+        }
+        let presentation = self.presentation.get();
+        if self.preset_layout_queued.replace(Some(presentation)) == Some(presentation) {
+            return;
+        }
+        let mut task = PresetLayout::new(self.owner, presentation);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            self.preset_layout_queued.set(None);
+        }
+    }
+
+    fn finish_preset_layout(&self, tabs: &Tabs, presentation: u64) {
+        if self.preset_layout_queued.get() != Some(presentation) {
+            return;
+        }
+        self.preset_layout_queued.set(None);
+        if let Some(window) = self.panel.window()
+            && self.presentation.get() == presentation
+            && self.can_update(tabs, &window)
+            && self.sync_presets(&window)
+        {
             window.layout();
         }
     }
@@ -610,6 +746,7 @@ fn present_progress_action(
 enum Action {
     Menu,
     Start,
+    Preset(Preset),
     Pause,
     Resume,
     Stop,
@@ -665,9 +802,20 @@ fn control(
 wrap_panel_delegate! {
     struct FocusTheme {
         dirty: Rc<Cell<bool>>,
+        owner: WindowId,
     }
 
     impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, bounds: Option<&Rect>) {
+            if let (Some(view), Some(bounds), Some(tabs)) = (view, bounds, owned_tabs(self.owner))
+                && let Some(timer) = tabs.focus_timer_panel()
+                && same(view, &View::from(&timer.panel))
+            {
+                // Do not mutate the view hierarchy or focus inside layout.
+                timer.queue_preset_layout(bounds.width);
+            }
+        }
+
         fn on_theme_changed(&self, _view: Option<&mut View>) {
             // CEF can reset customized colors when applying the window
             // theme. Leave the full repaint to the owned sample/show path.
@@ -725,6 +873,23 @@ wrap_button_delegate! {
                 && timer.invoke(&tabs, &window, button, self.action)
             {
                 tabs.focus_timer_done(&window);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct PresetLayout {
+        owner: WindowId,
+        presentation: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = owned_tabs(self.owner)
+                && let Some(timer) = tabs.focus_timer_panel()
+            {
+                timer.finish_preset_layout(&tabs, self.presentation);
             }
         }
     }
