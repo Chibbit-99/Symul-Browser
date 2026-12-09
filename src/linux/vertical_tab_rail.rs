@@ -9,7 +9,7 @@ use std::{
 use cef::*;
 use symul_chrome::TabId;
 
-use super::{appearance::ConceptColors, tabs::Tabs};
+use super::{appearance::ConceptColors, tab_switcher::disclosure_title, tabs::Tabs};
 
 pub(super) const WIDTH: i32 = 252;
 const ROW_HEIGHT: i32 = 32;
@@ -344,6 +344,7 @@ impl Rail {
                 .iter()
                 .filter(|old| refresh || !rows.iter().any(|new| new.id == old.id))
             {
+                retired.select.set_tooltip_text(Some(&CefString::from("")));
                 retired.select.set_enabled(0);
                 retired.close.set_enabled(0);
                 self.panel
@@ -364,12 +365,11 @@ impl Rail {
         for (pos, (row, (id, title))) in rows.iter().zip(ordered).enumerate() {
             let attached = row.id == *id && self.row_at(pos as i32, row);
             let selected = attached && Some(*id) == active;
-            let caption = caption(title);
-            let name = if selected {
-                format!("{caption}, selected tab")
-            } else {
-                format!("Switch to tab: {caption}")
-            };
+            let disclosed = disclosure_title(if attached { title } else { "" });
+            let caption = caption(&disclosed);
+            let name = accessible_name(&disclosed, selected);
+            let tooltip = CefString::from(if attached { disclosed.as_str() } else { "" });
+            row.select.set_tooltip_text(Some(&tooltip));
             let paint = RowPaint { colors, selected };
             row.paint.current.set(Some(paint));
             row.slot.set_background_color(colors.titlebar);
@@ -527,23 +527,20 @@ fn page_mark(color: u32, opacity: u8) -> Option<Image> {
     Some(image)
 }
 
-fn caption(title: &str) -> String {
-    let text: String = title
-        .chars()
-        .filter(|ch| {
-            !ch.is_control()
-                && !matches!(
-                    ch,
-                    '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}'
-                        | '\u{2066}'..='\u{2069}'
-                )
-        })
-        .take(42)
-        .collect();
+fn caption(disclosed: &str) -> String {
+    let text: String = disclosed.chars().take(42).collect();
     if text.trim().is_empty() {
         "Untitled tab".to_owned()
     } else {
         text
+    }
+}
+
+fn accessible_name(disclosed: &str, selected: bool) -> String {
+    if selected {
+        format!("{disclosed}, selected tab")
+    } else {
+        format!("Switch to tab: {disclosed}")
     }
 }
 
@@ -766,9 +763,20 @@ mod tests {
     }
 
     #[test]
-    fn rail_labels_reject_unsupplied_control_sequences() {
-        assert_eq!(caption("Page\u{202e}\n"), "Page");
-        assert_eq!(caption("\t"), "Untitled tab");
-        assert_eq!(caption(&"x".repeat(50)).len(), 42);
+    fn rail_title_disclosure_strips_controls_and_keeps_the_bounded_suffix() {
+        assert_eq!(disclosure_title("Page\u{202e}\n"), "Page");
+        assert_eq!(disclosure_title(" \u{061c}\t\u{2069}"), "Untitled tab");
+        let title = format!("{} tail", "界".repeat(42));
+        let disclosed = disclosure_title(&title);
+        assert_eq!(caption(&disclosed), "界".repeat(42));
+        assert_eq!(
+            accessible_name(&disclosed, true),
+            format!("{title}, selected tab")
+        );
+        assert_eq!(
+            accessible_name(&disclosed, false),
+            format!("Switch to tab: {title}")
+        );
+        assert_eq!(disclosure_title(&"界".repeat(121)).chars().count(), 120);
     }
 }
