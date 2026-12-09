@@ -3,7 +3,9 @@
 
 use std::{
     cell::{Cell, RefCell},
+    collections::{BTreeMap, btree_map::Entry as RouteEntry},
     rc::{Rc, Weak},
+    sync::atomic::{AtomicU64, Ordering},
 };
 
 use cef::*;
@@ -67,6 +69,8 @@ const CHOICE_ORDER: i32 = 228;
 const MOVE_EARLIER: i32 = 229;
 const MOVE_LATER: i32 = 230;
 const CHOICE_HEADER: i32 = 231;
+const STATUS_TEXT: i32 = 232;
+const UNDO_REMOVE: i32 = 233;
 const MOVE_WIDTH: i32 = 27;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
@@ -101,6 +105,7 @@ enum Status {
     TooLong,
     AtCapacity,
     Removed,
+    Restored,
     NoRoom,
     SiteUnavailable,
     BulkUnavailable,
@@ -131,6 +136,7 @@ impl Status {
             Self::TooLong => "That address is too long",
             Self::AtCapacity => "Six links max. Remove one first.",
             Self::Removed => "Link removed",
+            Self::Restored => "Link restored",
             Self::NoRoom => "No room for a new tab",
             Self::SiteUnavailable => "Open a loaded site root first",
             Self::BulkUnavailable => "No verified tab roots available",
@@ -393,15 +399,40 @@ impl SessionLinks {
         }
     }
 
-    fn remove(&mut self) {
-        let id = self.scoped().get(self.selected).map(|record| record.id);
-        if let Some(id) = id
-            && let Some(index) = self.records.iter().position(|record| record.id == id)
-        {
-            self.records.remove(index);
-            self.selected = self.selected.min(self.scoped().len().saturating_sub(1));
-            self.status = Status::Removed;
+    fn remove(&mut self) -> Option<LinkRecord> {
+        let id = self.scoped().get(self.selected)?.id;
+        let index = self.records.iter().position(|record| record.id == id)?;
+        let removed = self.records.remove(index);
+        self.selected = self.selected.min(self.scoped().len().saturating_sub(1));
+        self.status = Status::Removed;
+        Some(removed)
+    }
+
+    fn can_restore(&self, record: &LinkRecord) -> bool {
+        self.status == Status::Removed
+            && record.parent == self.parent
+            && (self.parent.is_none() || self.folder.is_some())
+            && self.records.len() < LIMIT
+            && !self.records.iter().any(|row| {
+                row.id == record.id
+                    || row.address == record.address
+                    || (row.parent == record.parent && row.order == record.order)
+            })
+    }
+
+    fn restore_removed(&mut self, record: LinkRecord) -> bool {
+        if !self.can_restore(&record) {
+            return false;
         }
+        let selected = self
+            .scoped()
+            .iter()
+            .filter(|row| row.order < record.order)
+            .count();
+        self.records.push(record);
+        self.selected = selected;
+        self.status = Status::Restored;
+        true
     }
 }
 
@@ -708,7 +739,77 @@ impl ReviewView {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct UndoTicket {
+    owner: u64,
+    generation: u64,
+}
+
+static NEXT_UNDO_OWNER: AtomicU64 = AtomicU64::new(1);
+// Match the native window cap without opening or retaining any window here.
+const MAX_PENDING_UNDOS: usize = 8;
+
+thread_local! {
+    // Pending only: neither this UI-thread registry nor the queued task owns a
+    // shelf or a native view. Numeric owners are never reused in this process.
+    static UNDO_ROUTES: RefCell<BTreeMap<UndoTicket, Weak<Driver>>> =
+        const { RefCell::new(BTreeMap::new()) };
+}
+
+fn queue_undo(ticket: UndoTicket, driver: Weak<Driver>) -> bool {
+    UNDO_ROUTES
+        .try_with(|routes| {
+            let Ok(mut routes) = routes.try_borrow_mut() else {
+                return false;
+            };
+            if routes.len() >= MAX_PENDING_UNDOS {
+                return false;
+            }
+            let RouteEntry::Vacant(slot) = routes.entry(ticket) else {
+                return false;
+            };
+            slot.insert(driver);
+            true
+        })
+        .unwrap_or(false)
+}
+
+fn take_undo_route(ticket: UndoTicket) -> Option<Weak<Driver>> {
+    UNDO_ROUTES
+        .try_with(|routes| routes.try_borrow_mut().ok()?.remove(&ticket))
+        .ok()?
+}
+
+fn retire_undo_owner(owner: Option<u64>) {
+    let Some(owner) = owner else { return };
+    let _ = UNDO_ROUTES.try_with(|routes| {
+        if let Ok(mut routes) = routes.try_borrow_mut() {
+            routes.retain(|ticket, _| ticket.owner != owner);
+        }
+    });
+}
+
+struct UndoWitness {
+    scope: Scope,
+    ticket: UndoTicket,
+}
+
+impl UndoWitness {
+    fn matches(&self, owner: &WindowKey, parent: Option<FolderId>) -> bool {
+        self.scope == Scope::new(owner, parent)
+    }
+}
+
+struct UndoMount {
+    record: LinkRecord,
+    witness: Rc<UndoWitness>,
+    control: LabelButton,
+}
+
 struct Driver {
+    undo_owner: Cell<Option<u64>>,
+    undo_generation: Cell<u64>,
+    undo: RefCell<Option<UndoMount>>,
     links: RefCell<SessionLinks>,
     open_mount: RefCell<Option<OpenMount>>,
     pending_open: PendingOpen,
@@ -731,6 +832,12 @@ struct Driver {
     open_link: Box<OpenLink>,
     capture_site: Box<CaptureSite>,
     restore_menu_focus: Box<RestoreFocus>,
+}
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        retire_undo_owner(self.undo_owner.take());
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -756,10 +863,17 @@ enum Action {
     Display,
 }
 
-#[derive(Clone)]
 pub(super) struct LinkShelf {
     panel: Panel,
     driver: Rc<Driver>,
+}
+
+impl Drop for LinkShelf {
+    fn drop(&mut self) {
+        // Tabs retires this shelf on native window destruction, even when
+        // CEF still holds a control delegate to the driver.
+        retire_undo_owner(self.driver.undo_owner.take());
+    }
 }
 
 impl LinkShelf {
@@ -776,6 +890,13 @@ impl LinkShelf {
         restore_menu_focus: impl Fn(&Window) + 'static,
     ) -> Option<Self> {
         let driver = Rc::new_cyclic(|weak_self| Driver {
+            undo_owner: Cell::new(
+                NEXT_UNDO_OWNER
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .ok(),
+            ),
+            undo_generation: Cell::new(0),
+            undo: RefCell::new(None),
             links: RefCell::new(SessionLinks::default()),
             open_mount: RefCell::new(None),
             pending_open: PendingOpen::default(),
@@ -879,7 +1000,10 @@ impl LinkShelf {
         name_form.set_visible(0);
         panel.add_child_view(Some(&mut View::from(&name_form)));
 
-        let status = control(&driver, appearance, Action::Display, STATUS, "", 180)?;
+        let (status, status_layout) = row()?;
+        status.set_id(STATUS);
+        let status_text = control(&driver, appearance, Action::Display, STATUS_TEXT, "", 180)?;
+        add_flexible(&status, &status_layout, View::from(&status_text));
         panel.add_child_view(Some(&mut View::from(&status)));
 
         let (list, list_layout) = row()?;
@@ -1181,6 +1305,7 @@ fn clear_review(window: &Window, driver: &Driver) {
 }
 
 fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
+    discard_undo(window, driver);
     retire_open(window, driver);
     window.remove_accelerator(CLOSE_SHELF);
     clear_choice(window, driver);
@@ -1302,7 +1427,10 @@ fn render(window: &Window, driver: &Driver) {
         }
     }
     sync_open(window, driver, hint.as_deref());
-    set_label(window, STATUS, status.label());
+    if status != Status::Removed {
+        discard_undo(window, driver);
+    }
+    set_label(window, STATUS_TEXT, status.label());
     for (id, enabled) in [
         (PREVIOUS, previous && !naming),
         (NEXT, next && !naming),
@@ -1456,6 +1584,7 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
         control.set_enabled(0);
         order_controls.push((control, available));
     }
+    discard_undo(window, driver);
     driver.choice_epoch.set(epoch);
     let _ = driver.choice.replace(Some(ChoiceView {
         scope,
@@ -2134,6 +2263,204 @@ fn name_source(window: &Window, source: &View, parent_id: i32, wrapped: bool) ->
             .is_some_and(|mut owner| panel.is_same(Some(&mut owner)) != 0)
 }
 
+fn undo_is_current(
+    window: &Window,
+    driver: &Driver,
+    source: &View,
+    witness: &Rc<UndoWitness>,
+) -> bool {
+    if driver.undo_owner.get() != Some(witness.ticket.owner)
+        || !links_mode(driver)
+        || !name_source(window, source, STATUS, false)
+        || source.id() != UNDO_REMOVE
+    {
+        return false;
+    }
+    let (Ok(undo), Ok(links)) = (driver.undo.try_borrow(), driver.links.try_borrow()) else {
+        return false;
+    };
+    undo.as_ref().is_some_and(|mount| {
+        Rc::ptr_eq(&mount.witness, witness)
+            && witness.matches(&driver.window_key, links.parent)
+            && mount.control.is_same(Some(&mut source.clone())) != 0
+            && links.can_restore(&mount.record)
+    })
+}
+
+fn detach_undo(window: &Window, control: &LabelButton) {
+    if window.is_valid() == 0 || window.is_closed() != 0 {
+        return;
+    }
+    if control.is_valid() != 0 {
+        control.set_enabled(0);
+        control.set_visible(0);
+        if let Some(mut parent) = control.parent_view()
+            && let Some(status) = window.view_for_id(STATUS).and_then(|view| view.as_panel())
+            && status.is_same(Some(&mut parent)) != 0
+        {
+            status.remove_child_view(Some(&mut View::from(control)));
+        }
+    }
+    set_visible(window, STATUS_TEXT, true);
+    window.layout();
+}
+
+fn discard_undo(window: &Window, driver: &Driver) {
+    let retired = driver.undo.borrow_mut().take();
+    if let Some(mount) = retired {
+        let _ = take_undo_route(mount.witness.ticket);
+        detach_undo(window, &mount.control);
+    }
+}
+
+fn offer_undo(window: &Window, driver: &Driver, record: LinkRecord) {
+    if !links_mode(driver)
+        || visible_panel(window).is_none()
+        || window.is_active() == 0
+        || !driver.links.borrow().can_restore(&record)
+    {
+        return;
+    }
+    let Some(status) = window.view_for_id(STATUS).and_then(|view| view.as_panel()) else {
+        return;
+    };
+    let Some(layout) = status
+        .get_layout()
+        .and_then(|layout| layout.as_box_layout())
+    else {
+        return;
+    };
+    let (Some(owner), Some(generation)) = (
+        driver.undo_owner.get(),
+        driver.undo_generation.get().checked_add(1),
+    ) else {
+        return;
+    };
+    driver.undo_generation.set(generation);
+    let witness = Rc::new(UndoWitness {
+        scope: Scope::new(&driver.window_key, record.parent),
+        ticket: UndoTicket { owner, generation },
+    });
+    let mut delegate = UndoButton::new(driver.weak_self.clone(), Rc::clone(&witness));
+    let label = CefString::from("Undo remove");
+    let Some(control) = label_button_create(Some(&mut delegate), Some(&label)) else {
+        return;
+    };
+    control.set_id(UNDO_REMOVE);
+    control.set_accessible_name(Some(&label));
+    control.set_focusable(1);
+    driver.appearance.apply_tab(&control, false);
+    if driver.undo.borrow().is_some() {
+        return;
+    }
+    driver.undo.replace(Some(UndoMount {
+        record,
+        witness: Rc::clone(&witness),
+        control: control.clone(),
+    }));
+    set_visible(window, STATUS_TEXT, false);
+    add_flexible(&status, &layout, View::from(&control));
+    window.layout();
+    if !undo_is_current(window, driver, &View::from(&control), &witness) {
+        let matches = driver
+            .undo
+            .borrow()
+            .as_ref()
+            .is_some_and(|mount| Rc::ptr_eq(&mount.witness, &witness));
+        if matches {
+            discard_undo(window, driver);
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct UndoButton {
+        driver: Weak<Driver>,
+        witness: Rc<UndoWitness>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 180, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some((button, driver)) = button.zip(self.driver.upgrade()) else { return };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            let ticket = self.witness.ticket;
+            if !undo_is_current(&window, &driver, &source, &self.witness)
+                || !queue_undo(ticket, Rc::downgrade(&driver))
+            {
+                return;
+            }
+            // CEF may drop this task without running it. The payload never owns
+            // Rust Rc/Weak or a CEF handle, regardless of the destructor thread.
+            let mut task = CommitUndo::new(ticket);
+            if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                let _ = take_undo_route(ticket);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitUndo {
+        ticket: UndoTicket,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            let Some(driver) = take_undo_route(self.ticket).and_then(|owner| owner.upgrade()) else {
+                return;
+            };
+            let (witness, source) = {
+                let Ok(undo) = driver.undo.try_borrow() else { return };
+                let Some(mount) = undo.as_ref().filter(|mount| mount.witness.ticket == self.ticket)
+                else {
+                    return;
+                };
+                (Rc::clone(&mount.witness), View::from(&mount.control))
+            };
+            if source.is_valid() == 0 {
+                return;
+            }
+            let Some(window) = source.window() else { return };
+            if !undo_is_current(&window, &driver, &source, &witness) {
+                return;
+            }
+            // Do not let CEF auto-advance focus onto another action when removing
+            // the focused button. The URL editor already rejects repeated Return.
+            if source.has_focus() != 0 {
+                let Some(field) = field(&window) else { return };
+                if !name_source(&window, &View::from(&field), LINK_FORM, false) {
+                    return;
+                }
+                field.request_focus();
+                if field.has_focus() == 0
+                    || !undo_is_current(&window, &driver, &source, &witness)
+                {
+                    return;
+                }
+            }
+            let Some(mount) = driver.undo.borrow_mut().take() else { return };
+            let restored = driver.links.borrow_mut().restore_removed(mount.record);
+            detach_undo(&window, &mount.control);
+            if restored {
+                render(&window, &driver);
+            }
+        }
+    }
+}
+
 fn begin_name_edit(window: &Window, driver: &Rc<Driver>, source: &View) {
     if currently_on(ThreadId::UI) == 0
         || !name_source(window, source, LINK_ACTIONS, false)
@@ -2193,6 +2520,7 @@ fn begin_name_edit(window: &Window, driver: &Rc<Driver>, source: &View) {
         driver.appearance.apply_tab(&button, false);
         editor_row.add_child_view(Some(&mut View::from(&button)));
     }
+    discard_undo(window, driver);
     driver.name_revision.set(revision);
     let _ = driver.name_edit.replace(Some(target));
     driver.links.borrow_mut().status = Status::Ready;
@@ -2272,6 +2600,7 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
         }
         return;
     }
+    discard_undo(window, driver);
     let folders = driver.folders_visible.get();
     if driver.renaming_folder.get()
         && !matches!(
@@ -2367,12 +2696,17 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
                 .step(matches!(action, Action::Next));
         }
         Action::Remove => {
-            driver.links.borrow_mut().remove();
+            let removed = driver.links.borrow_mut().remove();
             if driver.links.borrow().current().is_none()
                 && let Some(input) = field(window)
             {
                 input.request_focus();
             }
+            render(window, driver);
+            if let Some(record) = removed {
+                offer_undo(window, driver, record);
+            }
+            return;
         }
         Action::Display
         | Action::Close
@@ -2541,6 +2875,7 @@ wrap_task! {
             if browser_id != self.browser_id || page.is_same(Some(&mut self.page.clone())) == 0 {
                 return;
             }
+            discard_undo(&self.window, &driver);
             if (driver.open_link)(&self.window, self.target.address.as_str()) {
                 // Opening can synchronously retire this shelf. Do not hide a
                 // fresh registration created while the host attached the tab.
@@ -2885,6 +3220,121 @@ mod tests {
     }
 
     #[test]
+    fn undo_restores_the_original_record_order_name_and_destination_only_once() {
+        let mut links = SessionLinks::default();
+        assert_eq!(links.create_folder("Notes"), Status::FolderCreated);
+        assert_eq!(links.add("https://example.test/unfiled"), Status::Added);
+        assert!(links.choose_scope(true));
+        let exact = "https://example.test/b?keep=exact#section";
+        for raw in ["https://example.test/a", exact, "https://example.test/c"] {
+            assert_eq!(links.add(raw), Status::Added);
+        }
+        links.step(false);
+        let index = links
+            .records
+            .iter()
+            .position(|row| row.address.as_str() == exact)
+            .unwrap();
+        links.records[index].name = Some("Keep this name".to_owned());
+        let id = links.records[index].id;
+        let order = links.records[index].order;
+        let next_order = links.next_order;
+        let removed = links.remove().unwrap();
+        assert!(links.records.iter().all(|row| row.id != id));
+        assert!(!links.can_restore(&LinkRecord {
+            id: links.records[0].id,
+            order,
+            parent: links.parent,
+            address: removed.address.clone(),
+            name: None,
+        }));
+        assert!(links.restore_removed(removed));
+        let scoped = links.scoped();
+        assert_eq!(scoped.len(), 3);
+        assert_eq!(links.selected, 1);
+        assert_eq!(scoped[0].address.path(), "/a");
+        assert_eq!(scoped[1].id, id);
+        assert_eq!(scoped[1].order, order);
+        assert_eq!(scoped[1].name.as_deref(), Some("Keep this name"));
+        assert_eq!(scoped[1].address.as_str(), exact);
+        assert_eq!(scoped[2].address.path(), "/c");
+        assert_eq!(links.next_order, next_order);
+        assert_eq!(links.status, Status::Restored);
+        assert!(!links.can_restore(scoped[1]));
+        assert!(links.choose_scope(false));
+        assert_eq!(links.scoped().len(), 1);
+    }
+
+    #[test]
+    fn undo_route_cap_retirement_and_stale_take_preserve_later_offers() {
+        let old = UndoTicket {
+            owner: 1,
+            generation: 1,
+        };
+        let replacement = UndoTicket {
+            owner: 1,
+            generation: 2,
+        };
+        assert!(queue_undo(old, Weak::new()));
+        assert!(!queue_undo(old, Weak::new()));
+        assert!(take_undo_route(old).is_some());
+        assert!(queue_undo(replacement, Weak::new()));
+        assert!(take_undo_route(old).is_none());
+        for owner in 2..=u64::try_from(MAX_PENDING_UNDOS).unwrap() {
+            assert!(queue_undo(
+                UndoTicket {
+                    owner,
+                    generation: 1,
+                },
+                Weak::new(),
+            ));
+        }
+        let overflow = UndoTicket {
+            owner: 100,
+            generation: 1,
+        };
+        assert!(!queue_undo(overflow, Weak::new()));
+        retire_undo_owner(Some(1));
+        assert!(take_undo_route(replacement).is_none());
+        assert!(queue_undo(overflow, Weak::new()));
+        assert!(
+            take_undo_route(UndoTicket {
+                owner: 2,
+                generation: 1,
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn undo_witness_is_scoped_to_the_owner_folder_and_exact_offer() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let parent = Some(SESSION_FOLDER);
+        fn assert_copy_send<T: Copy + Send>() {}
+        assert_copy_send::<UndoTicket>();
+        let witness = Rc::new(UndoWitness {
+            scope: Scope::new(&owner, parent),
+            ticket: UndoTicket {
+                owner: 1,
+                generation: 1,
+            },
+        });
+        let replacement = Rc::new(UndoWitness {
+            scope: Scope::new(&owner, parent),
+            ticket: UndoTicket {
+                owner: 1,
+                generation: 2,
+            },
+        });
+        assert_ne!(witness.ticket, replacement.ticket);
+        assert!(witness.matches(&owner, parent));
+        assert!(!witness.matches(&other, parent));
+        assert!(!witness.matches(&owner, None));
+        assert!(!Rc::ptr_eq(&witness, &replacement));
+    }
+
+    #[test]
     fn open_targets_bind_current_record_scope_and_owner_not_an_ordinal() {
         let owner = WindowKey::new();
         let other = WindowKey::new();
@@ -2900,7 +3350,7 @@ mod tests {
         assert!(OpenTarget::selected(&owner, &links).as_ref() != Some(&first));
         links.step(false);
         assert!(OpenTarget::selected(&owner, &links).as_ref() == Some(&first));
-        links.remove();
+        assert!(links.remove().is_some());
         assert!(OpenTarget::selected(&owner, &links).as_ref() != Some(&first));
         assert_eq!(links.add(first_address), Status::Added);
         assert_ne!(OpenTarget::selected(&owner, &links).unwrap().id, first.id);
@@ -3027,7 +3477,7 @@ mod tests {
         assert!(links.choose_scope(false));
         assert_eq!(active.resolve(&owner, &links, &chosen), None);
         assert!(links.choose_scope(true));
-        links.remove();
+        assert!(links.remove().is_some());
         assert_eq!(active.resolve(&owner, &links, &chosen), None);
     }
 
@@ -3249,7 +3699,7 @@ mod tests {
         assert_eq!(shelf.add("https://example.test/b"), Status::Added);
         shelf.step(false);
         assert_eq!(shelf.current().unwrap().as_str(), "https://example.test/a");
-        shelf.remove();
+        assert!(shelf.remove().is_some());
         assert_eq!(shelf.current().unwrap().as_str(), "https://example.test/b");
         assert_eq!(shelf.records.len(), 1);
         assert_eq!(shelf.add("example.test/c"), Status::Invalid);
@@ -3454,7 +3904,7 @@ mod tests {
             shelf.current().unwrap().as_str(),
             "https://example.test/manual"
         );
-        shelf.remove();
+        assert!(shelf.remove().is_some());
         assert!(shelf.current().is_none());
         assert_eq!(shelf.add("https://other.test/"), Status::Added);
         assert!(shelf.choose_scope(true));
