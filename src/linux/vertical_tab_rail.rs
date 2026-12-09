@@ -16,6 +16,9 @@ const ROW_HEIGHT: i32 = 32;
 const ROW_INSET: i32 = 8;
 const ROW_WIDTH: i32 = WIDTH - 2 * ROW_INSET;
 const CLOSE_WIDTH: i32 = 26;
+// Reserve room for the separate footer even with six 32px rows, their
+// gaps, and the wide toolbar. The real native bounds are checked at use.
+const NEW_TAB_MIN_CLIENT_HEIGHT: i32 = 352;
 const PAGE_MARK_EDGE: usize = 16;
 const DARK_RAIL: u32 = 0xff1f_1f23;
 const LIGHT_SELECTED_CENTER: u32 = 0xffe6_e8ec;
@@ -197,9 +200,26 @@ struct RailIcons {
     disabled: Image,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FooterStamp {
+    active: TabId,
+    rail_epoch: u64,
+    client: (i32, i32),
+    enabled: bool,
+}
+
+struct Footer {
+    spacer: Panel,
+    button: LabelButton,
+    stamp: FooterStamp,
+    text_color: Rc<Cell<u32>>,
+}
+
 pub(super) struct Rail {
     panel: Panel,
+    layout: BoxLayout,
     rows: RefCell<Vec<Row>>,
+    footer: RefCell<Option<Footer>>,
     epoch: Cell<u64>,
     refresh: Cell<bool>,
     icons: RefCell<Option<(u32, RailIcons)>>,
@@ -210,7 +230,7 @@ impl Rail {
     pub(super) fn build(tabs: Weak<Tabs>) -> Option<Rc<Self>> {
         let mut delegate = RailSize::new();
         let panel = panel_create(Some(&mut delegate))?;
-        panel.set_to_box_layout(Some(&BoxLayoutSettings {
+        let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
             between_child_spacing: 4,
             inside_border_insets: Insets {
@@ -225,7 +245,9 @@ impl Rail {
         panel.set_visible(0);
         Some(Rc::new(Self {
             panel,
+            layout,
             rows: RefCell::new(Vec::new()),
+            footer: RefCell::new(None),
             epoch: Cell::new(0),
             refresh: Cell::new(false),
             icons: RefCell::new(None),
@@ -246,6 +268,129 @@ impl Rail {
             }
             self.panel.set_visible(i32::from(show));
         }
+    }
+
+    fn footer_stamp(&self, window: &Window, active: TabId, enabled: bool) -> Option<FooterStamp> {
+        let client = window.client_area_bounds_in_screen();
+        let rail_epoch = self.epoch.get();
+        (self.panel.is_visible() != 0
+            && client.width >= super::concept_titlebar::MIN_WIDTH
+            && client.height >= NEW_TAB_MIN_CLIENT_HEIGHT
+            && rail_epoch != u64::MAX)
+            .then_some(FooterStamp {
+                active,
+                rail_epoch,
+                client: (client.width, client.height),
+                enabled,
+            })
+    }
+
+    pub(super) fn new_tab_has_focus(&self) -> bool {
+        self.footer.try_borrow().ok().is_some_and(|slot| {
+            slot.as_ref().is_some_and(|footer| footer.button.has_focus() != 0)
+        })
+    }
+
+    pub(super) fn sync_new_tab(
+        &self,
+        window: &Window,
+        active: Option<TabId>,
+        enabled: bool,
+        colors: ConceptColors,
+    ) {
+        let stamp = active.and_then(|id| self.footer_stamp(window, id, enabled));
+        let current = self.footer.borrow().as_ref().and_then(|footer| {
+            (Some(footer.stamp) == stamp)
+                .then(|| (footer.button.clone(), footer.text_color.clone()))
+        });
+        if let Some((button, text_color)) = current {
+            if text_color.replace(colors.text) != colors.text {
+                button.set_enabled_text_colors(colors.text);
+            }
+            return;
+        }
+        let retired = self.footer.borrow_mut().take();
+        let mut changed = retired.is_some();
+        if let Some(footer) = retired {
+            footer.button.set_enabled(0);
+            self.panel
+                .remove_child_view(Some(&mut View::from(&footer.button)));
+            self.panel
+                .remove_child_view(Some(&mut View::from(&footer.spacer)));
+        }
+        if let Some(stamp) = stamp {
+            let text_color = Rc::new(Cell::new(colors.text));
+            let mut delegate = RailNewTabButton::new(self.tabs.clone(), text_color.clone());
+            let title = CefString::from("New tab");
+            if let (Some(button), Some(spacer)) = (
+                label_button_create(Some(&mut delegate), Some(&title)),
+                panel_create(None),
+            ) {
+                let hint = if enabled { "New tab" } else { "New tab, tab limit reached" };
+                button.set_accessible_name(Some(&CefString::from(hint)));
+                button.set_tooltip_text(Some(&CefString::from(hint)));
+                button.set_font_list(Some(&CefString::from("Arial, 13px")));
+                button.set_horizontal_alignment(HorizontalAlignment::CENTER);
+                button.set_enabled_text_colors(colors.text);
+                button.set_focusable(i32::from(enabled));
+                button.set_enabled(i32::from(enabled));
+                // Keep the command at the foot, not in the next empty tab
+                // slot. Existing rows and their inactive space stay intact.
+                spacer.set_focusable(0);
+                spacer.set_enabled(0);
+                let mut spacer_view = View::from(&spacer);
+                self.panel.add_child_view(Some(&mut spacer_view));
+                self.layout.set_flex_for_view(Some(&mut spacer_view), 1);
+                self.panel.add_child_view(Some(&mut View::from(&button)));
+                self.footer.replace(Some(Footer {
+                    spacer,
+                    button,
+                    stamp,
+                    text_color,
+                }));
+                changed = true;
+            }
+        }
+        if changed {
+            window.layout();
+        }
+    }
+
+    pub(super) fn owns_new_tab(&self, window: &Window, active: TabId, hit: &Button) -> bool {
+        if hit.is_valid() == 0 {
+            return false;
+        }
+        let Some(footer) = self
+            .footer
+            .try_borrow()
+            .ok()
+            .and_then(|slot| slot.as_ref().map(|footer| (footer.stamp, footer.button.clone())))
+        else {
+            return false;
+        };
+        let (stamp, button) = footer;
+        if button.is_valid() == 0 || button.is_drawn() == 0 || button.is_enabled() == 0 {
+            return false;
+        }
+        let owner = self.panel.window().is_some_and(|owner| {
+            window.is_same(Some(&mut View::from(&owner))) != 0
+        });
+        let bounds = button.bounds_in_screen();
+        let panel_bounds = self.panel.bounds_in_screen();
+        let client = window.client_area_bounds_in_screen();
+        contains_footer(&panel_bounds, &bounds)
+            && contains_footer(&client, &bounds)
+            && owner
+            && self.footer_stamp(window, active, true) == Some(stamp)
+            && hit.is_same(Some(&mut View::from(&button))) != 0
+            && self.panel.is_drawn() != 0
+            && self.rows.try_borrow().ok().is_some_and(|rows| {
+                self.at_index(rows.len() as i32 + 1, &mut View::from(&button))
+                    && rows.last().is_some_and(|row| {
+                        let last = row.slot.bounds_in_screen();
+                        last.y.saturating_add(last.height) <= bounds.y
+                    })
+            })
     }
 
     fn new_row(&self, id: TabId) -> Option<Row> {
@@ -487,6 +632,15 @@ impl Rail {
     }
 }
 
+fn contains_footer(outer: &Rect, button: &Rect) -> bool {
+    button.width == ROW_WIDTH
+        && button.height == ROW_HEIGHT
+        && button.x >= outer.x
+        && button.y >= outer.y
+        && button.x.saturating_add(button.width) <= outer.x.saturating_add(outer.width)
+        && button.y.saturating_add(button.height) <= outer.y.saturating_add(outer.height)
+}
+
 fn page_mark_pixel(x: f32, y: f32) -> bool {
     // A small tab glyph, not a favicon, trust badge, or letter from page data.
     let frame = (3.0..13.0).contains(&x) && (3.0..13.0).contains(&y);
@@ -623,6 +777,37 @@ wrap_panel_delegate! {
     }
 
     impl PanelDelegate {}
+}
+
+wrap_button_delegate! {
+    struct RailNewTabButton {
+        tabs: Weak<Tabs>,
+        text_color: Rc<Cell<u32>>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: ROW_WIDTH, height: ROW_HEIGHT }
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let Some(label) = view.and_then(|view| view.as_button())
+                .and_then(|button| button.as_label_button())
+            {
+                label.set_enabled_text_colors(self.text_color.get());
+            }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button)
+                && let Some(window) = button.window()
+            {
+                tabs.request_rail_new_tab(&window, button);
+            }
+        }
+    }
 }
 
 wrap_button_delegate! {
