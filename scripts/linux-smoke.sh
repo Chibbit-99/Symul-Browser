@@ -2486,18 +2486,47 @@ wait_title 'Omni Bravo Reverted'
 expect_omni_requests 3
 echo 'Escape hid the suggestions first, kept the typed query, then reverted to the page.'
 
-# Enter with no highlighted row submits the typed address, never row zero.
+# Horizontal caret movement drops the row highlight without consuming the key.
+quiet_requests="$(settled_requests)"
 xdotool key --clearmodifiers ctrl+l
 xdotool type --clearmodifiers "http://127.0.0.1:$port/symul-omni-"
 wait_omni_paint 2:none
-xdotool key --clearmodifiers Down Up
+xdotool key --clearmodifiers Down
+wait_omni_paint 2:0
+xdotool key --clearmodifiers Up
 wait_omni_paint 2:none
+xdotool key --clearmodifiers Down
+wait_omni_paint 2:0
+xdotool key --clearmodifiers shift+Left
+wait_omni_paint 2:0
+xdotool key --clearmodifiers shift+Right
+wait_omni_paint 2:0
+xdotool key --clearmodifiers Left
+wait_omni_paint 2:none
+# Select and replace the trailing dash. If Left was consumed, this appends
+# a dash instead and the two matches disappear.
+xdotool key --clearmodifiers shift+Right
+xdotool type --clearmodifiers '-'
+wait_omni_paint 2:none
+xdotool key --clearmodifiers Left
+xdotool key --clearmodifiers Up
+wait_omni_paint 2:1
+xdotool key --clearmodifiers Right
+wait_omni_paint 2:none
+# Right must have moved back to the end for this to replace the same dash.
+xdotool key --clearmodifiers shift+Left
+xdotool type --clearmodifiers '-'
+wait_omni_paint 2:none
+still_title 'Omni Bravo Reverted'
+expect_omni_requests 3
+expect_no_new_requests "$quiet_requests"
+# Enter with no highlighted row submits the typed address, never row zero.
 xdotool key --clearmodifiers Return
 wait_title 'Omni Raw Submitted'
 wait_omni_paint hidden
 [[ "$(grep -cF '"GET /symul-omni- HTTP/' "$scratch/fixture.log")" == 1 ]]
 expect_omni_requests 4
-echo 'Enter without a highlight followed the normal address submit path.'
+echo 'Left and Right cleared the highlight, moved the caret, and let Enter submit the exact typed address.'
 
 # A resized window reflows the list; a pointer click on a row switches tabs.
 xdotool key --clearmodifiers ctrl+l
