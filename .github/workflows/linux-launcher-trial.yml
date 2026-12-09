@@ -30,12 +30,12 @@ jobs:
     name: Relocated release build on Ubuntu 22.04
     runs-on: ubuntu-22.04
     timeout-minutes: 15
-    env:
-      CEF_PATH: ${{ runner.temp }}/symul-cef
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install isolated browser test dependencies
         run: |
           sudo apt-get update
