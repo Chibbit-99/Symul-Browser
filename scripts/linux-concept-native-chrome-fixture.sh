@@ -822,16 +822,21 @@ try:
         raise SystemExit(f"stock compact web deck or mode changed: {edge}")
     if mode == "tooltip":
         aim_x, aim_y = map(int, sys.argv[4:6])
-        if not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
-                expected_width == 320 and aim_x == 76 and aim_y == edge-18):
-            raise SystemExit("invalid tooltip control bounds")
         expected, owner_pid = sys.argv[6:8]
         if expected not in ("none", "amber", "green", "violet") or not owner_pid.isdecimal():
             raise SystemExit("invalid tooltip phase/owner")
         modifiers = sys.argv[8:]
-        if modifiers not in ([], ["diagnose"]):
+        if modifiers not in ([], ["diagnose"], ["inset-ab"]):
             raise SystemExit("invalid tooltip observation mode")
-        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid), bool(modifiers)))
+        if modifiers == ["inset-ab"]:
+            # Same first 32px row. x12 is inside the select button (starts at
+            # x8) but left of its x16 native content inset and child label.
+            if not (expected_width == 900 and aim_x == 12 and aim_y == edge+24 and expected == "amber"):
+                raise SystemExit("invalid isolated inset observation")
+        elif not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
+                  expected_width == 320 and aim_x == 76 and aim_y == edge-18):
+            raise SystemExit("invalid tooltip control bounds")
+        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid), modifiers == ["diagnose"]))
     elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
@@ -1064,12 +1069,47 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
     tooltip_failure 'The neutral wide baseline was not verified.'
   tooltip_phase 'wide first row pointer enter'
   move_to "$first" || tooltip_failure 'The first wide pointer move lost the owned client.'
+  inset_tooltip_ab() {
+    local got
+    # Start from observed disappearance of the typed popup, not an OCR
+    # miss or an elapsed delay. No input is delivered to a tooltip.
+    if ! away || ! wait_for 8 tooltip_is 900 "$first" none "$green"; then
+      printf '%s\n' 'TOOLTIP_AB inset not-attempted-neutral-unproved' >&2
+      return
+    fi
+    printf '%s\n' 'TOOLTIP_AB neutral no-owned-typed-popup' >&2
+    if ! at "$primary" ||
+       ! xdo mousemove --window "$primary" 12 "$first" ||
+       ! at "$primary"; then
+      printf '%s\n' 'TOOLTIP_AB inset owner-lost-before-observation' >&2
+      return
+    fi
+    inset_exact() {
+      got=$(probe "$primary" 900 tooltip 12 "$first" amber "$browser" inset-ab) &&
+        [[ $got == amber ]] && at "$primary" && title "$primary" "$green" && requests_exact
+    }
+    if wait_for 8 inset_exact; then
+      printf '%s\n' 'TOOLTIP_AB inset exact-owned-suffix' >&2
+    elif at "$primary" && title "$primary" "$green" && requests_exact; then
+      # The probe logs only bounded surface categories, never OCR text.
+      printf '%s\n' 'TOOLTIP_AB inset owned-suffix-unproved' >&2
+      grep -E '^TOOLTIP_SURFACE [a-z-]+$' "$scratch/paint-class.log" >&2 || :
+    else
+      printf '%s\n' 'TOOLTIP_AB inset owner-title-or-ledger-changed' >&2
+    fi
+  }
   tooltip_phase 'wide first row exact hover title'
   if ! wait_for 8 tooltip_is 900 "$first" amber "$green"; then
     if grep -Fxq 'TOOLTIP_SURFACE owned-popup-text-not-exact' "$scratch/paint-class.log"; then
-      # Non-accepting observation path only; never retry the action or make
-      # alternative OCR results pass the original exact-title gate.
+      # Both paths are non-accepting. Preserve the centered report before
+      # probing a second location, then return the original failure.
+      printf '%s\n' 'TOOLTIP_AB center owned-popup-text-not-exact' >&2
       probe "$primary" 900 tooltip "$x" "$first" amber "$browser" diagnose >/dev/null || :
+      cp -- "$scratch/paint-class.log" "$scratch/center-paint-class.log"
+      cp -- "$scratch/tooltip-check.log" "$scratch/center-tooltip-check.log"
+      inset_tooltip_ab
+      mv -- "$scratch/center-paint-class.log" "$scratch/paint-class.log"
+      mv -- "$scratch/center-tooltip-check.log" "$scratch/tooltip-check.log"
     fi
     tooltip_failure 'The first wide full title was not verified.'
   fi
