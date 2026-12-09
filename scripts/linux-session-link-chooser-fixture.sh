@@ -17,7 +17,7 @@ cleanup() {
   trap - EXIT
   if (( rc )); then
     printf 'Session Links chooser failed at %s.\n' "$phase" >&2
-    for log in requests order-focus.log ocr.log paint.log browser.log wm.log; do
+    for log in requests order-focus.log ocr.log order-slot.log paint.log browser.log wm.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
     done
   fi
@@ -164,7 +164,7 @@ import sys
 
 xid, left, top, width = map(int, sys.argv[1:5])
 wanted, mode = sys.argv[5:]
-height = 28 if mode in ("arrow", "arrow-focus") else 8 if mode == "canvas" else 22
+height = 28 if mode in ("arrow", "arrow-focus", "arrow-diagnostic") else 8 if mode == "canvas" else 22
 zoom = 4
 if not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
     raise SystemExit("unexpected chooser clip")
@@ -176,6 +176,167 @@ x.XGetImage.argtypes = [ptr, wid, ii, ii, uu, uu, wid, ii]
 x.XGetImage.restype = ptr
 x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
 x.XDestroyImage.argtypes = [ptr]
+
+def threshold_ink(image):
+    return {(u, v) for v, row in enumerate(image) for u, color in enumerate(row)
+            if max(color) <= 156}
+
+
+def ink_components(points):
+    pending = set(points)
+    bounds = []
+    while pending:
+        start = pending.pop()
+        stack = [start]
+        part = [start]
+        while stack:
+            u, v = stack.pop()
+            for a in (-1, 0, 1):
+                for b in (-1, 0, 1):
+                    neighbor = (u+a, v+b)
+                    if neighbor in pending:
+                        pending.remove(neighbor)
+                        stack.append(neighbor)
+                        part.append(neighbor)
+        xs, ys = zip(*part)
+        bounds.append((len(part), min(xs), min(ys), max(xs), max(ys)))
+    return sorted(bounds, reverse=True)
+
+
+def capture_order_diagnostic(local):
+    # Read only the known synthetic header. Nothing is saved, and no raw
+    # pixels, titles, addresses or XIDs are printed in diagnostic output.
+    class Attr(c.Structure):
+        _fields_ = (
+            [(k, ii) for k in ("x", "y", "width", "height", "border_width", "depth")] +
+            [("visual", ptr), ("root", wid), ("window_class", ii), ("bit_gravity", ii),
+             ("win_gravity", ii), ("backing_store", ii), ("backing_planes", wid),
+             ("backing_pixel", wid), ("save_under", ii), ("colormap", wid),
+             ("map_installed", ii), ("map_state", ii), ("all_event_masks", c.c_long),
+             ("your_event_mask", c.c_long), ("do_not_propagate_mask", c.c_long),
+             ("override_redirect", ii), ("screen", ptr)]
+        )
+
+    x.XGetWindowAttributes.argtypes = [ptr, wid, c.POINTER(Attr)]
+    x.XGetWindowAttributes.restype = ii
+    x.XTranslateCoordinates.argtypes = [ptr, wid, wid, ii, ii, c.POINTER(ii),
+                                        c.POINTER(ii), c.POINTER(wid)]
+    x.XTranslateCoordinates.restype = ii
+    x.XQueryTree.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                             c.POINTER(c.POINTER(wid)), c.POINTER(uu)]
+    x.XQueryTree.restype = ii
+    x.XFree.argtypes = [ptr]
+    x.XFree.restype = ii
+
+    def attributes(w):
+        a = Attr()
+        return a if x.XGetWindowAttributes(d, w, c.byref(a)) else None
+
+    def origin(w, target):
+        u, v, child = ii(), ii(), wid()
+        if x.XTranslateCoordinates(d, w, target, 0, 0, c.byref(u), c.byref(v),
+                                   c.byref(child)):
+            return u.value, v.value
+        return None
+
+    def tree(w):
+        root, parent, kids, count = wid(), wid(), c.POINTER(wid)(), uu()
+        if not x.XQueryTree(d, w, c.byref(root), c.byref(parent), c.byref(kids),
+                            c.byref(count)):
+            raise ValueError("tree")
+        try:
+            return root.value, parent.value, [kids[i] for i in range(count.value)]
+        finally:
+            if kids: x.XFree(kids)
+
+    def capture(w, a, b, cols, rows):
+        image = x.XGetImage(d, w, a, b, cols, rows, wid(-1), 2)
+        if not image:
+            return None
+        try:
+            return [[((p>>16)&255, (p>>8)&255, p&255)
+                     for u in range(cols) for p in (x.XGetPixel(image, u, v),)]
+                    for v in range(rows)]
+        finally:
+            x.XDestroyImage(image)
+
+    def intersections(children, dx, dy, band):
+        hits = []
+        for child in children:
+            a = attributes(child)
+            if not a or a.window_class != 1 or a.map_state != 2:
+                continue
+            xy = origin(child, root)
+            if not xy:
+                continue
+            l, t = xy[0]-dx, xy[1]-dy
+            if l < band[0]+band[2] and l+a.width > band[0] and \
+               t < band[1]+band[3] and t+a.height > band[1]:
+                hits.append(("override" if a.override_redirect else "managed",
+                             l, t, a.width, a.height))
+        return hits
+
+    interior = {(u, v) for u, v in threshold_ink(local)
+                if 5 <= u < width-5 and 4 <= v < height-4}
+    bounds = (min(u for u,v in interior), min(v for u,v in interior),
+              max(u for u,v in interior), max(v for u,v in interior)) if interior else None
+    margin_ok = span_ok = None
+    if bounds is not None:
+        x0, y0, x1, y1 = bounds
+        margin_ok = 5 < x0 < x1 < width-6 and 4 < y0 < y1 < height-5
+        span_ok = 4 <= x1-x0 <= 13 and 6 <= y1-y0 <= 16
+    print(f"order diagnostic: {wanted} fresh sample at {(left,top,width,height)}, "
+          f"local interior dark={len(interior)}, bbox={bounds}, "
+          f"strict margins={margin_ok}, strict span={span_ok}", file=sys.stderr)
+    client = attributes(xid)
+    if not client or client.width != 320 or client.map_state != 2:
+        print("order diagnostic: client is not a viewable 320px window", file=sys.stderr)
+        return
+    band = (96, top-3, 76, 34)  # envelope of both slots and immediate guard
+    stripe = capture(xid, *band)
+    if stripe is None:
+        print("order diagnostic: synthetic header-band capture unavailable", file=sys.stderr)
+        return
+    same = all(local[v] == stripe[v+3][left-96:left-96+width] for v in range(height))
+    comps = ink_components(threshold_ink(stripe))
+    print(f"order diagnostic: band={band}, same narrow sample={same}, "
+          f"dark components={len(comps)}, largest(count,x0,y0,x1,y1)={comps[:8]}",
+          file=sys.stderr)
+    root = client.root
+    xy = origin(xid, root)
+    if not xy:
+        print("order diagnostic: client-to-root translation unavailable", file=sys.stderr)
+        return
+    dx, dy = xy
+    frame = xid
+    for _ in range(16):
+        _, parent, _ = tree(frame)
+        if parent == root:
+            break
+        if not parent:
+            raise ValueError("parent")
+        frame = parent
+    else:
+        raise ValueError("parent depth")
+    _, _, stacking = tree(root)
+    if frame not in stacking:
+        raise ValueError("stacking")
+    above = intersections(stacking[stacking.index(frame)+1:], dx, dy, band)
+    _, _, client_kids = tree(xid)
+    nested = intersections(client_kids, dx, dy, band)
+    root_attr = attributes(root)
+    a, b, w, h = band
+    visible = None
+    if root_attr and 0 <= dx+a <= root_attr.width-w and 0 <= dy+b <= root_attr.height-h:
+        composited = capture(root, dx+a, dy+b, w, h)
+        if composited is not None:
+            visible = sum(p != q for row, shown in zip(stripe, composited)
+                          for p, q in zip(row, shown))
+    print(f"order diagnostic: client={client.width}x{client.height}, "
+          f"mapped root-child overlaps above client frame={len(above)} {above[:4]}, "
+          f"mapped direct client-child overlaps={len(nested)} {nested[:4]}, "
+          f"root-vs-client band differing pixels={visible}", file=sys.stderr)
+
 d = x.XOpenDisplay(None)
 if not d:
     raise SystemExit("capture: no isolated display")
@@ -190,7 +351,9 @@ try:
         pixels.extend(scan*zoom)
 finally:
     x.XDestroyImage(img)
-    x.XCloseDisplay(d)
+    if mode != "arrow-diagnostic":
+        x.XCloseDisplay(d)
+
 def native_pixels():
     return [[tuple(pixels[3 * zoom * (y * width * zoom + a):
                           3 * zoom * (y * width * zoom + a) + 3])
@@ -237,6 +400,16 @@ if mode in ("arrow", "arrow-focus"):
     if wanted not in ("earlier", "later") or width != 33:
         raise SystemExit("invalid order-arrow selector")
     print(*arrow_box(native_pixels(), wanted, mode == "arrow-focus"))
+    raise SystemExit(0)
+if mode == "arrow-diagnostic":
+    if wanted not in ("earlier", "later") or width != 33 or left not in (103, 136):
+        raise SystemExit("invalid order-arrow diagnostic selector")
+    try:
+        capture_order_diagnostic(native_pixels())
+    except (IndexError, ValueError) as error:
+        print(f"order diagnostic: unavailable ({type(error).__name__})", file=sys.stderr)
+    finally:
+        x.XCloseDisplay(d)
     raise SystemExit(0)
 if mode == "canvas":
     if width != 8 or top != 292 or any(p != (0x1D, 0x73, 0x58)
@@ -322,6 +495,14 @@ order_arrow() {
   local left
   case "$3" in earlier) left=103 ;; later) left=136 ;; *) return 1 ;; esac
   seen "$1" "$left" "$(($2 + 3))" 33 "$3" "${4:-arrow}"
+}
+diagnose_order_slot() {
+  local ocr_error_log="$scratch/order-slot.log"
+  : >"$ocr_error_log"
+  local left
+  case "$3" in earlier) left=103 ;; later) left=136 ;; *) return 1 ;; esac
+  ocr "$1" "$left" "$(($2 + 3))" 33 "$3" arrow-diagnostic >/dev/null ||
+    printf '\nOrder diagnostic unavailable after the original strict check failed.\n' >>"$ocr_error_log"
 }
 observe_order_focus() {
   # The attempt log is separate from normal OCR. Count bounded reasons rather
@@ -458,9 +639,12 @@ point "$first" "$stale_x" "$stale_y" && wait_for 8 edge "$first" "$((base + 146)
 # The chooser returns focus to List. Enter here must reopen it, not Open;
 # Tab twice from selected row 1 then Enter must select row 3, not load.
 key "$first" Return && wait_for 8 choose_edge "$first" "$base" 3 &&
-  choice_header "$first" "$base" &&
-  wait_for 8 order_arrow "$first" "$base" later ||
+  choice_header "$first" "$base" ||
+  fail 'The first selected record did not reopen the exact chooser before arrow paint.'
+if ! wait_for 8 order_arrow "$first" "$base" later; then
+  diagnose_order_slot "$first" "$base" later
   fail 'Could not positively locate enabled Move later with the first record selected.'
+fi
 later_x=$found_x later_y=$found_y
 key "$first" Tab && key "$first" Tab && key "$first" Return &&
   wait_for 8 edge "$first" "$((base + 146))" &&
