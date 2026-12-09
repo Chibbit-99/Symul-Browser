@@ -88,7 +88,30 @@ struct Session {
     mode: Mode,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum FilterEdit {
+    Unchanged,
+    Changed,
+    Rejected,
+}
+
 impl Session {
+    fn edit_filter(&mut self, accepted: Option<String>) -> FilterEdit {
+        // CEF reports selection/caret movements as user actions even when the
+        // accepted text has not changed. They do not start a new search.
+        if accepted.is_some() && accepted == self.query {
+            return FilterEdit::Unchanged;
+        }
+        let update = if accepted.is_some() {
+            FilterEdit::Changed
+        } else {
+            FilterEdit::Rejected
+        };
+        self.query = accepted;
+        self.page = 0;
+        update
+    }
+
     fn site_heading(&self) -> Option<&str> {
         match (&self.snapshot, &self.mode) {
             (Some(_), Mode::Site(site)) => Some(site),
@@ -667,7 +690,7 @@ impl Driver {
             return;
         }
         let input = bounded_text(field);
-        let rejected = {
+        let update = {
             let Ok(mut state) = self.session.try_borrow_mut() else {
                 return;
             };
@@ -680,13 +703,12 @@ impl Driver {
                     .as_ref()
                     .is_some_and(|snapshot| snapshot.filter(query).is_ok())
             });
-            let rejected = accepted.is_none();
-            session.query = accepted;
-            session.page = 0;
-            rejected
+            session.edit_filter(accepted)
         };
-        if rejected {
-            self.scrub_input(ui);
+        match update {
+            FilterEdit::Unchanged => return,
+            FilterEdit::Changed => {}
+            FilterEdit::Rejected => self.scrub_input(ui),
         }
         if self.refresh(ui) {
             window.layout();
@@ -1182,6 +1204,32 @@ mod tests {
         event.type_ = KeyEventType::RAWKEYDOWN;
         event.windows_key_code = KEY_ENTER;
         assert!(filter_page_key(&event).is_none());
+    }
+
+    #[test]
+    fn identical_filter_preserves_page_but_a_real_edit_or_rejection_resets_it() {
+        let mut state = session(&["Trail One", "Trail Two", "Trail Three", "Trail Four"]);
+        assert_eq!(state.edit_filter(Some("Trail".into())), FilterEdit::Changed);
+        state.page = 1;
+        assert_eq!(
+            state.edit_filter(Some("Trail".into())),
+            FilterEdit::Unchanged
+        );
+        assert_eq!(state.page, 1);
+        let still_second = Projection::for_session(&mut state);
+        assert_eq!(still_second.status, "4 matches · 2/2");
+        assert_eq!(still_second.rows[0].as_deref(), Some("local.test · Trail One"));
+
+        // The matcher trims whitespace, but the editor really changed text:
+        // all four matches remain, and the next search starts on page one.
+        assert_eq!(state.edit_filter(Some("Trail ".into())), FilterEdit::Changed);
+        assert_eq!(state.page, 0);
+        let first = Projection::for_session(&mut state);
+        assert_eq!(first.status, "4 matches · 1/2");
+        state.page = 1;
+        assert_eq!(state.edit_filter(None), FilterEdit::Rejected);
+        assert_eq!(state.page, 0);
+        assert_eq!(state.edit_filter(None), FilterEdit::Rejected);
     }
 
     #[test]
