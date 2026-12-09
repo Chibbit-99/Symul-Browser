@@ -17,7 +17,7 @@ cleanup() {
   trap - EXIT
   if (( rc )); then
     printf 'Session Links chooser failed at %s.\n' "$phase" >&2
-    for log in requests ocr.log paint.log browser.log wm.log; do
+    for log in requests order-focus.log ocr.log paint.log browser.log wm.log; do
       [[ ! -f "$scratch/$log" ]] || tail -n 18 "$scratch/$log" >&2
     done
   fi
@@ -154,7 +154,7 @@ choose_edge() { edge "$1" "$(($2 + 34 + 28 * $3))"; }
 # Read only known synthetic glyphs in the exact focused client. Nothing is saved.
 ocr() {
   at "$1" || return 1
-  timeout -k 1s 4s python3 - "$@" 2>"$scratch/ocr.log" <<'OCR'
+  timeout -k 1s 4s python3 - "$@" 2>"${ocr_error_log:-$scratch/ocr.log}" <<'OCR'
 from collections import Counter
 import ctypes as c
 import hashlib
@@ -163,7 +163,9 @@ import subprocess
 import sys
 
 xid, left, top, width = map(int, sys.argv[1:5])
-height, zoom = 22, 4
+wanted, mode = sys.argv[5:]
+height = 28 if mode in ("arrow", "arrow-focus") else 8 if mode == "canvas" else 22
+zoom = 4
 if not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
     raise SystemExit("unexpected chooser clip")
 x = c.CDLL("libX11.so.6")
@@ -176,10 +178,10 @@ x.XGetPixel.argtypes, x.XGetPixel.restype = [ptr, ii, ii], wid
 x.XDestroyImage.argtypes = [ptr]
 d = x.XOpenDisplay(None)
 if not d:
-    raise SystemExit("no isolated display")
+    raise SystemExit("capture: no isolated display")
 img = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
 if not img:
-    raise SystemExit("no owned chooser pixels")
+    raise SystemExit("capture: no owned chooser pixels")
 try:
     pixels = bytearray()
     for v in range(height):
@@ -189,7 +191,60 @@ try:
 finally:
     x.XDestroyImage(img)
     x.XCloseDisplay(d)
-wanted, mode = sys.argv[5:]
+def native_pixels():
+    return [[tuple(pixels[3 * zoom * (y * width * zoom + a):
+                          3 * zoom * (y * width * zoom + a) + 3])
+             for a in range(width)] for y in range(height)]
+
+def arrow_box(image, direction, focused):
+    # Use the dark arrow's head/stem distinction, not OCR guesses for ↑/↓.
+    ink = [(a, b) for b in range(4, height-4) for a in range(5, width-5)
+           if max(image[b][a]) <= 156]
+    if not ink:
+        raise SystemExit("glyph: native order arrow is missing")
+    x0, x1 = min(a for a, _ in ink), max(a for a, _ in ink)
+    y0, y1 = min(b for _, b in ink), max(b for _, b in ink)
+    if not (5 < x0 < x1 < width - 6 and 4 < y0 < y1 < height - 5 and
+            4 <= x1 - x0 <= 13 and 6 <= y1 - y0 <= 16):
+        raise SystemExit("glyph: native order arrow is clipped or not uniquely contained")
+    widths = [len({a for a, b in ink if b == y}) for y in range(y0, y1 + 1)]
+    halves = (max(widths[:len(widths)//2]), max(widths[-(len(widths)//2):]))
+    head, stem = halves if direction == "earlier" else halves[::-1]
+    if head < stem + 2 or stem < 1:
+        raise SystemExit("glyph: paint is not the requested directional arrow")
+    if focused:
+        # A positive native focus outline must enclose the independently
+        # recognized glyph. Hover/background or glyph color alone is not focus.
+        def saturated(pixel):
+            return pixel[2] >= pixel[0] + 45 and pixel[2] >= pixel[1] + 22
+
+        def outlines(samples):
+            matches = set()
+            for line in samples:
+                if line and saturated(line[0]) and all(pixel == line[0] for pixel in line):
+                    matches.add(line[0])
+            return matches
+
+        upper = outlines(image[b][x0:x1+1] for b in range(y0 - 1))
+        lower = outlines(image[b][x0:x1+1] for b in range(y1 + 2, height))
+        left_side = outlines([image[b][a] for b in range(y0, y1+1)] for a in range(x0 - 1))
+        right_side = outlines([image[b][a] for b in range(y0, y1+1)] for a in range(x1 + 2, width))
+        if len(upper & lower & left_side & right_side) != 1:
+            raise SystemExit("focus: no unique native outline around the recognized arrow")
+    return left+(x0+x1)//2, top+(y0+y1)//2
+
+if mode in ("arrow", "arrow-focus"):
+    if wanted not in ("earlier", "later") or width != 33:
+        raise SystemExit("invalid order-arrow selector")
+    print(*arrow_box(native_pixels(), wanted, mode == "arrow-focus"))
+    raise SystemExit(0)
+if mode == "canvas":
+    if width != 8 or top != 292 or any(p != (0x1D, 0x73, 0x58)
+                                      for row in native_pixels() for p in row):
+        raise SystemExit("the six-row minimum did not leave its green viewport strip")
+    print(left, top)
+    raise SystemExit(0)
+
 def heading_shape(pixels, width, height, zoom):
     # Disabled heading ink keeps its shape when the flexible header shifts
     # sideways. Compare the same complete native raster, not OCR spelling.
@@ -252,13 +307,56 @@ seen() {
   read -r found_x found_y <<<"$p"
 }
 trigger() { seen "$1" 119 "$(($2 + 6))" 47 list all; }
-chooser() {
-  wait_for 8 trigger "$1" "$2" && point "$1" "$found_x" "$found_y" &&
-    wait_for 8 choose_edge "$1" "$2" "$3" &&
-    # At 320px the hidden List leaves a 158px heading and 72px Back
-    # after the 6px row gap. Read these separate painted controls.
-    wait_for 8 seen "$1" 8 "$(($2 + 6))" 158 chooselink label &&
+open_choice() { wait_for 8 trigger "$1" "$2" && point "$1" "$found_x" "$found_y"; }
+choice_header() {
+  # Same complete title and Back control; the two contained arrows use the
+  # reclaimed portion of the former heading, without shifting Back or Close.
+  wait_for 8 seen "$1" 8 "$(($2 + 6))" 92 chooselink label &&
+    wait_for 8 seen "$1" 250 "$(($2 + 6))" 62 close label &&
     wait_for 8 seen "$1" 172 "$(($2 + 6))" 72 back label
+}
+chooser() {
+  open_choice "$1" "$2" && wait_for 8 choose_edge "$1" "$2" "$3" && choice_header "$1" "$2"
+}
+order_arrow() {
+  local left
+  case "$3" in earlier) left=103 ;; later) left=136 ;; *) return 1 ;; esac
+  seen "$1" "$left" "$(($2 + 3))" 33 "$3" "${4:-arrow}"
+}
+observe_order_focus() {
+  # The attempt log is separate from normal OCR. Count bounded reasons rather
+  # than assuming that a missing four-sided ring was the input failure.
+  local ocr_error_log="$scratch/order-focus-attempt.log"
+  : >"$ocr_error_log"
+  if order_arrow "$1" "$2" "$3" arrow-focus; then return 0; fi
+  if grep -q '^focus:' "$ocr_error_log"; then
+    focus_missing=$((focus_missing + 1))
+  elif grep -q '^glyph:' "$ocr_error_log"; then
+    glyph_missing=$((glyph_missing + 1))
+  else
+    capture_missing=$((capture_missing + 1))
+  fi
+  return 1
+}
+seek_order_focus() {
+  local attempt end=$((SECONDS + 24))
+  local focus_missing=0 glyph_missing=0 capture_missing=0
+  : >"$scratch/order-focus.log"
+  for attempt in {1..16}; do
+    if observe_order_focus "$1" "$2" "$3"; then return 0; fi
+    (( SECONDS < end )) && key "$1" Tab || break
+    if wait_for 1 observe_order_focus "$1" "$2" "$3"; then return 0; fi
+  done
+  printf 'Order focus %s failed: glyph seen but ring unproven=%d; glyph ambiguous after capture=%d; no usable owned capture=%d.\n' \
+    "$3" "$focus_missing" "$glyph_missing" "$capture_missing" >"$scratch/order-focus.log"
+  return 1
+}
+client_height() {
+  local measured
+  at "$1" && measured=$(xdo getwindowgeometry --shell "$1") &&
+    grep -Fxq -- "WINDOW=$1" <<<"$measured" &&
+    grep -Fxq -- 'WIDTH=320' <<<"$measured" &&
+    grep -Fxq -- "HEIGHT=$2" <<<"$measured" && at "$1"
 }
 heading_paint() { ocr "$1" 8 "$(($2 + 6))" "$3" '' heading; }
 stable_heading() {
@@ -360,10 +458,54 @@ point "$first" "$stale_x" "$stale_y" && wait_for 8 edge "$first" "$((base + 146)
 # The chooser returns focus to List. Enter here must reopen it, not Open;
 # Tab twice from selected row 1 then Enter must select row 3, not load.
 key "$first" Return && wait_for 8 choose_edge "$first" "$base" 3 &&
-  key "$first" Tab && key "$first" Tab && key "$first" Return &&
+  choice_header "$first" "$base" &&
+  wait_for 8 order_arrow "$first" "$base" later ||
+  fail 'Could not positively locate enabled Move later with the first record selected.'
+later_x=$found_x later_y=$found_y
+key "$first" Tab && key "$first" Tab && key "$first" Return &&
   wait_for 8 edge "$first" "$((base + 146))" &&
   wait_for 8 same_selection "$first" "$base" "$third_paint" && requests_are "$baseline" ||
   fail 'Native keyboard chooser routed to the wrong record or loaded it.'
+
+phase='physical chooser order change respects the last edge and keeps the same selection'
+# Match the same owned, 320px fixed header and the positively visible sibling
+# before clicking the previously measured Later slot. The disabled glyph is
+# allowed to use CEF's lighter color; a guessed pixel never locates the action.
+chooser "$first" "$base" 3 &&
+  wait_for 8 order_arrow "$first" "$base" earlier &&
+  (( later_x - found_x >= 28 && later_x - found_x <= 38 &&
+     later_y - found_y >= -2 && later_y - found_y <= 2 )) &&
+  point "$first" "$later_x" "$later_y" &&
+  wait_for 8 choose_edge "$first" "$base" 3 && choice_header "$first" "$base" &&
+  wait_for 8 shown_row "$first" "$base" 1 a &&
+  wait_for 8 shown_row "$first" "$base" 2 b &&
+  wait_for 8 shown_row "$first" "$base" 3 c && requests_are "$baseline" ||
+  fail 'The last-edge slot was not owned and stable, or its deliberate click changed the list.'
+wait_for 8 order_arrow "$first" "$base" earlier &&
+  point "$first" "$found_x" "$found_y" && wait_for 8 edge "$first" "$((base + 146))" &&
+  wait_for 8 seen "$first" 8 "$((base + 62))" 304 linkorderupdated all &&
+  read_selection "$first" "$base" "$third_paint" ||
+  fail 'Move earlier did not repaint the same selected record.'
+reordered_paint=$current_paint
+
+phase='keyboard Move later reverses only the exact adjoining records'
+chooser "$first" "$base" 3 &&
+  wait_for 8 shown_row "$first" "$base" 1 a &&
+  wait_for 8 shown_row "$first" "$base" 2 c &&
+  wait_for 8 shown_row "$first" "$base" 3 b &&
+  wait_for 8 order_arrow "$first" "$base" later &&
+  seek_order_focus "$first" "$base" later && key "$first" Return &&
+  wait_for 8 edge "$first" "$((base + 146))" &&
+  wait_for 8 same_selection "$first" "$base" "$third_paint" &&
+  [[ "$reordered_paint" != "$third_paint" ]] && requests_are "$baseline" ||
+  fail 'Keyboard Move later did not restore the same record at the last position.'
+chooser "$first" "$base" 3 &&
+  wait_for 8 shown_row "$first" "$base" 1 a &&
+  wait_for 8 shown_row "$first" "$base" 2 b &&
+  wait_for 8 shown_row "$first" "$base" 3 c &&
+  key "$first" Escape && wait_for 8 edge "$first" "$((base + 146))" &&
+  requests_are "$baseline" ||
+  fail 'The chooser no longer has the exact original order before the unchanged draft check.'
 
 phase='original draft, chooser revocation on navigation, and independent owner'
 slot "$first" 280 "$base" 1 &&
@@ -384,6 +526,47 @@ links "$other" "$second_base" && wait_for 8 seen "$other" 65 "$((second_base + 9
   wait_for 8 seen "$other" 65 "$((second_base + 90))" 190 nosessionlinks all &&
   title "$other" 'Choice Second' && requests_are "$baseline" ||
   fail 'The other ordinary window inherited or acted on the first window’s selection.'
+
+phase='six records at the exact 320x300 minimum and a live chooser resize'
+# The independent window is still empty. Build six in one disposable folder;
+# never fetch their destinations, and keep the original window for exact Open.
+slot "$other" 208 "$second_base" 0 && wait_for 8 edge "$other" "$((second_base + 146))" &&
+  fill "$other" 'Minimum' && slot "$other" 266 "$second_base" 2 &&
+  wait_for 8 edge "$other" "$((second_base + 118))" && slot "$other" 138 "$second_base" 3 &&
+  wait_for 8 edge "$other" "$((second_base + 146))" ||
+  fail 'Could not open the independent minimum-geometry folder.'
+for suffix in a b c d e f; do
+  add "$other" "$second_base" "$root/$suffix" || fail 'Could not seed six independent links.'
+done
+at "$other" && xdo windowsize "$other" 320 300 && wait_for 8 client_height "$other" 300 &&
+  open_choice "$other" "$second_base" && choice_header "$other" "$second_base" &&
+  wait_for 8 seen "$other" 156 292 8 '' canvas ||
+  fail 'The minimum chooser did not retain its complete header or remaining native page strip.'
+ordinal=0
+for suffix in a b c d e f; do
+  ordinal=$((ordinal + 1))
+  wait_for 8 shown_row "$other" "$second_base" "$ordinal" "$suffix" ||
+    fail 'A record was obscured at the exact minimum size.'
+done
+wait_for 8 order_arrow "$other" "$second_base" earlier &&
+  point "$other" "$found_x" "$found_y" &&
+  wait_for 8 seen "$other" 8 "$((second_base + 62))" 304 linkorderupdated all &&
+  open_choice "$other" "$second_base" && choice_header "$other" "$second_base" &&
+  wait_for 8 shown_row "$other" "$second_base" 5 f &&
+  wait_for 8 shown_row "$other" "$second_base" 6 e &&
+  client_height "$other" 300 && requests_are "$baseline" ||
+  fail 'The minimum chooser did not move its exact fifth/sixth neighbors without a fetch.'
+xdo windowsize "$other" 320 620 && wait_for 8 client_height "$other" 620 &&
+  wait_for 8 choose_edge "$other" "$second_base" 6 && choice_header "$other" "$second_base" &&
+  wait_for 8 shown_row "$other" "$second_base" 5 f &&
+  seek_order_focus "$other" "$second_base" later && key "$other" Return &&
+  wait_for 8 edge "$other" "$((second_base + 146))" &&
+  chooser "$other" "$second_base" 6 &&
+  wait_for 8 shown_row "$other" "$second_base" 5 e &&
+  wait_for 8 shown_row "$other" "$second_base" 6 f &&
+  key "$other" Escape && wait_for 8 edge "$other" "$((second_base + 146))" &&
+  title "$other" 'Choice Second' && requests_are "$baseline" ||
+  fail 'The resized chooser did not reverse through the positively focused native action.'
 
 phase='sole exact explicit Open retains query and fragment'
 front "$first" && links "$first" "$base" &&
@@ -410,4 +593,4 @@ front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
   fail 'The owned ordinary windows did not close normally.'
 wait "$browser"
 browser=''
-echo 'Session Links chooser: 320px same-folder rows, no query/fragment in labels, independent pointer/keyboard selection, cancellation/draft, stale and window isolation; only Open made the exact GET.'
+echo 'Session Links chooser: 320px same-folder rows, no query/fragment in labels, independent pointer/keyboard selection, six-row minimum and live-resize ordering, cancellation/draft, stale and window isolation; only Open made the exact GET.'
