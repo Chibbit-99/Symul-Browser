@@ -492,6 +492,10 @@ keys F3
 expect_quiet closed "$closed_chrome"
 keys shift+F3
 expect_quiet closed "$closed_chrome"
+keys ctrl+g
+expect_quiet closed "$closed_chrome"
+keys ctrl+shift+g
+expect_quiet closed "$closed_chrome"
 keys j
 wait_title 'Find Step Primary Body 2'
 keys ctrl+n
@@ -531,6 +535,10 @@ keys F3
 expect_quiet open "$blank_chrome"
 keys shift+F3
 expect_quiet open "$blank_chrome"
+keys ctrl+g
+expect_quiet open "$blank_chrome"
+keys ctrl+shift+g
+expect_quiet open "$blank_chrome"
 
 phase='physical-find-keys-zero-results'
 owned_focus && timeout 5 xdotool type --clearmodifiers 'nevermatchfixture'
@@ -540,6 +548,10 @@ zero_chrome="$quiet_chrome"
 keys F3
 expect_quiet open "$zero_chrome"
 keys shift+F3
+expect_quiet open "$zero_chrome"
+keys ctrl+g
+expect_quiet open "$zero_chrome"
+keys ctrl+shift+g
 expect_quiet open "$zero_chrome"
 
 phase='physical-f3-from-the-exact-find-field'
@@ -559,6 +571,11 @@ step_ready "$first"
 phase='physical-modified-f3-is-inert-in-the-find-field'
 keys ctrl+F3
 step_ready "$first"
+phase='physical-control-g-steps-the-same-focused-find-field'
+keys ctrl+g
+step_ready "$next"
+keys ctrl+shift+g
+step_ready "$first"
 phase='stock-find-enter-keys-still-step'
 keys Return
 step_ready "$next"
@@ -573,6 +590,10 @@ keys F3
 step_ready "$first"
 keys shift+F3
 step_ready "$first"
+keys ctrl+g
+step_ready "$first"
+keys ctrl+shift+g
+step_ready "$first"
 keys j
 wait_title 'Find Step Primary Body 4'
 cmp -s "$scratch/expected" "$scratch/ledger"
@@ -580,7 +601,7 @@ cmp -s "$scratch/expected" "$scratch/ledger"
 phase='physical-find-keys-preserve-the-web-editor-draft'
 # This is the separate synthetic editor, below all four measured 56px rows.
 click_owned 278 "$((top + 250))"
-keys q F3 shift+F3 r
+keys q F3 shift+F3 ctrl+g ctrl+shift+g r
 wait_title 'Find Step Primary Draft'
 step_ready "$first"
 cmp -s "$scratch/expected" "$scratch/ledger"
@@ -598,7 +619,7 @@ step_ready "$((other_marker % 3 + 1))"
 keys shift+F3
 step_ready "$other_marker"
 # Leave this window on a different marker before checking the first owner's.
-keys F3
+keys ctrl+g
 step_ready "$((other_marker % 3 + 1))"
 window="$primary"
 activate_owned
@@ -636,3 +657,4 @@ cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
 echo 'Physical F3/Shift+F3 stepped exact live Find matches from each owned Find field at 900 px.'
 echo 'Physical F3/Shift+F3 left closed, blank, zero-result and web-body Find states unchanged.'
+echo 'Physical Ctrl+G/Ctrl+Shift+G stepped only the exact focused Find field; independent owners and the exact request ledger were unchanged.'
