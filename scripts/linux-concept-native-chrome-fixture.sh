@@ -296,64 +296,193 @@ def word_box(rows, left, top, label):
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
-def tooltip_words(root, aim_x, aim_y):
-    # Linux tooltips may paint their own surface. Only on the authenticated
-    # fixture display, read a small root crop anchored to the owned control.
-    x.XTranslateCoordinates.argtypes = [
-        ptr, wid, wid, ii, ii, c.POINTER(ii), c.POINTER(ii), c.POINTER(wid)
-    ]
+def tooltip_words(root, aim_x, aim_y, expected, pid):
+    # Read only one mapped, unoccluded tooltip with this private process's
+    # identity. QueryTree includes override-redirect children; a WM list or
+    # a root crop would not establish popup ownership or readable paint.
+    class Attr(c.Structure):
+        _fields_ = (
+            [(k, ii) for k in ("x", "y", "width", "height", "border_width", "depth")] +
+            [("visual", ptr), ("root", wid), ("window_class", ii), ("bit_gravity", ii),
+             ("win_gravity", ii), ("backing_store", ii), ("backing_planes", wid),
+             ("backing_pixel", wid), ("save_under", ii), ("colormap", wid),
+             ("map_installed", ii), ("map_state", ii), ("all_event_masks", c.c_long),
+             ("your_event_mask", c.c_long), ("do_not_propagate_mask", c.c_long),
+             ("override_redirect", ii), ("screen", ptr)]
+        )
+
+    x.XGetWindowAttributes.argtypes, x.XGetWindowAttributes.restype = [ptr, wid, c.POINTER(Attr)], ii
+    x.XTranslateCoordinates.argtypes = [ptr, wid, wid, ii, ii, c.POINTER(ii), c.POINTER(ii), c.POINTER(wid)]
     x.XTranslateCoordinates.restype = ii
-    rx, ry, child = ii(), ii(), wid()
-    if not x.XTranslateCoordinates(d, xid, root, aim_x, aim_y,
-                                    c.byref(rx), c.byref(ry), c.byref(child)):
-        raise SystemExit("TOOLTIP_RASTER anchor-unavailable")
-    ww, hh, border, depth = uu(), uu(), uu(), uu()
-    gx, gy, unused = ii(), ii(), wid()
-    if not x.XGetGeometry(d, root, *(c.byref(v) for v in (unused, gx, gy, ww, hh, border, depth))):
-        raise SystemExit("TOOLTIP_RASTER root-bounds-unavailable")
-    # Leave room for the complete title. Clicks and foreign-window fallbacks
-    # are never used by the classifier. OCR output and images are not logged.
-    left, top, width, height = rx.value, ry.value + 4, 482, 36
-    if not (0 <= left <= ww.value-width and 0 <= top <= hh.value-height and depth.value == 24):
-        raise SystemExit("TOOLTIP_RASTER crop-out-of-bounds")
+    x.XQueryTree.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(c.POINTER(wid)), c.POINTER(uu)]
+    x.XQueryTree.restype = ii
+    x.XInternAtom.argtypes, x.XInternAtom.restype = [ptr, c.c_char_p, ii], wid
+    x.XGetWindowProperty.argtypes = [ptr, wid, wid, c.c_long, c.c_long, ii, wid, c.POINTER(wid),
+                                    c.POINTER(ii), c.POINTER(wid), c.POINTER(wid), c.POINTER(ptr)]
+    x.XGetWindowProperty.restype = ii
+    x.XFree.argtypes, x.XFree.restype = [ptr], ii
+    x.XSetErrorHandler.argtypes, x.XSetErrorHandler.restype = [ptr], ptr
+    x.XSync.argtypes, x.XSync.restype = [ptr, ii], ii
+    errors = []
+
+    @c.CFUNCTYPE(ii, ptr, ptr)
+    def x_error(_display, _event):
+        # Popup windows can unmap between two requests. Refuse that sample
+        # without logging server-generated XIDs or other window properties.
+        errors.append(True)
+        return 0
+
+    previous = x.XSetErrorHandler(c.cast(x_error, ptr))
+
+    def atom(name):
+        return x.XInternAtom(d, name, 1)
+
+    def property_values(w, name, kind):
+        actual, bits, count, remaining, result = wid(), ii(), wid(), wid(), ptr()
+        try:
+            status = x.XGetWindowProperty(d, w, name, 0, 8, 0, kind, c.byref(actual),
+                                          c.byref(bits), c.byref(count), c.byref(remaining), c.byref(result))
+            if status or actual.value != kind or bits.value != 32 or remaining.value or not result:
+                return ()
+            items = c.cast(result, c.POINTER(wid))
+            return tuple(items[i] for i in range(count.value))
+        finally:
+            if result:
+                x.XFree(result)
+
+    def attrs(w):
+        result = Attr()
+        return result if x.XGetWindowAttributes(d, w, c.byref(result)) else None
+
+    def origin(w, u=0, v=0):
+        left, top, child = ii(), ii(), wid()
+        if x.XTranslateCoordinates(d, w, root, u, v, c.byref(left), c.byref(top), c.byref(child)):
+            return left.value, top.value
+        raise ValueError("geometry-unavailable")
+
+    def children(w):
+        base, parent, values, count = wid(), wid(), c.POINTER(wid)(), uu()
+        try:
+            if not x.XQueryTree(d, w, c.byref(base), c.byref(parent), c.byref(values), c.byref(count)):
+                raise ValueError("tree-unavailable")
+            if count.value > 96:
+                raise ValueError("tree-limit")
+            return [values[i] for i in range(count.value)]
+        finally:
+            if values:
+                x.XFree(values)
+
+    def rect(w, a):
+        a_left, a_top = origin(w)
+        return a_left, a_top, a_left + a.width, a_top + a.height
+
+    def overlap(a, b):
+        return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+    def visible(a):
+        return a is not None and a.window_class == 1 and a.map_state == 2
+
     try:
-        rows = pixels(left, top, width, height, root)
-    except SystemExit:
-        raise SystemExit("TOOLTIP_RASTER capture-unavailable") from None
-    scale = 4
-    ppm = f"P6\n{width*scale} {height*scale}\n255\n".encode("ascii") + b"".join(
-        bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
-        for row in rows
-    )
-    try:
-        result = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "11", "tsv"],
-                                input=ppm, capture_output=True, timeout=3, check=True)
-    except (OSError, subprocess.SubprocessError):
-        raise SystemExit("TOOLTIP_RASTER ocr-unavailable") from None
-    lines = {}
-    for line in result.stdout.decode().splitlines():
-        if len(fields := line.split("\t")) != 12 or fields[0] != "5":
-            continue
-        word = fields[11].strip().casefold()
-        if word:
-            lines.setdefault(tuple(fields[1:5]), []).append((word, int(fields[6]), int(fields[7])))
-    prefix = "local browser fixture with a very long title "
-    hits = set()
-    outside = False
-    for words in lines.values():
-        phrase = " ".join(word for word, _, _ in words)
-        lx, ty = words[0][1:]
-        if phrase in (prefix+"amber", prefix+"green", prefix+"violet"):
-            if 2*scale <= lx <= 36*scale and 3*scale <= ty <= 28*scale:
-                hits.add(phrase.removeprefix(prefix))
-            else:
-                outside = True
-    if len(hits) > 1:
-        raise SystemExit("TOOLTIP_RASTER ambiguous-exact-titles")
-    kind = ("exact-at-anchor" if hits else "exact-outside-anchor" if outside else
-            "non-exact-ocr" if lines else "no-ocr-words")
-    print("TOOLTIP_RASTER", kind, file=sys.stderr)
-    return next(iter(hits), "none")
+        a_pid, a_kind, a_tooltip = (atom(n) for n in (b"_NET_WM_PID", b"_NET_WM_WINDOW_TYPE",
+                                                     b"_NET_WM_WINDOW_TYPE_TOOLTIP"))
+        screen = attrs(root)
+        anchor = origin(xid, aim_x, aim_y)
+        if not (a_pid and a_kind and screen and property_values(xid, a_pid, 6) == (pid,)):
+            raise ValueError("owner-unavailable")
+
+        def inspect():
+            stack = [((root,), 0)]
+            candidates = []
+            unknown = False
+            count = 0
+            while stack:
+                parent, depth = stack.pop()
+                for w in children(parent[-1]):
+                    count += 1
+                    if count > 96:
+                        raise ValueError("tree-limit")
+                    a = attrs(w)
+                    if not visible(a):
+                        continue
+                    # Include root popups, reparented WM frames and (if
+                    # present) a separate window below the exact client.
+                    if depth < 3:
+                        stack.append((parent + (w,), depth + 1))
+                    if w == xid:
+                        continue
+                    is_tooltip = a_tooltip != 0 and a_tooltip in property_values(w, a_kind, 4)
+                    plausible_size = 45 <= a.width <= 640 and 12 <= a.height <= 112
+                    if not (is_tooltip or (a.override_redirect and plausible_size)):
+                        continue
+                    bounds = rect(w, a)
+                    near = abs(bounds[0] - anchor[0]) <= 48 and abs(bounds[1] - anchor[1]) <= 48
+                    if is_tooltip and property_values(w, a_pid, 6) == (pid,):
+                        candidates.append((parent + (w,), bounds, a.depth, near, plausible_size))
+                    elif near:
+                        unknown = True
+            return candidates, unknown
+
+        def clear_stack(path, bounds):
+            for parent, current in zip(path, path[1:]):
+                stacking = children(parent)  # bottom to top
+                if current not in stacking:
+                    raise ValueError("popup-tree-changed")
+                for higher in stacking[stacking.index(current)+1:]:
+                    a = attrs(higher)
+                    if visible(a) and overlap(rect(higher, a), bounds):
+                        return False
+            return True
+
+        candidates, unknown = inspect()
+        if errors:
+            raise ValueError("window-sample-changed")
+        if not candidates:
+            if unknown:
+                raise ValueError("unverified-popup-near-anchor")
+            print("TOOLTIP_SURFACE no-owned-typed-popup", file=sys.stderr)
+            return "none"
+        if len(candidates) != 1 or unknown:
+            raise ValueError("ambiguous-popup")
+        path, box, depth, near, plausible_size = candidates[0]
+        if not near:
+            raise ValueError("owned-popup-outside-anchor")
+        if expected == "none":
+            raise ValueError("owned-popup-still-mapped")
+        if not plausible_size:
+            raise ValueError("owned-popup-outside-size-envelope")
+        def pointer_at_anchor():
+            pointer_root, child, rx, ry, wx, wy, flags = wid(), wid(), ii(), ii(), ii(), ii(), uu()
+            return x.XQueryPointer(d, xid, c.byref(pointer_root), c.byref(child),
+                                   *(c.byref(v) for v in (rx, ry, wx, wy, flags))) and \
+                (wx.value, wy.value) == (aim_x, aim_y) and pointer_root.value == root
+
+        if not pointer_at_anchor():
+            raise ValueError("pointer-not-at-exact-anchor")
+        if not (depth in (24, 32) and 0 <= box[0] < box[2] <= screen.width and
+                0 <= box[1] < box[3] <= screen.height and clear_stack(path, box)):
+            raise ValueError("popup-not-wholly-visible")
+        width, height = box[2] - box[0], box[3] - box[1]
+        rows = pixels(0, 0, width, height, path[-1])
+        try:
+            prefix = "localbrowserfixturewithaverylongtitle"
+            allowed = ("amber", "green", "violet")
+            # word_box authenticates the complete normalized label and its
+            # contained bounds. Suppress its ordinary OCR text dump here.
+            word_box(rows, 0, 0, prefix + expected)
+        except (SystemExit, OSError, subprocess.SubprocessError):
+            raise ValueError("owned-popup-text-not-exact") from None
+        if expected not in allowed or inspect() != (candidates, False) or \
+                not clear_stack(path, box) or not pointer_at_anchor() or errors:
+            raise ValueError("popup-changed-during-capture")
+        print("TOOLTIP_SURFACE exact-owned-visible-popup", file=sys.stderr)
+        return expected
+    except (ValueError, SystemExit) as reason:
+        if isinstance(reason, ValueError):
+            raise SystemExit("TOOLTIP_SURFACE " + str(reason)) from None
+        raise SystemExit("TOOLTIP_SURFACE target-capture-unavailable") from None
+    finally:
+        x.XSync(d, 0)
+        x.XSetErrorHandler(previous)
 
 
 BADGE_SIZE = 20
@@ -631,7 +760,10 @@ try:
         if not (expected_width == 900 and aim_x == 76 and aim_y in (edge+24, edge+60) or
                 expected_width == 320 and aim_x == 76 and aim_y == edge-18):
             raise SystemExit("invalid tooltip control bounds")
-        print(tooltip_words(root.value, aim_x, aim_y))
+        expected, owner_pid = sys.argv[6:8]
+        if expected not in ("none", "amber", "green", "violet") or not owner_pid.isdecimal():
+            raise SystemExit("invalid tooltip phase/owner")
+        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid)))
     elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
@@ -825,7 +957,7 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
   tooltip_is() {
     local got
     : >"$scratch/paint-class.log"
-    if ! got=$(probe "$primary" "$1" tooltip "$x" "$2"); then
+    if ! got=$(probe "$primary" "$1" tooltip "$x" "$2" "$3" "$browser"); then
       if at "$primary"; then
         tooltip_outcome probe-unavailable-owner-present
       else
