@@ -2754,6 +2754,17 @@ wrap_task! {
     }
 }
 
+fn link_url_submit_key(event: &KeyboardInputEvent) -> bool {
+    const LOCKS: u32 =
+        EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0;
+    event.type_ == KeyEventType::RAWKEYDOWN
+        && event.dom_code == *DomCode::ENTER.as_ref() as u32
+        && event.dom_key == *DomKey::ENTER.as_ref() as u32
+        && event.windows_key_code == 13
+        && event.is_system_key == 0
+        && event.modifiers & !LOCKS == 0
+}
+
 wrap_textfield_delegate! {
     struct LinkEditor {
         driver: Rc<Driver>,
@@ -2767,6 +2778,34 @@ wrap_textfield_delegate! {
     }
 
     impl TextfieldDelegate {
+        fn on_keyboard_event(
+            &self,
+            input: Option<&mut Textfield>,
+            event: Option<&KeyboardInputEvent>,
+        ) -> i32 {
+            // Require physical and logical Return. Linux IME-filtered Return
+            // is dispatched as Process, not as the logical Enter key.
+            if self.for_folder
+                || currently_on(ThreadId::UI) == 0
+                || !event.is_some_and(link_url_submit_key)
+                || !links_mode(&self.driver)
+            {
+                return 0;
+            }
+            let Some(input) = input.filter(|input| input.is_valid() != 0 && input.has_focus() != 0)
+            else {
+                return 0;
+            };
+            let Some(window) = input.window() else { return 0 };
+            if input.id() != INPUT || !name_source(&window, &View::from(&*input), LINK_FORM, false) {
+                return 0;
+            }
+            // Add may repaint the selection and replace the Open button, but
+            // leaves this input and its parent mounted and does not move focus.
+            dispatch(&window, &self.driver, Action::Add);
+            1
+        }
+
         fn on_after_user_action(&self, input: Option<&mut Textfield>) {
             if self.driver.choice.borrow().is_some()
                 || self.driver.review_visible.get()
@@ -2798,6 +2837,48 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn link_url_submit_requires_plain_physical_return() {
+        let mut event = KeyboardInputEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            dom_code: *DomCode::ENTER.as_ref() as u32,
+            dom_key: *DomKey::ENTER.as_ref() as u32,
+            windows_key_code: 13,
+            ..Default::default()
+        };
+        assert!(link_url_submit_key(&event));
+        event.modifiers =
+            EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0;
+        assert!(link_url_submit_key(&event));
+
+        for flag in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_REPEAT,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+        ] {
+            event.modifiers = flag.0;
+            assert!(!link_url_submit_key(&event));
+        }
+        event.modifiers = 0;
+        event.is_system_key = 1;
+        assert!(!link_url_submit_key(&event));
+        event.is_system_key = 0;
+        event.dom_code = *DomCode::NUMPAD_ENTER.as_ref() as u32;
+        assert!(!link_url_submit_key(&event));
+        event.dom_code = *DomCode::ENTER.as_ref() as u32;
+        event.dom_key = *DomKey::PROCESS.as_ref() as u32;
+        assert!(!link_url_submit_key(&event));
+        event.dom_key = *DomKey::ENTER.as_ref() as u32;
+        for kind in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+            event.type_ = kind;
+            assert!(!link_url_submit_key(&event));
+        }
+    }
 
     #[test]
     fn open_targets_bind_current_record_scope_and_owner_not_an_ordinal() {
