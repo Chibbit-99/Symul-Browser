@@ -2874,7 +2874,11 @@ mod tests {
         event.dom_key = *DomKey::PROCESS.as_ref() as u32;
         assert!(!link_url_submit_key(&event));
         event.dom_key = *DomKey::ENTER.as_ref() as u32;
-        for kind in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+        for kind in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
             event.type_ = kind;
             assert!(!link_url_submit_key(&event));
         }
