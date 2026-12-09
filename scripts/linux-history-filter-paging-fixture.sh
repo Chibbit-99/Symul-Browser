@@ -301,6 +301,15 @@ timeout 5 xdotool type --clearmodifiers 'Trail'
 wait_view first
 keys Next
 wait_view second
+# The field still holds Trail. Left and selecting/replacing the terminal l
+# preserve page two and prove that ordinary caret editing was not swallowed.
+keys Left
+wait_view second
+keys shift+Right
+wait_view second
+owned_focus
+timeout 5 xdotool type --clearmodifiers 'l'
+wait_view second
 keys shift+Next
 wait_view second
 keys Next
@@ -313,8 +322,17 @@ keys Prior
 wait_view first
 keys Prior
 wait_view first
-# No click, focus recovery, Ctrl+A or replacement: this must append to Trail.
-timeout 5 xdotool type --clearmodifiers ' Bravo'
+# A real edit starts over even if the matcher still finds the same seven
+# results. A space must append to Trail, with the editor still focused.
+keys Next
+wait_view second
+keys End
+wait_view second
+owned_focus
+timeout 5 xdotool type --clearmodifiers ' '
+wait_view first
+owned_focus
+timeout 5 xdotool type --clearmodifiers 'Bravo'
 wait_view bravo
 wait_title 'Pager Current'
 keys Escape
