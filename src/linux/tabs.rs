@@ -2217,7 +2217,7 @@ impl Tabs {
                 .ok()?
                 .as_ref()?
                 .owns_new_tab(window, receipt.tab, hit))
-            .then_some((receipt, generation))
+        .then_some((receipt, generation))
     }
 
     pub(super) fn request_rail_new_tab(self: &Rc<Self>, window: &Window, hit: &Button) {
