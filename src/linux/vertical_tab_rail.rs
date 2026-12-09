@@ -287,7 +287,8 @@ impl Rail {
 
     pub(super) fn new_tab_has_focus(&self) -> bool {
         self.footer.try_borrow().ok().is_some_and(|slot| {
-            slot.as_ref().is_some_and(|footer| footer.button.has_focus() != 0)
+            slot.as_ref()
+                .is_some_and(|footer| footer.button.has_focus() != 0)
         })
     }
 
@@ -326,7 +327,11 @@ impl Rail {
                 label_button_create(Some(&mut delegate), Some(&title)),
                 panel_create(None),
             ) {
-                let hint = if enabled { "New tab" } else { "New tab, tab limit reached" };
+                let hint = if enabled {
+                    "New tab"
+                } else {
+                    "New tab, tab limit reached"
+                };
                 button.set_accessible_name(Some(&CefString::from(hint)));
                 button.set_tooltip_text(Some(&CefString::from(hint)));
                 button.set_font_list(Some(&CefString::from("Arial, 13px")));
@@ -360,21 +365,20 @@ impl Rail {
         if hit.is_valid() == 0 {
             return false;
         }
-        let Some(footer) = self
-            .footer
-            .try_borrow()
-            .ok()
-            .and_then(|slot| slot.as_ref().map(|footer| (footer.stamp, footer.button.clone())))
-        else {
+        let Some(footer) = self.footer.try_borrow().ok().and_then(|slot| {
+            slot.as_ref()
+                .map(|footer| (footer.stamp, footer.button.clone()))
+        }) else {
             return false;
         };
         let (stamp, button) = footer;
         if button.is_valid() == 0 || button.is_drawn() == 0 || button.is_enabled() == 0 {
             return false;
         }
-        let owner = self.panel.window().is_some_and(|owner| {
-            window.is_same(Some(&mut View::from(&owner))) != 0
-        });
+        let owner = self
+            .panel
+            .window()
+            .is_some_and(|owner| window.is_same(Some(&mut View::from(&owner))) != 0);
         let bounds = button.bounds_in_screen();
         let panel_bounds = self.panel.bounds_in_screen();
         let client = window.client_area_bounds_in_screen();
