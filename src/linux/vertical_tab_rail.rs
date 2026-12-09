@@ -337,6 +337,7 @@ impl Rail {
                 button.set_tooltip_text(Some(&CefString::from(hint)));
                 button.set_font_list(Some(&CefString::from("Arial, 13px")));
                 button.set_horizontal_alignment(HorizontalAlignment::CENTER);
+                button.set_background_color(0);
                 button.set_enabled_text_colors(colors.text);
                 button.set_focusable(i32::from(enabled));
                 button.set_enabled(i32::from(enabled));
@@ -800,6 +801,7 @@ wrap_button_delegate! {
             if let Some(label) = view.and_then(|view| view.as_button())
                 .and_then(|button| button.as_label_button())
             {
+                label.set_background_color(0);
                 label.set_enabled_text_colors(self.text_color.get());
             }
         }
