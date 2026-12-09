@@ -296,7 +296,64 @@ def word_box(rows, left, top, label):
         )
     return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
 
-def tooltip_words(root, aim_x, aim_y, expected, pid):
+def tooltip_ocr_observations(rows, expected):
+    # These are one-shot observations after the original assertion fails.
+    # None can pass the fixture. Use the same captured popup and vary one
+    # recognition input at a time; log only geometry/counts and categories.
+    names = ("local", "browser", "fixture", "with", "a", "very", "long", "title", expected)
+    want = "".join(names)
+    width, height = len(rows[0]), len(rows)
+    result = []
+    for psm, scale, inset in ((7, 4, 0), (6, 4, 0), (7, 2, 0), (7, 4, 2)):
+        w, h = width - 2*inset, height - 2*inset
+        case = f"psm={psm} scale={scale} inset={inset} popup={width}x{height}"
+        try:
+            if w < 1 or h < 1:
+                raise ValueError("empty")
+            raster = rows[inset:height-inset]
+            data = b"".join(
+                bytes(v for p in row[inset:width-inset]
+                      for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
+                for row in raster
+            )
+            ppm = f"P6\n{w*scale} {h*scale}\n255\n".encode("ascii") + data
+            ocr = subprocess.run(["tesseract", "stdin", "stdout", "--psm", str(psm), "tsv"],
+                                 input=ppm, capture_output=True, timeout=0.9, check=True)
+            words = [f for line in ocr.stdout.decode().splitlines()
+                     if len(f := line.split("\t")) == 12 and f[0] == "5"]
+            tokens = tuple(re.sub(r"[^a-z0-9]", "", f[11].casefold()) for f in words)
+            if not words or not any(tokens):
+                result.append(f"{case} no-words")
+                continue
+            joined = "".join(tokens)
+            boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
+            lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
+            rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
+            lines = len({tuple(f[1:5]) for f in words})
+            fit = 2*scale <= lx < rx <= (w-2)*scale and scale <= ty < by <= (h-1)*scale
+            if joined == want:
+                category = "exact-tokenization" if tokens == names else "exact-joined-mixed-tokenization"
+            elif joined and want.startswith(joined):
+                category = "prefix-only"
+            elif joined.startswith("".join(names[:-1])):
+                category = "prefix-with-wrong-suffix"
+            elif joined.endswith(expected):
+                category = "suffix-with-wrong-prefix"
+            else:
+                category = "non-exact-text"
+            # Report coordinates in physical pixels plus offsets relative to
+            # the measured popup, not absolute screen geometry or OCR text.
+            bounds = (lx//scale + inset, ty//scale + inset,
+                      (rx+scale-1)//scale + inset, (by+scale-1)//scale + inset)
+            result.append(f"{case} {category} words={len(words)} lines={lines} box={bounds} margins={fit}")
+        except subprocess.TimeoutExpired:
+            result.append(f"{case} ocr-timeout")
+        except (OSError, ValueError, subprocess.SubprocessError):
+            result.append(f"{case} ocr-unavailable")
+    return result
+
+
+def tooltip_words(root, aim_x, aim_y, expected, pid, diagnose=False):
     # Read only one mapped, unoccluded tooltip with this private process's
     # identity. QueryTree includes override-redirect children; a WM list or
     # a root crop would not establish popup ownership or readable paint.
@@ -463,17 +520,25 @@ def tooltip_words(root, aim_x, aim_y, expected, pid):
             raise ValueError("popup-not-wholly-visible")
         width, height = box[2] - box[0], box[3] - box[1]
         rows = pixels(0, 0, width, height, path[-1])
-        try:
-            prefix = "localbrowserfixturewithaverylongtitle"
-            allowed = ("amber", "green", "violet")
-            # word_box authenticates the complete normalized label and its
-            # contained bounds. Suppress its ordinary OCR text dump here.
-            word_box(rows, 0, 0, prefix + expected)
-        except (SystemExit, OSError, subprocess.SubprocessError):
-            raise ValueError("owned-popup-text-not-exact") from None
+        allowed = ("amber", "green", "violet")
+        observations = []
+        if diagnose:
+            observations = tooltip_ocr_observations(rows, expected)
+        else:
+            try:
+                prefix = "localbrowserfixturewithaverylongtitle"
+                # The original exact normalized title and margin gate is unchanged.
+                # Suppress its ordinary OCR text dump here.
+                word_box(rows, 0, 0, prefix + expected)
+            except (SystemExit, OSError, subprocess.SubprocessError):
+                raise ValueError("owned-popup-text-not-exact") from None
         if expected not in allowed or inspect() != (candidates, False) or \
                 not clear_stack(path, box) or not pointer_at_anchor() or errors:
             raise ValueError("popup-changed-during-capture")
+        if diagnose:
+            for observation in observations:
+                print("TOOLTIP_OBSERVATION", observation, file=sys.stderr)
+            raise ValueError("diagnostic-only-original-gate-failed")
         print("TOOLTIP_SURFACE exact-owned-visible-popup", file=sys.stderr)
         return expected
     except (ValueError, SystemExit) as reason:
@@ -763,7 +828,10 @@ try:
         expected, owner_pid = sys.argv[6:8]
         if expected not in ("none", "amber", "green", "violet") or not owner_pid.isdecimal():
             raise SystemExit("invalid tooltip phase/owner")
-        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid)))
+        modifiers = sys.argv[8:]
+        if modifiers not in ([], ["diagnose"]):
+            raise SystemExit("invalid tooltip observation mode")
+        print(tooltip_words(root.value, aim_x, aim_y, expected, int(owner_pid), bool(modifiers)))
     elif mode not in ("row", "minimum-row", "minimum-focus-trace"):
         print(edge)
 finally:
@@ -997,8 +1065,14 @@ if [[ "$fixture_mode" == long-title-tooltip ]]; then
   tooltip_phase 'wide first row pointer enter'
   move_to "$first" || tooltip_failure 'The first wide pointer move lost the owned client.'
   tooltip_phase 'wide first row exact hover title'
-  wait_for 8 tooltip_is 900 "$first" amber "$green" ||
+  if ! wait_for 8 tooltip_is 900 "$first" amber "$green"; then
+    if grep -Fxq 'TOOLTIP_SURFACE owned-popup-text-not-exact' "$scratch/paint-class.log"; then
+      # Non-accepting observation path only; never retry the action or make
+      # alternative OCR results pass the original exact-title gate.
+      probe "$primary" 900 tooltip "$x" "$first" amber "$browser" diagnose >/dev/null || :
+    fi
     tooltip_failure 'The first wide full title was not verified.'
+  fi
   tooltip_phase 'wide first row pointer departure'
   away && wait_for 8 tooltip_is 900 "$first" none "$green" ||
     tooltip_failure 'Wide first-row departure was not verified.'
