@@ -8,7 +8,9 @@ use std::{
 };
 
 use cef::*;
-use symul_portable::focus_timer::{FocusTimer, Observation, Preset, Receipt, State, View as TimerView};
+use symul_portable::focus_timer::{
+    FocusTimer, Observation, Preset, Receipt, State, View as TimerView,
+};
 
 use super::{
     appearance::ChromeAppearance,
