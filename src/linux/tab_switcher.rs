@@ -956,6 +956,12 @@ fn search_picker_key(event: &KeyEvent) -> Option<SwitcherKey> {
     }
 }
 
+fn search_picker_key_can_act(key: SwitcherKey, event: &KeyEvent) -> bool {
+    // An initial Enter can be absorbed by an empty picker or received by
+    // another view. Its repeat must not accept a later Search selection.
+    key != SwitcherKey::Confirm || event.modifiers & EventFlags::CEF_EVENTFLAG_IS_REPEAT.0 == 0
+}
+
 wrap_textfield_delegate! {
     struct SearchEditor {
         tabs: Weak<Tabs>,
@@ -1000,6 +1006,9 @@ wrap_textfield_delegate! {
             }
             let Some(key) = search_picker_key(event) else { return 0 };
             let Some(window) = field.window() else { return 0 };
+            if !search_picker_key_can_act(key, event) {
+                return 1;
+            }
             i32::from(tabs.switcher_key(&window, key))
         }
     }
@@ -1027,6 +1036,8 @@ mod tests {
                 for admitted in [0, keypad, repeat, keypad | repeat] {
                     event.modifiers = admitted;
                     assert_eq!(search_picker_key(&event), Some(expected));
+                    let can_act = expected != SwitcherKey::Confirm || admitted & repeat == 0;
+                    assert_eq!(search_picker_key_can_act(expected, &event), can_act);
                 }
                 for modifier in [
                     EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
