@@ -151,7 +151,7 @@ links() {
 draft() { slot "$1" 80 "$2" 1 && key "$1" ctrl+a && fill "$1" "$3"; }
 add() { draft "$1" "$2" "$3" && slot "$1" 280 "$2" 1; }
 status() { seen "$1" 8 "$(($2 + 62))" 304 "$3" all; }
-undo_focus() { seen "$1" 8 "$(($2 + 58))" 304 undoremove status-focus; }
+undo_focus() { seen "$1" 4 "$(($2 + 56))" 312 undoremove status-focus; }
 switch_link_scope() {
   slot "$1" 208 "$2" 0 && wait_for 8 edge "$1" "$(($2 + 118))" &&
     slot "$1" "$3" "$2" 3 && wait_for 8 edge "$1" "$(($2 + 146))"
@@ -177,9 +177,12 @@ import sys
 
 xid, left, top, width = map(int, sys.argv[1:5])
 wanted, mode = sys.argv[5:]
-height = {"arrow": 28, "arrow-focus": 36, "canvas": 8, "status-focus": 30}.get(mode, 22)
+height = {"arrow": 28, "arrow-focus": 36, "canvas": 8, "status-focus": 34}.get(mode, 22)
 zoom = 4
-if not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
+if mode == "status-focus":
+    if (left, width, wanted) != (4, 312, "undoremove") or not 45 <= top <= 276:
+        raise SystemExit("invalid bounded Undo focus frame")
+elif not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
     raise SystemExit("unexpected chooser clip")
 x = c.CDLL("libX11.so.6")
 ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
@@ -311,6 +314,64 @@ if mode == "paint":
         raise SystemExit("selected preview text did not paint")
     print(hashlib.sha256(pixels).hexdigest())
     raise SystemExit(0)
+def undo_halo(image):
+    # As with the calibrated timer, keep four pixels outside each edge of
+    # the native button. Only opposed rails plus both sides of one color
+    # can identify focus on the full-width status slot.
+    full_width, full_height = 312, 34
+    if len(image) != full_height or any(len(row) != full_width for row in image):
+        raise SystemExit("focus: wrong Undo frame dimensions")
+
+    def caps(row):
+        start = 0
+        for end in range(1, len(row)+1):
+            if end != len(row) and row[end] == row[start]:
+                continue
+            red, green, blue = color = row[start]
+            if (end-start >= 294 and abs(start+end-full_width) <= 4
+                    and blue >= red+45 and blue >= green+22):
+                yield color, start, end
+            start = end
+
+    def side(color, column, first, last):
+        longest = current = 0
+        for y in range(first, last):
+            current = current+1 if image[y][column] == color else 0
+            longest = max(longest, current)
+        return longest >= 18
+
+    upper_rails = [(y, *edge) for y in range(8) for edge in caps(image[y])]
+    lower_rails = [(y, *edge) for y in range(26, 34) for edge in caps(image[y])]
+    pairs = 0
+    for upper, color, left, right in upper_rails:
+        for lower, other, low_left, low_right in lower_rails:
+            if (other != color or lower-upper < 27 or abs(left-low_left) > 3
+                    or abs(right-low_right) > 3):
+                continue
+            pairs += 1
+            left_side = [x for x in range(9) if x <= left+1
+                         and side(color, x, upper+5, lower-4)]
+            right_side = [x for x in range(303, 312) if x >= right-2
+                          and side(color, x, upper+5, lower-4)]
+            if any(abs(a+b-(full_width-1)) <= 4 for a in left_side for b in right_side):
+                return
+    raise SystemExit("focus: Undo label exact, halo incomplete "
+                     f"(top rails={len(upper_rails)}, bottom rails={len(lower_rails)}, "
+                     f"paired rails={pairs})")
+
+
+focus_frame = None
+if mode == "status-focus":
+    focus_frame = native_pixels()
+    # Crop the SAME captured frame to the existing exact status caption
+    # band (x=8..311, y=base+62..83). Do not send halo pixels to Tesseract.
+    pitch = width*zoom*3
+    inset = 4*zoom*3
+    body_width = 304*zoom*3
+    pixels = b"".join(pixels[y*pitch+inset:y*pitch+inset+body_width]
+                      for y in range(6*zoom, 28*zoom))
+    left, top, width, height = left+4, top+6, 304, 22
+
 ppm = f"P6\n{width*zoom} {height*zoom}\n255\n".encode("ascii") + pixels
 out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
                      input=ppm, capture_output=True, timeout=2, check=True)
@@ -322,31 +383,24 @@ if mode == "route":
     # only that substitution, not any extra suffix after the exact path.
     caption = re.sub(r"^([1-6])h(?:it|ti)p", r"\1http", caption)
 if mode not in ("all", "route", "label", "status-focus") or caption != wanted:
+    if mode == "status-focus":
+        raise SystemExit(f"focus: Undo inset caption not exact (words={len(words)})")
     raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}")
 boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
 if not boxes or not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom
                         for u,v,w,h in boxes):
+    if mode == "status-focus":
+        raise SystemExit(f"focus: invalid Undo inset word bounds (words={len(words)})")
     raise SystemExit("missing or clipped chooser label")
 l, t = min(x[0] for x in boxes), min(x[1] for x in boxes)
 r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
 if mode == "label" and not (2*zoom <= l < r <= (width-2)*zoom
                             and zoom <= t < b <= (height-1)*zoom):
     raise SystemExit("chooser header control touches crop edge")
-if mode == "status-focus":
-    if width != 304 or wanted != "undoremove" or not (3*zoom <= t < b <= 27*zoom):
-        raise SystemExit("focus: undo status label is clipped or not registered in its slot")
-    image = native_pixels()
-    span = slice(width//2 - 24, width//2 + 24)
-
-    def halo(row):
-        color = row[0]
-        return (color if color[2] >= color[0] + 45 and color[2] >= color[1] + 22
-                and all(pixel == color for pixel in row) else None)
-
-    top_edges = {halo(image[y][span]) for y in range(1, 8)}
-    bottom_edges = {halo(image[y][span]) for y in range(22, 29)}
-    if len((top_edges & bottom_edges) - {None}) != 1:
-        raise SystemExit("focus: no opposing native focus edges around Undo remove")
+if focus_frame is not None:
+    if not (2*zoom <= l < r <= (width-2)*zoom and zoom <= t < b <= (height-1)*zoom):
+        raise SystemExit(f"focus: Undo inset caption touches guard (bounds={l},{t},{r},{b})")
+    undo_halo(focus_frame)
 print(left+(l+r)//(2*zoom), top+(t+b)//(2*zoom))
 OCR
 }
