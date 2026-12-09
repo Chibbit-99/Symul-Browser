@@ -41,6 +41,8 @@ const NEW_TAB_WIDTH: i32 = 44;
 const PIN_WIDTH: i32 = 136;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
+const PINNED_RESULT_PREFIX: &str = "Pinned · ";
+const PINNED_MUTED_RESULT_PREFIX: &str = "Pinned, muted · ";
 const ROW_HOST_SEPARATOR: &str = " · ";
 const SHORT_HOST_BYTES: usize = 14;
 
@@ -136,10 +138,17 @@ pub(super) fn project(
                 let selected = view.selection == Some(id);
                 let muted = muted_rows.contains(&id);
                 let host = duplicate_title_host(tab, chrome.visible_tabs);
-                let sound_mark = if muted { MUTED_RESULT_PREFIX } else { "" };
+                let pinned = tab.is_pinned();
+                let status = match (pinned, muted) {
+                    (true, true) => PINNED_MUTED_RESULT_PREFIX,
+                    (true, false) => PINNED_RESULT_PREFIX,
+                    (false, true) => MUTED_RESULT_PREFIX,
+                    (false, false) => "",
+                };
                 let site_chars =
                     host.map_or(0, |name| name.len() + ROW_HOST_SEPARATOR.chars().count());
-                let title_budget = RESULT_TITLE_CHARS - sound_mark.chars().count() - site_chars;
+                let title_budget =
+                    RESULT_TITLE_CHARS.saturating_sub(status.chars().count() + site_chars);
                 let title_chars = || {
                     tab.title()
                         .chars()
@@ -154,7 +163,7 @@ pub(super) fn project(
                 if muted {
                     accessible_name.push_str(", sound muted");
                 }
-                if tab.is_pinned() {
+                if pinned {
                     accessible_name.push_str(", pinned");
                 }
                 if selected {
@@ -162,10 +171,10 @@ pub(super) fn project(
                 }
                 let selection_mark = if selected { "› " } else { "" };
                 let caption = match host {
-                    Some(host) => format!(
-                        "\u{200e}{selection_mark}{sound_mark}{host}{ROW_HOST_SEPARATOR}{title}"
-                    ),
-                    None => format!("{selection_mark}{sound_mark}{title}"),
+                    Some(host) => {
+                        format!("\u{200e}{selection_mark}{status}{host}{ROW_HOST_SEPARATOR}{title}")
+                    }
+                    None => format!("{selection_mark}{status}{title}"),
                 };
                 Row {
                     id,
@@ -1281,7 +1290,7 @@ mod tests {
     }
 
     #[test]
-    fn pinned_row_reports_state_without_changing_its_visible_title() {
+    fn pinned_row_reports_visible_state_without_changing_title_matching() {
         let mut model = Chrome::default();
         let other = model.open_tab("Other tab").unwrap();
         let current = model.open_tab("Current tab").unwrap();
@@ -1292,13 +1301,50 @@ mod tests {
 
         let view = project(&model, None, &[]);
         assert_eq!(view.rows[0].id, current);
-        assert_eq!(view.rows[0].caption, "› Current tab");
+        assert_eq!(view.rows[0].caption, "› Pinned · Current tab");
         assert_eq!(
             view.rows[0].accessible_name,
             "Current tab, pinned, selected"
         );
         assert_eq!(view.rows[1].id, other);
+        assert_eq!(view.rows[1].caption, "Other tab");
         assert_eq!(view.rows[1].accessible_name, "Other tab");
+        assert!(model.set_switcher_query("pinned"));
+        assert!(project(&model, None, &[]).rows.is_empty());
+        assert!(model.set_switcher_query("current"));
+        assert_eq!(project(&model, None, &[]).rows[0].id, current);
+    }
+
+    #[test]
+    fn pinned_muted_duplicate_keeps_host_title_and_accessible_identity() {
+        let mut model = Chrome::default();
+        let title = format!("Harbor Alpha {}", "W".repeat(90));
+        let first = model.open_tab(&title).unwrap();
+        let owner = std::num::NonZeroU64::new(1).unwrap();
+        let plan = model.plan_active_pin(owner, true).unwrap().unwrap();
+        assert!(model.commit_active_pin(owner, &plan));
+        let peer = model.open_tab(&title).unwrap();
+        assert!(model.set_site_host(first, Some("127.0.0.1")));
+        assert!(model.set_site_host(peer, Some("localhost")));
+        model.open_switcher();
+
+        let view = project(&model, None, &[first]);
+        let marked = &view.rows[0];
+        assert_eq!(marked.id, first);
+        assert!(!marked.selected);
+        let marked_prefix = "\u{200e}Pinned, muted · 127.0.0.1 · Harbor Alpha ";
+        assert!(marked.caption.starts_with(marked_prefix));
+        assert!(marked.caption.chars().count() <= RESULT_TITLE_CHARS + 1);
+        assert_eq!(
+            marked.accessible_name,
+            format!(
+                "{}, site 127.0.0.1, sound muted, pinned",
+                title.chars().take(RESULT_TITLE_CHARS).collect::<String>()
+            )
+        );
+        assert_eq!(view.rows[1].id, peer);
+        let peer_prefix = "\u{200e}› localhost · Harbor Alpha ";
+        assert!(view.rows[1].caption.starts_with(peer_prefix));
     }
 
     #[test]
