@@ -925,6 +925,28 @@ wrap_button_delegate! {
     impl ButtonDelegate {}
 }
 
+// Modifiers belong to the native editor, not the row picker. Escape is
+// still the existing cancel command; endpoints and audio are handled earlier.
+fn search_picker_key(event: &KeyEvent) -> Option<SwitcherKey> {
+    const TEXT_MODIFIERS: u32 = EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0
+        | EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0;
+    if event.windows_key_code == KEY_ESCAPE {
+        return Some(SwitcherKey::Cancel);
+    }
+    if event.is_system_key != 0 || event.modifiers & TEXT_MODIFIERS != 0 {
+        return None;
+    }
+    match event.windows_key_code {
+        KEY_UP => Some(SwitcherKey::Previous),
+        KEY_DOWN => Some(SwitcherKey::Next),
+        KEY_ENTER => Some(SwitcherKey::Confirm),
+        _ => None,
+    }
+}
+
 wrap_textfield_delegate! {
     struct SearchEditor {
         tabs: Weak<Tabs>,
@@ -967,13 +989,7 @@ wrap_textfield_delegate! {
                 let Some(window) = field.window() else { return 0 };
                 return i32::from(tabs.jump_live_search_endpoint(&window, field, endpoint));
             }
-            let key = match event.windows_key_code {
-                KEY_UP => SwitcherKey::Previous,
-                KEY_DOWN => SwitcherKey::Next,
-                KEY_ENTER => SwitcherKey::Confirm,
-                KEY_ESCAPE => SwitcherKey::Cancel,
-                _ => return 0,
-            };
+            let Some(key) = search_picker_key(event) else { return 0 };
             let Some(window) = field.window() else { return 0 };
             i32::from(tabs.switcher_key(&window, key))
         }
@@ -983,6 +999,64 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn modified_picker_arrows_and_enter_stay_with_search_editing() {
+        for (code, expected) in [
+            (KEY_UP, SwitcherKey::Previous),
+            (KEY_DOWN, SwitcherKey::Next),
+            (KEY_ENTER, SwitcherKey::Confirm),
+        ] {
+            for kind in [KeyEventType::RAWKEYDOWN, KeyEventType::KEYDOWN] {
+                let mut event = KeyEvent {
+                    type_: kind,
+                    windows_key_code: code,
+                    ..KeyEvent::default()
+                };
+                let keypad = EventFlags::CEF_EVENTFLAG_IS_KEY_PAD.0;
+                let repeat = EventFlags::CEF_EVENTFLAG_IS_REPEAT.0;
+                for admitted in [0, keypad, repeat, keypad | repeat] {
+                    event.modifiers = admitted;
+                    assert_eq!(search_picker_key(&event), Some(expected));
+                }
+                for modifier in [
+                    EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0,
+                    EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0,
+                    EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+                    EventFlags::CEF_EVENTFLAG_COMMAND_DOWN.0,
+                    EventFlags::CEF_EVENTFLAG_ALTGR_DOWN.0,
+                ] {
+                    event.modifiers = modifier;
+                    assert_eq!(search_picker_key(&event), None);
+                    event.modifiers |= keypad | repeat;
+                    assert_eq!(search_picker_key(&event), None);
+                }
+                event.modifiers = 0;
+                event.is_system_key = 1;
+                assert_eq!(search_picker_key(&event), None);
+            }
+        }
+    }
+
+    #[test]
+    fn picker_escape_and_the_dedicated_endpoint_path_are_unchanged() {
+        let mut event = KeyEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            windows_key_code: KEY_ESCAPE,
+            is_system_key: 1,
+            modifiers: EventFlags::CEF_EVENTFLAG_SHIFT_DOWN.0
+                | EventFlags::CEF_EVENTFLAG_ALT_DOWN.0,
+            ..KeyEvent::default()
+        };
+        assert_eq!(search_picker_key(&event), Some(SwitcherKey::Cancel));
+        event.is_system_key = 0;
+        event.modifiers = 0;
+        for code in [KEY_PAGE_UP, KEY_PAGE_DOWN] {
+            event.windows_key_code = code;
+            assert_eq!(search_picker_key(&event), None);
+            assert!(live_search_endpoint_key(&event).is_some());
+        }
+    }
 
     #[test]
     fn endpoint_keys_require_bare_nonrepeating_raw_press() {

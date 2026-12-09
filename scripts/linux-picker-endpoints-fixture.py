@@ -350,6 +350,36 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
         keys("Return")
         wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
 
+        phase("independent modified Search key check starts from the original Fawn tab")
+        keys("ctrl+Tab")
+        wait(lambda: exact_edge("Fawn", lambda y: y == base))
+        base = query("Fawn")
+        phase("plain Down highlights the interior match without switching")
+        keys("Down")
+        middle = base + 42 + 32
+        highlighted("Cedar Signal", "Fawn", row_top=middle)
+        for chord in ("shift+Up", "shift+Down", "ctrl+Up", "ctrl+Down"):
+            phase(f"{chord} keeps the same interior highlight and source")
+            keys(chord)
+            highlighted("Cedar Signal", "Fawn", row_top=middle, unchanged=True)
+        # Native modified arrows may select editor text. End only collapses
+        # that selection so the existing paint probe can read the same query.
+        keys("End")
+        search_text("Fawn", base, "signal")
+        phase("Shift+Enter leaves Search focused and does not accept the highlighted tab")
+        keys("shift+Return")
+        highlighted("Cedar Signal", "Fawn", row_top=middle, unchanged=True)
+        search_text("Fawn", base, "signal")
+        phase("plain Enter accepts that same interior match without an extra request")
+        keys("Return")
+        wait(lambda: exact_edge("Cedar Signal", lambda y: y == base))
+
+        phase("restore the Elm owner for the existing isolation and resize cases")
+        keys("ctrl+Tab")
+        wait(lambda: exact_edge("Dahlia", lambda y: y == base))
+        keys("ctrl+Tab")
+        wait(lambda: exact_edge("Elm Signal", lambda y: y == base))
+
         phase("ordinary second owner isolation")
         deliver(xid, proc.pid, "mousemove", "--window", xid, width // 2, 450)
         deliver(xid, proc.pid, "click", "1")
