@@ -54,6 +54,26 @@ class Source(BaseHTTPRequestHandler):
         self.wfile.write(page)
 
 
+def snapshot_category(text, width, height):
+    """Summarize the synthetic OCR label without logging texts or pixels."""
+    if not text:
+        return "empty"
+    if text == "viewportbeforepanelunavailable":
+        return "unavailable-label"
+    match = re.fullmatch(r"viewportbeforepanel([1-9][0-9]{0,4})x([1-9][0-9]{0,4})dip", text)
+    if not match:
+        return "other-text"
+    seen_width, seen_height = map(int, match.groups())
+    if seen_width != width:
+        return "wrong-width-and-height" if seen_height != height else "wrong-width"
+    if seen_height == height:
+        return "exact-dimensions"
+    # The real +124px dock is already required before opening_snapshot.
+    if seen_height == height - 124:
+        return "matches-post-dock-height"
+    return "wrong-height"
+
+
 def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
     global PHASE, CHECKPOINT
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
@@ -151,22 +171,42 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         return text == wanted
 
     def opening_snapshot(xid, caption, w, h, closed):
-        wanted = f"viewportbeforepanel{w-252}x{h-closed}dip"
-        observed = "no-eligible-sample"
+        width, height = w - 252, h - closed
+        wanted = f"viewportbeforepanel{width}x{height}dip"
+        observed = set()
 
         def matches():
-            nonlocal observed
             if not focused(xid, proc.pid) or not title(xid, caption):
                 return False
             sample = []
             matched = recognized(xid, w, 8, 146, 306, 28, wanted, sample, snapshot=True)
-            observed = "exact" if matched else ("nonempty-mismatch" if any(sample) else "empty")
+            if sample:
+                observed.add(snapshot_category(sample[0], width, height))
             return matched
 
         try:
             wait(matches)
         except (RuntimeError, subprocess.SubprocessError):
-            print(f"Viewport snapshot OCR category: {observed}", file=sys.stderr)
+            alternate = "no-owned-window"
+            try:
+                if (focused(xid, proc.pid) and title(xid, caption)
+                        and frame.bounds(xid) == (w, h, 24)):
+                    # Once, only after failure: same row and OCR mode, wider
+                    # crop to discriminate a clipped synthetic text witness.
+                    sample = []
+                    recognized(xid, w, 8, 146, 512, 28, wanted, sample, snapshot=True)
+                    if (focused(xid, proc.pid) and title(xid, caption)
+                            and frame.bounds(xid) == (w, h, 24)):
+                        alternate = (snapshot_category(sample[0], width, height)
+                                     if sample else "no-eligible-sample")
+                    else:
+                        alternate = "lost-owned-window"
+            except (AssertionError, RuntimeError, subprocess.SubprocessError):
+                alternate = "observation-failed"
+            categories = ",".join(sorted(observed)) or "no-eligible-sample"
+            print(f"Viewport snapshot OCR categories: primary={categories}; wider={alternate}",
+                  file=sys.stderr)
+            # The diagnostic is not an alternate pass path.
             raise
 
     def show_picker(xid, caption, w, h, closed):
