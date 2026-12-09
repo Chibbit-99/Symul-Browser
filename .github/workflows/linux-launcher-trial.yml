@@ -1,0 +1,73 @@
+name: Linux launcher trial
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/linux-launcher-trial.yml'
+      - 'Cargo.*'
+      - 'scripts/linux-launcher-trial-fixture.py'
+      - 'scripts/package-linux-preview.py'
+      - 'src/desktop_runtime.rs'
+      - 'src/linux.rs'
+      - 'src/linux/**'
+  push:
+    paths:
+      - '.github/workflows/linux-launcher-trial.yml'
+      - 'Cargo.*'
+      - 'scripts/linux-launcher-trial-fixture.py'
+      - 'scripts/package-linux-preview.py'
+      - 'src/desktop_runtime.rs'
+      - 'src/linux.rs'
+      - 'src/linux/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  trial:
+    name: Relocated release build on Ubuntu 22.04
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    env:
+      CEF_PATH: ${{ runner.temp }}/symul-cef
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install isolated browser test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 xauth x11-utils xvfb
+      - name: Build the locked Linux release executable
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --release --bin symul
+      - name: Trial launch from a private extracted bundle
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ ${#libraries[@]} == 1 ]]
+          export TRIAL_CEF_DIR="$(dirname "${libraries[0]}")"
+          export TRIAL_PAYLOAD_DIR="$(mktemp -d "$RUNNER_TEMP/linux-trial.XXXXXX")"
+          python3 -IB - <<'PY'
+          import os
+          from pathlib import Path
+          from runpy import run_path
+          import tarfile
+
+          runtime = Path(os.environ['TRIAL_CEF_DIR'])
+          root = Path(os.environ['TRIAL_PAYLOAD_DIR'])
+          paths = run_path('scripts/package-linux-preview.py')['REQUIRED']
+          with tarfile.open(root / 'fixture.tar', 'w') as archive:
+              archive.add('target/release/symul', 'symul')
+              for path in sorted(paths):
+                  archive.add(runtime / path, f'cef/{path}')
+          extracted = root / 'extracted'
+          extracted.mkdir(mode=0o700)
+          with tarfile.open(root / 'fixture.tar') as archive:
+              archive.extractall(extracted, filter='data')
+          PY
+          xvfb-run -a -s "-screen 0 1280x900x24 -nolisten tcp" python3 -IB \
+            scripts/linux-launcher-trial-fixture.py "$TRIAL_PAYLOAD_DIR/extracted/symul" \
+            "$TRIAL_PAYLOAD_DIR/extracted/cef"
