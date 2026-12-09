@@ -87,6 +87,10 @@ pub(crate) struct WindowLifetime {
 }
 
 impl WindowLifetime {
+    pub(crate) fn primary_is_ready(&self) -> bool {
+        self.startup == Startup::Ready
+    }
+
     /// Reserve the primary slot before asking the native toolkit to create it.
     pub(crate) fn reserve_primary(&mut self) -> Option<WindowId> {
         if self.startup != Startup::Unreserved {

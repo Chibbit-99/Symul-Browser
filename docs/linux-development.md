@@ -17,6 +17,31 @@ can use the same directory lock when preparing a snapshot after the browser
 and its subprocesses have exited. Keep the directory in place while it is
 locked. A crashed browser still needs recovery checks before taking a snapshot.
 
+## Launcher trial handoff
+
+For a trial, the launcher sets `SYMUL_TRIAL_SOCKET` to the absolute path of a
+fresh Unix stream listener inside a private directory. Launch the exact
+verified browser with its expected `SYMUL_CEF_RESOURCES` and
+`SYMUL_PROFILE_DIR`. Bind the accepted socket's peer credentials to that
+child's PID and user, and verify the child's executable identity against the
+verified bundle before accepting any status. Use a new listener per trial and
+apply a startup deadline.
+
+The browser checks that the CEF entry point lives in an executable mapping
+of the selected `libcef.so`. After it installs the first window and binds a
+browser, it checks that the global CEF request context is using `Default`
+inside the expected profile. It then writes `SYMUL-TRIAL/1 READY` followed by
+LF. A trial may only commit on that complete record from the expected child.
+An early EOF, timeout, wrong peer, or invalid record leaves the previous
+bundle active. The launcher must end the trial and handle any possible
+profile writes before reopening an older build.
+
+On a normal close the browser writes `SYMUL-TRIAL/1 STOPPED` followed by LF
+after CEF shutdown and release of the profile lock. The launcher still
+waits for the browser and its subprocesses to exit and acquires the profile
+lock before taking a snapshot. The ordinary developer preview ignores the
+trial socket and continues to use a disposable profile.
+
 The current native target is the Ubuntu 22.04 Actions runner. The [foundation smoke](https://github.com/Chibbit-99/Symul-Browser/actions/runs/47285325205/job/144880504996) uses the locked Rust dependency graph, a fresh local CEF download directory, a disposable profile, Xvfb and Openbox. It waits for a visible window showing a local HTTP fixture, then closes it normally. It is not a Windows desktop check or an installer test.
 
 ## Reproduce the developer smoke

@@ -57,6 +57,7 @@ mod tab_audio;
 mod tab_history;
 mod tab_switcher;
 mod tabs;
+mod trial;
 mod vertical_tab_rail;
 #[cfg(test)]
 mod window_fullscreen;
@@ -129,6 +130,15 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     #[cfg(test)]
     let configured_profile: Option<PathBuf> = None;
     let profile = profile::Profile::open(configured_profile.as_deref())?;
+    let trial_socket = if cfg!(test) {
+        None
+    } else {
+        env::var_os("SYMUL_TRIAL_SOCKET")
+    };
+    let trial = trial_socket
+        .map(|socket| trial::Trial::connect(Path::new(&socket), &runtime, profile.cache()))
+        .transpose()?
+        .map(Rc::new);
     let settings = Settings {
         no_sandbox: 0,
         command_line_args_disabled: 1,
@@ -149,6 +159,7 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
         primary_home,
         primary_bookmarks,
         primary_bookmark_create,
+        trial.clone(),
     ));
     let mut app = SymulApp::new(destination, Rc::clone(&lifetime));
     let initialized = arguments.with_cef_argv(|argc, argv| {
@@ -185,8 +196,12 @@ pub fn run() -> Result<i32, Box<dyn std::error::Error>> {
     }
     drop(app);
     drop(owners);
+    drop(profile);
     if let Some(error) = lifetime.error() {
         return Err(io::Error::other(error).into());
+    }
+    if let Some(trial) = trial {
+        trial.stopped()?;
     }
     Ok(0)
 }
@@ -377,6 +392,7 @@ wrap_window_delegate! {
             }
             window.show();
             self.tabs.window_resized(window);
+            self.owner.report_trial_ready();
         }
 
         fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {

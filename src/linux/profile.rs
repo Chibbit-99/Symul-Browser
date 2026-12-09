@@ -80,6 +80,17 @@ impl PersistentProfile {
                 error.into()
             }
         })?;
+        match path.join("Default").symlink_metadata() {
+            Ok(metadata) if metadata.is_dir() => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "The CEF Default profile must be a directory inside SYMUL_PROFILE_DIR",
+                ));
+            }
+        }
 
         Ok(Self {
             path: path.to_owned(),
@@ -161,6 +172,15 @@ mod tests {
         assert_eq!(
             Profile::open(Some(&missing)).err().unwrap().kind(),
             io::ErrorKind::NotFound
+        );
+
+        let redirected = root.join("redirected");
+        fs::create_dir(&redirected).unwrap();
+        fs::set_permissions(&redirected, Permissions::from_mode(0o700)).unwrap();
+        symlink(&shared, redirected.join("Default")).unwrap();
+        assert_eq!(
+            Profile::open(Some(&redirected)).err().unwrap().kind(),
+            io::ErrorKind::InvalidInput
         );
     }
 }
