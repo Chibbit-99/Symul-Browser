@@ -1218,11 +1218,17 @@ mod tests {
         assert_eq!(state.page, 1);
         let still_second = Projection::for_session(&mut state);
         assert_eq!(still_second.status, "4 matches · 2/2");
-        assert_eq!(still_second.rows[0].as_deref(), Some("local.test · Trail One"));
+        assert_eq!(
+            still_second.rows[0].as_deref(),
+            Some("local.test · Trail One")
+        );
 
         // The matcher trims whitespace, but the editor really changed text:
         // all four matches remain, and the next search starts on page one.
-        assert_eq!(state.edit_filter(Some("Trail ".into())), FilterEdit::Changed);
+        assert_eq!(
+            state.edit_filter(Some("Trail ".into())),
+            FilterEdit::Changed
+        );
         assert_eq!(state.page, 0);
         let first = Projection::for_session(&mut state);
         assert_eq!(first.status, "4 matches · 1/2");
