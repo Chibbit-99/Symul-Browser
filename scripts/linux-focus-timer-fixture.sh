@@ -796,12 +796,16 @@ xdo windowsize "$primary" 431 620 && wait_for 8 closed "$primary" 431 &&
   wait_for 12 clock_below "$primary" "$before_resize" ||
   fail 'A stale compact coordinate could act, or resized countdown did not continue independently.'
 
+phase='pre-input running clock and owned Pause paint'
+clock_close_enough "$primary" "$before_resize" ||
+  fail 'The running timer was not verified before Pause input.'
+pause_caption "$primary" ||
+  fail 'The owned page and Pause caption paint were not verified; no Pause input was sent.'
+
 phase='painted Pause freezes the owned timer and repeated activation is inert'
 # The existing reopen focuses Stop. Go back across distinct fixed Resume
-# and Pause controls; confirm the initial action via its own painted caption.
-clock_close_enough "$primary" "$before_resize" &&
-  pause_caption "$primary" &&
-  key "$primary" shift+Tab && key "$primary" shift+Tab &&
+# and Pause controls after verifying the painted caption above.
+key "$primary" shift+Tab && key "$primary" shift+Tab &&
   repeat_return "$primary" && wait_for 8 paused_at "$primary" "$clock_seconds" &&
   wait_for 8 hit_label "$primary" 432 resume ||
   fail 'Keyboard Pause did not freeze the current timer, or repeated Return was redirected.'
