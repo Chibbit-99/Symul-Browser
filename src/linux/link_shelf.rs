@@ -2840,6 +2840,7 @@ mod tests {
 
     #[test]
     fn link_url_submit_requires_plain_physical_return() {
+        use sys::cef_event_flags_t as Flag;
         let mut event = KeyboardInputEvent {
             type_: KeyEventType::RAWKEYDOWN,
             dom_code: *DomCode::ENTER.as_ref() as u32,
@@ -2848,18 +2849,17 @@ mod tests {
             ..Default::default()
         };
         assert!(link_url_submit_key(&event));
-        use sys::cef_event_flags_t as Flag;
         event.modifiers = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0;
         assert!(link_url_submit_key(&event));
 
         for flag in [
-            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
-            EventFlags::CEF_EVENTFLAG_CONTROL_DOWN,
-            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
-            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
-            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
-            EventFlags::CEF_EVENTFLAG_IS_REPEAT,
-            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+            Flag::CEF_EVENTFLAG_SHIFT_DOWN,
+            Flag::CEF_EVENTFLAG_CONTROL_DOWN,
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_IS_REPEAT,
+            Flag::CEF_EVENTFLAG_IS_KEY_PAD,
         ] {
             event.modifiers = flag.0;
             assert!(!link_url_submit_key(&event));
