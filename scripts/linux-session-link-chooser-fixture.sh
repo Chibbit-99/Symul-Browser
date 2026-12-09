@@ -151,6 +151,11 @@ links() {
 draft() { slot "$1" 80 "$2" 1 && key "$1" ctrl+a && fill "$1" "$3"; }
 add() { draft "$1" "$2" "$3" && slot "$1" 280 "$2" 1; }
 status() { seen "$1" 8 "$(($2 + 62))" 304 "$3" all; }
+undo_focus() { seen "$1" 8 "$(($2 + 58))" 304 undoremove status-focus; }
+switch_link_scope() {
+  slot "$1" 208 "$2" 0 && wait_for 8 edge "$1" "$(($2 + 118))" &&
+    slot "$1" "$3" "$2" 3 && wait_for 8 edge "$1" "$(($2 + 146))"
+}
 held_return() {
   at "$1" && xdo keydown Return || return 1
   # Wait across the normal X autorepeat delay, then always release the key.
@@ -172,7 +177,7 @@ import sys
 
 xid, left, top, width = map(int, sys.argv[1:5])
 wanted, mode = sys.argv[5:]
-height = {"arrow": 28, "arrow-focus": 36, "canvas": 8}.get(mode, 22)
+height = {"arrow": 28, "arrow-focus": 36, "canvas": 8, "status-focus": 30}.get(mode, 22)
 zoom = 4
 if not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
     raise SystemExit("unexpected chooser clip")
@@ -316,7 +321,7 @@ if mode == "route":
     # OCR can split the two strokes of the small 'tt' in http. Accept
     # only that substitution, not any extra suffix after the exact path.
     caption = re.sub(r"^([1-6])h(?:it|ti)p", r"\1http", caption)
-if mode not in ("all", "route", "label") or caption != wanted:
+if mode not in ("all", "route", "label", "status-focus") or caption != wanted:
     raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}")
 boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
 if not boxes or not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom
@@ -327,6 +332,21 @@ r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
 if mode == "label" and not (2*zoom <= l < r <= (width-2)*zoom
                             and zoom <= t < b <= (height-1)*zoom):
     raise SystemExit("chooser header control touches crop edge")
+if mode == "status-focus":
+    if width != 304 or wanted != "undoremove" or not (3*zoom <= t < b <= 27*zoom):
+        raise SystemExit("focus: undo status label is clipped or not registered in its slot")
+    image = native_pixels()
+    span = slice(width//2 - 24, width//2 + 24)
+
+    def halo(row):
+        color = row[0]
+        return (color if color[2] >= color[0] + 45 and color[2] >= color[1] + 22
+                and all(pixel == color for pixel in row) else None)
+
+    top_edges = {halo(image[y][span]) for y in range(1, 8)}
+    bottom_edges = {halo(image[y][span]) for y in range(22, 29)}
+    if len((top_edges & bottom_edges) - {None}) != 1:
+        raise SystemExit("focus: no opposing native focus edges around Undo remove")
 print(left+(l+r)//(2*zoom), top+(t+b)//(2*zoom))
 OCR
 }
@@ -631,6 +651,55 @@ wait_for 8 edge "$other" "$((second_base + 146))" &&
   key "$other" Escape && wait_for 8 edge "$other" "$((second_base + 146))" &&
   title "$other" 'Choice Second' && requests_are "$baseline" ||
   fail 'The resized chooser did not reverse through the positively focused native action.'
+
+phase='Remove and a deliberately focused keyboard Undo restore the middle record'
+front "$first" && links "$first" "$base" &&
+  chooser "$first" "$base" 4 && wait_for 8 shown_row "$first" "$base" 2 b &&
+  point "$first" "$found_x" "$found_y" && wait_for 8 edge "$first" "$((base + 146))" &&
+  read_selection "$first" "$base" "$fourth_paint" ||
+  fail 'The exact middle record did not become selected.'
+undo_middle_paint=$current_paint
+slot "$first" 195 "$base" 4 && wait_for 8 status "$first" "$base" undoremove &&
+  read_selection "$first" "$base" "$undo_middle_paint" && requests_are "$baseline" ||
+  fail 'Remove did not omit the selected middle record without fetching.'
+# Enter is sent only after native focus paint independently proves Undo, not Open.
+slot "$first" 80 "$base" 1 && key "$first" Tab && key "$first" Tab &&
+  wait_for 8 undo_focus "$first" "$base" && held_return "$first" &&
+  wait_for 8 status "$first" "$base" linkrestored &&
+  wait_for 8 same_selection "$first" "$base" "$undo_middle_paint" &&
+  requests_are "$baseline" ||
+  fail 'A deliberate focused Undo did not restore the original second link exactly once.'
+
+phase='physical Undo restores the first record and the status click is one-shot'
+chooser "$first" "$base" 4 && wait_for 8 shown_row "$first" "$base" 1 a &&
+  point "$first" "$found_x" "$found_y" &&
+  read_selection "$first" "$base" "$undo_middle_paint" ||
+  fail 'The exact first record did not become selected.'
+undo_first_paint=$current_paint
+slot "$first" 195 "$base" 4 && wait_for 8 status "$first" "$base" undoremove &&
+  point "$first" "$found_x" "$found_y" &&
+  wait_for 8 status "$first" "$base" linkrestored &&
+  slot "$first" 160 "$base" 2 && wait_for 8 status "$first" "$base" linkrestored &&
+  wait_for 8 same_selection "$first" "$base" "$undo_first_paint" &&
+  requests_are "$baseline" ||
+  fail 'The exact pointer undo was stale, repeated, or fetched.'
+
+phase='dismissal and scope switches revoke Undo; keep the independent owner unchanged'
+add "$first" "$base" "$root/temporary-close" && slot "$first" 195 "$base" 4 &&
+  wait_for 8 status "$first" "$base" undoremove &&
+  key "$first" Escape && wait_for 8 edge "$first" "$base" && links "$first" "$base" &&
+  wait_for 8 status "$first" "$base" clearedwhenthiswindowcloses &&
+  add "$first" "$base" "$root/temporary-scope" && slot "$first" 195 "$base" 4 &&
+  wait_for 8 status "$first" "$base" undoremove && switch_link_scope "$first" "$base" 46 &&
+  wait_for 8 status "$first" "$base" clearedwhenthiswindowcloses &&
+  switch_link_scope "$first" "$base" 138 &&
+  wait_for 8 status "$first" "$base" clearedwhenthiswindowcloses &&
+  chooser "$first" "$base" 4 && wait_for 8 shown_row "$first" "$base" 4 d &&
+  point "$first" "$found_x" "$found_y" && wait_for 8 same_selection "$first" "$base" "$fourth_paint" &&
+  key "$first" Escape && wait_for 8 edge "$first" "$base" &&
+  front "$other" && title "$other" 'Choice Second' &&
+  wait_for 8 status "$other" "$second_base" linkorderupdated && requests_are "$baseline" ||
+  fail 'An Undo offer crossed a dismissed shelf, scope, or independent window.'
 
 phase='sole exact explicit Open retains query and fragment'
 front "$first" && links "$first" "$base" &&
