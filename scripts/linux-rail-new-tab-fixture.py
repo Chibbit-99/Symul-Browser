@@ -47,13 +47,14 @@ document.addEventListener("keydown", e => {
         e.preventDefault(); document.title = "Repeat Page";
     }
     if (e.repeat) return;
-    if (e.key === "f") {
+    // Non-text controls never turn a typed draft character into a witness.
+    if (e.key === "F2") {
         e.preventDefault(); document.title = "Owned Page";
     }
     if (e.key === "k" && e.target === editor && editor.value === "keep my draft") {
         e.preventDefault(); document.title = "Draft Retained";
     }
-    if (e.key === "v") {
+    if (e.key === "F4") {
         e.preventDefault(); document.title = initial;
     }
 });
@@ -254,16 +255,23 @@ def exercise(binary, lib, home, frame, server):
         deliver(win, proc.pid, "click", 1)
         deliver(win, proc.pid, "type", "--clearmodifiers", "keep my draft")
 
-        PHASE = "held resize: authentic pointer down on the old footer"
+        PHASE = "held resize: qualify the old footer before sending Button1"
         hit = (126, 604)
         pointer(win, *hit)
-        assert footer(win) and exact(win, "Source Page") and traffic()
-        assert not pointer_mask(win, hit)
+        assert focused(win, proc.pid), "owned client lost foreground or native input focus"
+        assert frame.bounds(win) == (900, 620, 24), "wide native client geometry changed"
+        assert exact(win, "Source Page"), "the original Source Page title changed after draft entry"
+        assert rail_paint(win, 620), "the exact bottom rail/deck seam changed during footer hover"
+        label = text(frame.capture(win, 900, 75, 588, 102, 30))
+        assert label == "newtab", f"exact hovered footer caption not recognized: {label!r}"
+        traffic()
+        assert not pointer_mask(win, hit), "Button1 was already down at the old footer"
+        PHASE = "held resize: authentic pointer down on the qualified old footer"
         deliver(win, proc.pid, "mousedown", 1)
         # On failure, do not release onto an unqualified view. The outer
         # cleanup stops this owned browser and ends the isolated X session.
         try:
-            assert pointer_mask(win, hit)
+            assert pointer_mask(win, hit), "no physical Button1 down at the qualified old footer"
             PHASE = "held resize: short same-width geometry and foreground focus"
             resize(win, 900, 300)
             PHASE = "held resize: short source row and blank retired footer band"
@@ -290,9 +298,9 @@ def exercise(binary, lib, home, frame, server):
         PHASE = "hiding the focused footer returns input to the same live page"
         focus_footer(win, "Source Page")
         resize(win, 900, 300)
-        keys(win, "f")
+        keys(win, "F2")
         wait(lambda: exact(win, "Owned Page"))
-        keys(win, "v")
+        keys(win, "F4")
         wait(lambda: exact(win, "Source Page"))
         resize(win, 900, 620)
         wait(lambda: footer(win))
@@ -315,7 +323,7 @@ def exercise(binary, lib, home, frame, server):
         click()
         keys(win, "k")
         wait(lambda: exact(win, "Draft Retained"))
-        keys(win, "v")
+        keys(win, "F4")
         wait(lambda: exact(win, "Source Page"))
 
         PHASE = "calibrate trusted physical repeat in the owned fixture renderer"
@@ -326,7 +334,7 @@ def exercise(binary, lib, home, frame, server):
             wait(lambda: exact(win, "Repeat Page"))
         finally:
             xdo("keyup", "space")
-        keys(win, "v")
+        keys(win, "F4")
         wait(lambda: exact(win, "Source Page"))
 
         PHASE = "actual footer keyboard focus and one held Space creates one Start"
