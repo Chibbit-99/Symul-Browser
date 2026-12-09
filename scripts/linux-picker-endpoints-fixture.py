@@ -45,8 +45,9 @@ class Source(BaseHTTPRequestHandler):
             '<style>html,body{margin:0;width:100%;height:100%;background:#17ac79}</style>'
             '<body tabindex="0"><script nonce="JZOjo3oG8nTE">'
             'const title=document.title;document.addEventListener("keydown",e=>{'
-            'if(!e.isTrusted||e.repeat||e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||'
+            'if(!e.isTrusted||e.altKey||e.ctrlKey||e.shiftKey||e.metaKey||'
             'e.target!==document.body||document.activeElement!==document.body)return;'
+            'if(e.repeat){if(e.key==="Enter")document.title=title+" Repeat";return;}'
             'if(e.key==="b")document.title=title+" Body";'
             'if(e.key==="v")document.title=title;});</script>'
         ).encode("ascii")
@@ -291,6 +292,55 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             highlighted("Amber Signal", caption, row_top=base + 42)
             return base
 
+        if width == 320:
+            phase("calibrate real held Enter in the exact focused Fawn document")
+            compact_base = wait(lambda: exact_edge("Fawn", lambda y: y in (86, 87)))
+
+            def point(x, y):
+                deliver(xid, proc.pid, "mousemove", "--window", xid, x, y)
+                deliver(xid, proc.pid, "click", 1)
+
+            point(160, 470)
+            deliver(xid, proc.pid, "keydown", "--clearmodifiers", "Return")
+            try:
+                # Only a trusted repeated Enter reaching Fawn's focused body
+                # can change this title. Keep the same physical key held.
+                wait(lambda: exact_edge("Fawn Repeat", lambda y: y == compact_base))
+                phase("move the calibrated repeating Enter into the live Search field")
+                words = text_tokens(
+                    frame.capture(xid, width, 8, compact_base - 33, 204, 30),
+                    7,
+                    "[a-z0-9]+",
+                )
+                assert words == ["fawn", "repeat", "6", "tabs"], words
+                point(110, compact_base - 18)
+
+                def search_stays_open():
+                    if not exact_edge("Fawn Repeat", lambda y: y == compact_base + 44 + 32 * 6):
+                        return False
+                    # Native Search focus rings, not only the window's X focus.
+                    panel = frame.capture(xid, width, 8, compact_base + 2, 96, 38)
+                    return (any(all(px == FOCUS for px in row[10:88]) for row in panel[1:4])
+                            and any(all(px == FOCUS for px in row[10:88]) for row in panel[34:37]))
+
+                wait(search_stays_open)
+                stays(search_stays_open)
+                highlighted("Fawn Repeat", "Fawn Repeat", row_top=compact_base + 42 + 32 * 5)
+            finally:
+                # Release even on failure so the calibration never leaves X input held.
+                xdo("keyup", "Return")
+            phase("a released key followed by deliberate Enter selects the exact other page")
+            keys("Page_Up")
+            highlighted("Amber Signal", "Fawn Repeat", row_top=compact_base + 42)
+            keys("Return")
+            wait(lambda: exact_edge("Amber Signal", lambda y: y == compact_base))
+            keys("ctrl+6")
+            wait(lambda: exact_edge("Fawn Repeat", lambda y: y == compact_base))
+            point(160, 470)
+            keys("v")
+            wait(lambda: exact_edge("Fawn", lambda y: y == compact_base))
+            traffic()
+
         phase("Page Down outside Search does not switch tab")
         keys("Page_Down")
         stays(lambda: same_source("Fawn"))
@@ -501,7 +551,8 @@ def main(args):
                 frame.close()
         finally:
             H["close_child"](wm)
-    print("Native live Search endpoints: 320/900, caret, inert Page keys at 720x300, independent windows, no extra requests.")
+    print("Native live Search endpoints: 320/900, calibrated held Enter at 320, "
+          "caret, inert Page keys at 720x300, independent windows, no extra requests.")
 
 
 if __name__ == "__main__":
