@@ -1448,6 +1448,7 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
             };
             button
         };
+        paint_order_arrow(&control, earlier, driver.appearance);
         let name = CefString::from(name);
         control.set_accessible_name(Some(&name));
         control.set_tooltip_text(Some(&name));
@@ -1511,6 +1512,80 @@ fn start_choice(window: &Window, driver: &Rc<Driver>) {
     if still_current() && controls[selected].is_drawn() != 0 {
         controls[selected].request_focus();
     }
+}
+
+// A fixed, two-pixel stroke keeps the direction clear in the compact
+// native button without relying on the installed font's arrow metrics.
+const ORDER_ARROW_EDGE: usize = 12;
+const ORDER_ARROW_UP: [u16; ORDER_ARROW_EDGE] = [
+    0b000000000000,
+    0b000001100000,
+    0b000011110000,
+    0b000111111000,
+    0b001101101100,
+    0b011001100110,
+    0b000001100000,
+    0b000001100000,
+    0b000001100000,
+    0b000001100000,
+    0b000001100000,
+    0b000000000000,
+];
+
+fn order_arrow_bitmap(earlier: bool, color: u32, opacity: u8, scale: usize) -> Vec<u8> {
+    let edge = ORDER_ARROW_EDGE * scale;
+    let [_, red, green, blue] = color.to_be_bytes();
+    let mut pixels = Vec::with_capacity(edge * edge * 4);
+    for y in 0..edge {
+        let row = y / scale;
+        let mask = ORDER_ARROW_UP[if earlier {
+            row
+        } else {
+            ORDER_ARROW_EDGE - 1 - row
+        }];
+        for x in 0..edge {
+            let alpha = if mask & (1 << (x / scale)) != 0 {
+                opacity
+            } else {
+                0
+            };
+            pixels.extend_from_slice(&[red, green, blue, alpha]);
+        }
+    }
+    pixels
+}
+
+fn order_arrow_image(earlier: bool, color: u32, opacity: u8) -> Option<Image> {
+    let image = image_create()?;
+    for scale in [1, 2] {
+        let edge = (ORDER_ARROW_EDGE * scale) as i32;
+        if image.add_bitmap(
+            scale as f32,
+            edge,
+            edge,
+            ColorType::RGBA_8888,
+            AlphaType::POSTMULTIPLIED,
+            Some(&order_arrow_bitmap(earlier, color, opacity, scale)),
+        ) == 0
+        {
+            return None;
+        }
+    }
+    Some(image)
+}
+
+fn paint_order_arrow(button: &LabelButton, earlier: bool, appearance: ChromeAppearance) {
+    button.set_horizontal_alignment(HorizontalAlignment::CENTER);
+    let color = appearance.concept().text;
+    if let (Some(mut normal), Some(mut disabled)) = (
+        order_arrow_image(earlier, color, u8::MAX),
+        order_arrow_image(earlier, color, 145),
+    ) {
+        button.set_image(ButtonState::NORMAL, Some(&mut normal));
+        button.set_image(ButtonState::DISABLED, Some(&mut disabled));
+        button.set_text(Some(&CefString::from("")));
+    }
+    // On image creation failure, retain the normal native text fallback.
 }
 
 fn finish_choice(window: &Window, driver: &Driver) {
@@ -2869,6 +2944,41 @@ mod tests {
         assert!(links.choose_scope(true));
         links.remove();
         assert_eq!(active.resolve(&owner, &links, &chosen), None);
+    }
+
+    #[test]
+    fn chooser_arrow_masks_are_centered_mirrors_with_distinct_heads() {
+        for scale in [1, 2] {
+            let edge = ORDER_ARROW_EDGE * scale;
+            let up = order_arrow_bitmap(true, 0xff20_2124, u8::MAX, scale);
+            let down = order_arrow_bitmap(false, 0xff20_2124, u8::MAX, scale);
+            let dim = order_arrow_bitmap(false, 0xffe8_eaed, 145, scale);
+            assert_eq!(up.len(), edge * edge * 4);
+            for y in 0..edge {
+                for x in 0..edge {
+                    let index = (y * edge + x) * 4;
+                    let mirrored = ((edge - 1 - y) * edge + x) * 4;
+                    let across = (y * edge + edge - 1 - x) * 4;
+                    assert_eq!(up[index + 3], down[mirrored + 3]);
+                    assert_eq!(up[index + 3], up[across + 3]);
+                    assert_eq!(&dim[index..index + 3], &[0xe8, 0xea, 0xed]);
+                    assert_eq!(dim[index + 3], if down[index + 3] == 0 { 0 } else { 145 });
+                    if y < scale || y >= edge - scale || x < scale || x >= edge - scale {
+                        assert_eq!(up[index + 3], 0);
+                    }
+                }
+            }
+            let max_width = |rows: std::ops::Range<usize>| {
+                rows.map(|y| {
+                    (0..edge)
+                        .filter(|x| up[(y * edge + x) * 4 + 3] != 0)
+                        .count()
+                })
+                .max()
+                .unwrap()
+            };
+            assert!(max_width(0..edge / 2) > max_width(edge / 2..edge) + scale);
+        }
     }
 
     #[test]
