@@ -77,7 +77,7 @@ test, not as an implicit exception or global configuration change.
 ## Separate `.deb` candidate
 
 The existing source helper at
-`scripts/run-linux-preview.sh` blob `e5582ebcb7a97634532bdf4112ec344c11247f35`
+`scripts/run-linux-preview.sh` blob `53242674c7762ef16816d6823aba2795ce1f37f8`
 refuses root launch and deliberately requires the binary, selected CEF
 files, runtime and locales directories to be owned by the invoking user.
 That is correct for the portable archive and incompatible with a root-owned
