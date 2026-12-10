@@ -184,31 +184,68 @@ impl AddressSuggestions {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MatchRank {
+    ExactAddress,
+    ExactTitle,
+    Terms,
+}
+
 /// Case-insensitive literal terms; every term must occur in the title or the
-/// address. The active tab and address-less placeholders never match.
+/// address. Prefer byte-exact displayed addresses, then case-folded exact
+/// titles, and retain strip order within each rank.
+/// The active tab and address-less placeholders never match.
 fn matching_rows(raw: &str, active: Option<TabId>, tabs: &[OpenTab<'_>]) -> Vec<OpenTabSuggestion> {
     if raw.len() > MAX_QUERY_BYTES {
         return Vec::new();
     }
-    let normalized = raw.to_lowercase();
+    let typed = raw.trim();
+    let normalized = typed.to_lowercase();
     let terms: Vec<_> = normalized.split_whitespace().collect();
     if terms.is_empty() {
         return Vec::new();
     }
-    tabs.iter()
-        .filter(|tab| Some(tab.id) != active && !tab.address.trim().is_empty())
-        .filter(|tab| {
-            let title = tab.title.to_lowercase();
-            let address = tab.address.to_lowercase();
-            terms
-                .iter()
-                .all(|term| title.contains(term) || address.contains(term))
-        })
-        .take(MAX_ROWS)
-        .map(|tab| OpenTabSuggestion {
-            id: tab.id,
-            title: tab.title.to_owned(),
-            address: tab.address.to_owned(),
-        })
+    let mut ranked = Vec::with_capacity(MAX_ROWS);
+    for tab in tabs {
+        if Some(tab.id) == active || tab.address.trim().is_empty() {
+            continue;
+        }
+        let title = tab.title.trim().to_lowercase();
+        let shown_address = tab.address.trim();
+        let address = shown_address.to_lowercase();
+        let rank = if shown_address == typed {
+            MatchRank::ExactAddress
+        } else if title == normalized {
+            MatchRank::ExactTitle
+        } else if terms
+            .iter()
+            .all(|term| title.contains(term) || address.contains(term))
+        {
+            MatchRank::Terms
+        } else {
+            continue;
+        };
+        // Keep this bounded even if the caller offers more tabs than the
+        // native strip, and append among equal ranks rather than reordering.
+        let index = ranked.partition_point(|(previous, _)| *previous <= rank);
+        if index == MAX_ROWS {
+            continue;
+        }
+        ranked.insert(
+            index,
+            (
+                rank,
+                OpenTabSuggestion {
+                    id: tab.id,
+                    title: tab.title.to_owned(),
+                    address: tab.address.to_owned(),
+                },
+            ),
+        );
+        ranked.truncate(MAX_ROWS);
+    }
+    ranked
+        .into_iter()
+        .map(|(_, suggestion)| suggestion)
         .collect()
 }
