@@ -8,7 +8,7 @@ use std::{
 
 use cef::*;
 use symul_chrome::{
-    ActivePinPlan, Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove,
+    ActivePinPlan, BlankTabPlacement, Chrome, FocusRequest, SwitcherKey, Tab, TabId, TabMove,
     address_suggestions::OpenTab,
 };
 use symul_portable::calculator::Calculation;
@@ -16,7 +16,7 @@ use symul_portable::calculator::Calculation;
 use super::{
     APP_NAME, PageClient, PageViewStyle,
     address_suggestions::{Key as SuggestionKey, Outcome as SuggestionOutcome, SuggestionList},
-    app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget},
+    app_menu::{self, Action as MenuAction, AppMenu, TabOrderTarget, TabPlacementTarget},
     appearance::ChromeAppearance,
     blocked_attachment::{self, BlockedAttachment},
     bookmark_startup::BookmarkPreview,
@@ -292,6 +292,7 @@ pub(super) struct ToolbarReceipt {
 pub(super) struct Tabs {
     window_owner: OnceCell<Rc<WindowOwner>>,
     appearance: Cell<ChromeAppearance>,
+    blank_tab_placement: Cell<BlankTabPlacement>,
     model: RefCell<Chrome>,
     picker: RefCell<Option<Picker>>,
     concept_titlebar: RefCell<Option<Titlebar>>,
@@ -565,6 +566,7 @@ impl Tabs {
         if let Some(menu) = self.menu() {
             menu.sync_home_settings(window);
             menu.sync_new_tab_page(window);
+            menu.sync_tab_placement(window);
         }
         let Some(services) = self.toolbar_services() else {
             return;
@@ -734,7 +736,12 @@ impl Tabs {
                     .get()
                     .and_then(|owner| owner.new_tab_page(window))
                     .unwrap_or_default();
-                let _ = self.open(window, page.address());
+                self.dismiss_menu(window);
+                let _ = self.open_with_blank_placement(
+                    window,
+                    page.address(),
+                    self.blank_tab_placement.get(),
+                );
                 true
             }
             CLOSE_TAB => {
@@ -1805,6 +1812,47 @@ impl Tabs {
         }
     }
 
+    pub(super) fn tab_placement_source(&self, window: &Window) -> Option<TabPlacementTarget> {
+        let (receipt, _) = self.toolbar_live(window)?;
+        Some((receipt, self.blank_tab_placement.get()))
+    }
+
+    pub(super) fn queue_tab_placement(
+        self: &Rc<Self>,
+        window: &Window,
+        source: &Button,
+        expected: TabPlacementTarget,
+    ) {
+        let Some(menu) = self.menu() else { return };
+        if self.tab_placement_source(window) != Some(expected)
+            || !menu.claim_tab_placement(window, source, expected)
+        {
+            return;
+        }
+        let mut task = FinishTabPlacement::new(Rc::downgrade(self), source.clone(), expected);
+        if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+            menu.finish_tab_placement_claim(window, source, expected);
+        }
+    }
+
+    fn finish_tab_placement(&self, source: &Button, expected: TabPlacementTarget) {
+        let Some(window) = source.window() else {
+            return;
+        };
+        let Some(menu) = self.menu() else { return };
+        if !menu.finish_tab_placement_claim(&window, source, expected)
+            || self.tab_placement_source(&window) != Some(expected)
+            || !menu.close(&window, true)
+            || menu.is_open()
+            || !app_menu::tab_placement_fits(&window)
+            || window.is_active() == 0
+            || self.tab_placement_source(&window) != Some(expected)
+        {
+            return;
+        }
+        self.blank_tab_placement.set(expected.1.toggle());
+    }
+
     pub(super) fn home_settings_source(&self, window: &Window) -> Option<(ToolbarReceipt, u64)> {
         let (receipt, _) = self.toolbar_live(window)?;
         let generation = self.link_generation.get();
@@ -2005,6 +2053,15 @@ impl Tabs {
     }
 
     fn open_after_menu_closed(self: &Rc<Self>, window: &Window, address: &str) -> Option<()> {
+        self.open_with_blank_placement(window, address, BlankTabPlacement::End)
+    }
+
+    fn open_with_blank_placement(
+        self: &Rc<Self>,
+        window: &Window,
+        address: &str,
+        placement: BlankTabPlacement,
+    ) -> Option<()> {
         if !self.can_open_tab() {
             return None;
         }
@@ -2016,10 +2073,39 @@ impl Tabs {
         if owner.is_none() && !cfg!(test) {
             return None;
         }
-        let id = self.model.borrow_mut().open_tab("")?;
+        let (id, insert_child, prior) = if placement == BlankTabPlacement::BesideActive {
+            // The model and compact native strip must agree before inserting
+            // their new label. Never attach the BrowserView a second time.
+            let (receipt, _) = self.toolbar_live(window)?;
+            let mut model = self.model.try_borrow_mut().ok()?;
+            let total = model.view(u32::MAX).tab_count;
+            if self.views.try_borrow().ok()?.len() != total
+                || strip.child_view_count() != total + FIXED_STRIP_CONTROLS
+                || model.view(u32::MAX).active != Some(receipt.tab)
+            {
+                return None;
+            }
+            let (id, index) = model.open_blank_tab(placement)?;
+            // The live view limit above bounds this position to the small
+            // native strip; no external index reaches CEF.
+            (
+                id,
+                Some((index + FIXED_STRIP_CONTROLS) as i32),
+                Some(receipt.tab),
+            )
+        } else {
+            (self.model.borrow_mut().open_tab("")?, None, None)
+        };
+        let discard = || {
+            let mut model = self.model.borrow_mut();
+            model.close_tab(id);
+            if let Some(prior) = prior {
+                model.activate_tab(prior);
+            }
+        };
         let ticket = if let Some(owner) = owner {
             let Some(ticket) = owner.reserve_browser(window) else {
-                self.model.borrow_mut().close_tab(id);
+                discard();
                 return None;
             };
             Some(ticket)
@@ -2049,11 +2135,28 @@ impl Tabs {
             if let (Some(owner), Some(ticket)) = (owner, ticket) {
                 owner.abort_browser(ticket);
             }
-            self.model.borrow_mut().close_tab(id);
+            discard();
             return None;
         };
         self.dismiss_shelf(window);
         self.dismiss_find(window);
+        if let Some(position) = insert_child {
+            let mut chip = View::from(&button);
+            strip.add_child_view_at(Some(&mut chip), position);
+            if !chip_at(&strip, position, &mut chip) {
+                if chip
+                    .parent_view()
+                    .is_some_and(|mut parent| strip.is_same(Some(&mut parent)) != 0)
+                {
+                    strip.remove_child_view(Some(&mut chip));
+                }
+                if let (Some(owner), Some(ticket)) = (owner, ticket) {
+                    owner.abort_browser(ticket);
+                }
+                discard();
+                return None;
+            }
+        }
         self.views.borrow_mut().push(LiveView {
             id,
             button: button.clone(),
@@ -2061,7 +2164,9 @@ impl Tabs {
             site_receipt: SiteReceipt::default(),
             ticket,
         });
-        strip.add_child_view(Some(&mut View::from(&button)));
+        if insert_child.is_none() {
+            strip.add_child_view(Some(&mut View::from(&button)));
+        }
         content_deck::mount(&deck, &deck_layout, &view);
         if let (Some(owner), Some(ticket)) = (owner, ticket) {
             // The pinned Alloy Views adapter creates and sends OnAfterCreated
@@ -2089,7 +2194,7 @@ impl Tabs {
                     window_lifetime_host::inconsistent("uncreated browser view did not detach");
                 }
                 owner.abort_browser(ticket);
-                self.model.borrow_mut().close_tab(id);
+                discard();
                 return None;
             }
         }
@@ -4300,6 +4405,24 @@ wrap_task! {
                 && let Some(tabs) = self.tabs.upgrade()
             {
                 tabs.finish_new_tab_page(&self.source, self.expected);
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct FinishTabPlacement {
+        tabs: Weak<Tabs>,
+        source: Button,
+        expected: TabPlacementTarget,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if currently_on(ThreadId::UI) != 0
+                && let Some(tabs) = self.tabs.upgrade()
+            {
+                tabs.finish_tab_placement(&self.source, self.expected);
             }
         }
     }

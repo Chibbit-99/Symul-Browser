@@ -133,6 +133,23 @@ struct PendingInactiveTab {
     capacity: usize,
 }
 
+/// Where a deliberate blank tab enters this window's existing order.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum BlankTabPlacement {
+    #[default]
+    End,
+    BesideActive,
+}
+
+impl BlankTabPlacement {
+    pub fn toggle(self) -> Self {
+        match self {
+            Self::End => Self::BesideActive,
+            Self::BesideActive => Self::End,
+        }
+    }
+}
+
 /// A single window's tabs, in strip order.
 #[derive(Debug, Default)]
 pub struct Chrome {
@@ -182,7 +199,7 @@ impl Chrome {
             return None;
         }
         self.inactive_tab = None;
-        self.append_tab(reservation.id, String::new());
+        self.insert_tab(self.tabs.len(), reservation.id, String::new());
         self.advance_strip_revision();
         Some(reservation.id)
     }
@@ -221,17 +238,40 @@ impl Chrome {
         Some(id)
     }
 
-    fn append_tab(&mut self, id: TabId, title: String) {
-        self.tabs.push(Tab {
-            id,
-            title,
-            site_host: None,
-            pinned: false,
-        });
+    fn insert_tab(&mut self, index: usize, id: TabId, title: String) {
+        self.tabs.insert(
+            index,
+            Tab {
+                id,
+                title,
+                site_host: None,
+                pinned: false,
+            },
+        );
     }
 
     /// Open a tab without reusing the identity of a previously closed tab.
     pub fn open_tab(&mut self, title: &str) -> Option<TabId> {
+        self.open_tab_at(self.tabs.len(), title)
+    }
+
+    /// Open a new untitled tab and return its exact native strip index.
+    /// A pinned active tab inserts at the beginning of the unpinned suffix.
+    pub fn open_blank_tab(&mut self, placement: BlankTabPlacement) -> Option<(TabId, usize)> {
+        let index = match placement {
+            BlankTabPlacement::End => self.tabs.len(),
+            BlankTabPlacement::BesideActive => self
+                .active
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .map_or(self.tabs.len(), |active| {
+                    let pinned = self.tabs.iter().take_while(|tab| tab.pinned).count();
+                    (active + 1).max(pinned)
+                }),
+        };
+        self.open_tab_at(index, "").map(|id| (id, index))
+    }
+
+    fn open_tab_at(&mut self, index: usize, title: &str) -> Option<TabId> {
         if self
             .live_reservation()
             .is_some_and(|pending| self.tabs.len().saturating_add(1) >= pending.capacity)
@@ -239,7 +279,7 @@ impl Chrome {
             return None;
         }
         let id = self.issue_tab_id()?;
-        self.append_tab(id, title.trim().to_owned());
+        self.insert_tab(index, id, title.trim().to_owned());
         self.active = Some(id);
         self.switcher = None;
         self.request_address_focus();
@@ -750,6 +790,65 @@ mod reorder_tests {
             .iter()
             .map(|tab| tab.id())
             .collect()
+    }
+
+    #[test]
+    fn blank_placement_keeps_the_pinned_prefix_and_unselected_identities() {
+        let mut window = Chrome::default();
+        let alpha = window.open_tab("Alpha").unwrap();
+        let beta = window.open_tab("Beta").unwrap();
+        let gamma = window.open_tab("Gamma").unwrap();
+        let owner = NonZeroU64::new(9).unwrap();
+        for pinned in [beta, gamma] {
+            assert!(window.activate_tab(pinned));
+            let plan = window.plan_active_pin(owner, true).unwrap().unwrap();
+            assert!(window.commit_active_pin(owner, &plan));
+        }
+        assert!(window.activate_tab(beta));
+        let (blank, at) = window
+            .open_blank_tab(BlankTabPlacement::BesideActive)
+            .unwrap();
+        assert_eq!(at, 2);
+        let projected = window.view(u32::MAX);
+        assert_eq!(projected.active, Some(blank));
+        assert_eq!(
+            projected
+                .visible_tabs
+                .iter()
+                .map(Tab::id)
+                .collect::<Vec<_>>(),
+            [beta, gamma, blank, alpha]
+        );
+        assert!(!projected.visible_tabs[2].pinned);
+        assert_eq!(window.take_focus_request(), Some(FocusRequest::Address));
+        let (next, at) = window
+            .open_blank_tab(BlankTabPlacement::BesideActive)
+            .unwrap();
+        assert_eq!(at, 3);
+        assert_eq!(window.view(u32::MAX).visible_tabs[3].id(), next);
+
+        // Explicit URL/reopen callers still use open_tab and append.
+        assert!(window.activate_tab(beta));
+        let url = window.open_tab("Url").unwrap();
+        assert_eq!(window.view(u32::MAX).visible_tabs.last().unwrap().id(), url);
+    }
+
+    #[test]
+    fn default_blank_tab_appends_and_respects_a_held_capacity_slot() {
+        let mut window = Chrome::default();
+        let (first, at) = window
+            .open_blank_tab(BlankTabPlacement::BesideActive)
+            .unwrap();
+        assert_eq!(at, 0);
+        let tail = window.open_tab("Tail").unwrap();
+        assert!(window.activate_tab(first));
+        let reserved = window.reserve_inactive_tab(3).unwrap();
+        assert_eq!(window.open_blank_tab(BlankTabPlacement::BesideActive), None);
+        assert!(window.abort_inactive_tab(&reserved));
+        let (blank, at) = window.open_blank_tab(BlankTabPlacement::default()).unwrap();
+        assert_eq!(at, 2);
+        assert_eq!(window.view(u32::MAX).visible_tabs[1].id(), tail);
+        assert_eq!(window.view(u32::MAX).visible_tabs[2].id(), blank);
     }
 
     #[test]

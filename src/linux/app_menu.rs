@@ -7,7 +7,7 @@ use std::{
 
 use cef::*;
 use symul::launch::NewTabPage;
-use symul_chrome::{TabId, TabMove};
+use symul_chrome::{BlankTabPlacement, TabId, TabMove};
 
 #[cfg(target_os = "linux")]
 use super::bookmark_save_panel::{Action as BookmarkCreateAction, SavePanel};
@@ -57,12 +57,26 @@ const TAB_ORDER_WIDTH: i32 = 112;
 const TAB_ORDER_CLIENT_MIN: i32 = 560;
 const NEW_TAB_PAGE_WIDTH: i32 = 152;
 const NEW_TAB_PAGE_MIN: i32 = 850;
+const TAB_PLACEMENT_WIDTH: i32 = 148;
+const TAB_PLACEMENT_MIN: i32 = 1040;
 
 pub(super) fn new_tab_page_fits(window: &Window) -> bool {
     window.client_area_bounds_in_screen().width >= NEW_TAB_PAGE_MIN
 }
 
 pub(super) type NewTabPageTarget = (super::tabs::ToolbarReceipt, NewTabPage);
+pub(super) type TabPlacementTarget = (super::tabs::ToolbarReceipt, BlankTabPlacement);
+
+pub(super) fn tab_placement_fits(window: &Window) -> bool {
+    window.client_area_bounds_in_screen().width >= TAB_PLACEMENT_MIN
+}
+
+#[derive(Clone)]
+struct TabPlacementControl {
+    view: LabelButton,
+    target: TabPlacementTarget,
+    queued: Rc<Cell<bool>>,
+}
 
 #[derive(Clone)]
 struct NewTabPageControl {
@@ -147,6 +161,8 @@ pub(super) struct AppMenu {
     new_window: LabelButton,
     new_tab_page: Rc<RefCell<Option<NewTabPageControl>>>,
     new_tab_page_suspended: Rc<Cell<bool>>,
+    tab_placement: Rc<RefCell<Option<TabPlacementControl>>>,
+    tab_placement_suspended: Rc<Cell<bool>>,
     about: AboutDisclosure,
     home_settings: home_settings::HomeSettings,
     keyboard_help: keyboard_help::KeyboardHelp,
@@ -392,6 +408,8 @@ impl AppMenu {
             new_window,
             new_tab_page: Rc::new(RefCell::new(None)),
             new_tab_page_suspended: Rc::new(Cell::new(false)),
+            tab_placement: Rc::new(RefCell::new(None)),
+            tab_placement_suspended: Rc::new(Cell::new(false)),
             about,
             home_settings,
             keyboard_help,
@@ -455,6 +473,7 @@ impl AppMenu {
 
     pub(super) fn open(&self, window: &Window, can_open_tab: bool, can_open_window: bool) {
         self.new_tab_page_suspended.set(false);
+        self.tab_placement_suspended.set(false);
         self.items[0].set_enabled(i32::from(can_open_tab));
         self.new_window.set_enabled(i32::from(can_open_window));
         let hint = if can_open_window {
@@ -486,6 +505,7 @@ impl AppMenu {
         self.sync_tab_order(window);
         self.home_settings.sync_trigger(window);
         self.sync_new_tab_page(window);
+        self.sync_tab_placement(window);
         self.sync_focus_timer(window);
         self.sync_bookmark_preview(window);
         #[cfg(target_os = "linux")]
@@ -535,6 +555,8 @@ impl AppMenu {
         // and can reenter Views. Neither stale callback may keep its authority.
         self.new_tab_page_suspended.set(true);
         let new_tab = self.new_tab_page.borrow_mut().take();
+        self.tab_placement_suspended.set(true);
+        self.revoke_tab_placement();
         self.home_settings.reset(window);
         if let Some(control) = new_tab {
             self.retire_new_tab_page_control(control);
@@ -549,6 +571,8 @@ impl AppMenu {
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         self.keyboard_help.hide();
+        self.tab_placement_suspended.set(true);
+        self.revoke_tab_placement();
         self.revoke_new_tab_page();
         self.home_settings.reset(window);
         let from_about_toolbar = self.about_toolbar_origin.replace(false);
@@ -763,6 +787,164 @@ impl AppMenu {
     ) -> bool {
         self.owned_new_tab_page(window, source, expected)
             .is_some_and(|current| current.queued.get())
+    }
+
+    fn tab_placement_target(&self, window: &Window) -> Option<TabPlacementTarget> {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || !self.is_open()
+            || !tab_placement_fits(window)
+            || self.tab_placement_suspended.get()
+            || self.home_settings.draft_open()
+            || !self
+                .panel
+                .window()
+                .is_some_and(|actual| actual.is_same(Some(&mut View::from(window))) != 0)
+        {
+            return None;
+        }
+        self.tabs.upgrade()?.tab_placement_source(window)
+    }
+
+    pub(super) fn sync_tab_placement(&self, window: &Window) {
+        let target = self.tab_placement_target(window);
+        let current = self.tab_placement.borrow().clone();
+        if match (&current, target) {
+            (None, None) => true,
+            (Some(current), Some(target)) => {
+                current.target == target
+                    && current.view.is_valid() != 0
+                    && current.view.is_enabled() != 0
+                    && current
+                        .view
+                        .parent_view()
+                        .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+            }
+            _ => false,
+        } {
+            return;
+        }
+        let had_focus = current
+            .as_ref()
+            .is_some_and(|current| current.view.is_valid() != 0 && current.view.has_focus() != 0);
+        // Never transfer a held keyboard or pointer press to a different setting.
+        self.revoke_tab_placement();
+        let Some(target) = target else {
+            if window.is_valid() != 0 && window.is_closed() == 0 {
+                window.layout();
+                if had_focus && self.is_open() && window.is_active() != 0 {
+                    self.focus_trigger();
+                }
+            }
+            return;
+        };
+        let mut delegate = TabPlacementButton::new(self.tabs.clone(), target);
+        let (label, action) = match target.1 {
+            BlankTabPlacement::End => (
+                "Blank tabs: End",
+                "Blank tabs open at the end. Switch to beside the active tab in this window.",
+            ),
+            BlankTabPlacement::BesideActive => (
+                "Blank tabs: Beside",
+                "Blank tabs open beside the active tab. Switch to the end in this window.",
+            ),
+        };
+        let Some(view) = label_button_create(Some(&mut delegate), Some(&CefString::from(label)))
+        else {
+            return;
+        };
+        let action = CefString::from(action);
+        view.set_accessible_name(Some(&action));
+        view.set_tooltip_text(Some(&action));
+        view.set_focusable(1);
+        view.set_enabled(0);
+        self.appearance.apply_tab(&view, false);
+        if self.tab_placement_target(window) != Some(target)
+            || self.tab_placement.borrow().is_some()
+        {
+            return;
+        }
+        self.tab_placement.replace(Some(TabPlacementControl {
+            view: view.clone(),
+            target,
+            queued: Rc::new(Cell::new(false)),
+        }));
+        self.rows[0].add_child_view(Some(&mut View::from(&view)));
+        let exact = self
+            .tab_placement
+            .borrow()
+            .as_ref()
+            .is_some_and(|current| current.view.is_same(Some(&mut View::from(&view))) != 0);
+        if exact {
+            if self.tab_placement_target(window) == Some(target)
+                && view
+                    .parent_view()
+                    .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+            {
+                view.set_enabled(1);
+                window.layout();
+            } else {
+                self.revoke_tab_placement();
+            }
+        }
+    }
+
+    fn revoke_tab_placement(&self) {
+        let current = self.tab_placement.borrow_mut().take();
+        if let Some(current) = current.filter(|current| current.view.is_valid() != 0) {
+            current.view.set_enabled(0);
+            current.view.set_visible(0);
+            if current
+                .view
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+            {
+                self.rows[0].remove_child_view(Some(&mut View::from(&current.view)));
+            }
+        }
+    }
+
+    fn owned_tab_placement(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: TabPlacementTarget,
+    ) -> Option<TabPlacementControl> {
+        if self.tab_placement_target(window) != Some(expected)
+            || source.is_valid() == 0
+            || source.is_enabled() == 0
+            || source.is_drawn() == 0
+            || !source
+                .parent_view()
+                .is_some_and(|mut parent| self.rows[0].is_same(Some(&mut parent)) != 0)
+        {
+            return None;
+        }
+        let current = self.tab_placement.try_borrow().ok()?.as_ref()?.clone();
+        (current.target == expected && current.view.is_same(Some(&mut View::from(source))) != 0)
+            .then_some(current)
+    }
+
+    pub(super) fn claim_tab_placement(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: TabPlacementTarget,
+    ) -> bool {
+        self.owned_tab_placement(window, source, expected)
+            .is_some_and(|current| !current.queued.replace(true))
+    }
+
+    pub(super) fn finish_tab_placement_claim(
+        &self,
+        window: &Window,
+        source: &Button,
+        expected: TabPlacementTarget,
+    ) -> bool {
+        self.owned_tab_placement(window, source, expected)
+            .is_some_and(|current| current.queued.replace(false))
     }
 
     fn attach_open_page_copy(&self, window: &Window) {
@@ -1328,6 +1510,32 @@ wrap_button_delegate! {
             {
                 // The task may remove the originating button, never this callback.
                 tabs.queue_new_tab_page(&window, button, self.target);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct TabPlacementButton {
+        tabs: Weak<Tabs>,
+        target: TabPlacementTarget,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: TAB_PLACEMENT_WIDTH, height: BUTTON_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            if let Some((tabs, button)) = self.tabs.upgrade().zip(button)
+                && let Some(window) = button.window()
+            {
+                tabs.queue_tab_placement(&window, button, self.target);
             }
         }
     }
