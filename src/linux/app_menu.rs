@@ -861,7 +861,8 @@ impl AppMenu {
         view.set_focusable(1);
         view.set_enabled(0);
         self.appearance.apply_tab(&view, false);
-        if self.tab_placement_target(window) != Some(target) || self.tab_placement.borrow().is_some()
+        if self.tab_placement_target(window) != Some(target)
+            || self.tab_placement.borrow().is_some()
         {
             return;
         }

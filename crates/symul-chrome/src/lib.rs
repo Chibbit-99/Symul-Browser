@@ -260,14 +260,13 @@ impl Chrome {
     pub fn open_blank_tab(&mut self, placement: BlankTabPlacement) -> Option<(TabId, usize)> {
         let index = match placement {
             BlankTabPlacement::End => self.tabs.len(),
-            BlankTabPlacement::BesideActive => {
-                self.active
-                    .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
-                    .map_or(self.tabs.len(), |active| {
-                        let pinned = self.tabs.iter().take_while(|tab| tab.pinned).count();
-                        (active + 1).max(pinned)
-                    })
-            }
+            BlankTabPlacement::BesideActive => self
+                .active
+                .and_then(|id| self.tabs.iter().position(|tab| tab.id == id))
+                .map_or(self.tabs.len(), |active| {
+                    let pinned = self.tabs.iter().take_while(|tab| tab.pinned).count();
+                    (active + 1).max(pinned)
+                }),
         };
         self.open_tab_at(index, "").map(|id| (id, index))
     }
@@ -813,7 +812,11 @@ mod reorder_tests {
         let projected = window.view(u32::MAX);
         assert_eq!(projected.active, Some(blank));
         assert_eq!(
-            projected.visible_tabs.iter().map(Tab::id).collect::<Vec<_>>(),
+            projected
+                .visible_tabs
+                .iter()
+                .map(Tab::id)
+                .collect::<Vec<_>>(),
             [beta, gamma, blank, alpha]
         );
         assert!(!projected.visible_tabs[2].pinned);

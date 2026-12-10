@@ -1822,7 +1822,9 @@ impl Tabs {
     }
 
     fn finish_tab_placement(&self, source: &Button, expected: TabPlacementTarget) {
-        let Some(window) = source.window() else { return };
+        let Some(window) = source.window() else {
+            return;
+        };
         let Some(menu) = self.menu() else { return };
         if !menu.finish_tab_placement_claim(&window, source, expected)
             || self.tab_placement_source(&window) != Some(expected)
