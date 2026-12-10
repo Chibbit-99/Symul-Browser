@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from queue import Queue
 import signal
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -79,17 +80,96 @@ def browser_window(exe, env):
     return None
 
 
+def transitions(root, first, candidate, env):
+    launcher = [str(root / "symul-launcher"), "--installed"]
+    selection = root / "installed-selection"
+    before = selection.read_text()
+    original_profile = root / "profiles" / before.splitlines()[0].split()[1]
+    marker = original_profile / "fixture-profile-data"
+    marker.write_text("earlier profile")
+    log = (root / "transitions.log").open("w+")
+
+    def session(command, build):
+        proc = subprocess.Popen(launcher + command, env=env, stdout=log, stderr=log)
+        try:
+            _, window = wait_for(lambda: browser_window(root / "versions" / build / "symul", env),
+                                 "trial or recovery window")
+            wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
+            run(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers", "ctrl+shift+w"], env)
+            assert proc.wait(timeout=30) == 0, f"{command} failed"
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            log.flush()
+            log.seek(0)
+            print(log.read(), end="")
+
+    # The real compiled A browser cannot authenticate a different build ID.
+    foreign = "0" * 40
+    versions = root / "versions"
+    foreign_path = versions / foreign
+    shutil.copytree(versions / first, foreign_path, copy_function=os.link)
+    mismatch = subprocess.run(launcher + ["trial", foreign], env=env, text=True, capture_output=True)
+    assert mismatch.returncode != 0 and "wrong readiness report" in mismatch.stderr, mismatch.stderr
+    assert selection.read_text() == before
+    shutil.rmtree(foreign_path)
+
+    # Interrupt B immediately after its executable starts, before CEF can report.
+    interrupted = subprocess.Popen(launcher + ["trial", candidate], env=env, stdout=log, stderr=log)
+    target = versions / candidate / "symul"
+    try:
+        limit = time.monotonic() + 20
+        while time.monotonic() < limit:
+            children = installed_pids(target)
+            if children:
+                os.kill(children[0][0], signal.SIGSTOP)
+                break
+            assert interrupted.poll() is None
+            time.sleep(0.005)
+        else:
+            raise AssertionError("No real candidate process to interrupt")
+        assert selection.read_text() == before
+    finally:
+        interrupted.kill()
+        interrupted.wait()
+    wait_for(lambda: not installed_pids(target), "interrupted browser termination")
+
+    session(["trial", candidate], candidate)
+    newer_profile = root / "profiles" / selection.read_text().splitlines()[0].split()[1]
+    assert newer_profile != original_profile
+    assert (newer_profile / marker.name).read_text() == "earlier profile"
+    (newer_profile / marker.name).write_text("newer data")
+    refused = subprocess.run(launcher + ["rollback"], env=env, text=True, capture_output=True)
+    assert refused.returncode != 0 and "--restore-profile-copy" in refused.stderr
+    session(["rollback", "--restore-profile-copy"], first)
+    recovered = root / "profiles" / selection.read_text().splitlines()[0].split()[1]
+    assert len({recovered, newer_profile, original_profile}) == 3
+    assert (recovered / marker.name).read_text() == "earlier profile"
+    assert (newer_profile / marker.name).read_text() == "newer data"
+    print("Real candidate rejected on mismatched identity, interrupted, activated, and explicitly rolled back with both profiles retained.", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--assets", type=Path, required=True)
     parser.add_argument("--commit", required=True)
     parser.add_argument("--scratch-parent", type=Path, default=Path.home())
+    parser.add_argument("--candidate-assets", type=Path)
+    parser.add_argument("--candidate-commit")
     args = parser.parse_args()
     assert os.getuid() != 0
+    assert bool(args.candidate_assets) == bool(args.candidate_commit)
     source = args.assets.resolve(strict=True)
-    sums = dict(line.split("  ", 1)[::-1] for line in (source / "SHA256SUMS").read_text().splitlines())
-    (archive,) = source.glob("*.tar.gz")
     requests = Queue()
+
+    def install(assets, commit, env):
+        sums = dict(line.split("  ", 1)[::-1] for line in (assets / "SHA256SUMS").read_text().splitlines())
+        (archive,) = assets.glob("*.tar.gz")
+        print(run([str(assets / "install.sh"), "install", "--archive", str(archive),
+                   "--sha256", sums[archive.name], "--source-commit", commit,
+                   "--launcher", str(assets / "symul-launcher"), "--launcher-sha256", sums["symul-launcher"],
+                   "--scratch-parent", str(args.scratch_parent.resolve())], env), flush=True)
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -121,9 +201,7 @@ def main():
             "XDG_CACHE_HOME": str(base / "cache"),
         }
         installer = str(source / "install.sh")
-        print(run([installer, "install", "--archive", str(archive), "--sha256", sums[archive.name],
-                   "--source-commit", args.commit, "--launcher", str(source / "symul-launcher"),
-                   "--launcher-sha256", sums["symul-launcher"], "--scratch-parent", str(args.scratch_parent.resolve())], env))
+        install(source, args.commit, env)
         desktop = base / "data/applications" / (BROWSER_CLASS + ".desktop")
         root = base / "data/symul"
         app = root / "versions" / args.commit / "symul"
@@ -166,6 +244,9 @@ def main():
                 run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
+            if args.candidate_assets:
+                install(args.candidate_assets.resolve(), args.candidate_commit, env)
+                transitions(root, args.commit, args.candidate_commit, env)
             print(run([installer, "uninstall"], env))
             assert not app.exists() and not desktop.exists()
             assert any((root / "profiles").glob("profile-*/Default"))

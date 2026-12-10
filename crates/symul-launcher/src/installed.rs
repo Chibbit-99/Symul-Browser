@@ -114,7 +114,11 @@ fn lock(path: &Path) -> io::Result<File> {
         .share_mode(0)
         .custom_flags(0x0020_0000)
         .open(&lock)?;
-    platform::plain_file(&lock)?;
+    use std::os::windows::fs::MetadataExt;
+    let metadata = handle.metadata()?;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 {
+        return Err(io::Error::other("Unexpected launcher lock file"));
+    }
     Ok(handle)
 }
 
@@ -285,7 +289,7 @@ fn launch(
     #[cfg(target_os = "linux")]
     configure_linux(&mut command, &bundle)?;
     command
-        .current_dir(&bundle)
+        .current_dir(bundle)
         .env("SYMUL_PROFILE_DIR", &profile)
         .stdin(Stdio::null());
     receiver.configure(&mut command);
@@ -366,11 +370,25 @@ fn configure_linux(command: &mut Command, bundle: &Path) -> io::Result<()> {
         }
     }
     command
-        .current_dir(&bundle)
+        .current_dir(bundle)
         .env("PATH", "/usr/bin:/bin")
         .env("LD_LIBRARY_PATH", &cef)
         .env("LD_PRELOAD", &library)
         .env("SYMUL_CEF_RESOURCES", &cef)
         .process_group(0);
+    use rustix::process::{Signal, getpid, getppid, set_parent_process_death_signal};
+    let launcher_pid = getpid();
+    // Only async-signal-safe syscalls execute here, between fork and exec.
+    unsafe {
+        command.pre_exec(move || {
+            set_parent_process_death_signal(Some(Signal::KILL))?;
+            if getppid() != Some(launcher_pid) {
+                return Err(io::Error::from_raw_os_error(
+                    rustix::io::Errno::SRCH.raw_os_error(),
+                ));
+            }
+            Ok(())
+        });
+    }
     Ok(())
 }

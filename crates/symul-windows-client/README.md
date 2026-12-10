@@ -1,12 +1,13 @@
 # Windows x64 client candidate
 
-The private client DLL reuses the Windows Views diagnostic and the shared
+The candidate client DLL reuses the Windows Views diagnostic and the shared
 Symul window ownership and CEF shutdown logic. `RunWinMain` is the entry
 from the pinned CEF Release bootstrap. It admits the fixed app-local layout
 and pinned bundled runtime before calling CEF. It forwards the bootstrap's
-sandbox object to both dispatch and initialization. A normal launch uses
-`%LOCALAPPDATA%\Symul\profile`; the loopback first-boot fixture uses a fresh
-profile. This candidate still requires native Windows verification.
+sandbox object to both dispatch and initialization. The installed launcher selects a profile generation under
+`%LOCALAPPDATA%\Symul\profiles` and authenticates the browser's readiness
+over its per-launch named pipe. A direct diagnostic launch has a separate
+default profile and the loopback first-boot fixture uses a fresh profile. This candidate still requires native Windows verification.
 
 ## Build and stage privately
 
@@ -20,7 +21,7 @@ browser launch, after tool and artifact intake and signature verification.
 
 From the repository root, stage the SDK with
 `python scripts/stage-windows-cef-sdk.py <fresh-absolute-directory>`. Set
-`CEF_PATH` to that directory. Set `SYMUL_WINDOWS_PUBLISHER_SHA1` to the
+`CEF_PATH` to that directory and `SYMUL_BUILD_COMMIT` to the exact source commit. Set `SYMUL_WINDOWS_PUBLISHER_SHA1` to the
 independently recorded uppercase fingerprint of the approved test certificate
 and `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS` to
 `-C target-feature=+crt-static`. Build from the developer shell:
