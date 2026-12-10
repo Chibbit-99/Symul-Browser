@@ -19,6 +19,11 @@ const NEXT: i32 = 825;
 const STATUS: i32 = 826;
 const GROUP_MODE: i32 = 827;
 const CLEAR_FILTER: i32 = 828;
+const ORDER: i32 = 829;
+const ORDER_WIDTH: i32 = 100;
+// Keep the entire existing 320px filter row budget, including Clear, plus
+// the optional native order control and the extra 6px inter-control gap.
+const ORDER_MIN_WIDTH: i32 = 320 + ORDER_WIDTH + 6;
 const GROUP_ROWS: [i32; PAGE_ROWS] = [830, 831, 832];
 const KEY_ESCAPE: i32 = 27;
 const KEY_ENTER: i32 = 13;
@@ -47,6 +52,7 @@ struct Controls {
     filter_row: Panel,
     input: Textfield,
     clear_filter: LabelButton,
+    order: LabelButton,
     done: LabelButton,
     previous: LabelButton,
     next: LabelButton,
@@ -77,11 +83,28 @@ impl Mode {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum RowOrder {
+    #[default]
+    Newest,
+    Oldest,
+}
+
+impl RowOrder {
+    fn action_label(self) -> &'static str {
+        match self {
+            Self::Newest => "Oldest first",
+            Self::Oldest => "Newest first",
+        }
+    }
+}
+
 struct Session {
     snapshot: Option<Snapshot>,
     query: Option<String>,
     page: usize,
     mode: Mode,
+    order: RowOrder,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -155,6 +178,37 @@ impl Session {
         match (&self.snapshot, &self.mode) {
             (Some(_), Mode::Site { host, .. }) => Some(host),
             _ => None,
+        }
+    }
+
+    fn can_sort(&self) -> bool {
+        matches!(self.mode, Mode::Chronological)
+            && self
+                .snapshot
+                .as_ref()
+                .zip(self.query.as_deref())
+                .and_then(|(snapshot, query)| snapshot.filter(query).ok())
+                .is_some_and(|rows| rows.len() >= 2)
+    }
+
+    fn toggle_order(&mut self) -> bool {
+        if !self.can_sort() {
+            return false;
+        }
+        self.order = match self.order {
+            RowOrder::Newest => RowOrder::Oldest,
+            RowOrder::Oldest => RowOrder::Newest,
+        };
+        self.page = 0;
+        true
+    }
+
+    fn restore_compact_order(&mut self) {
+        if self.order == RowOrder::Oldest {
+            self.order = RowOrder::Newest;
+            if matches!(self.mode, Mode::Chronological) {
+                self.page = 0;
+            }
         }
     }
 
@@ -255,6 +309,9 @@ impl Projection {
                 can_next: session.page + 1 < pages,
             };
         }
+        if matches!(session.mode, Mode::Chronological) && session.order == RowOrder::Oldest {
+            matches.reverse();
+        }
         let count = matches.len();
         let pages = count.div_ceil(PAGE_ROWS);
         session.page = session.page.min(pages - 1);
@@ -307,7 +364,9 @@ impl HistoryPanel {
             restore_menu_focus: Box::new(restore_menu_focus),
         });
         let weak = Rc::downgrade(&driver);
-        let (panel, _) = container(false, 2, 8)?;
+        let mut resize = HistoryOrderLayout::new(weak.clone());
+        let panel = panel_create(Some(&mut resize))?;
+        panel.set_to_box_layout(Some(&history_layout(false, 2, 8)))?;
         panel.set_id(PANEL);
         panel.set_visible(0);
         let (header, header_layout) = container(true, 6, 0)?;
@@ -336,6 +395,10 @@ impl HistoryPanel {
         clear_filter.set_visible(0);
         add_flex(&filter_row, &filter_layout, View::from(&input));
         filter_row.add_child_view(Some(&mut View::from(&clear_filter)));
+        let order = button(&weak, Command::ToggleOrder, ORDER, "Oldest first", ORDER_WIDTH)?;
+        order.set_enabled(0);
+        order.set_visible(0);
+        filter_row.add_child_view(Some(&mut View::from(&order)));
         panel.add_child_view(Some(&mut View::from(&filter_row)));
 
         let rows = [
@@ -379,6 +442,7 @@ impl HistoryPanel {
                 filter_row,
                 input,
                 clear_filter,
+                order,
                 done,
                 previous,
                 next,
@@ -460,6 +524,7 @@ impl HistoryPanel {
             query: Some(String::new()),
             page: 0,
             mode: Mode::Chronological,
+            order: RowOrder::default(),
         });
         drop(state);
         self.driver.scrub_input(ui);
@@ -499,9 +564,8 @@ impl HistoryPanel {
     }
 }
 
-fn container(horizontal: bool, gap: i32, inset: i32) -> Option<(Panel, BoxLayout)> {
-    let panel = panel_create(None)?;
-    let layout = panel.set_to_box_layout(Some(&BoxLayoutSettings {
+fn history_layout(horizontal: bool, gap: i32, inset: i32) -> BoxLayoutSettings {
+    BoxLayoutSettings {
         horizontal: i32::from(horizontal),
         between_child_spacing: gap,
         inside_border_insets: Insets {
@@ -511,8 +575,17 @@ fn container(horizontal: bool, gap: i32, inset: i32) -> Option<(Panel, BoxLayout
         },
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..BoxLayoutSettings::default()
-    }))?;
+    }
+}
+
+fn container(horizontal: bool, gap: i32, inset: i32) -> Option<(Panel, BoxLayout)> {
+    let panel = panel_create(None)?;
+    let layout = panel.set_to_box_layout(Some(&history_layout(horizontal, gap, inset)))?;
     Some((panel, layout))
+}
+
+fn order_fits(window: &Window) -> bool {
+    window.client_area_bounds_in_screen().width >= ORDER_MIN_WIDTH
 }
 
 fn add_flex(panel: &Panel, layout: &BoxLayout, mut view: View) {
@@ -568,13 +641,17 @@ fn set_heading(label: &LabelButton, site: Option<&str>) {
 
 impl Driver {
     fn refresh(&self, ui: &Controls) -> bool {
-        let (projection, site_heading, mode_label, has_sites, can_clear_filter) = {
+        let order_fits = ui.panel.window().is_some_and(|window| order_fits(&window));
+        let (projection, site_heading, mode_label, has_sites, can_clear_filter, order_action) = {
             let Ok(mut state) = self.session.try_borrow_mut() else {
                 return false;
             };
             let Some(session) = state.as_mut() else {
                 return false;
             };
+            if !order_fits {
+                session.restore_compact_order();
+            }
             let has_sites = session
                 .snapshot
                 .as_ref()
@@ -586,6 +663,7 @@ impl Driver {
                 session.mode.label(),
                 has_sites,
                 session.can_clear_filter(),
+                (order_fits && session.can_sort()).then_some(session.order.action_label()),
             )
         };
         set_heading(&ui.heading, site_heading.as_deref());
@@ -599,6 +677,15 @@ impl Driver {
         let can_clear = i32::from(projection.can_filter && can_clear_filter);
         ui.clear_filter.set_enabled(can_clear);
         ui.clear_filter.set_visible(can_clear);
+        let show_order = i32::from(order_action.is_some());
+        if show_order == 0 && ui.order.has_focus() != 0 && projection.can_filter {
+            // A resize can retire the focused control; restore the exact
+            // panel editor before hiding it, never the page or address bar.
+            ui.input.request_focus();
+        }
+        set_label(&ui.order, order_action.unwrap_or_default());
+        ui.order.set_enabled(show_order);
+        ui.order.set_visible(show_order);
         for (label, value) in ui.rows.iter().zip(projection.rows) {
             set_label(label, value.as_deref().unwrap_or_default());
             label.set_visible(i32::from(value.is_some()));
@@ -649,6 +736,9 @@ impl Driver {
         self.scrub_input(ui);
         set_heading(&ui.heading, None);
         set_label(&ui.status, "");
+        set_label(&ui.order, "");
+        ui.order.set_enabled(0);
+        ui.order.set_visible(0);
         for label in ui.rows.iter().chain(&ui.groups) {
             set_label(label, "");
             label.set_tooltip_text(None);
@@ -764,6 +854,7 @@ impl Driver {
             Command::Display => return,
             Command::Done => &ui.done,
             Command::ClearFilter => &ui.clear_filter,
+            Command::ToggleOrder => &ui.order,
             Command::Previous => &ui.previous,
             Command::Next => &ui.next,
             Command::GroupMode => &ui.group_mode,
@@ -784,6 +875,23 @@ impl Driver {
         }
         if command == Command::ClearFilter {
             self.clear_filter(ui, &window);
+            return;
+        }
+        if command == Command::ToggleOrder {
+            if order_fits(&window)
+                && self
+                    .session
+                    .try_borrow_mut()
+                    .ok()
+                    .and_then(|mut state| state.as_mut().map(Session::toggle_order))
+                    == Some(true)
+            {
+                if self.refresh(ui) {
+                    window.layout();
+                } else {
+                    self.dismiss(false);
+                }
+            }
             return;
         }
         if matches!(command, Command::GroupMode | Command::GroupRow(_)) {
@@ -927,6 +1035,7 @@ impl Driver {
         let inside = self.live_controls().is_some_and(|(ui, _)| {
             ui.input.has_focus() != 0
                 || ui.clear_filter.has_focus() != 0
+                || (ui.order.has_focus() != 0 && ui.order.is_drawn() != 0)
                 || ui.done.has_focus() != 0
                 || ui.previous.has_focus() != 0
                 || ui.next.has_focus() != 0
@@ -954,6 +1063,7 @@ enum Command {
     Display,
     Done,
     ClearFilter,
+    ToggleOrder,
     Previous,
     Next,
     GroupMode,
@@ -1083,6 +1193,65 @@ wrap_textfield_delegate! {
     }
 }
 
+wrap_panel_delegate! {
+    struct HistoryOrderLayout {
+        driver: Weak<Driver>,
+    }
+
+    impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, _bounds: Option<&Rect>) {
+            let (Some(driver), Some(view)) = (self.driver.upgrade(), view) else { return };
+            let Some((ui, window)) = driver.live_controls() else { return };
+            if !same(view, &View::from(&ui.panel)) {
+                return;
+            }
+            let changes_fit = driver
+                .session
+                .try_borrow()
+                .ok()
+                .and_then(|state| {
+                    let session = state.as_ref()?;
+                    let fits = order_fits(&window);
+                    Some(
+                        (fits && session.can_sort()) != (ui.order.is_visible() != 0)
+                            || (!fits && session.order == RowOrder::Oldest),
+                    )
+                })
+                .unwrap_or(false);
+            if changes_fit {
+                // The native layout callback must not alter its own view tree.
+                let mut task =
+                    RefreshHistoryOrder::new(Rc::downgrade(&driver), driver.epoch.get());
+                let _ = post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
+wrap_task! {
+    struct RefreshHistoryOrder {
+        driver: Weak<Driver>,
+        epoch: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(driver) = self.driver.upgrade() else { return };
+            if driver.epoch.get() != self.epoch {
+                return;
+            }
+            let Some((ui, window)) = driver.live_controls() else { return };
+            if driver.refresh(ui) {
+                window.layout();
+            } else {
+                driver.dismiss(false);
+            }
+        }
+    }
+}
+
 wrap_task! {
     struct VerifyFocus {
         driver: Weak<Driver>,
@@ -1116,7 +1285,42 @@ mod tests {
             query: Some(String::new()),
             page: 0,
             mode: Mode::Chronological,
+            order: RowOrder::default(),
         }
+    }
+
+    #[test]
+    fn reversing_visible_chronology_preserves_filter_and_restarts_paging() {
+        let mut state = session(&["Trail One", "Other", "Trail Three", "Trail Four", "Trail Five"]);
+        assert_eq!(state.edit_filter(Some("Trail".into())), FilterEdit::Changed);
+        state.page = 1;
+        assert!(state.toggle_order());
+        let oldest = Projection::for_session(&mut state);
+        assert_eq!(oldest.status, "4 matches · 1/2");
+        assert_eq!(oldest.rows[0].as_deref(), Some("local.test · Trail One"));
+        assert_eq!(oldest.rows[2].as_deref(), Some("local.test · Trail Four"));
+        state.page = 1;
+        let page_two = Projection::for_session(&mut state);
+        assert_eq!(page_two.rows[0].as_deref(), Some("local.test · Trail Five"));
+        state.toggle_group_mode();
+        assert!(!state.toggle_order());
+        assert_eq!(
+            Projection::for_session(&mut state).groups[0].as_deref(),
+            Some("local.test · 4 pages")
+        );
+        state.toggle_group_mode();
+        assert_eq!(
+            Projection::for_session(&mut state).rows[0].as_deref(),
+            Some("local.test · Trail One")
+        );
+        state.restore_compact_order();
+        assert_eq!(state.query.as_deref(), Some("Trail"));
+        assert_eq!(
+            Projection::for_session(&mut state).rows[0].as_deref(),
+            Some("local.test · Trail Five")
+        );
+        assert_eq!(state.edit_filter(Some("Other".into())), FilterEdit::Changed);
+        assert!(!state.toggle_order());
     }
 
     #[test]
@@ -1157,6 +1361,7 @@ mod tests {
             query: Some(String::new()),
             page: 0,
             mode: Mode::Sites,
+            order: RowOrder::default(),
         };
         let grouped = Projection::for_session(&mut state);
         assert_eq!(grouped.status, "Sites found: 2");
@@ -1201,6 +1406,7 @@ mod tests {
             query: Some(String::new()),
             page: 1,
             mode: Mode::Sites,
+            order: RowOrder::default(),
         };
         assert!(!state.choose_site(1));
         assert!(state.choose_site(0));
