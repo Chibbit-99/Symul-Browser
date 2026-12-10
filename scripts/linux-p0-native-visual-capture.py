@@ -27,9 +27,9 @@ PINS = {
 }
 WIDTH, HEIGHT = 1920, 1152
 NEUTRAL = 0x181818
-WIDE_NAME = "symul-wide-dark-1920x1152.png"
-COMPACT_NAME = "symul-compact-dark-320x620.png"
-SEARCH_NAME = "symul-compact-search-dark-320x620.png"
+WIDE_NAME = "symul-current-wide-1920x1152.png"
+COMPACT_NAME = "symul-current-compact-320x620.png"
+SEARCH_NAME = "symul-current-compact-search-320x620.png"
 NAMES = (WIDE_NAME, COMPACT_NAME, SEARCH_NAME)
 COMPACT_WIDTH, COMPACT_HEIGHT = 320, 620
 HOOK = '        PHASE = f"{theme}: actual tab selection and physical owned Close"'
@@ -39,6 +39,11 @@ CLOSED = '            raise RuntimeError("owned browser did not close normally")
 TEXT = 0xE8EAED
 ACCENT = 0x8AB4F8
 MAX_ARTIFACT = 2 * 1024 * 1024
+# Same concept layout invariants as navigation.rs and toolbar_actions.rs.
+FIELD_LEFT = 8 + 4 * (32 + 4) + 12
+CAPSULE_RIGHT = WIDTH - 8 - 140 - 4 - 6
+STAR_LEFT = CAPSULE_RIGHT - 28
+NATIVE_WHITE = 0xFFFFFF
 
 
 def require(condition, label=None):
@@ -245,7 +250,42 @@ def exact_dark_title(frame, xid, top, expected):
     require(received == expected)
 
 
-def toolbar_actions(frame, xid):
+def editor_regions(source, xid):
+    # Probe the actual editor away from text and both sides of the join.
+    interior = [(x, y) for x in (448, 640, 960, 1280, 1536) for y in (50, 59, 68)]
+    join = [(x, y) for x in (STAR_LEFT - 4, STAR_LEFT - 1, STAR_LEFT, STAR_LEFT + 2,
+                           CAPSULE_RIGHT - 7) for y in (54, 65)]
+    return tuple(tuple(source.pixel(xid, WIDTH, x, y) for x, y in region)
+                 for region in (interior, join))
+
+
+def ink_over_white(pixel):
+    # Lower bound actual sampled contrast over the positively verified
+    # #fff field. Do not assume CEF emits Symul's contrasting icon ink.
+    def linear(value):
+        value = value / 255.0
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    luminance = sum(weight * linear((pixel >> shift) & 255)
+                    for weight, shift in ((0.2126, 16), (0.7152, 8), (0.0722, 0)))
+    return 1.05 / (luminance + 0.05) >= 4.5
+
+
+def white_bookmark(frame, xid):
+    # This glyph is inside the white cap (not dark-chrome light text).
+    # Retain the native star's hollow center and spread across both axes.
+    rows = frame.capture(xid, WIDTH, STAR_LEFT + 4, 47, 20, 24)
+    ink = [(x, y) for y, row in enumerate(rows) for x, pixel in enumerate(row)
+           if ink_over_white(pixel)]
+    require(12 <= len(ink) <= 100, "white bookmark cap has distinct 4.5:1 ink")
+    xs, ys = zip(*ink)
+    require(7 <= max(xs) - min(xs) + 1 <= 16 and 7 <= max(ys) - min(ys) + 1 <= 18
+            and 0 < min(xs) <= max(xs) < 19 and 0 < min(ys) <= max(ys) < 23,
+            "white bookmark has a contained native star footprint")
+    require(rows[12][10] == NATIVE_WHITE, "white bookmark center stays unfilled")
+
+
+def toolbar_actions(frame, xid, mixed):
     def strong_ink(center, label, minimum_width, minimum_height):
         # Isolate this physical slot. The exact shape is visually checked
         # before delivery; antialiased stroke pixels can vary across runners.
@@ -263,7 +303,10 @@ def toolbar_actions(frame, xid):
             raise RuntimeError(f"{label} icon bounds: {width}x{height}, {len(hits)} ink pixels")
 
     # The bookmark shape now belongs to the address capsule.
-    strong_ink(WIDTH - 172, "Bookmarks", 7, 7)
+    if mixed:
+        white_bookmark(frame, xid)
+    else:
+        strong_ink(WIDTH - 172, "Bookmarks", 7, 7)
     strong_ink(WIDTH - 132, "Extensions", 7, 7)
     strong_ink(WIDTH - 96, "Downloads", 7, 7)
     about = frame.capture(xid, WIDTH, 1844, 43, 32, 32)
@@ -320,7 +363,7 @@ def compact_label(source, xid, base, ordinal):
 
 
 def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
-            delivery, wait, xdo, folder, observations):
+            delivery, wait, xdo, folder, observations, compare_current):
     def phase(label, call):
         result = checked_visual(label, call)
         # Only static passed predicates. No pixels, XID, PID, environment,
@@ -437,12 +480,27 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
     # Every proof now inspects the same owned pixel buffer that may be written.
     # Ensure a dark editor with visible foreground, not just a dark page.
     fill = raster.pixel(xid, WIDTH, WIDTH // 2, 59)
-    phase("wide address field dark fill",
-          lambda: require(all(((fill >> shift) & 255) <= 72 for shift in (16, 8, 0))))
+    strict_dark = all(((fill >> shift) & 255) <= 72 for shift in (16, 8, 0))
+    mixed = compare_current and not strict_dark
     ink = raster.capture(xid, WIDTH, 172, 50, 205, 20)
-    phase("wide address readable light ink", lambda: require(sum(1 for row in ink for pixel in row
-                if all(((pixel >> shift) & 255) >= 170 for shift in (16, 8, 0))) >= 20))
-    phase("wide native toolbar glyphs", lambda: toolbar_actions(raster, xid))
+    if mixed:
+        # The old concept screenshot's launch override is NOT used. Admit
+        # only a consistent native white address paired with Symul's
+        # proven dark chrome. Unknown, mismatched, or low-contrast cases fail.
+        interior, join = editor_regions(raster, xid)
+        phase("native white editor and seamless white bookmark cap",
+              lambda: require(all(v == NATIVE_WHITE for v in interior + join)))
+        phase("native address ink contrasts at least 4.5:1 against white",
+              lambda: require(sum(ink_over_white(p) for row in ink for p in row) >= 20))
+    else:
+        # The default strict-dark verifier is unchanged. Explicit comparison
+        # mode never changes the strict result for a stock mixed editor.
+        phase("wide address field dark fill", lambda: require(strict_dark))
+        minimum = 190 if compare_current else 170
+        phase("wide address readable light ink", lambda: require(sum(1 for row in ink for pixel in row
+                    if all(((pixel >> shift) & 255) >= minimum for shift in (16, 8, 0))) >= 20))
+    observations["editor_palette"] = "mixed-native-light-address" if mixed else "native-dark-address"
+    phase("wide native toolbar glyphs", lambda: toolbar_actions(raster, xid, mixed))
     phase("wide rounded title card and count 2", lambda: title_card(raster, xid))
     phase("wide Alpha title", lambda: exact_dark_title(raster, xid, 91, ("alpha", "page")))
     phase("wide Beta title", lambda: exact_dark_title(raster, xid, 127, ("beta", "page")))
@@ -468,6 +526,12 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
         wait(lambda: resized(900, 620)
              and frame.ring(xid) not in (0, idle, 0x35363A))
         traffic()
+        if compare_current:
+            # Existing pinned omnibox witness reads the exact live edit at
+            # this size; the user-facing idle raster was sealed beforehand.
+            delivery(xid, proc.pid, "type", "--clearmodifiers", "Paint Draft")
+            wait(lambda: resized(900, 620) and frame.draft(xid))
+            traffic()
         keys("Escape")
         wait(lambda: resized(900, 620) and frame.ring(xid) == idle)
         traffic()
@@ -558,6 +622,9 @@ def extend_stock(stock):
 
 
 def main(args):
+    compare_current = len(args) == 4 and args[0] == "--compare-current"
+    if compare_current:
+        args = args[1:]
     require(len(args) == 3 and sys.flags.isolated and not sys.flags.optimize)
     binary, lib, output = (Path(item).resolve(strict=True) for item in args)
     require(output.is_dir() and output.stat().st_uid == os.geteuid()
@@ -572,7 +639,7 @@ def main(args):
         staged = Path(private)
 
         def capture_stage(*items):
-            return capture(*items, staged, observations)
+            return capture(*items, staged, observations, compare_current)
 
         harness = load(stock, "linux-rail-hover-fixture.py", CAPTURE=capture_stage,
                        BOOKMARK=DisposableBookmarks,
@@ -593,7 +660,11 @@ def main(args):
             require(source.is_file() and not source.is_symlink())
             os.link(source, output / name, follow_symlinks=False)
     require({file.name for file in output.iterdir()} == set(NAMES))
-    print("One owned dark client: 1920x1152 toolbar, 320x620 compact, focused two-tab Search.")
+    print("One owned dark-seeded client: 1920x1152 toolbar, 320x620 compact, focused two-tab Search.")
+    if compare_current:
+        print(f"CURRENT_NATIVE_EDITOR_PALETTE={observations['editor_palette']}")
+        if observations["editor_palette"] == "mixed-native-light-address":
+            print("STRICT_DARK_EDITOR_PARITY=failed-mixed-native-palette")
     print("Exact two-visit ledger, normal close, and unchanged synthetic bookmark source.")
     print(f"{observations['extents']}; all three PNGs are client-only.")
 
