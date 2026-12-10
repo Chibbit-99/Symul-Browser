@@ -381,7 +381,10 @@ mod tests {
             let ready = timer.view().receipt;
             let start = Duration::from_secs(11);
             let later = start + Duration::from_secs(10);
-            assert_eq!(timer.restart_paused(ready, start), Err(Rejection::NotPaused));
+            assert_eq!(
+                timer.restart_paused(ready, start),
+                Err(Rejection::NotPaused)
+            );
             match preset {
                 Some(preset) => timer.start_preset(ready, start, preset).unwrap(),
                 None => timer.start(ready, start).unwrap(),
