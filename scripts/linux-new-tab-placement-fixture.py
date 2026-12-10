@@ -116,7 +116,7 @@ def exercise(binary, lib, home, frame, server):
 
     def setting(win, caption):
         return (focused(win, proc.pid) and current_width(win) == WIDE
-                and text(frame.capture(win, WIDE, 845, BASE + 5, 138, 26)) == caption)
+                and text(frame.capture(win, WIDE, 836, BASE + 5, 144, 26)) == caption)
 
     def open_setting(win, context, caption):
         global PHASE
