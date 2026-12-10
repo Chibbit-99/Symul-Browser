@@ -172,6 +172,10 @@ print(label)
 PY
 }
 same_selection() { [[ "$(selection "$1" "$2")" == "$3" ]]; }
+stable_selection() {
+  # Do not accept a single frame from before a supposed no-op gesture.
+  for _ in 1 2 3; do same_selection "$@" || return 1; sleep 0.12; done
+}
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
@@ -205,6 +209,25 @@ slot "$first" 24 "$base" 3 && wait_for 8 words "$first" "$base" 3 '1 2' ||
 first_original=$(selection "$first" "$base")
 slot "$first" 288 "$base" 3 && wait_for 8 same_selection "$first" "$base" "$original" ||
   fail 'Could not return to the second row.'
+
+phase='physical Page Up and Down in the owned Session Links URL draft'
+# Use the exact second URL as an unsubmitted draft. Only a later explicit
+# Return may check it against the store, proving the full text and actual
+# editor focus survived keyboard paging in the native panel.
+slot "$first" 80 "$base" 1 && fill "$first" "$root/b?mark=second#section" &&
+  key "$first" Next && stable_selection "$first" "$base" "$original" &&
+  key "$first" Prior && wait_for 8 same_selection "$first" "$base" "$first_original" &&
+  key "$first" shift+Next && stable_selection "$first" "$base" "$first_original" &&
+  key "$first" Prior && stable_selection "$first" "$base" "$first_original" &&
+  key "$first" Next && wait_for 8 same_selection "$first" "$base" "$original" &&
+  wait_for 8 words "$first" "$base" 2 'link added' &&
+  requests_are "$baseline" ||
+  fail 'Physical paging changed focus, fetched, wrapped, or acted on a modified key.'
+key "$first" Return &&
+  wait_for 8 words "$first" "$base" 2 'link already added' &&
+  wait_for 8 same_selection "$first" "$base" "$original" &&
+  requests_are "$baseline" ||
+  fail 'Explicit Return did not receive the exact unchanged URL draft.'
 
 phase='draft is uncommitted; Escape and stale Apply click do nothing'
 slot "$first" 132 "$base" 4 && fill "$first" 'Draft notes' &&
@@ -242,8 +265,13 @@ slot "$first" 154 "$base" 0 && wait_for 8 words "$first" "$base" 2 'beta notes 1
   fail 'Chooser did not retain and display the selected name.'
 front "$other" && links "$other" "$second_base" &&
   wait_for 8 words "$other" "$second_base" 3 'no session links' &&
-  key "$other" Escape && requests_are "$baseline" ||
-  fail 'Name or destination leaked into the other owned window.'
+  slot "$other" 80 "$second_base" 1 && key "$other" Prior && key "$other" Next &&
+  wait_for 8 words "$other" "$second_base" 3 'no session links' &&
+  key "$other" Escape && wait_for 8 edge "$other" "$second_base" &&
+  key "$other" Prior && key "$other" Next &&
+  wait_for 8 edge "$other" "$second_base" && title "$other" 'Choice Second' &&
+  requests_are "$baseline" ||
+  fail 'Name, destination, or keyboard paging leaked into the other window or past Escape.'
 
 phase='only explicit Open visits the same original query and fragment'
 front "$first" && wait_for 8 words "$first" "$base" 3 'beta notes 127001' &&
@@ -258,3 +286,4 @@ wait "$browser"
 browser=''
 requests_are "$baseline"$'\n/b?mark=second'
 echo 'Session Link name at 320px: cancel, invalid input, scoped name, clear, exact original Open and window isolation.'
+echo 'Native Session Links Page keys kept the URL draft, stayed within the active list, and only explicit Open fetched.'
