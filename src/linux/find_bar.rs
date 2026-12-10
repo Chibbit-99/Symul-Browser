@@ -24,9 +24,13 @@ const PANEL_ID: i32 = 137;
 pub(super) const OPEN_FIND_CASE: i32 = 138;
 const CASE_BUTTON_ID: i32 = 139;
 const CLEAR_BUTTON_ID: i32 = 140;
+const UNDO_CLEAR_BUTTON_ID: i32 = 952;
 const CASE_WIDTH: i32 = 144;
 const OPTION_HEIGHT: i32 = 24;
 const CLEAR_WIDTH: i32 = 96;
+// 144 + 96 + 52 + two 6px gaps + two 8px insets = 320px.
+const UNDO_CLEAR_WIDTH: i32 = 52;
+const UNDO_CLEAR_MIN_WIDTH: i32 = CASE_WIDTH + CLEAR_WIDTH + UNDO_CLEAR_WIDTH + 12 + 16;
 const MAX_QUERY_CHARS: usize = 256;
 
 fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> Option<bool> {
@@ -185,6 +189,8 @@ struct Pending {
     text: String,
     mode: Mode,
     observed_id: Option<i32>,
+    // Hold replies until the restored text and focus reach the exact field.
+    undo_dispatch: Option<Rc<()>>,
 }
 
 #[derive(Debug)]
@@ -194,6 +200,8 @@ struct Session {
     mode: Mode,
     badge: Badge,
     pending: Option<Pending>,
+    // Only a deliberate Clear of an exact settled query may fill this slot.
+    cleared_query: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -220,6 +228,7 @@ impl FindState {
                 mode,
                 badge: Badge::Blank,
                 pending: None,
+                cleared_query: None,
             });
             return Ok(None);
         };
@@ -230,6 +239,7 @@ impl FindState {
             return Ok(None); // Repeating an explicit mode neither toggles it nor repeats Find.
         }
         session.mode = mode;
+        session.cleared_query = None;
         if session.desired.is_empty() || session.pending.is_some() {
             return Ok(None);
         }
@@ -296,6 +306,7 @@ impl FindState {
                 text: text.clone(),
                 mode: session.mode,
                 observed_id: None,
+                undo_dispatch: None,
             });
         }
         Command::Find {
@@ -311,6 +322,7 @@ impl FindState {
         if session.desired == text {
             return None;
         }
+        session.cleared_query = None;
         session.desired = text;
         let track = self.correlation.entry(browser).or_default();
         if session.desired.is_empty() {
@@ -337,7 +349,76 @@ impl FindState {
         if session.browser != browser || displayed.is_empty() || session.desired != displayed {
             return None;
         }
-        self.edit(browser, String::new())
+        let settled = session.pending.is_none() && matches!(session.badge, Badge::Matches { .. });
+        let command = self.edit(browser, String::new())?;
+        if settled {
+            self.session.as_mut()?.cleared_query = Some(displayed.to_owned());
+        }
+        Some(command)
+    }
+
+    fn undo_clear_visible(
+        &mut self,
+        browser: i32,
+        displayed: &str,
+    ) -> Option<(String, Command, Rc<()>)> {
+        if self
+            .correlation
+            .get(&browser)
+            .is_none_or(|track| track.unavailable)
+        {
+            return None;
+        }
+        let session = self.session.as_mut()?;
+        if session.browser != browser
+            || !displayed.is_empty()
+            || !session.desired.is_empty()
+            || session.pending.is_some()
+            || session.badge != Badge::Blank
+        {
+            return None;
+        }
+        let text = session.cleared_query.take()?;
+        let command = self.edit(browser, text.clone())?;
+        let pending = self.session.as_mut()?.pending.as_mut()?;
+        let token = Rc::new(());
+        pending.undo_dispatch = Some(Rc::clone(&token));
+        Some((text, command, token))
+    }
+
+    fn finish_undo_dispatch(
+        &mut self,
+        browser: i32,
+        text: &str,
+        token: &Rc<()>,
+        ready: bool,
+    ) -> bool {
+        let Some(session) = self.session.as_mut() else {
+            return false;
+        };
+        let Some(pending) = &mut session.pending else {
+            return false;
+        };
+        if session.browser != browser
+            || session.desired != text
+            || session.mode != pending.mode
+            || pending.text != text
+            || pending.observed_id.is_some()
+            || !pending
+                .undo_dispatch
+                .as_ref()
+                .is_some_and(|current| Rc::ptr_eq(current, token))
+        {
+            return false;
+        }
+        if ready {
+            pending.undo_dispatch = None;
+        } else {
+            // No Find was sent. Don't leave a phantom outstanding request.
+            session.pending = None;
+            session.badge = Badge::Blank;
+        }
+        ready
     }
 
     fn step_visible(&mut self, browser: i32, displayed: &str, forward: bool) -> Option<Command> {
@@ -369,6 +450,9 @@ impl FindState {
             return None;
         }
         let pending = session.pending.as_mut()?;
+        if pending.undo_dispatch.is_some() {
+            return None;
+        }
         if pending
             .observed_id
             .is_some_and(|observed| observed != identifier)
@@ -455,6 +539,16 @@ impl FindBar {
         clear.set_enabled(0);
         clear.set_focusable(1);
         options.add_child_view(Some(&mut View::from(&clear)));
+        let mut undo_delegate = FindOptionButton::new(Rc::downgrade(&state), UNDO_CLEAR_BUTTON_ID);
+        let undo = label_button_create(Some(&mut undo_delegate), Some(&CefString::from("Undo")))?;
+        let undo_name = CefString::from("Undo Clear Find query");
+        undo.set_id(UNDO_CLEAR_BUTTON_ID);
+        undo.set_accessible_name(Some(&undo_name));
+        undo.set_tooltip_text(Some(&undo_name));
+        undo.set_enabled(0);
+        undo.set_visible(0);
+        undo.set_focusable(1);
+        options.add_child_view(Some(&mut View::from(&undo)));
         panel.add_child_view(Some(&mut View::from(&options)));
 
         let search_row = panel_create(None)?;
@@ -706,16 +800,17 @@ fn show_case_option(button: &LabelButton, mode: Option<Mode>) {
 }
 
 fn sync_controls(window: &Window, state: &RefCell<FindState>) {
-    let ((label, accessible), step, mode, can_clear) = {
+    let ((label, accessible), step, mode, can_clear, can_undo) = {
         let state = state.borrow();
         state.session.as_ref().map_or_else(
-            || (Badge::Blank.captions(Mode::IgnoreCase), false, None, false),
+            || (Badge::Blank.captions(Mode::IgnoreCase), false, None, false, false),
             |session| {
                 (
                     session.badge.captions(session.mode),
                     session.badge.can_step(),
                     Some(session.mode),
                     !session.desired.is_empty(),
+                    session.cleared_query.is_some(),
                 )
             },
         )
@@ -745,6 +840,16 @@ fn sync_controls(window: &Window, state: &RefCell<FindState>) {
     for id in [PREVIOUS_ID, NEXT_ID] {
         if let Some(button) = window.view_for_id(id) {
             button.set_enabled(i32::from(step));
+        }
+    }
+    if let Some(button) = window.view_for_id(UNDO_CLEAR_BUTTON_ID) {
+        let enabled = i32::from(
+            can_undo && window.client_area_bounds_in_screen().width >= UNDO_CLEAR_MIN_WIDTH,
+        );
+        if button.is_visible() != enabled {
+            button.set_enabled(enabled);
+            button.set_visible(enabled);
+            window.layout();
         }
     }
 }
@@ -906,6 +1011,21 @@ fn option_owner(window: &Window, button: &Button, id: i32) -> Option<Browser> {
     (owner.is_same(Some(&mut View::from(window))) != 0).then_some(browser)
 }
 
+fn field_is_live(window: &Window, field: &Textfield) -> bool {
+    let view = View::from(field);
+    view.is_valid() != 0
+        && view.is_drawn() != 0
+        && view.is_enabled() != 0
+        && view
+            .parent_view()
+            .and_then(|parent| parent.parent_view())
+            .is_some_and(|mut parent| {
+                window
+                    .view_for_id(PANEL_ID)
+                    .is_some_and(|panel| panel.is_same(Some(&mut parent)) != 0)
+            })
+}
+
 fn clear_query(
     window: &Window,
     button: &Button,
@@ -913,21 +1033,7 @@ fn clear_query(
     field: &Textfield,
     state: &RefCell<FindState>,
 ) {
-    let field_is_live = || {
-        let view = View::from(field);
-        view.is_valid() != 0
-            && view.is_drawn() != 0
-            && view.is_enabled() != 0
-            && view
-                .parent_view()
-                .and_then(|parent| parent.parent_view())
-                .is_some_and(|mut parent| {
-                    window
-                        .view_for_id(PANEL_ID)
-                        .is_some_and(|panel| panel.is_same(Some(&mut parent)) != 0)
-                })
-    };
-    if !field_is_live() {
+    if !field_is_live(window, field) {
         return;
     }
     let displayed = CefString::from(&field.text()).to_string();
@@ -939,7 +1045,7 @@ fn clear_query(
     };
     dispatch(browser, Some(stop));
     let still_owned = || {
-        field_is_live()
+        field_is_live(window, field)
             && option_owner(window, button, CLEAR_BUTTON_ID)
                 .is_some_and(|mut current| browser.is_same(Some(&mut current)) != 0)
             && state.borrow().session.as_ref().is_some_and(|session| {
@@ -958,6 +1064,80 @@ fn clear_query(
     }
 }
 
+fn undo_clear_query(
+    window: &Window,
+    button: &Button,
+    browser: &Browser,
+    field: &Textfield,
+    state: &RefCell<FindState>,
+) {
+    if window.client_area_bounds_in_screen().width < UNDO_CLEAR_MIN_WIDTH
+        || !field_is_live(window, field)
+        || !option_owner(window, button, UNDO_CLEAR_BUTTON_ID)
+            .is_some_and(|mut current| browser.is_same(Some(&mut current)) != 0)
+    {
+        return;
+    }
+    let displayed = CefString::from(&field.text()).to_string();
+    let Some((restored, command, token)) = state
+        .borrow_mut()
+        .undo_clear_visible(browser.identifier(), &displayed)
+    else {
+        return;
+    };
+    let owns_field = || {
+        if window.is_valid() == 0
+            || window.is_closed() != 0
+            || window.is_active() == 0
+            || !field_is_live(window, field)
+            || window
+                .view_for_id(FIELD_ID)
+                .is_none_or(|mut current| field.is_same(Some(&mut current)) == 0)
+        {
+            return false;
+        }
+        let Some((view, mut current)) = active(window) else {
+            return false;
+        };
+        view.is_valid() != 0
+            && view.is_attached() != 0
+            && view.is_drawn() != 0
+            && current.is_valid() != 0
+            && browser.is_same(Some(&mut current)) != 0
+            && view
+                .window()
+                .is_some_and(|owner| owner.is_same(Some(&mut View::from(window))) != 0)
+    };
+    let ready = (|| {
+        if !owns_field() {
+            return false;
+        }
+        field.set_text(Some(&CefString::from(restored.as_str())));
+        if !owns_field() || CefString::from(&field.text()).to_string() != restored {
+            return false;
+        }
+        // Keep the editor focused before sync hides the single-use button.
+        field.request_focus();
+        sync_controls(window, state);
+        // The retired action is no longer authority.
+        owns_field()
+            && field.has_focus() != 0
+            && window
+                .focused_view()
+                .is_some_and(|mut current| field.is_same(Some(&mut current)) != 0)
+            && CefString::from(&field.text()).to_string() == restored
+    })();
+    let browser_id = browser.identifier();
+    let dispatch_owned = state
+        .borrow_mut()
+        .finish_undo_dispatch(browser_id, &restored, &token, ready);
+    if dispatch_owned {
+        dispatch(browser, Some(command));
+    } else if !ready && owns_field() {
+        sync_controls(window, state);
+    }
+}
+
 wrap_button_delegate! {
     struct FindOptionButton {
         state: Weak<RefCell<FindState>>,
@@ -967,10 +1147,10 @@ wrap_button_delegate! {
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size {
-                width: if self.id == CLEAR_BUTTON_ID {
-                    CLEAR_WIDTH
-                } else {
-                    CASE_WIDTH
+                width: match self.id {
+                    CLEAR_BUTTON_ID => CLEAR_WIDTH,
+                    UNDO_CLEAR_BUTTON_ID => UNDO_CLEAR_WIDTH,
+                    _ => CASE_WIDTH,
                 },
                 height: OPTION_HEIGHT,
             }
@@ -990,9 +1170,16 @@ wrap_button_delegate! {
             let (Some(browser), Some(field)) =
                 (option_owner(&window, button, self.id), input(&window))
             else { return };
-            if self.id == CLEAR_BUTTON_ID {
-                clear_query(&window, button, &browser, &field, &state);
-                return;
+            match self.id {
+                CLEAR_BUTTON_ID => {
+                    clear_query(&window, button, &browser, &field, &state);
+                    return;
+                }
+                UNDO_CLEAR_BUTTON_ID => {
+                    undo_clear_query(&window, button, &browser, &field, &state);
+                    return;
+                }
+                _ => {}
             }
             let Ok((mode, command)) = state.borrow_mut().toggle_mode(browser.identifier())
             else { return };
@@ -1230,6 +1417,93 @@ mod tests {
                 next: false,
             })
         );
+    }
+
+    fn settled_case() -> FindState {
+        let mut state = FindState::default();
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert!(state.edit(7, "É🎈".into()).is_some());
+        assert_eq!(state.result(7, 10, 1, 1, true), None);
+        assert_eq!(
+            badge(&state),
+            &Badge::Matches {
+                count: 1,
+                ordinal: Some(1),
+            }
+        );
+        state
+    }
+
+    #[test]
+    fn undo_clear_is_single_use_and_reissues_exact_settled_query_in_same_mode() {
+        let mut state = settled_case();
+        assert_eq!(state.clear_visible(7, "É🎈"), Some(Command::Stop));
+        assert_eq!(state.undo_clear_visible(8, ""), None);
+        assert_eq!(state.undo_clear_visible(7, "new draft"), None);
+        assert_eq!(state.result(7, 10, 3, 3, true), None);
+        assert_eq!(badge(&state), &Badge::Blank);
+        let (text, command, token) = state.undo_clear_visible(7, "").unwrap();
+        assert_eq!(text, "É🎈");
+        assert_eq!(
+            command,
+            Command::Find {
+                text: "É🎈".into(),
+                mode: Mode::MatchCase,
+                forward: true,
+                next: false,
+            }
+        );
+        assert_eq!(state.undo_clear_visible(7, ""), None);
+        assert_eq!(state.result(7, 11, 1, 1, true), None); // Not dispatched yet.
+        assert!(!state.finish_undo_dispatch(8, &text, &token, true));
+        assert!(!state.finish_undo_dispatch(7, "wrong text", &token, true));
+        assert!(!state.finish_undo_dispatch(7, &text, &Rc::new(()), true));
+        assert!(state.finish_undo_dispatch(7, &text, &token, true));
+        assert!(!state.finish_undo_dispatch(7, &text, &token, true));
+        assert_eq!(state.result(7, 10, 3, 3, true), None);
+        assert_eq!(badge(&state), &Badge::Pending);
+        assert_eq!(state.result(7, 11, 1, 1, true), None);
+        assert_eq!(
+            badge(&state),
+            &Badge::Matches {
+                count: 1,
+                ordinal: Some(1),
+            }
+        );
+    }
+
+    #[test]
+    fn undo_clear_does_not_survive_edit_mode_close_or_unsettled_queries() {
+        let mut typed = settled_case();
+        assert_eq!(typed.clear_visible(7, "É🎈"), Some(Command::Stop));
+        assert!(typed.edit(7, "replacement".into()).is_some());
+        assert_eq!(typed.edit(7, String::new()), Some(Command::Stop));
+        assert_eq!(typed.undo_clear_visible(7, ""), None);
+
+        let mut mode = settled_case();
+        assert_eq!(mode.clear_visible(7, "É🎈"), Some(Command::Stop));
+        assert_eq!(mode.open(7, Mode::IgnoreCase), Ok(None));
+        assert_eq!(mode.undo_clear_visible(7, ""), None);
+
+        let mut closed = settled_case();
+        assert_eq!(closed.clear_visible(7, "É🎈"), Some(Command::Stop));
+        assert_eq!(closed.close(), Some(7));
+        assert_eq!(closed.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(closed.undo_clear_visible(7, ""), None);
+
+        let mut abandoned = settled_case();
+        assert_eq!(abandoned.clear_visible(7, "É🎈"), Some(Command::Stop));
+        let (text, _, token) = abandoned.undo_clear_visible(7, "").unwrap();
+        assert!(!abandoned.finish_undo_dispatch(7, &text, &token, false));
+        assert!(!abandoned.finish_undo_dispatch(7, &text, &token, true));
+        assert_eq!(badge(&abandoned), &Badge::Blank);
+        assert!(abandoned.edit(7, "new query".into()).is_some());
+
+        let mut unsettled = FindState::default();
+        assert_eq!(unsettled.open(7, Mode::MatchCase), Ok(None));
+        assert!(unsettled.edit(7, "É🎈".into()).is_some());
+        assert_eq!(unsettled.clear_visible(7, "É🎈"), Some(Command::Stop));
+        assert_eq!(unsettled.undo_clear_visible(7, ""), None);
     }
 
     fn badge(state: &FindState) -> &Badge {

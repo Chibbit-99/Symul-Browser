@@ -195,7 +195,11 @@ import subprocess
 import sys
 
 xid, base, want = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-left, width = (158, 96) if want == "clearquery" else (8, 144)
+left, width = {
+    "clearquery": (158, 96),
+    "undo": (260, 52),
+    "undoabsent": (260, 52),
+}.get(want, (8, 144))
 top, height, zoom = base, 24, 4
 x = c.CDLL("libX11.so.6")
 ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
@@ -220,6 +224,17 @@ try:
 finally:
     x.XDestroyImage(result)
     x.XCloseDisplay(display)
+if want == "undoabsent":
+    # The hidden button must leave the stock option canvas, not an
+    # unreadable label or clipped hit area. Sample the exact interior.
+    def pixel(u, y):
+        index = 3 * (y * width * zoom * zoom + u * zoom)
+        return tuple(pixels[index:index+3])
+
+    colors = {pixel(u, y) for y in range(4, height-4) for u in range(4, width-4)}
+    if len(colors) != 1:
+        raise SystemExit("the Undo slot does not contain blank stock option paint")
+    raise SystemExit(0)
 ppm = f"P6\n{width*zoom} {height*zoom}\n255\n".encode("ascii") + pixels
 out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
                      input=ppm, capture_output=True, timeout=2, check=True)
@@ -233,7 +248,7 @@ if not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom for u,v,w,
     raise SystemExit("case label not completely inside its measured row")
 l, t = min(x[0] for x in boxes), min(x[1] for x in boxes)
 r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
-if want == "clearquery":
+if want in ("clearquery", "undo"):
     # Require distinct high-contrast ink and background in the actual label
     # crop, not just in the surrounding focus ring or the neighboring button.
     def linear(c):
@@ -250,7 +265,7 @@ if want == "clearquery":
     lower = luminance[len(luminance)//20]
     upper = luminance[(len(luminance)-1)*9//10]
     if (upper + 0.05) / (lower + 0.05) < 4.5:
-        raise SystemExit("visible Clear query label failed the 4.5:1 paint check")
+        raise SystemExit(f"visible {want} label failed the 4.5:1 paint check")
 print(left + (l+r)//(2*zoom), top + (t+b)//(2*zoom))
 PROBE
 }
@@ -266,6 +281,13 @@ clear_label() {
   [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   read -r clear_x clear_y <<<"$sample"
 }
+undo_label() {
+  local sample
+  sample=$(painted_option "$1" undo 2>"$scratch/label.log") || return 1
+  [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r undo_x undo_y <<<"$sample"
+}
+undo_absent() { painted_option "$1" undoabsent 2>"$scratch/label.log"; }
 click_case() {
   local width
   at "$1" && width=$(fixture_width "$1") || return 1
@@ -327,6 +349,7 @@ for width in 320 900; do
     wait_for 8 case_label "$first" on ||
     fail 'The physical case click did not retain the query and paint only the uppercase row.'
   opened_x=$click_case_x opened_y=$click_case_y
+  matched_case_status=$status
   phase="clear an exact owned query at ${width}px"
   wait_for 8 clear_label "$first" || fail 'The enabled Clear query caption was not readable.'
   if [[ "$width" == 320 ]]; then
@@ -338,8 +361,27 @@ for width in 320 900; do
   fresh_mask "$first" 0 && [[ "$status" == "$blank_case_status" ]] &&
     wait_for 8 case_label "$first" on && requests_are "$baseline" ||
     fail 'Clear did not restore the exact empty count, remove highlights and retain mode and layout.'
-  at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 2 ||
-    fail 'Typing immediately after Clear did not begin a fresh query in the same focused editor.'
+  phase="single-use physical Undo after Clear at ${width}px"
+  wait_for 8 undo_label "$first" || fail 'Missing the distinct readable Undo control.'
+  if [[ "$width" == 320 ]]; then
+    point "$first" "$clear_x" "$clear_y" && fresh_mask "$first" 0 &&
+      [[ "$status" == "$blank_case_status" ]] && wait_for 8 undo_label "$first" ||
+      fail 'The retired Clear position acted as Undo or changed the empty search.'
+    point "$first" "$undo_x" "$undo_y" || fail 'Could not click the painted Undo control.'
+  else
+    key "$first" shift+Tab && key "$first" space ||
+      fail 'Could not keyboard-activate the distinct Undo control from the input.'
+  fi
+  fresh_mask "$first" 2 && [[ "$status" == "$matched_case_status" ]] &&
+    wait_for 8 case_label "$first" on && wait_for 8 undo_absent "$first" &&
+    requests_are "$baseline" ||
+    fail 'Undo did not restore the exact original match and mode, or a second Undo remained.'
+  key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 0 &&
+    wait_for 8 undo_label "$first" ||
+    fail 'Undo did not restore focus to the editor or subsequent Clear failed.'
+  at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 2 &&
+    wait_for 8 undo_absent "$first" ||
+    fail 'New typing did not begin a fresh query in the same focused editor or retire Undo.'
   key "$first" shift+Tab && key "$first" shift+Tab && key "$first" space &&
     fresh_mask "$first" 7 &&
     wait_for 8 case_label "$first" off ||
@@ -358,14 +400,18 @@ open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
   fresh_mask "$first" 2 && wait_for 8 case_label "$first" on ||
   fail 'Could not arm the original case session for the handoff.'
 old_x=$click_case_x old_y=$click_case_y
+key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 0 &&
+  wait_for 8 undo_label "$first" || fail 'Could not prove Undo was armed before the tab handoff.'
 page_key "$first" ctrl+2 && wait_for 8 title "$first" 'Case Fixture B' &&
   wait_for 8 reverted "$first" && point "$first" "$old_x" "$old_y" &&
   wait_for 8 reverted "$first" && title "$first" 'Case Fixture B' ||
   fail 'Old case controls acted in the second tab.'
-open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
+open_find "$first" && wait_for 8 undo_absent "$first" &&
+  at "$first" && xdo type --clearmodifiers AMBER &&
   fresh_mask "$first" 7 && key "$first" Escape && wait_for 8 reverted "$first" ||
   fail 'The second tab inherited the original case mode or query.'
-resize "$other" 320 && open_find "$other" && at "$other" && xdo type --clearmodifiers AMBER &&
+resize "$other" 320 && open_find "$other" && wait_for 8 undo_absent "$other" &&
+  at "$other" && xdo type --clearmodifiers AMBER &&
   fresh_mask "$other" 7 && key "$other" Escape && wait_for 8 reverted "$other" ||
   fail 'The second window inherited the original case mode or query.'
 page_key "$first" ctrl+1 && wait_for 8 title "$first" 'Case Fixture A draft ready' &&
