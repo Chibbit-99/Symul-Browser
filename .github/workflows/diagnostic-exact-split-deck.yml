@@ -36,7 +36,7 @@ jobs:
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           sha256sum -- "$lib"
           result=0
-          for lane in legacy exact-deck exact-deck-boundary; do
+          for lane in legacy exact-deck exact-deck-boundary exact-deck-renderer; do
             args=()
             if [[ "$lane" != legacy ]]; then args=("$lane"); fi
             status=0

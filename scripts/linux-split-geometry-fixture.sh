@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isolated test binary with fixed synthetic views; no product split mode.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && ( "$3" == pointer || "$3" == exact-deck || "$3" == exact-deck-boundary ) ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
+[[ ( $# == 2 || ( $# == 3 && ( "$3" == pointer || "$3" == exact-deck || "$3" == exact-deck-boundary || "$3" == exact-deck-renderer ) ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
@@ -23,11 +23,13 @@ trap cleanup EXIT
 export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/window-manager.log" 2>&1 &
 wm_pid=$!
-python3 -u - "$scratch/fixture.port" >"$scratch/fixture.log" 2>&1 <<'PY' &
+python3 -u - "$scratch/fixture.port" "${3:-}" "$(dirname "$0")/linux-split-renderer-trace.js" >"$scratch/fixture.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
-
+TRACE = Path(sys.argv[3]).read_text(encoding="ascii") if sys.argv[2] == "exact-deck-renderer" else ""
+if "</script" in TRACE.lower():
+    raise ValueError("unexpected markup in synthetic trace")
 PAGES = {
     "/symul-split-fixture-a": ("Split Geometry A", "#1d7358"),
     "/symul-split-fixture-b": ("Split Geometry B", "#29689d"),
@@ -48,6 +50,7 @@ class Fixture(BaseHTTPRequestHandler):
             f'document.title={title!r}));addEventListener("keydown",e=>{{'
             f'if(e.isTrusted&&e.key==={key!r}&&!e.ctrlKey&&!e.shiftKey&&!e.altKey&&!e.metaKey)'
             f'document.getElementById("marker").style.backgroundColor={marker!r};}});</script>'
+            + (f'<script data-pane="{title[-1]}">{TRACE}</script>' if TRACE else "")
         ).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -71,7 +74,7 @@ mode_env=()
 case "${3:-}" in
   pointer) mode_env=(SYMUL_TEST_SPLIT_POINTER=1) ;;
   exact-deck) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=1) ;;
-  exact-deck-boundary) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=boundary) ;;
+  exact-deck-boundary|exact-deck-renderer) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=boundary) ;;
   "") ;;
   *) exit 2 ;;
 esac
@@ -138,6 +141,87 @@ gate_paint() {
   fi
 }
 fixture_lane="${3:-}"
+marker_probe="$(dirname "$0")/linux-split-focus-marker.py"
+trace_wait() {
+  local expected="$1" viewport="$2" client="$3" origin="$4" edge="$5"
+  local want_key="${6:-0}" receipt phase width
+  for _ in {1..40}; do
+    if receipt="$(python3 "$marker_probe" "$window" "$edge" renderer "$client" "$origin" 2>"$scratch/trace.log")"; then
+      read -r phase width trace_mask trace_bad trace_resizes trace_frames trace_keys <<< "$receipt"
+      if [[ "$phase" == "$expected" && "$width" == "$viewport" ]] &&
+         (( trace_frames > 0 && (trace_keys & want_key) == want_key )); then
+        return 0
+      fi
+    fi
+    sleep 0.15
+  done
+  printf 'Renderer receipt missing: phase=%s viewport=%s client=%s origin=%s key=%s\n' \
+    "$expected" "$viewport" "$client" "$origin" "$want_key" >&2
+  cat "$scratch/trace.log" >&2
+  return 1
+}
+trace_arm() {
+  local phase="$1" viewport="$2" client="$3" origin="$4" edge="$5" key="$6"
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool mousemove --window "$window" "$((origin + 180))" "$((edge + 140))" click 1
+  xdotool key --clearmodifiers "$key"
+  trace_wait "$phase" "$viewport" "$client" "$origin" "$edge"
+}
+trace_report() {
+  printf 'Split renderer receipt %s: widths-mask=%d first-unexpected-plus-one=%d resize-events=%d animation-frames=%d keys-mask=%d\n' \
+    "$1" "$trace_mask" "$trace_bad" "$trace_resizes" "$trace_frames" "$trace_keys"
+}
+trace_after_wm() {
+  local client="$1" edge="$2"
+  case "$gate_index" in
+    4)
+      trace_wait 21 487 "$client" 0 "$edge"
+      (( (trace_mask & 12) == 12 && trace_resizes > 0 ))
+      trace_report shrink-left-before-key
+      # B was the last real page to accept a trusted arm key at 488.
+      # No pointer input between WM resize and this fresh key.
+      xdotool key --clearmodifiers x
+      # Click the region that belonged to B when paired, now A.
+      xdotool mousemove --window "$window" 400 "$((edge + 140))" click 1
+      xdotool key --clearmodifiers y
+      trace_wait 21 487 "$client" 0 "$edge" 2
+      trace_report shrink-left-after-reacquire
+      ;;
+    5)
+      trace_wait 21 320 "$client" 0 "$edge"
+      (( (trace_mask & 28) == 28 ))
+      trace_report smaller-left
+      ;;
+    6)
+      trace_wait 21 240 "$client" 0 "$edge"
+      trace_report restore-left
+      trace_wait 22 240 "$client" 248 "$edge"
+      trace_report restore-formerly-focused-right
+      (( trace_keys == 0 ))
+      ;;
+  esac
+}
+trace_after_gates() {
+  local client="$1" edge="$2"
+  case "$gate_index" in
+    1)
+      trace_arm 11 496 "$client" 252 "$edge" m
+      trace_arm 12 496 "$client" 756 "$edge" m
+      ;;
+    2)
+      trace_wait 11 241 "$client" 0 "$edge"
+      (( (trace_mask & 3) == 3 && trace_resizes > 0 ))
+      trace_report calibrated-left
+      trace_wait 12 240 "$client" 249 "$edge"
+      (( (trace_mask & 5) == 5 && trace_resizes > 0 ))
+      trace_report calibrated-right
+      ;;
+    3)
+      trace_arm 21 240 "$client" 0 "$edge" v
+      trace_arm 22 240 "$client" 248 "$edge" v
+      ;;
+  esac
+}
 gate_index=0
 apply_gate() {
   local width="$1" left="$2" right="$3" client measured="" edge="" marker="" paired=false
@@ -156,7 +240,8 @@ apply_gate() {
     sleep 0.15
   done
   [[ "$edge" =~ ^[0-9]+$ ]] || { cat "$scratch/paint.log" >&2; return 1; }
-  if [[ "${fixture_lane:-}" == exact-deck-boundary ]] && (( gate_index >= 4 && gate_index <= 6 )); then
+  if [[ "$fixture_lane" == exact-deck-boundary || "$fixture_lane" == exact-deck-renderer ]] &&
+     (( gate_index >= 4 && gate_index <= 6 )); then
     if (( right > 0 )); then paired=true; fi
     marker="Split boundary settled before Apply: width=$width paired=$paired early below-gate layouts="
     for _ in {1..40}; do
@@ -167,12 +252,20 @@ apply_gate() {
     gate_paint "$width" "$left" "$right"
     count_fixture_requests
     printf 'Exact owner painted %spx before Apply; ledger unchanged.\n' "$width"
+    if [[ "$fixture_lane" == exact-deck-renderer ]]; then
+      trace_after_wm "$client" "$edge"
+      count_fixture_requests
+    fi
   fi
   # This 30px fixture-only button is directly above the existing deck.
   xdotool mousemove --window "$window" "$((client / 2))" "$((edge - 15))" click 1
   gate_paint "$width" "$left" "$right"
   count_fixture_requests
   printf 'Verified synthetic native split color partition at %s pixels.\n' "$width"
+  if [[ "$fixture_lane" == exact-deck-renderer ]]; then
+    trace_after_gates "$client" "$edge"
+    count_fixture_requests
+  fi
 }
 apply_gate 1000 496 496
 apply_gate 489 241 240
@@ -193,7 +286,6 @@ wait_split_log() {
   printf 'Expected split phase was not reached: %s\n' "$1" >&2
   return 1
 }
-marker_probe="$(dirname "$0")/linux-split-focus-marker.py"
 wait_markers() {
   local phase="$1"
   for _ in {1..35}; do
@@ -260,7 +352,7 @@ wait "$browser_pid"
 browser_pid=''
 [[ "$(grep -xcF 'Symul native split geometry verified after normal close.' "$scratch/browser.log")" == 1 ]]
 count_fixture_requests
-if [[ "$fixture_lane" == exact-deck || "$fixture_lane" == exact-deck-boundary ]]; then
+if [[ "$fixture_lane" == exact-deck || "$fixture_lane" == exact-deck-boundary || "$fixture_lane" == exact-deck-renderer ]]; then
   grep -Fx 'Split constraint calibration: preferences=[1000, 748] Box rect widths=[622, 8, 370]' "$scratch/browser.log"
   grep -E '^Split constraint experiment: wrong paired layouts=false, both visible below gate=[0-9]+; diagnostic only, no atomic runtime suspension claim\.$' "$scratch/browser.log"
   echo 'Single-writer diagnostic completed; not product split or resize ownership acceptance.'

@@ -20,12 +20,24 @@ def markers_match(sample, edge, expected):
 
 
 def main():
-    if (len(sys.argv) != 4 or not os.environ.get("DISPLAY")
-            or not all(s.isascii() and s.isdecimal() and len(s) <= 10 for s in sys.argv[1:3])
-            or sys.argv[3] not in EXPECTED):
-        raise SystemExit("usage: linux-split-focus-marker.py OWNED_XVFB_XID EDGE initial|right|both")
+    def number(value):
+        return value.isascii() and value.isdecimal() and len(value) <= 10
+
+    if len(sys.argv) not in (4, 6) or not os.environ.get("DISPLAY") or not all(
+        number(value) for value in sys.argv[1:3]
+    ):
+        raise SystemExit("invalid synthetic split marker input")
     xid, edge = map(int, sys.argv[1:3])
     mode = sys.argv[3]
+    if len(sys.argv) == 6 and mode == "renderer" and all(map(number, sys.argv[4:6])):
+        client, pane = map(int, sys.argv[4:6])
+        if (client, pane) not in {(1252, 252), (1252, 756), (489, 0), (489, 249),
+                                   (488, 0), (488, 248), (487, 0), (320, 0)}:
+            raise SystemExit("invalid synthetic renderer marker coordinates")
+    elif len(sys.argv) == 4 and mode in EXPECTED:
+        client, pane = WIDTH, None
+    else:
+        raise SystemExit("invalid synthetic marker mode")
     x = c.CDLL("libX11.so.6")
     ptr, window, uint = c.c_void_p, c.c_ulong, c.c_uint
     x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -44,13 +56,13 @@ def main():
     if not display:
         raise SystemExit("could not open the dedicated split fixture display")
 
-    def sample(left, top):
-        image = x.XGetImage(display, xid, left, top, MARK, MARK, window(-1), 2)
+    def sample(left, top, size=MARK, tall=MARK):
+        image = x.XGetImage(display, xid, left, top, size, tall, window(-1), 2)
         if not image:
             raise SystemExit("could not read the owned split fixture markers")
         try:
-            return [[x.XGetPixel(image, a, b) & 0xffffff for a in range(MARK)]
-                    for b in range(MARK)]
+            return [[x.XGetPixel(image, a, b) & 0xffffff for a in range(size)]
+                    for b in range(tall)]
         finally:
             x.XDestroyImage(image)
 
@@ -60,10 +72,24 @@ def main():
         if not x.XGetGeometry(display, xid, c.byref(root), c.byref(left), c.byref(top),
                               c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
             raise SystemExit("could not measure the owned split fixture window")
-        if (width.value != WIDTH or not 480 <= height.value <= 740 or depth.value != 24
+        if (width.value != client or not 480 <= height.value <= 740 or depth.value != 24
                 or not 42 <= edge <= 218):
             raise SystemExit("split focus fixture geometry is unsettled")
-        if not markers_match(sample, edge, EXPECTED[mode]):
+        if pane is not None:
+            words = []
+            # One read of all tiles, so counters can't come from different
+            # compositor frames around a native resize or key delivery.
+            pixels = sample(pane + 24, edge + 116, 84, 4)
+            for i in range(7):
+                offset = 4 + i * 12
+                first = pixels[0][offset]
+                if first >> 16 != 0xc8 or any(
+                    p != first for row in pixels for p in row[offset:offset + 4]
+                ):
+                    raise SystemExit("synthetic renderer receipt not painted yet")
+                words.append(first & 0xffff)
+            print(*words)
+        elif not markers_match(sample, edge, EXPECTED[mode]):
             raise SystemExit(f"synthetic split focus marker did not reach {mode}")
     finally:
         x.XCloseDisplay(display)
