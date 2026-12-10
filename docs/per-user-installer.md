@@ -75,3 +75,7 @@ See the [Ubuntu AppArmor proposal](ubuntu-apparmor-proposal.md) for the
 managed Ubuntu compatibility path and the
 [production artifact build and approval runbook](production-installer-artifact.md)
 for the exact producer handoff.
+
+The [Debian 13 production candidate runbook](debian-13-production-candidate.md)
+covers the separate Debian-only builder, exact installed test, and OpenPGP
+handoff.

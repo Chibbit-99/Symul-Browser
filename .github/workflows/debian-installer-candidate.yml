@@ -84,9 +84,9 @@ jobs:
           rustup toolchain install 1.100.1 --profile minimal --component rust-docs --target x86_64-unknown-linux-gnu
       - name: Fetch the pinned CEF and clean Debian image inputs
         run: |
-          curl -fSs --retry 3 --proto '=https' -o "$RUNNER_TEMP/debian13-cef.tar.bz2" \
+          curl -fLSs --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/debian13-cef.tar.bz2" \
             'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
-          curl -fSs --retry 3 --proto '=https' -o "$RUNNER_TEMP/debian13.qcow2" \
+          curl -fLSs --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/debian13.qcow2" \
             'https://cloud.debian.org/images/cloud/trixie/20261209-2687/debian-13-generic-amd64-20261209-2687.qcow2'
       - name: Build the requested candidate and historical browser baseline
         env:
