@@ -67,6 +67,24 @@ def opening_snapshot_matches(text, width, height):
     return match is not None and match.groups() == (str(width), str(height))
 
 
+def comparison_matches(text, width, height, ref_width, ref_height):
+    # Require all six numbers, signed deltas, labels and units. Only the
+    # raster separator glyphs may be OCR aliases, never a digit or sign.
+    match = re.fullmatch(
+        r"Viewport[ \t]*:[ \t]*([0-9]+)[ \t]*[×x=«»][ \t]*([0-9]+)[ \t]+DIP"
+        r"[ \t]*[·•|.]?[ \t]*Reference[ \t]+"
+        r"([0-9]+)[ \t]*[×x=«»][ \t]*([0-9]+)[ \t]+DIP"
+        r"[ \t]*[·•|.]?[ \t]*Change[ \t]+"
+        r"([+-][0-9]+)[ \t]*[×x=«»][ \t]*([+-][0-9]+)[ \t]+DIP",
+        text.strip().replace("−", "-"),
+        re.IGNORECASE | re.ASCII,
+    )
+    return match is not None and match.groups() == (
+        str(width), str(height), str(ref_width), str(ref_height),
+        f"{width - ref_width:+}", f"{height - ref_height:+}",
+    )
+
+
 def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
     global PHASE, CHECKPOINT
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
@@ -140,7 +158,8 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
             return None
         return 72 + first
 
-    def recognized(xid, w, x, y, cols, rows, wanted, observations=None, *, snapshot=None):
+    def recognized(xid, w, x, y, cols, rows, wanted, observations=None, *,
+                   snapshot=None, comparison=None):
         pixels = frame.capture(xid, w, x, y, cols, rows)
         scale = 3
         raw = bytearray()
@@ -157,6 +176,10 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         decoded = proc_ocr.stdout.decode("utf-8")
         if snapshot is not None:
             return opening_snapshot_matches(decoded, *snapshot)
+        if comparison is not None:
+            if observations is not None and len(observations) < 8:
+                observations.append(decoded.strip()[:115])
+            return comparison_matches(decoded, *comparison)
         text = re.sub(r"[^a-z0-9]+", "", decoded.lower())
         if observations is not None and len(observations) < 8 and text not in observations:
             observations.append(text[:64])
@@ -200,7 +223,19 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
              recognized(xid, w, w-174, 116, 80, 28, label))
         point(xid, caption, w-134, 130)
 
-    def readout(xid, caption, w, h, without_readout):
+    def set_reference(xid, caption, w):
+        wait(lambda: focused(xid, proc.pid) and title(xid, caption)
+             and recognized(xid, w, w-130, 146, 122, 28, "setreference"))
+        point(xid, caption, w-69, 160)
+
+    def compact_geometry(xid, caption, w, h):
+        top = wait(lambda: edge(xid, caption, w, h))
+        # In compact mode the real page extends to the unrailed left edge.
+        assert all(pixel == GREEN for pixel in frame.capture(xid, w, 8, top+12, 8, 1)[0])
+        assert frame.pixel(xid, w, w-28, h-2) == GREEN
+        return top
+
+    def readout(xid, caption, w, h, without_readout, *, reference=None):
         top = wait(lambda: (e := edge(xid, caption, w, h)) is not None
                    and e == without_readout + 34 and e)
         # Independently observe the native content's left boundary and its
@@ -209,17 +244,21 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         assert all(p != GREEN for p in across[:4]), "native viewport starts before x252"
         assert all(p == GREEN for p in across[4:]), "native viewport starts after x252"
         assert frame.pixel(xid, w, w//2, h-2) == GREEN, "native viewport bottom did not paint"
-        wanted = f"viewport{w-252}x{h-top}dip"
+        current = (w - 252, h - top)
+        wanted = f"viewport{current[0]}x{current[1]}dip"
+        comparison = (*current, *reference) if reference is not None else None
         observations = []
         try:
             wait(lambda: focused(xid, proc.pid) and title(xid, caption)
-                 and recognized(xid, w, 8, top-31, 225, 28, wanted, observations))
+                 and recognized(xid, w, 8, top-31, 590 if comparison else 225, 28,
+                                wanted, observations, comparison=comparison))
         except (RuntimeError, subprocess.SubprocessError):
             if focused(xid, proc.pid) and title(xid, caption):
-                print(f"Synthetic viewport readout: expected {wanted}, observed {observations}",
-                      file=sys.stderr)
+                print(f"Synthetic viewport readout: expected {comparison or wanted}, "
+                      f"observed {observations}", file=sys.stderr)
             raise
         traffic()
+        return current
 
     try:
         PHASE = "owned-first-page-and-draft"
@@ -228,6 +267,9 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         front(first, "Start")
         resize(first, 900, 620)
         go(first, "/first")
+        resize(first, 700, 560)
+        compact_baseline = compact_geometry(first, "Viewport First", 700, 560)
+        resize(first, 900, 620)
         baseline = wait(lambda: edge(first, "Viewport First", 900, 620))
         assert baseline == 83
         point(first, "Viewport First", 314, baseline+42)
@@ -241,17 +283,23 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         CHECKPOINT = "enable-control"
         toggle(first, caption, 900, "enable")
         CHECKPOINT = "open-live-readout"
-        readout(first, caption, 900, 620, panel_top)
+        original = readout(first, caption, 900, 620, panel_top)
         CHECKPOINT = "snapshot-after-enable"
+        opening_snapshot(first, caption, 900, 620, baseline)
+        CHECKPOINT = "explicit-reference-without-moving-the-page"
+        set_reference(first, caption, 900)
+        assert readout(first, caption, 900, 620, panel_top, reference=original) == original
         opening_snapshot(first, caption, 900, 620, baseline)
         CHECKPOINT = "close-and-live-readout"
         key(first, "Escape")
-        readout(first, caption, 900, 620, baseline)
+        current = readout(first, caption, 900, 620, baseline, reference=original)
+        assert current[0] == original[0] and current[1] > original[1]
 
         PHASE = "real-resize-updates-visible-readout"
         CHECKPOINT = "phase-entry"
         resize(first, 780, 560)
-        readout(first, caption, 780, 560, baseline)
+        current = readout(first, caption, 780, 560, baseline, reference=original)
+        assert current[0] < original[0] and current[1] > original[1]
 
         PHASE = "second-window-starts-off"
         CHECKPOINT = "phase-entry"
@@ -263,20 +311,36 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         resize(other, 860, 580)
         go(other, "/second")
         assert wait(lambda: edge(other, "Viewport Second", 860, 580)) == baseline
-        show_picker(other, "Viewport Second", 860, 580, baseline)
+        other_top = show_picker(other, "Viewport Second", 860, 580, baseline)
         wait(lambda: recognized(other, 860, 686, 116, 80, 28, "enable"))
+        toggle(other, "Viewport Second", 860, "enable")
+        readout(other, "Viewport Second", 860, 580, other_top)  # No inherited reference.
+        toggle(other, "Viewport Second", 860, "disable")
+        wait(lambda: edge(other, "Viewport Second", 860, 580) == other_top)
         key(other, "Escape")
         assert wait(lambda: edge(other, "Viewport Second", 860, 580)) == baseline
 
         PHASE = "original-readout-untouched-and-disable"
         CHECKPOINT = "phase-entry"
         front(first, caption)
-        readout(first, caption, 780, 560, baseline)
-        show_picker(first, caption, 780, 560, baseline+34)
+        readout(first, caption, 780, 560, baseline, reference=original)
+        panel_top = show_picker(first, caption, 780, 560, baseline+34) - 34
+        repin = readout(first, caption, 780, 560, panel_top, reference=original)
+        assert repin != original
+        set_reference(first, caption, 780)
+        assert readout(first, caption, 780, 560, panel_top, reference=repin) == repin
         toggle(first, caption, 780, "disable")
         wait(lambda: edge(first, caption, 780, 560) == baseline+124)
         opening_snapshot(first, caption, 780, 560, baseline+34)
+        toggle(first, caption, 780, "enable")
+        readout(first, caption, 780, 560, panel_top)  # Disable cleared the saved reference.
+        toggle(first, caption, 780, "disable")
+        wait(lambda: edge(first, caption, 780, 560) == baseline+124)
         key(first, "Escape")
+        wait(lambda: edge(first, caption, 780, 560) == baseline)
+        resize(first, 700, 560)
+        assert compact_geometry(first, caption, 700, 560) == compact_baseline
+        resize(first, 780, 560)
         wait(lambda: edge(first, caption, 780, 560) == baseline)
         point(first, caption, 460, baseline+125)
         key(first, "k")
@@ -325,7 +389,8 @@ def main(argv):
         stack.callback(worker.join, 2)
         stack.callback(server.shutdown)
         exercise(browser, lib, root, frame, server, toolbar_right, toolbar_y)
-    print("Native Viewport Size: pre-panel snapshot, live resize, isolated windows, retained draft and exact ledger.")
+    print("Native Viewport Size: pre-panel snapshot, signed reference comparisons, explicit reset, "
+          "unchanged compact geometry, isolated windows, retained draft and exact ledger.")
 
 
 if __name__ == "__main__":
