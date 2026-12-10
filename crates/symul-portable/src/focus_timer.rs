@@ -11,6 +11,7 @@ pub const FOCUS_DURATION: Duration = Duration::from_secs(25 * 60);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
     ShortBreak,
+    Focus15,
     DeepFocus,
 }
 
@@ -18,6 +19,7 @@ impl Preset {
     fn duration(self) -> Duration {
         Duration::from_secs(match self {
             Self::ShortBreak => 5 * 60,
+            Self::Focus15 => 15 * 60,
             Self::DeepFocus => 50 * 60,
         })
     }
@@ -228,7 +230,11 @@ mod tests {
 
     #[test]
     fn one_shot_presets_do_not_replace_the_default_or_a_running_countdown() {
-        for (preset, seconds) in [(Preset::ShortBreak, 300), (Preset::DeepFocus, 3000)] {
+        for (preset, seconds) in [
+            (Preset::ShortBreak, 300),
+            (Preset::Focus15, 900),
+            (Preset::DeepFocus, 3000),
+        ] {
             let mut timer = FocusTimer::new(NonZeroU64::MIN);
             let started = Duration::from_secs(7);
             timer
