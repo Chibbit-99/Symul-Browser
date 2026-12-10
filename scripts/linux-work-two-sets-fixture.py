@@ -40,6 +40,8 @@ class Page(BaseHTTPRequestHandler):
             'if(!e.isTrusted||e.repeat||e.ctrlKey||e.altKey||e.shiftKey||e.metaKey)return;'
             'if(e.key==="F2" && e.target===d && d.value==="keep this research draft")'
             '{document.title="Draft Retained";e.preventDefault();}'
+            'if(e.key==="F2" && e.target===document.body && document.activeElement===document.body)'
+            '{document.title="Noneditable Body Focus";e.preventDefault();}'
             'if(e.key==="F4"){document.title=baseline;e.preventDefault();}});</script>'
         ).encode("ascii")
         self.send_response(200 if valid else 409)
@@ -165,6 +167,12 @@ def exercise(binary, lib, root, frame, server):
     def work_row(win, base, ordinal, label):
         return hit(win, 900, (12, base+10+33*ordinal, 852, 22), label)
 
+    def observe(label, predicate):
+        try:
+            return wait(predicate)
+        except RuntimeError as err:
+            raise RuntimeError(f"{label}: {err}") from err
+
     def verify_work(win, base, current, rows, page):
         assert traffic()
         wait(lambda: edge(win, 900) == base+110+33*len(rows)
@@ -174,10 +182,13 @@ def exercise(binary, lib, root, frame, server):
         assert traffic()
 
     def open_work(win, count):
-        base = wait(lambda: (y if (y := edge(win, 900)) == 83 else None))
+        base = observe("base deck at 900px before opening Work",
+                       lambda: 83 if edge(win, 900) == 83 else None)
         key(win, "ctrl+shift+a")
-        wait(lambda: edge(win, 900) == base+44+32*count)
-        click(win, wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs")))
+        observe(f"stock Search deck with {count} row(s)", lambda: edge(win, 900) == base+44+32*count)
+        control = observe("real Work tabs trigger in stock Search",
+                          lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
+        click(win, control)
         return base
 
     def rename(win, base, name):
@@ -349,17 +360,41 @@ def exercise(binary, lib, root, frame, server):
         key(win, "F4")
         wait(lambda: title(win, "Alpha Report"))
 
-        PHASE = "a distinct normal window has no inherited names or marked tabs"
-        key(win, "Escape", "ctrl+n")
+        PHASE = "leave Alpha's confirmed editor before the page-owned normal window shortcut"
+        # F4 restored the title, not focus; CEF deliberately ignores Ctrl+N in a DOM editor.
+        click(win, (700, 470))
+        key(win, "F2")
+        observe("trusted key reached the noneditable Alpha body",
+                lambda: focused(win, proc.pid) and title(win, "Noneditable Body Focus")
+                and edge(win, 900) == base)
+        key(win, "F4")
+        observe("restore Alpha title without moving focus",
+                lambda: focused(win, proc.pid) and title(win, "Alpha Report"))
+        assert traffic()
+        PHASE = "stock Ctrl+N opens a distinct owned offline Start window"
+        key(win, "ctrl+n")
         other = window("Start")
-        assert other != win
+        assert other != win, "normal window shortcut did not produce an independent owner"
+        assert traffic()
+        PHASE = "independent Start window has native foreground and exact 900px bounds"
         xdo("windowactivate", "--sync", other)
         resize(other, 900)
+        PHASE = "independent window loads its exact synthetic page"
         visit(other, "/other")
+        PHASE = "independent window opens the real Work control from its one-row Search"
         second_base = open_work(other, 1)
-        verify_work(other, second_base, "work tabs no marked tabs", [], "Other Report")
-        wait(lambda: group_hit(other, second_base, "create second set"))
-        assert title(win, "Alpha Report") and traffic()
+        PHASE = "independent Work window has no inherited names or marked tabs"
+        try:
+            verify_work(other, second_base, "work tabs no marked tabs", [], "Other Report")
+        except RuntimeError as err:
+            raise RuntimeError(f"{err}; geometry={frame.bounds(other)}, "
+                               f"owner focused={focused(other, proc.pid)}, "
+                               f"deck edge={edge(other, 900)}, "
+                               f"exact page title={title(other, 'Other Report')}") from err
+        observe("independent Work window still offers Create second set",
+                lambda: group_hit(other, second_base, "create second set"))
+        assert title(win, "Alpha Report"), "opening the other Work view changed Alpha's title"
+        assert traffic()
         key(other, "Escape", "alt+F4")
         xdo("windowactivate", "--sync", win)
         resize(win, 320)
