@@ -78,13 +78,13 @@ def slot_ink(crop):
 
 
 def wide_start_edge(frame, win, width):
-    # In the wide layout Start has a y=82 toolbar rule and a 168px opaque
-    # light rail below native menu/disclosure, and independent Start
-    # canvas in the deck away from rail seam and scroll bar. The light
-    # Menu panel and Start canvas can both be white, so a white
-    # transition alone is not evidence of the wide deck boundary.
+    # The current 252px rail has 8px insets. Sample both outer gutters,
+    # never the selected-tab card at x8..243. The native Menu canvas and
+    # Start canvas can both be white, so require independent rail and
+    # document witnesses for the same painted edge.
+    rail_width = 252
     rule, rail = 0xDADCE0, 0xDEE1E6
-    rails, deck = (4, 160), (256, width-21)
+    rails, deck = (4, rail_width-8), (rail_width+4, width-21)
 
     def flat(x, y, h, color):
         return all(p == color for row in frame.capture(win, width, x, y, 4, h) for p in row)
@@ -106,7 +106,31 @@ def wide_start_edge(frame, win, width):
     paint = [flat(x, edge, 10, canvas) and flat(x, 608, 8, canvas) for x in deck]
     if not all(paint):
         return None, f"wide rail boundary {edge}; distinct Start canvas strips {paint}"
-    return edge, f"wide matching rail onset {edge} with independent Start canvas"
+    # As in the stock Start paint probe, require both centered heading
+    # and hint ink bands, not just a white rectangle or the X11 title.
+    left, right = rail_width + 16, width - 16
+    body = frame.capture(win, width, left, edge, right-left, 54)
+    bands = []
+    for y, row in enumerate(body):
+        ink = [x for x, pixel in enumerate(row, left) if pixel != canvas]
+        if not ink:
+            continue
+        if not bands or y > bands[-1][3]:
+            bands.append([ink[0], y, ink[-1]+1, y+1])
+        else:
+            band = bands[-1]
+            band[0], band[2], band[3] = min(band[0], ink[0]), max(band[2], ink[-1]+1), y+1
+    if len(bands) != 2:
+        return None, f"wide Start heading/hint not painted: {len(bands)} exact ink bands"
+    heading, hint = bands
+    center = (rail_width + width) / 2
+    if (heading[1] > 11 or hint[3] >= 54
+            or not 14 <= heading[3]-heading[1] <= 24
+            or not 10 <= hint[3]-hint[1] <= 20
+            or not 0 < hint[1]-heading[3] <= 18
+            or any(abs((x0+x1)/2-center) > 11 for x0, _, x1, _ in bands)):
+        return None, f"wide Start heading/hint outside owned deck bounds: {bands}"
+    return edge, f"wide matching rail gutters {edge} and independent Start heading/hint bands"
 
 
 
