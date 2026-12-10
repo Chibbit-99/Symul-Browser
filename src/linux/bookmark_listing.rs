@@ -446,7 +446,8 @@ impl Listing {
                 .parent_view()
                 .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
             {
-                self.details.remove_child_view(Some(&mut View::from(&control.button)));
+                self.details
+                    .remove_child_view(Some(&mut View::from(&control.button)));
             }
         }
     }
@@ -496,7 +497,8 @@ impl Listing {
             button: button.clone(),
             ordinal,
         }));
-        self.details.add_child_view_at(Some(&mut View::from(&button)), 1);
+        self.details
+            .add_child_view_at(Some(&mut View::from(&button)), 1);
     }
 
     fn select_folder(self: &Rc<Self>, source: &Button) -> Option<()> {
@@ -974,14 +976,17 @@ fn folder_titles<'a>(
     let BookmarkPreview::Ready(sample) = preview else {
         return Vec::new();
     };
-    sample.folders().get(ordinal).map_or_else(Vec::new, |folder| {
-        folder
-            .titles()
-            .iter()
-            .filter(|title| query.matches(title))
-            .map(String::as_str)
-            .collect()
-    })
+    sample
+        .folders()
+        .get(ordinal)
+        .map_or_else(Vec::new, |folder| {
+            folder
+                .titles()
+                .iter()
+                .filter(|title| query.matches(title))
+                .map(String::as_str)
+                .collect()
+        })
 }
 
 fn matching_titles<'a>(preview: &'a BookmarkPreview, query: &TitleQuery) -> Vec<&'a str> {
