@@ -9,10 +9,18 @@ use super::{ADDRESS, ADDRESS_CAPSULE, toolbar_actions};
 const ID: i32 = 1134;
 const TRAILING_CLIP: i32 = 8;
 
+pub(super) fn capsule() -> Option<Panel> {
+    let mut delegate = AddressCapsule::new();
+    let capsule = panel_create(Some(&mut delegate))?;
+    capsule.set_background_color(0);
+    Some(capsule)
+}
+
 pub(super) fn build(field: &Textfield) -> Option<Panel> {
     let mut delegate = AddressClip::new();
     let clip = panel_create(Some(&mut delegate))?;
     clip.set_id(ID);
+    clip.set_background_color(0);
     clip.add_child_view(Some(&mut View::from(field)));
     Some(clip)
 }
@@ -51,6 +59,27 @@ fn layout(clip: &Panel, bounds: &Rect, bookmark: bool) {
     }
 }
 
+// CEF assigns its default native background to a panel with no background
+// during theme changes. Keep both backing panels explicitly transparent so
+// the editor's already-rounded native edge reveals the app-owned toolbar.
+fn keep_matte_transparent(view: Option<&mut View>) {
+    if let Some(view) = view {
+        view.set_background_color(0);
+    }
+}
+
+wrap_panel_delegate! {
+    struct AddressCapsule {}
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            keep_matte_transparent(view);
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
 wrap_panel_delegate! {
     struct AddressClip {}
 
@@ -59,6 +88,10 @@ wrap_panel_delegate! {
             view.and_then(|view| view.as_panel())
                 .and_then(|panel| panel.child_view_at(0))
                 .map_or_else(Size::default, |field| field.preferred_size())
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            keep_matte_transparent(view);
         }
 
         fn on_layout_changed(&self, view: Option<&mut View>, bounds: Option<&Rect>) {
