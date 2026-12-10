@@ -65,7 +65,7 @@ def identity(row):
     return row[1:]
 
 
-def membership(all_pids, observer, root, older, first_start, closing=False):
+def membership(all_pids, observer, root, older, first_start, *, phase, closing=False):
     if closing:
         verify(root not in all_pids, "browser-pid-still-present")
     else:
@@ -84,8 +84,17 @@ def membership(all_pids, observer, root, older, first_start, closing=False):
             break
         descendants = extended
     verify(owned == descendants, "descendant-left-fixture-session")
-    verify(all(all_pids[pid][0] not in (b"Z", b"X")
-               and all_pids[pid][2:4] == (root, root) for pid in owned), "owned-member-changed")
+    if any(all_pids[pid][0] in (b"Z", b"X")
+           or all_pids[pid][2:4] != (root, root) for pid in owned):
+        # Report only categories within the already witnessed membership.
+        # A row can belong to more than one category. Never admit it.
+        rows = [all_pids[pid] for pid in owned]
+        zombies = sum(row[0] == b"Z" for row in rows)
+        dead = sum(row[0] == b"X" for row in rows)
+        wrong_pgid = sum(row[2] != root for row in rows)
+        wrong_sid = sum(row[3] != root for row in rows)
+        raise Unavailable(f"owned-member-changed-{phase}-zombie{zombies}-dead{dead}"
+                          f"-pgid{wrong_pgid}-sid{wrong_sid}")
     if closing:
         verify(not owned, "owned-process-remained-after-normal-close")
     return {pid: identity(all_pids[pid]) for pid in owned}
@@ -158,7 +167,8 @@ class Census:
             return
         try:
             self.root, self.start = pid, stat(pid)[4]
-            membership(census(), self.observer, self.root, self.older, self.start)
+            membership(census(), self.observer, self.root, self.older, self.start,
+                       phase="baseline")
         except READ_ERRORS as failed:
             self.note(failed)
 
@@ -191,7 +201,8 @@ class Census:
             for repeat in range(3):
                 if repeat:
                     time.sleep(0.5)
-                members = membership(census(), self.observer, self.root, self.older, self.start)
+                members = membership(census(), self.observer, self.root, self.older, self.start,
+                                     phase=f"sample{repeat + 1}-pre")
                 commands = {pid: self.kind(pid) for pid in sorted(members)}
                 self.classes = ",".join(f"{shape}:{role or 'unknown'}:{count}"
                                         for (shape, role), count in sorted(
@@ -224,8 +235,9 @@ class Census:
                     self.require_executable(pid, roles[pid])
                     verify(identity(stat(pid)) == members[pid] and self.kind(pid) == commands[pid],
                            "member-changed-after-smaps")
-                verify(membership(census(), self.observer, self.root, self.older, self.start)
-                       == members, "membership-changed-during-sample")
+                verify(membership(census(), self.observer, self.root, self.older, self.start,
+                                  phase=f"sample{repeat + 1}-post") == members,
+                       "membership-changed-during-sample")
                 all_values.append(total)
             return int(statistics.median(all_values)), ",".join(
                 f"{name}:{count}" for name, count in sorted(counts.items()))
@@ -238,7 +250,8 @@ class Census:
             deadline = time.monotonic() + 2
             while True:
                 try:
-                    membership(census(), self.observer, self.root, self.older, self.start, True)
+                    membership(census(), self.observer, self.root, self.older, self.start,
+                               phase="normal-drain", closing=True)
                     verify(value is not None, "missing-pss-sample")
                     break
                 except READ_ERRORS as failed:
