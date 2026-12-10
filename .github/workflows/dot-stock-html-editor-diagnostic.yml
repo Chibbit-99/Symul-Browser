@@ -22,8 +22,8 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '9115b23c696a36315a2213d495a00381c0bb213b'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-atspi.py' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock-html-editor-probe.html' 'src/linux/stock_html_editor_fixture.rs' 'src/linux/textfield_palette_fixture.rs')"
+          test "$(git rev-parse HEAD^)" = '2219400409e25392b49189253736935cd42aa67b'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'src/linux/stock_html_editor_fixture.rs')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash

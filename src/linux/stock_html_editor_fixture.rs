@@ -139,19 +139,35 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
         return None;
     }
     let ime = if aux.plan.ime {
-        let [starts, updates, ends, inputs, active, actions, preedit, result, value] = tail.as_slice()
+        let [
+            starts,
+            updates,
+            ends,
+            inputs,
+            active,
+            actions,
+            preedit,
+            result,
+            value,
+        ] = tail.as_slice()
         else {
             return None;
         };
-        if [starts, updates, ends, inputs, actions].iter().any(|number| {
-            number
-                .parse::<u16>()
-                .ok()
-                .filter(|value| *value <= 500)
-                .is_none_or(|value| value.to_string() != **number)
-        }) || !matches!(*active, "0" | "1")
+        if [starts, updates, ends, inputs, actions]
+            .iter()
+            .any(|number| {
+                number
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|value| *value <= 500)
+                    .is_none_or(|value| value.to_string() != **number)
+            })
+            || !matches!(*active, "0" | "1")
             || [preedit, result, value].iter().any(|kind| {
-                !matches!(**kind, "none" | "empty" | "kana-a" | "kana-i" | "hex-a" | "hex-i" | "other")
+                !matches!(
+                    **kind,
+                    "none" | "empty" | "kana-a" | "kana-i" | "hex-a" | "hex-i" | "other"
+                )
             })
         {
             return None;
