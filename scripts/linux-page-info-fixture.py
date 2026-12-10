@@ -301,31 +301,57 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             use(win, "mousemove", "--window", win, 182, base+17)
             use(win, "click", "1")
 
-        def keyboard_info(win, base):
+        def keyboard_info(win, title, base, menu):
             # A real stock focus ring has complete blue top and side runs
             # inside the exact 112px About slot; do not press Return blindly.
             peak_top = peak_side = 0
             top_hits = side_hits = 0
+            diagnostics = []
             for index in range(16):
                 attempt = f"keyboard focus sample {index+1}/16"
-                if focused(win, proc.pid):
-                    stage(f"{attempt}: capture the unchanged 119x35 native ring crop")
-                    rows = frame.capture(win, width, 123, base, 119, 35)
+                if focused(win, proc.pid) and exact_title(win, title):
+                    stage(f"{attempt}: capture the owned native Menu rows")
+                    paint = frame.capture(win, width, 0, base, width, menu-base)
+                    rows = [row[123:242] for row in paint[:35]]
                     top = max(r.count(BLUE) for r in rows[:6])
                     side = max(sum(rows[y][x] == BLUE for y in range(8, 26))
                                for x in (*range(2, 8), *range(109, 117)))
                     peak_top, peak_side = max(top, peak_top), max(side, peak_side)
                     top_hits += top >= 88
                     side_hits += side >= 12
-                    if top >= 88 and side >= 12:
+                    if top >= 88 and side >= 12 and edge(win, title) == menu:
                         stage(f"{attempt}: exact stock ring; sending physical Return")
                         keys(win, "Return")
                         stage(f"{attempt}: physical Return issued from exact stock ring")
                         return
+
+                    # Native paint diagnostics only. Log horizontal blue runs
+                    # and their position across the menu, not texts or images.
+                    # Approximate colors cannot authorize activation.
+                    bands = {}
+                    for dy, row in enumerate(paint):
+                        start, previous = 0, None
+                        for x, pixel in enumerate((*row, -1)):
+                            if previous is not None and pixel != previous:
+                                rgb = previous
+                                red, green, blue = rgb >> 16, (rgb >> 8) & 255, rgb & 255
+                                if x-start >= 24 and blue >= 110 and blue-red >= 60 and blue-green >= 28:
+                                    key = (start, x-1, rgb)
+                                    bands.setdefault(key, []).append(base+dy)
+                            if pixel != previous:
+                                start, previous = x, pixel
+                    spans = sorted(bands.items(), key=lambda item: item[0][0]-item[0][1])[:12]
+                    shapes = " ".join(f"{x0}..{x1}@{min(ys)}..{max(ys)}#{rgb:06x}"
+                                      for (x0, x1, rgb), ys in spans)
+                    diagnostics.append(f"{attempt}: exact slot top={top} side={side}; "
+                                       f"menu blue runs {shapes or 'none'}")
                     stage(f"{attempt}: no full slot ring; sending physical Tab")
                 else:
-                    stage(f"{attempt}: foreground/focus lost before physical Tab")
+                    diagnostics.append(f"{attempt}: foreground/focus or exact title lost")
+                    stage(f"{attempt}: foreground/focus or exact title lost before physical Tab")
                 keys(win, "Tab")
+            for row in diagnostics:
+                print(row, file=sys.stderr)
             stage(f"no exact ring after 16 stock samples; blue top max {peak_top}/88 "
                   f"({top_hits} meeting threshold), side max {peak_side}/12 "
                   f"({side_hits} meeting threshold); no Return sent")
@@ -410,7 +436,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         if width == 320:
             click_info(main, base)
         else:
-            keyboard_info(main, base)
+            keyboard_info(main, "Amber", base, menu)
         PHASE = f"primary post-input owned disclosure paint and ledger at {width}px"
         info(main, "Amber", menu, amber.server_port)
 
