@@ -2,6 +2,7 @@
 """Native redirected-failure recovery with an independently live sibling tab."""
 
 from collections import Counter
+import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -34,6 +35,8 @@ class Handler(BaseHTTPRequestHandler):
                  self.headers.get_all("Host") == [f"127.0.0.1:{target.server_port}"])
         with target.lock:
             target.hits[self.path if valid else "!unexpected"] += 1
+            if target.first_request_ns is None:
+                target.first_request_ns = time.monotonic_ns()
         if not valid:
             self.send_error(404)
             return
@@ -85,6 +88,7 @@ def bound_server(destination):
         raise
     server.destination = destination
     server.hits = Counter()
+    server.first_request_ns = None
     server.lock = threading.Lock()
     return server
 
@@ -111,6 +115,54 @@ def error_deck(frame, window):
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     ).stdout.decode("utf-8")
     return "errconnectionrefused" in re.sub("[^a-z]", "", result.lower())
+
+
+def pointer_receipt(frame, window, pid, point, was_held, phase):
+    """Attest a real X Button1 state over the owned native window."""
+    assert focused(window, pid), f"{phase}: browser lost exact foreground ownership"
+    x = frame.x
+    wid, integer, uint, ptr = c.c_ulong, c.c_int, c.c_uint, c.c_void_p
+    x.XQueryPointer.argtypes = [
+        ptr, wid, c.POINTER(wid), c.POINTER(wid), *([c.POINTER(integer)] * 4), c.POINTER(uint),
+    ]
+    x.XQueryPointer.restype = integer
+    x.XQueryTree.argtypes = [
+        ptr, wid, c.POINTER(wid), c.POINTER(wid), c.POINTER(ptr), c.POINTER(uint),
+    ]
+    x.XQueryTree.restype = integer
+    x.XFree.argtypes = [ptr]
+    x.XFree.restype = integer
+
+    def sample(target):
+        root, child, rx, ry, lx, ly, mask = (
+            wid(), wid(), integer(), integer(), integer(), integer(), uint())
+        assert x.XQueryPointer(frame.display, target, *(
+            c.byref(value) for value in (root, child, rx, ry, lx, ly, mask)
+        )), f"{phase}: private pointer sample failed"
+        return root.value, child.value, (lx.value, ly.value), bool(mask.value & 0x100)
+
+    root, _, position, held = sample(window)
+    assert position == point, f"{phase}: pointer was at {position}, expected {point}"
+    assert held == was_held, f"{phase}: Button1 held={held}, expected {was_held}"
+    ancestor = window
+    for _ in range(6):
+        tree_root, parent, children, count = wid(), wid(), ptr(), uint()
+        assert x.XQueryTree(frame.display, ancestor, *(
+            c.byref(value) for value in (tree_root, parent, children, count)
+        )), f"{phase}: window ancestry was unreadable"
+        if children:
+            x.XFree(children)
+        assert tree_root.value == root and parent.value, f"{phase}: wrong native ancestor root"
+        if parent.value == root:
+            break
+        ancestor = parent.value
+    else:
+        raise AssertionError(f"{phase}: unexpected native pointer ancestry depth")
+    tracked_root, child, _, tracked_held = sample(root)
+    assert (tracked_root, child, tracked_held) == (root, ancestor, held), (
+        f"{phase}: frontmost window or Button1 state changed between X samples"
+    )
+    assert focused(window, pid), f"{phase}: browser changed focus while measuring pointer"
 
 
 def exercise(binary, library, workspace, frame, origin, target):
@@ -160,7 +212,9 @@ def exercise(binary, library, workspace, frame, origin, target):
             return focused(window, child.pid) and xdo("getwindowname", window) == f"Symul | {name}"
 
         def native(mode):
-            assert focused(window, child.pid) and frame.bounds(window) == (WIDTH, HEIGHT, 24)
+            assert focused(window, child.pid), f"{mode}: browser lost exact foreground ownership"
+            bounds = frame.bounds(window)
+            assert bounds == (WIDTH, HEIGHT, 24), f"{mode}: unexpected native bounds: {bounds}"
             sample = subprocess.run([sys.executable, "-IB", HERE / "linux-chrome-colors.py", str(window),
                                      mode, "--concept-rail"], capture_output=True, text=True,
                                     timeout=4)
@@ -214,21 +268,63 @@ def exercise(binary, library, workspace, frame, origin, target):
         # The previously background attempt was not a certifiable foreground failure.
         assert native("neutral") and served(origin) == full_origin and not served(target)
 
-        PHASE = "one physical Reload of exact final URL, no repeat redirect or automatic GET"
-        mouse(96, 59, "mousedown")
+        PHASE = "prepare one real press on the owned Reload toolbar button"
+        point = (96, 59)
+        started = time.monotonic_ns()
+        milestones = {"start": started}
+
+        def stamp(label):
+            milestones[label] = time.monotonic_ns()
+
+        def summary():
+            with origin.lock:
+                origin_hits = sorted(origin.hits.items())
+            with target.lock:
+                target_hits = sorted(target.hits.items())
+                arrival = target.first_request_ns
+            timeline = dict(milestones)
+            if arrival is not None:
+                timeline["first destination GET"] = arrival
+            elapsed = {key: (value - started) // 1_000_000 for key, value in timeline.items()}
+            return f"origin={origin_hits}; destination={target_hits}; elapsed_ms={elapsed}"
+
         try:
+            mouse(*point)
+            pointer_receipt(frame, window, child.pid, point, False, "before press")
+            stamp("press invoked")
+            deliver(window, child.pid, "mousedown", 1)
+            pointer_receipt(frame, window, child.pid, point, True, "press observed")
+            stamp("press observed")
+
+            PHASE = "destination listening while physical Reload Button1 remains held"
             target_thread = start(target)
-            # Give an unsolicited request a chance to become observable while
-            # the actual Reload button is still held, before its release.
-            for _ in range(5):
-                assert focused(window, child.pid) and not served(target)
-                assert served(origin) == full_origin
+            stamp("listener started")
+            for index in range(5):
+                pointer_receipt(frame, window, child.pid, point, True, f"hold sample {index + 1}")
+                assert not served(target), "destination received a GET while Button1 was held"
+                assert served(origin) == full_origin, "origin received an extra GET during hold"
                 time.sleep(0.12)
-        finally:
-            if focused(window, child.pid):
-                deliver(window, child.pid, "mouseup", 1)
-        wait(lambda: title("Retry Final Exact") and native("neutral"))
-        assert served(origin) == full_origin and served(target) == full_target
+
+            PHASE = "release that same physical Reload button once"
+            pointer_receipt(frame, window, child.pid, point, True, "before release")
+            assert not served(target), "destination received a GET before Button1 release"
+            assert served(origin) == full_origin, "origin ledger changed before Button1 release"
+            stamp("release invoked")
+            deliver(window, child.pid, "mouseup", 1)
+            pointer_receipt(frame, window, child.pid, point, False, "release observed")
+            stamp("release observed")
+
+            PHASE = "observe the exact final page and verify native post-Reload request counts"
+            wait(lambda: title("Retry Final Exact") and native("neutral"))
+            stamp("recovered paint")
+            assert served(origin) == full_origin, "manual Reload revisited the redirect origin"
+            assert served(target) == full_target, "manual Reload did not make exactly one final GET"
+            with target.lock:
+                arrival = target.first_request_ns
+            assert arrival is not None, "missing timestamp for the sole final GET"
+            assert arrival >= milestones["release invoked"], "final GET preceded release request"
+        except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as err:
+            raise AssertionError(f"{type(err).__name__}: {err or 'input ownership'}; {summary()}") from err
 
         PHASE = "retain sibling document, close recovered tab, close native window"
         key("ctrl+2")
