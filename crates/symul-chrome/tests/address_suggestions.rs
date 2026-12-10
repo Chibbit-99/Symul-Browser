@@ -71,6 +71,72 @@ fn matches_title_and_address_case_insensitively_in_strip_order() {
 }
 
 #[test]
+fn exact_visible_address_and_title_precede_terms_without_changing_the_draft() {
+    let tabs = Fixture::new(&[
+        ("https://example.test/alpha", "https://unrelated.test/"),
+        ("Other case", "https://example.test/Alpha"),
+        ("First true address", "https://example.test/alpha"),
+        ("Second true address", "https://example.test/alpha"),
+    ]);
+    let mut suggestions = AddressSuggestions::default();
+    let raw = "  https://example.test/alpha  ";
+    assert!(suggestions.observe_input(raw, None, &tabs.open()));
+    assert_eq!(
+        tabs.ids(&suggestions),
+        [tabs.ids[2], tabs.ids[3], tabs.ids[0], tabs.ids[1]]
+    );
+    assert_eq!(suggestions.query(), raw);
+    assert_eq!(suggestions.selection(), None);
+    assert_eq!(suggestions.enter(), Enter::SubmitTyped);
+}
+
+#[test]
+fn exact_title_promotes_only_matching_tabs_and_keeps_ties_in_strip_order() {
+    let tabs = Fixture::new(&[
+        ("Archive Ordinary Page", "https://one.test/"),
+        ("Ordinary Page", "https://two.test/"),
+        ("ordinary PAGE", "https://three.test/"),
+        ("Ordinary Page Notes", "https://four.test/"),
+    ]);
+    let mut suggestions = AddressSuggestions::default();
+    assert!(suggestions.observe_input("oRdInArY page", None, &tabs.open()));
+    assert_eq!(
+        tabs.ids(&suggestions),
+        [tabs.ids[1], tabs.ids[2], tabs.ids[0], tabs.ids[3]]
+    );
+    assert_eq!(suggestions.selection(), None);
+    assert!(suggestions.step(Step::Down));
+    assert_eq!(suggestions.enter(), Enter::SwitchTo(tabs.ids[1]));
+}
+
+#[test]
+fn cap_does_not_drop_a_late_exact_match_or_displace_more_than_one_term_row() {
+    let tabs = Fixture::new(&[
+        ("Notes A", "https://one.test/"),
+        ("Notes B", "https://two.test/"),
+        ("Notes C", "https://three.test/"),
+        ("Notes D", "https://four.test/"),
+        ("Notes E", "https://five.test/"),
+        ("Notes F", "https://six.test/"),
+        ("Notes", "https://seven.test/"),
+    ]);
+    let mut suggestions = AddressSuggestions::default();
+    assert!(suggestions.observe_input("notes", None, &tabs.open()));
+    assert_eq!(suggestions.rows().len(), MAX_ROWS);
+    assert_eq!(
+        tabs.ids(&suggestions),
+        [
+            tabs.ids[6],
+            tabs.ids[0],
+            tabs.ids[1],
+            tabs.ids[2],
+            tabs.ids[3],
+            tabs.ids[4],
+        ]
+    );
+}
+
+#[test]
 fn excludes_the_active_tab_and_address_less_placeholders() {
     let tabs = Fixture::new(&[
         ("Omni Alpha", "http://127.0.0.1:8000/symul-omni-alpha"),

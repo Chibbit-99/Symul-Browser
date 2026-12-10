@@ -181,6 +181,8 @@ class Handler(BaseHTTPRequestHandler):
 document.addEventListener("keydown", event => {{
     if (event.isTrusted && event.key === "k" && document.title === "Beta Page")
         document.title = "Beta Focus";
+    if (event.isTrusted && event.key === "j" && document.title === "Alpha Page")
+        document.title = "Archive Ordinary Page";
 }});
 </script></body>""".encode("ascii")
         self.send_response(200 if title else 409)
@@ -390,16 +392,32 @@ try:
                 word_box(pixels(244, base+4, 63, 28), 244, base+4, "mute")
             else:
                 raise SystemExit("invalid Menu witness")
-        elif mode in ("row", "row-at", "calc"):
-            if edge - base not in (33, 34, 35):
-                raise SystemExit(f"wrong one-row suggestion height: {edge-base}")
+        elif mode in ("row", "row-at", "calc", "ranked"):
+            panel_height = 64 if mode == "ranked" else 34
+            if edge - base not in (panel_height-1, panel_height, panel_height+1):
+                raise SystemExit(f"wrong suggestion panel height: {edge-base}")
             # Like the verified calculator fixture, locate the strip on both
             # outer edges: the suggestion panel sits between toolbar and strip.
             strip = [start(pixels(pos, 0, 4, edge), 0xF3F2F8)
                      for pos in (4, expected_width-8)]
             if strip[0] is None or strip[0] != strip[1]:
                 raise SystemExit(f"the owned tab-strip edges disagree: {strip}")
-            top = strip[0] - 34
+            top = strip[0] - panel_height
+            if mode == "ranked":
+                state, exact, partial = sys.argv[5:8]
+                if (expected_width != 616 or not 36 <= top <= 60
+                        or state not in ("none", "first")
+                        or not all(re.fullmatch("[a-z0-9]{1,48}", label) for label in (exact, partial))):
+                    raise SystemExit("invalid ranked suggestion paint witness")
+                for i, (label, row_top) in enumerate(zip((exact, partial), (top+2, top+32))):
+                    paint = 0xE7DEF4 if i == 0 and state == "first" else 0xFFFFFF
+                    if any(p != paint for row in pixels(expected_width-30, row_top+8, 8, 12)
+                           for p in row):
+                        raise SystemExit(f"ranked row {i+1} highlight disagrees with {state}")
+                    if state == "none":
+                        word_box(pixels(0, row_top, expected_width, 28),
+                                 0, row_top, label)
+                raise SystemExit(0)
             expected = sys.argv[5]
             if not 36 <= top <= 60 or not re.fullmatch("[a-z0-9]{1,48}", expected):
                 raise SystemExit("invalid native row band or synthetic expectation")
@@ -607,6 +625,34 @@ point "$primary" "$old_x" "$old_y" && wait_for 10 title "$primary" 'Ordinary Pag
   wait_for 8 closed "$primary" 616 && requests_exact ||
   fail 'A new deliberate click at the same point did not pick the existing Ordinary tab.'
 
+phase='later exact title ranks above an earlier partial tab without a fetch'
+point "$primary" 60 445 && key "$primary" ctrl+1 && wait_for 8 title "$primary" 'Alpha Page' &&
+  point "$primary" 60 445 && key "$primary" j &&
+  wait_for 8 title "$primary" 'Archive Ordinary Page' &&
+  key "$primary" ctrl+3 && wait_for 8 title "$primary" 'Beta Page' &&
+  wait_for 8 closed "$primary" 616 ||
+  fail 'Could not establish the earlier partial and later exact title on two live tabs.'
+base=$observed
+archive_label="archiveordinarypage127001$port"
+prepare_query "$primary" 'Ordinary Page' &&
+  wait_for 8 probe "$primary" 616 "$base" ranked none "$ordinary_label" "$archive_label" &&
+  title "$primary" 'Beta Page' && requests_exact ||
+  fail 'The native list did not show the exact title first with no row selected.'
+key "$primary" Down &&
+  wait_for 8 probe "$primary" 616 "$base" ranked first "$ordinary_label" "$archive_label" &&
+  title "$primary" 'Beta Page' && requests_exact ||
+  fail 'Down did not preview exactly the first row without switching or fetching.'
+key "$primary" Return && wait_for 8 title "$primary" 'Ordinary Page' &&
+  wait_for 8 closed "$primary" 616 && title "$secondary" 'Side Alpha' && requests_exact ||
+  fail 'Deliberate Down and Return did not switch to the later exact match.'
+
+phase='exact and partial titles are not offered to another owned window'
+front "$secondary" && wait_for 8 closed "$secondary" 616 &&
+  prepare_query "$secondary" 'Ordinary Page' && no_rows "$secondary" 616 'Side Alpha' &&
+  key "$secondary" Escape && wait_for 8 closed "$secondary" 616 &&
+  title "$primary" 'Ordinary Page' && owners_are && requests_exact ||
+  fail 'The same query leaked an open-tab result between windows.'
+
 phase='normal close of both exact clients with exact unchanged ledger'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 12 gone "$secondary" &&
   front "$primary" && title "$primary" 'Ordinary Page' && requests_exact &&
@@ -616,3 +662,4 @@ wait "$browser" || fail 'The original browser did not exit cleanly.'
 browser=''
 requests_exact || fail 'The normal window close changed the exact request ledger.'
 printf '%s\n' 'Open-tab suggestions: scoped preference, compact input/calculator, two windows, and stale physical hits after re-enable and after an in-place query retarget.'
+printf '%s\n' 'Later exact title painted before earlier partial; only Down then Enter switched, with no request or cross-window result.'
