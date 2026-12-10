@@ -200,6 +200,27 @@ def exercise(binary, lib, root, frame, server):
         assert bool(mask.value & 0x100) == exp
         return lx.value, ly.value
 
+    def held_detail(win, base):
+        if not owned(win, proc.pid):
+            return "native source no longer owned"
+        size = frame.bounds(win)
+        active = xdo("getactivewindow") == str(win)
+        focus = xdo("getwindowfocus", "-f") == str(win)
+        detail = f"actual geometry={size}, foreground={active}, input-focus={focus}"
+        if not (active and focus and size in ((899, 620, 24), (900, 620, 24))):
+            return detail
+        width = size[0]
+        observed = edge(win, width)
+        ring = False
+        if observed == base+44+32*2:
+            # An exact native Search focus witness, not merely X focus.
+            pix = frame.capture(win, width, 150, base+2, 96, 38)
+            blue = 0x0B57D0
+            ring = (any(all(p == blue for p in row[10:88]) for row in pix[1:4])
+                    and any(all(p == blue for p in row[10:88]) for row in pix[34:37]))
+        return (f"{detail}, deck edge={observed}, original Beta={title(win, 'Beta Report')}, "
+                f"stock Search focus rings={ring}")
+
     try:
         PHASE = "seed mounted pages and a real unsubmitted draft"
         win = window("Start")
@@ -230,26 +251,40 @@ def exercise(binary, lib, root, frame, server):
         verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
         switch = wait(lambda: group_hit(win, base, "switch to second set"))
 
-        PHASE = "held group click is revoked at 899px and cannot hit a recreated command"
-        move(win, switch)
-        assert held(win, False) == switch
-        deliver(win, proc.pid, "mousedown", 1)
-        assert held(win, True) == switch
-        resize(win, 899)
-        wait(lambda: edge(win, 899) == base+44+32*2)
-        held(win, True)
-        resize(win, 900)
-        wait(lambda: edge(win, 900) == base+44+32*2)
-        wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
-        # Recreate through the owned Search keyboard path while Button1 is held.
-        # Tab order from Search is Work, +, Recent at this width.
-        key(win, "Tab", "space")
-        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
-        assert wait(lambda: group_hit(win, base, "switch to second set")) == switch
-        assert held(win, True) == switch
-        deliver(win, proc.pid, "mouseup", 1)
-        assert held(win, False) == switch
-        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
+        try:
+            PHASE = "held switch: physical Button1 down on the exact original group command"
+            move(win, switch)
+            assert held(win, False) == switch, "old exact pointer point is not owned before Down"
+            deliver(win, proc.pid, "mousedown", 1)
+            assert held(win, True) == switch, "old exact pointer point did not stay held"
+            PHASE = "held switch: 899px geometry and native foreground"
+            resize(win, 899)
+            PHASE = "held switch: 899px returns to stock two-row Search"
+            wait(lambda: edge(win, 899) == base+44+32*2)
+            held(win, True)
+            PHASE = "held switch: restored 900px geometry and native foreground"
+            resize(win, 900)
+            PHASE = "held switch: restored stock two rows and exact Work tabs trigger"
+            wait(lambda: edge(win, 900) == base+44+32*2)
+            wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
+            PHASE = "held switch: recreate Research through native Tab and Space"
+            # Recreate through the owned Search keyboard path while Button1 is held.
+            # Tab order from Search is Work, +, Recent at this width.
+            key(win, "Tab", "space")
+            verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
+            PHASE = "held switch: recreated command at the identical owned pointer point"
+            assert wait(lambda: group_hit(win, base, "switch to second set")) == switch
+            assert held(win, True) == switch
+            PHASE = "held switch: old release does not change Research or Beta"
+            deliver(win, proc.pid, "mouseup", 1)
+            assert held(win, False) == switch
+            verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
+        except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as err:
+            try:
+                detail = held_detail(win, base)
+            except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as trace:
+                detail = f"bounded native trace unavailable ({type(trace).__name__})"
+            raise RuntimeError(f"{err}; {detail}") from err
 
         PHASE = "switch to an independent empty set, reject duplicate name, name and mark it"
         click(win, switch)
