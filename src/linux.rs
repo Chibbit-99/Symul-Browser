@@ -477,6 +477,7 @@ wrap_window_delegate! {
                 self.tabs.clear_attachment_notice(window.as_deref());
                 self.tabs.dismiss_history(false);
                 if let Some(window) = window.as_deref() {
+                    self.tabs.clear_page_info_identity(window);
                     self.tabs.revoke_open_page_copy(window);
                     self.tabs.dismiss_toolbar_panels(window);
                     self.tabs.dismiss_toolbar_bookmark(window);
