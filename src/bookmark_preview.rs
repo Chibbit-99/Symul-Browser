@@ -133,7 +133,10 @@ impl BookmarkPreview {
             if total_folders + sample.total > MAX_ENTRIES || name.len() > MAX_TITLE_INPUT_BYTES {
                 return self;
             }
-            if titles.iter().any(|title| title.len() > MAX_TITLE_INPUT_BYTES) {
+            if titles
+                .iter()
+                .any(|title| title.len() > MAX_TITLE_INPUT_BYTES)
+            {
                 return self;
             }
             if selected.len() < MAX_PREVIEW_FOLDERS {
@@ -357,9 +360,9 @@ mod tests {
     #[test]
     fn folder_sampling_counts_all_but_retains_only_a_bounded_prefix() {
         let blank: &[&str] = &[];
-        let BookmarkPreview::Ready(sample) = BookmarkPreview::from_titles([])
-            .with_launch_folders(std::iter::repeat_n(("Empty", blank), MAX_PREVIEW_FOLDERS + 1))
-        else {
+        let BookmarkPreview::Ready(sample) = BookmarkPreview::from_titles([]).with_launch_folders(
+            std::iter::repeat_n(("Empty", blank), MAX_PREVIEW_FOLDERS + 1),
+        ) else {
             panic!("expected available folders");
         };
         assert_eq!(sample.total_folders(), MAX_PREVIEW_FOLDERS + 1);
