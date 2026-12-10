@@ -9,7 +9,7 @@ use std::{
 use cef::*;
 use symul_chrome::{
     TabId,
-    work_tab_set::{LiveTabs, WorkTabs, WorkTabsView},
+    work_tab_set::{LiveTabs, WorkSetSlot, WorkSets, WorkSetsView},
 };
 
 use super::super::{appearance::ChromeAppearance, tabs::Tabs};
@@ -19,6 +19,11 @@ use work_tab_name::NameRow;
 
 pub(in crate::linux) const MIN_WIDTH: i32 = 456;
 const CONTROL_HEIGHT: i32 = 30;
+const GROUP_MIN_WIDTH: i32 = 900;
+
+fn group_fits(window: &Window) -> bool {
+    window.client_area_bounds_in_screen().width >= GROUP_MIN_WIDTH
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::linux) struct Context {
@@ -44,6 +49,14 @@ enum Action {
     Back,
     Mark(bool),
     Select(TabId),
+    CreateSecond,
+    Switch(WorkSetSlot),
+}
+
+impl Action {
+    fn is_group(self) -> bool {
+        matches!(self, Self::CreateSecond | Self::Switch(_))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,7 +78,7 @@ struct Trigger {
 struct Presentation {
     serial: NonZeroU64,
     source: Context,
-    snapshot: WorkTabsView,
+    snapshot: WorkSetsView,
     panel: Panel,
     commands: Vec<Command>,
     name: Rc<NameRow>,
@@ -98,9 +111,9 @@ pub(in crate::linux) struct WorkPicker {
     open: RefCell<Option<Presentation>>,
     retired_trigger: RefCell<Option<LabelButton>>,
     retired_panel: RefCell<Option<Panel>>,
-    model: RefCell<Option<(NonZeroU64, WorkTabs)>>,
+    model: RefCell<Option<WorkSets>>,
+    owner: Cell<Option<NonZeroU64>>,
     pending: RefCell<Option<Rc<()>>>,
-    caption: RefCell<Option<String>>,
 }
 
 impl WorkPicker {
@@ -123,8 +136,8 @@ impl WorkPicker {
             retired_trigger: RefCell::new(None),
             retired_panel: RefCell::new(None),
             model: RefCell::new(None),
+            owner: Cell::new(None),
             pending: RefCell::new(None),
-            caption: RefCell::new(None),
         }
     }
 
@@ -156,7 +169,11 @@ impl WorkPicker {
             .open
             .borrow()
             .as_ref()
-            .is_some_and(|item| Some(&item.source) != context)
+            .is_some_and(|item| {
+                Some(&item.source) != context
+                    || item.commands.iter().any(|row| row.intent.action.is_group())
+                        != self.host.window().as_ref().is_some_and(group_fits)
+            })
         {
             self.retire_presentation();
         }
@@ -172,7 +189,7 @@ impl WorkPicker {
         });
         if let Some((panel, name, commands)) = visible {
             appearance.apply_tab_strip(&panel);
-            let caption = self.caption.borrow().clone();
+            let caption = self.caption();
             name.sync(
                 self.host.window().as_ref(),
                 &panel,
@@ -280,9 +297,55 @@ impl WorkPicker {
 
     pub fn forget_closed(&self, id: TabId) {
         self.revoke();
-        if let Some((owner, model)) = self.model.borrow_mut().as_mut() {
-            model.forget_closed(*owner, id);
+        if let Some(model) = self.model.borrow_mut().as_mut()
+            && let Some(owner) = self.owner.get()
+        {
+            model.forget_closed(owner, id);
         }
+    }
+
+    fn caption(&self) -> Option<String> {
+        let model = self.model.try_borrow().ok()?;
+        let model = model.as_ref()?;
+        model.current_label().or_else(|| model.current_name()).map(str::to_owned)
+    }
+
+    fn name(&self) -> Option<String> {
+        self.model.try_borrow().ok()?.as_ref()?.current_name().map(str::to_owned)
+    }
+
+    fn can_name(&self, context: &Context, serial: NonZeroU64, name: Option<&str>) -> bool {
+        let can = || -> Option<bool> {
+            let ids = context.ids();
+            let live = context.live(serial, &ids)?;
+            let open = self.open.try_borrow().ok()?;
+            let shown = open.as_ref()?;
+            let models = self.model.try_borrow().ok()?;
+            let model = models.as_ref()?;
+            Some(shown.serial == serial
+                && shown.source == *context
+                && model.can_rename(&shown.snapshot, live, name))
+        };
+        can() == Some(true)
+    }
+
+    fn save_name(&self, context: &Context, serial: NonZeroU64, name: Option<String>) -> Option<()> {
+        let ids = context.ids();
+        let live = context.live(serial, &ids)?;
+        let mut open = self.open.try_borrow_mut().ok()?;
+        let shown = open.as_mut()?;
+        if shown.serial != serial || shown.source != *context {
+            return None;
+        }
+        let mut model = self.model.try_borrow_mut().ok()?;
+        let model = model.as_mut()?;
+        if !model.rename(&shown.snapshot, live, name) {
+            return None;
+        }
+        // Naming does not retarget any control. Refresh the model receipt
+        // for already mounted membership actions in the same group.
+        shown.snapshot = model.observe(live)?;
+        Some(())
     }
 
     pub fn focus_back(&self) {
@@ -324,14 +387,24 @@ impl WorkPicker {
         let serial = self.next()?;
         let ids = context.ids();
         let live = context.live(serial, &ids)?;
-        let snapshot = {
-            let mut owner_model = self.model.borrow_mut();
-            let (owner, model) =
-                owner_model.get_or_insert_with(|| (context.owner, WorkTabs::new(context.owner)));
-            if *owner != context.owner {
-                return None;
-            }
-            model.observe(live)?
+        let (snapshot, action) = {
+            let mut shared = self.model.borrow_mut();
+            let model = shared.get_or_insert_with(|| {
+                self.owner.set(Some(context.owner));
+                WorkSets::new(context.owner)
+            });
+            let action = group_fits(window).then(|| {
+                model.other().map_or_else(
+                    || (Action::CreateSecond, "Create second set".to_owned()),
+                    |(slot, name)| (Action::Switch(slot), format!("Switch to {name}")),
+                )
+            });
+            (model.observe(live)?, action)
+        };
+        let group = if let Some((action, label)) = action {
+            Some(self.command(serial, action, &label, 218)?)
+        } else {
+            None
         };
         let panel = panel_create(None)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -351,8 +424,9 @@ impl WorkPicker {
             self.tabs.clone(),
             serial,
             snapshot.rows().is_empty(),
+            group.as_ref().map(|action| action.button.clone()),
         )?);
-        let caption = self.caption.borrow().clone();
+        let caption = self.caption();
         name.sync(Some(window), &panel, appearance, caption.as_deref());
         let mut commands = vec![self.command(serial, Action::Back, "Back to open tabs", 120)?];
         let add = !snapshot.active_is_member();
@@ -382,6 +456,9 @@ impl WorkPicker {
             appearance.apply_tab(&control.button, false);
             panel.add_child_view(Some(&mut View::from(&control.button)));
         }
+        if let Some(group) = group {
+            commands.push(group);
+        }
         let previous = self.retired_panel.borrow_mut().take();
         if let Some(previous) = previous {
             self.host
@@ -409,6 +486,7 @@ impl WorkPicker {
         if currently_on(ThreadId::UI) == 0
             || self.projecting.get()
             || (intent.action == Action::Open && self.shown())
+            || (intent.action.is_group() && !group_fits(window))
             || window.is_active() == 0
             || self.host.is_drawn() == 0
             || control.is_valid() == 0
@@ -436,7 +514,7 @@ impl WorkPicker {
                 .borrow()
                 .as_ref()
                 .filter(|item| &item.source == context && item.command.intent == intent)
-                .map(|item| (item.command.button.clone(), self.header.clone()))
+                .map(|item| (item.command.button.clone(), self.header.clone(), None))
         } else {
             self.open
                 .borrow()
@@ -446,15 +524,28 @@ impl WorkPicker {
                     item.commands
                         .iter()
                         .find(|command| command.intent == intent)
-                        .map(|command| (command.button.clone(), item.panel.clone()))
+                        .map(|command| {
+                            let host = item.panel.clone();
+                            if command.intent.action.is_group() {
+                                (command.button.clone(), item.name.group_parent(), Some(host))
+                            } else {
+                                (command.button.clone(), host, None)
+                            }
+                        })
                 })
         };
-        projected.is_some_and(|(expected, parent)| {
+        projected.is_some_and(|(expected, parent, outer)| {
+            let ancestor = outer.as_ref().unwrap_or(&parent);
             same(&View::from(&expected), &View::from(control))
                 && control
                     .parent_view()
                     .is_some_and(|actual| same(&actual, &View::from(&parent)))
-                && parent
+                && outer.as_ref().is_none_or(|outer| {
+                    parent
+                        .parent_view()
+                        .is_some_and(|actual| same(&actual, &View::from(outer)))
+                })
+                && ancestor
                     .parent_view()
                     .is_some_and(|actual| same(&actual, &View::from(&self.host)))
         })
@@ -512,6 +603,37 @@ impl WorkPicker {
                 Outcome::NoChange
             };
         }
+        if intent.action.is_group() {
+            let changed = {
+                let open = self.open.borrow();
+                let Some(shown) = open.as_ref() else {
+                    return Outcome::NoChange;
+                };
+                let ids = current.ids();
+                let Some(live) = current.live(intent.serial, &ids) else {
+                    return Outcome::NoChange;
+                };
+                let mut models = self.model.borrow_mut();
+                let Some(model) = models.as_mut() else {
+                    return Outcome::NoChange;
+                };
+                match intent.action {
+                    Action::CreateSecond => model.create_second(&shown.snapshot, live),
+                    Action::Switch(target) => model.switch(&shown.snapshot, live, target),
+                    _ => false,
+                }
+            };
+            if !changed {
+                return Outcome::NoChange;
+            }
+            if let Some(_changing) = self.begin_mutation() {
+                self.retire_presentation();
+            }
+            let mounted = self.mount(window, current, labels, appearance).is_some();
+            return Outcome::Refresh {
+                focus_stock_search: !mounted,
+            };
+        }
         let result = {
             let open = self.open.borrow();
             let Some(shown) = open.as_ref() else {
@@ -521,15 +643,12 @@ impl WorkPicker {
             let Some(live) = current.live(intent.serial, &ids) else {
                 return Outcome::NoChange;
             };
-            let mut owner_model = self.model.borrow_mut();
-            let Some((owner, model)) = owner_model.as_mut() else {
+            let mut models = self.model.borrow_mut();
+            let Some(model) = models.as_mut() else {
                 return Outcome::NoChange;
             };
-            if *owner != current.owner {
-                return Outcome::NoChange;
-            }
             match intent.action {
-                Action::Open => Outcome::NoChange,
+                Action::Open | Action::CreateSecond | Action::Switch(_) => Outcome::NoChange,
                 Action::Back => Outcome::Refresh {
                     focus_stock_search: true,
                 },
