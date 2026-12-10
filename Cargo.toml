@@ -70,3 +70,10 @@ path = "src/linux_context_cancel_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-split-overlay-fixture"
+path = "src/linux_split_overlay_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]

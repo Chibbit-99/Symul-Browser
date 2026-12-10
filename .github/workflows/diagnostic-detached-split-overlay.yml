@@ -1,0 +1,40 @@
+name: One-time native split overlay prototype (diagnostic only)
+on:
+  push:
+    branches: [dot/diagnostic-detached-split-overlay]
+    paths: [".github/workflows/diagnostic-detached-split-overlay.yml"]
+permissions:
+  contents: read
+jobs:
+  detached-overlay:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 22
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify checkout scope and existing runtime prerequisites
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD^)" = "ca641a3f3f475a40a631106d1415480a0357d7ce"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'Cargo.toml' 'scripts/linux-split-overlay-fixture.sh' 'src/linux_split_overlay_test.rs')"
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Observe live overlay BrowserViews before and after uncommitted outer resize
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CEF_PATH="$RUNNER_TEMP/symul-cef"
+          output="$(cargo +stable test --locked --features desktop --test linux-split-overlay-fixture --no-run --message-format=json)"
+          mapfile -t testbins < <(printf '%s\n' "$output" | jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-split-overlay-fixture" and .executable!=null) | .executable')
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#testbins[@]}" -eq 1
+          test "${#libraries[@]}" -eq 1
+          runtime="$(dirname "${libraries[0]}")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-overlay-fixture.sh "${testbins[0]}" "${libraries[0]}"

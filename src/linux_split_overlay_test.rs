@@ -1,0 +1,495 @@
+//! Detached, explicitly invoked Linux native overlay experiment; never a product binary.
+
+#[cfg(all(target_os = "linux", feature = "desktop"))]
+mod fixture {
+    use std::{
+        cell::{Cell, RefCell},
+        env,
+        ffi::CString,
+        os::unix::ffi::OsStrExt,
+        path::PathBuf,
+        ptr,
+        rc::{Rc, Weak},
+    };
+
+    use cef::*;
+
+    const RAIL: i32 = 252;
+    const GUTTER: i32 = 8;
+    const TOP: i32 = 64;
+    const TITLE: &str = "Symul Overlay Ownership Fixture";
+
+    #[derive(Clone)]
+    struct Mounted {
+        window: Window,
+        overlay: OverlayController,
+        body: Panel,
+        rail: Panel,
+        anchor: Panel,
+        deck: Panel,
+        gutter: Panel,
+        pages: [BrowserView; 2],
+    }
+
+    #[derive(Default)]
+    struct State {
+        mounted: RefCell<Option<Mounted>>,
+        widths: Cell<[i32; 2]>,
+        ids: Cell<[i32; 2]>,
+        loaded: Cell<u8>,
+        retired: Cell<u8>,
+        attached: Cell<[u8; 2]>,
+        input_closed: Cell<bool>,
+        did_close: Cell<bool>,
+        failed: Cell<bool>,
+        resizing: Cell<bool>,
+        client: Cell<i32>,
+        crossed: Cell<bool>,
+    }
+
+    fn rect(r: Rect) -> (i32, i32, i32, i32) {
+        (r.x, r.y, r.width, r.height)
+    }
+
+    fn same(a: &View, b: &View) -> bool {
+        a.is_valid() != 0 && b.is_valid() != 0 && a.is_same(Some(&mut b.clone())) != 0
+    }
+
+    fn cut(width: i32) -> Option<[i32; 2]> {
+        let usable = width.checked_sub(GUTTER)?;
+        (usable >= 480).then_some([(usable + 1) / 2, usable / 2])
+    }
+
+    impl State {
+        fn fail(&self, reason: &str) {
+            if !self.failed.replace(true) {
+                eprintln!("Overlay owner no-go: {reason}.");
+            }
+        }
+
+        fn snapshot(&self) -> Option<Mounted> {
+            self.mounted.borrow().clone()
+        }
+
+        fn coordinate(&self, native: &Window) -> Option<()> {
+            let m = self.snapshot()?;
+            if self.input_closed.get() || self.failed.get() {
+                return None;
+            }
+            let width = native.client_area_bounds_in_screen().width;
+            // The harness only observes two explicit client sizes; no claim
+            // about production intermediate resize or narrow single mode.
+            if !matches!(width, 1252 | 489) {
+                return Some(());
+            }
+            if width == self.client.get() {
+                return Some(());
+            }
+            if self.resizing.replace(true) {
+                self.fail("recursive outer resize");
+                return None;
+            }
+            let result = (|| {
+                let host = View::from(native);
+                if !same(&host, &View::from(&m.window)) || !m.owns_views() {
+                    return None;
+                }
+                let old = rect(m.overlay.bounds());
+                let old_pages = m.pages.each_ref().map(|view| rect(view.bounds()));
+                let known_before = self.client.get() == 1252 && width == 489;
+                if known_before
+                    && (self.loaded.get() != 3
+                        || !m.pages.iter().enumerate().all(|(index, pane)| {
+                            pane.browser().is_some_and(|b| {
+                                b.is_valid() != 0 && b.identifier() == self.ids.get()[index]
+                            })
+                        })
+                        || self.attached.get() != [1, 1]
+                        || old.0 != RAIL
+                        || old.2 != 1000
+                        || old_pages[0].2 != 496
+                        || old_pages[1].2 != 496)
+                {
+                    self.fail("late host resize already changed the old owned deck");
+                    return None;
+                }
+
+                // Resize only the non-content anchor tree, not the overlay.
+                m.rail.set_visible(i32::from(width == 1252));
+                native.layout();
+                if rect(m.overlay.bounds()) != old
+                    || m.pages.each_ref().map(|view| rect(view.bounds())) != old_pages
+                {
+                    self.fail("inert rail/anchor layout changed overlay or browser bounds");
+                    return None;
+                }
+                let body = m.body.bounds();
+                let anchor = m.anchor.bounds();
+                let target = Rect {
+                    x: body.x + anchor.x,
+                    y: body.y + anchor.y,
+                    width: anchor.width,
+                    height: anchor.height,
+                };
+                let expected = if width == 1252 { (RAIL, 1000) } else { (0, 489) };
+                if (target.x, target.width) != expected || target.y != TOP || target.height <= 0 {
+                    eprintln!("Overlay anchor mismatch: {:?}", rect(target.clone()));
+                    return None;
+                }
+                let widths = cut(target.width)?;
+                self.widths.set(widths);
+                m.overlay.set_bounds(Some(&target));
+                if rect(m.overlay.bounds()) != rect(target.clone())
+                    || m.pages[0].bounds().width != widths[0]
+                    || m.pages[1].bounds().width != widths[1]
+                    || m.gutter.bounds().width != GUTTER
+                    || m.pages[0].bounds().x != 0
+                    || m.pages[1].bounds().x != widths[0] + GUTTER
+                    || !m.owns_views()
+                {
+                    return None;
+                }
+                self.client.set(width);
+                if known_before {
+                    self.crossed.set(true);
+                    eprintln!(
+                        "Overlay owner: preserved initial deck and both pane bounds until explicit 489px projection."
+                    );
+                }
+                eprintln!("Overlay owner: committed client {width}, pane widths {widths:?}.");
+                Some(())
+            })();
+            self.resizing.set(false);
+            result
+        }
+    }
+
+    impl Mounted {
+        fn owns_views(&self) -> bool {
+            let expected = View::from(&self.window);
+            self.overlay.is_valid() != 0
+                && self.overlay.docking_mode() == DockingMode::CUSTOM
+                && self.overlay.window().is_some_and(|w| same(&View::from(&w), &expected))
+                && self.overlay.contents_view().is_some_and(|v| same(&v, &View::from(&self.deck)))
+                && self.deck.child_view_count() == 3
+                && self.pages.iter().enumerate().all(|(index, pane)| {
+                    pane.is_valid() != 0
+                        && pane.is_attached() != 0
+                        && pane.runtime_style() == RuntimeStyle::ALLOY
+                        && pane.window().is_some_and(|w| same(&View::from(&w), &expected))
+                        && pane
+                            .parent_view()
+                            .is_some_and(|v| same(&v, &View::from(&self.deck)))
+                        && self.deck.child_view_at(if index == 0 { 0 } else { 2 })
+                            .is_some_and(|v| same(&v, &View::from(pane)))
+                })
+        }
+    }
+
+    wrap_panel_delegate! {
+        struct Fixed { size: Size, color: u32 }
+        impl ViewDelegate {
+            fn preferred_size(&self, _v: Option<&mut View>) -> Size {
+                self.size.clone()
+            }
+            fn on_theme_changed(&self, view: Option<&mut View>) {
+                if let Some(view) = view {
+                    view.set_background_color(self.color);
+                }
+            }
+        }
+        impl PanelDelegate {}
+    }
+
+    fn fixed(width: i32, height: i32, color: u32) -> Option<Panel> {
+        let mut delegate = Fixed::new(Size { width, height }, color);
+        let panel = panel_create(Some(&mut delegate))?;
+        panel.set_background_color(color);
+        Some(panel)
+    }
+
+    wrap_browser_view_delegate! {
+        struct PaneStyle { state: Weak<State>, index: usize }
+        impl ViewDelegate {
+            fn preferred_size(&self, _v: Option<&mut View>) -> Size {
+                let width = self.state.upgrade().map_or(0, |s| s.widths.get()[self.index]);
+                Size { width, height: 1 }
+            }
+            fn on_parent_view_changed(
+                &self, _view: Option<&mut View>, added: i32, _parent: Option<&mut View>,
+            ) {
+                if let Some(s) = self.state.upgrade() {
+                    let mut marks = s.attached.get();
+                    if added != 0 {
+                        marks[self.index] = marks[self.index].saturating_add(1);
+                        s.attached.set(marks);
+                    } else if !s.input_closed.get() {
+                        s.fail("BrowserView detached before close");
+                    }
+                }
+            }
+        }
+        impl BrowserViewDelegate {
+            fn browser_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
+        }
+    }
+
+    wrap_client! {
+        struct PaneClient { state: Weak<State>, index: usize, address: String }
+        impl Client {
+            fn life_span_handler(&self) -> Option<LifeSpanHandler> {
+                Some(PaneLifetime::new(self.state.clone(), self.index))
+            }
+            fn load_handler(&self) -> Option<LoadHandler> {
+                Some(PaneLoad::new(self.state.clone(), self.index, self.address.clone()))
+            }
+        }
+    }
+
+    wrap_load_handler! {
+        struct PaneLoad { state: Weak<State>, index: usize, address: String }
+        impl LoadHandler {
+            fn on_load_end(&self, browser: Option<&mut Browser>, frame: Option<&mut Frame>, status: i32) {
+                let (Some(state), Some(browser), Some(frame)) = (self.state.upgrade(), browser, frame)
+                else { return };
+                if frame.is_main() == 0 { return; }
+                let ok = frame.is_valid() != 0 && browser.identifier() == state.ids.get()[self.index]
+                    && status == 200 && CefString::from(&frame.url()).to_string() == self.address;
+                if !ok || state.loaded.get() & (1 << self.index) != 0 {
+                    state.fail("unexpected main document or extra load");
+                    return;
+                }
+                state.loaded.set(state.loaded.get() | (1 << self.index));
+            }
+        }
+    }
+
+    wrap_life_span_handler! {
+        struct PaneLifetime { state: Weak<State>, index: usize }
+        impl LifeSpanHandler {
+            fn on_after_created(&self, browser: Option<&mut Browser>) {
+                let (Some(s), Some(browser)) = (self.state.upgrade(), browser) else { return };
+                let mut ids = s.ids.get();
+                if browser.identifier() <= 0 || ids[self.index] != 0 || ids.contains(&browser.identifier()) {
+                    s.fail("duplicate or invalid browser identity");
+                    return;
+                }
+                ids[self.index] = browser.identifier();
+                s.ids.set(ids);
+            }
+
+            fn on_before_close(&self, browser: Option<&mut Browser>) {
+                let (Some(s), Some(browser)) = (self.state.upgrade(), browser) else { return };
+                let flag = 1 << self.index;
+                if !s.input_closed.get() || s.ids.get()[self.index] != browser.identifier()
+                    || s.retired.get() & flag != 0
+                {
+                    s.fail("unexpected close identity");
+                    return;
+                }
+                s.retired.set(s.retired.get() | flag);
+                if s.retired.get() == 3 && let Some(m) = s.snapshot() {
+                    let mut task = CloseWindow::new(m.window);
+                    if post_task(ThreadId::UI, Some(&mut task)) == 0 {
+                        s.fail("unable to queue final window close");
+                    }
+                }
+            }
+        }
+    }
+
+    wrap_task! {
+        struct CloseWindow { window: Window }
+        impl Task {
+            fn execute(&self) { self.window.close(); }
+        }
+    }
+
+    fn pair_view(state: &Rc<State>, port: u16, index: usize) -> Option<BrowserView> {
+        let leaf = if index == 0 { "a" } else { "b" };
+        let address = format!("http://127.0.0.1:{port}/symul-split-fixture-{leaf}");
+        let mut delegate = PaneStyle::new(Rc::downgrade(state), index);
+        let mut client = PaneClient::new(Rc::downgrade(state), index, address.clone());
+        browser_view_create(
+            Some(&mut client), Some(&CefString::from(address)),
+            Some(&BrowserSettings::default()), None, None, Some(&mut delegate),
+        )
+    }
+
+    fn install(window: &Window, state: &Rc<State>, port: u16) -> Option<()> {
+        let top = fixed(1, TOP, 0xff282633)?;
+        let rail = fixed(RAIL, 1, 0xffdee1e6)?;
+        let anchor = panel_create(None)?;
+        let body = panel_create(None)?;
+        let outer = window.set_to_box_layout(Some(&BoxLayoutSettings {
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let horizontal = BoxLayoutSettings {
+            horizontal: 1,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        };
+        let body_layout = body.set_to_box_layout(Some(&horizontal))?;
+        let mut anchor_view = View::from(&anchor);
+        body.add_child_view(Some(&mut View::from(&rail)));
+        body.add_child_view(Some(&mut anchor_view));
+        body_layout.set_flex_for_view(Some(&mut anchor_view), 1);
+        let mut body_view = View::from(&body);
+        window.add_child_view(Some(&mut View::from(&top)));
+        window.add_child_view(Some(&mut body_view));
+        outer.set_flex_for_view(Some(&mut body_view), 1);
+        let deck = panel_create(None)?;
+        let gutter = fixed(GUTTER, 1, 0xffcd50d8)?;
+        state.widths.set([496, 496]);
+        let layout = deck.set_to_box_layout(Some(&horizontal))?;
+        deck.set_size(Some(&Size { width: 1000, height: 586 }));
+        let overlay = window.add_overlay_view(Some(&mut View::from(&deck)), DockingMode::CUSTOM, 1)?;
+        let pages = [pair_view(state, port, 0)?, pair_view(state, port, 1)?];
+        let mut a = View::from(&pages[0]);
+        let mut b = View::from(&pages[1]);
+        deck.add_child_view(Some(&mut a));
+        deck.add_child_view(Some(&mut View::from(&gutter)));
+        deck.add_child_view(Some(&mut b));
+        layout.set_flex_for_view(Some(&mut a), 1);
+        layout.set_flex_for_view(Some(&mut b), 1);
+        let mount = Mounted { window: window.clone(), overlay, body, rail, anchor, deck, gutter, pages };
+        if !mount.owns_views() || state.attached.get() != [1, 1] {
+            return None;
+        }
+        *state.mounted.borrow_mut() = Some(mount.clone());
+        window.set_title(Some(&CefString::from(TITLE)));
+        window.show();
+        state.coordinate(window)?;
+        mount.overlay.set_visible(1);
+        Some(())
+    }
+
+    wrap_window_delegate! {
+        struct NativeOwner { state: Rc<State>, port: u16 }
+        impl ViewDelegate {}
+        impl PanelDelegate {}
+        impl WindowDelegate {
+            fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
+
+            fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
+                Rect { x: 0, y: 0, width: 1252, height: 650 }
+            }
+
+            fn on_window_created(&self, window: Option<&mut Window>) {
+                if window.is_none_or(|w| install(w, &self.state, self.port).is_none()) {
+                    self.state.fail("overlay mount/ownership");
+                }
+            }
+
+            fn on_window_bounds_changed(&self, window: Option<&mut Window>, _bounds: Option<&Rect>) {
+                if self.state.mounted.borrow().is_none() || self.state.input_closed.get() { return; }
+                if window.is_none_or(|w| self.state.coordinate(w).is_none()) {
+                    self.state.fail("owned overlay resize");
+                }
+            }
+
+            fn can_close(&self, _window: Option<&mut Window>) -> i32 {
+                if self.state.retired.get() == 3 { return 1; }
+                if !self.state.input_closed.replace(true) && let Some(m) = self.state.snapshot() {
+                    for page in &m.pages {
+                        if let Some(host) = page.browser().and_then(|b| b.host()) {
+                            host.close_browser(0);
+                        } else {
+                            self.state.fail("missing live browser at close");
+                        }
+                    }
+                }
+                0
+            }
+
+            fn on_window_destroyed(&self, _window: Option<&mut Window>) {
+                self.state.mounted.borrow_mut().take();
+                self.state.did_close.set(self.state.input_closed.get() && self.state.retired.get() == 3);
+                quit_message_loop();
+            }
+        }
+    }
+
+    wrap_browser_process_handler! {
+        struct Boot { state: Rc<State>, port: u16 }
+        impl BrowserProcessHandler {
+            fn on_context_initialized(&self) {
+                let mut owner = NativeOwner::new(Rc::clone(&self.state), self.port);
+                if window_create_top_level(Some(&mut owner)).is_none() {
+                    self.state.fail("no top-level window");
+                    quit_message_loop();
+                }
+            }
+        }
+    }
+
+    wrap_app! {
+        struct OverlayApp { state: Rc<State>, port: u16 }
+        impl App {
+            fn browser_process_handler(&self) -> Option<BrowserProcessHandler> {
+                Some(Boot::new(Rc::clone(&self.state), self.port))
+            }
+            fn on_before_command_line_processing(
+                &self, _process_type: Option<&CefString>, command_line: Option<&mut CommandLine>,
+            ) {
+                if let Some(cmd) = command_line {
+                    cmd.append_switch(Some(&CefString::from("disable-background-networking")));
+                }
+            }
+        }
+    }
+
+    pub(super) fn run() -> Option<u8> {
+        let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
+        let argv: Vec<_> = env::args_os()
+            .map(|arg| CString::new(arg.as_os_str().as_bytes()))
+            .collect::<Result<_, _>>().ok()?;
+        let mut pointers: Vec<_> = argv.iter().map(|arg| arg.as_ptr().cast_mut()).collect();
+        let argc = i32::try_from(pointers.len()).ok()?;
+        pointers.push(ptr::null_mut());
+        let args = MainArgs { argc, argv: pointers.as_mut_ptr() };
+        let child = execute_process(Some(&args), None, ptr::null_mut());
+        if child >= 0 { return u8::try_from(child).ok(); }
+        if child != -1 || argv.len() != 1 { return None; }
+        let raw = env::var("SYMUL_TEST_SPLIT_OVERLAY_PORT").ok()?;
+        let port = raw.parse::<u16>().ok()?;
+        if port == 0 || port.to_string() != raw { return None; }
+        let resources = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?).canonicalize().ok()?;
+        if !resources.join("resources.pak").is_file() || !resources.join("locales").is_dir() {
+            return None;
+        }
+        let profile = tempfile::Builder::new().prefix("symul-overlay-fixture-").tempdir().ok()?;
+        let settings = Settings {
+            no_sandbox: 0,
+            command_line_args_disabled: 1,
+            root_cache_path: CefString::from(profile.path().to_str()?),
+            resources_dir_path: CefString::from(resources.to_str()?),
+            locales_dir_path: CefString::from(resources.join("locales").to_str()?),
+            ..Settings::default()
+        };
+        let state = Rc::new(State::default());
+        let mut app = OverlayApp::new(Rc::clone(&state), port);
+        if initialize(Some(&args), Some(&settings), Some(&mut app), ptr::null_mut()) == 0 {
+            return None;
+        }
+        run_message_loop();
+        shutdown();
+        if state.failed.get() || !state.did_close.get() || !state.crossed.get()
+            || state.loaded.get() != 3 || state.attached.get() != [1, 1]
+        {
+            return None;
+        }
+        println!("Overlay owner: both same browsers closed, CEF shutdown returned.");
+        Some(0)
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    #[cfg(all(target_os = "linux", feature = "desktop"))]
+    if let Some(code) = fixture::run() {
+        return std::process::ExitCode::from(code);
+    }
+    eprintln!("No detached native overlay proof.");
+    std::process::ExitCode::FAILURE
+}
