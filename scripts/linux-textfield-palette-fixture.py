@@ -36,6 +36,10 @@ SAMPLE = re.compile(
 )
 MEDIA = re.compile(r"PALETTE_MEDIA (probe|peer) (light|dark) (on|off) (\d+)")
 WINDOW = re.compile(r"PALETTE_WINDOW (probe|peer) ([1-9a-f][0-9a-f]{0,13})")
+HTML_EDITOR = re.compile(r"PALETTE_HTML (address|search) (light|dark) (field|anchor|other|inactive)"
+                         r" (empty|ascii|replacement|unicode|other)"
+                         r" (\d+) (\d+) (normal|forced) (\d+) (\d+) (\d+) (\d+)")
+HTML_CONTROL = re.compile(r"PALETTE_HTML_CONTROL (\d+) (\d+) (\d+) (\d+)")
 PHASE = "preflight"
 
 
@@ -126,6 +130,8 @@ class Probe:
         self.wait, self.xdo = x["wait"], x["xdo"]
         self.win = {}
         self.rects = {}
+        self.sizes = {side: (WIDTH, HEIGHT) for side in PAGE_BASE}
+        self.page_sample_y = 175
         self.record = []
         self.failures = []
 
@@ -145,8 +151,9 @@ class Probe:
                     "unexpected traffic or repeated navigation from the color operation")
         for side, xid in self.win.items():
             require(self.x["owned"](xid, self.child.pid), "lost exact native window owner")
-            require(self.frame.bounds(xid) == (WIDTH, HEIGHT, 24), "native geometry changed")
-            require(self.frame.pixel(xid, WIDTH, 20, 175) == int(PAGE_BASE[side][1:], 16),
+            width, height = self.sizes[side]
+            require(self.frame.bounds(xid) == (width, height, 24), "native geometry changed")
+            require(self.frame.pixel(xid, width, 20, self.page_sample_y) == int(PAGE_BASE[side][1:], 16),
                     f"{side} actual BrowserView sample changed from its authored light paint")
 
     def windows(self):
@@ -175,7 +182,7 @@ class Probe:
                 and all(0 <= y < y + HEIGHT <= 800 for y in (py, cy)),
                 "the two exact owned clients are not visibly disjoint")
         self.wait(lambda: len({row[0] for row in receipts(self.log, MEDIA)}) == 2)
-        self.wait(lambda: all(self.frame.pixel(self.win[s], WIDTH, 20, 175)
+        self.wait(lambda: all(self.frame.pixel(self.win[s], WIDTH, 20, self.page_sample_y)
                               == int(PAGE_BASE[s][1:], 16) for s in PAGE_BASE))
         self.media()
 
@@ -226,9 +233,11 @@ class Probe:
         require(self.x["owned"](xid, self.child.pid), "capture lost exact client process")
         if focused:
             require(self.x["focused"](xid, self.child.pid), "capture exact field lost active owner")
-        require(self.frame.bounds(xid) == (WIDTH, HEIGHT, 24), "wrong raster depth or extent")
+        width, height = self.sizes[side]
+        require(self.frame.bounds(xid) == (width, height, 24), "wrong raster depth or extent")
         x, y, w, h = bounds
-        return self.frame.capture(xid, WIDTH, x, y, w, h)
+        require(0 <= x < x+w <= width and 0 <= y < y+h <= height, "raster outside the owned client")
+        return self.frame.capture(xid, width, x, y, w, h)
 
     def score(self, label, foreground, background, minimum):
         value = ratio(foreground, background)
@@ -236,9 +245,14 @@ class Probe:
         if value < minimum:
             self.failures.append(label)
 
-    def must_paint(self, side, bounds, colors, counts, label):
+    def must_paint(self, side, bounds, colors, counts, label, *, report_colors=False):
+        last = None
+
         def have():
+            nonlocal last
             image = self.raster(side, bounds)
+            if report_colors:
+                last = image
             if all(color_count(image, pv) >= n for pv, n in zip(colors, counts, strict=True)):
                 return image
             return None
@@ -246,7 +260,14 @@ class Probe:
         try:
             return self.wait(have)
         except RuntimeError as error:
-            raise RuntimeError(f"owned native raster lacked {label}") from error
+            detail = ""
+            if last is not None:
+                measured = Counter(pixel for row in last for pixel in row)
+                expected = " ".join(f"{pv:06x}:{measured[pv]}/{n}"
+                                    for pv, n in zip(colors, counts, strict=True))
+                leading = " ".join(f"{pv:06x}:{n}" for pv, n in measured.most_common(4))
+                detail = f"; last owned crop {bounds}, expected RGB observed/min {expected}, leading {leading}"
+            raise RuntimeError(f"owned native raster lacked {label}{detail}") from error
 
     def aim_editor(self, side):
         # Known fixture grid before first emitted bounds; validate exact
@@ -284,6 +305,159 @@ class Probe:
         require(1 <= len(persistent) <= 3 and max(persistent) - min(persistent) <= 2,
                 "no isolated blinking caret column atop static glyphs")
         return persistent[0]
+
+    def html_witness(self, role, theme, state=None):
+        width, height = self.sizes["probe"]
+
+        def witness():
+            self.native_alive()
+            rows = receipts(self.log, HTML_EDITOR)
+            if not rows:
+                return None
+            proof_role, proof_theme, focus, contents, start, end, colors, *geometry = rows[-1]
+            require((proof_role, proof_theme, colors) == (role, theme, "normal"),
+                    "wrong HTML editor variant, role or forced colors state")
+            x, y, w, h = map(int, geometry)
+            if w != width - 24:
+                return None
+            require((x, h) == (12, 60) and 64 <= y < 180 and y + h < height,
+                    "HTML editor row was not within the exact owned probe client")
+            observed = (focus, contents, int(start), int(end))
+            return (x, y, w, h) if state is None or state == observed else None
+
+        return self.wait(witness)
+
+    def control_row(self):
+        width, height = self.sizes["probe"]
+
+        def witness():
+            rows = receipts(self.log, HTML_CONTROL)
+            if not rows:
+                return None
+            x, y, w, h = map(int, rows[-1])
+            if w != width - 24:
+                return None
+            require((x, h) == (12, 60) and 64 <= y < 180 and y + h < height,
+                    "control spacer was outside the exact owned probe client")
+            return x, y, w, h
+
+        return self.wait(witness)
+
+    def resize_probe(self, width):
+        xid = self.win["probe"]
+        self.activate("probe")
+        try:
+            self.xdo("windowsize", "--sync", xid, width, HEIGHT)
+            self.wait(lambda: self.x["owned"](xid, self.child.pid)
+                      and self.frame.bounds(xid) == (width, HEIGHT, 24))
+        except (RuntimeError, subprocess.SubprocessError) as failed:
+            self.native_alive()
+            require(self.x["owned"](xid, self.child.pid), "lost exact resize window owner")
+            actual = self.frame.bounds(xid)
+            hints = subprocess.run(
+                ["xprop", "-id", str(xid), "WM_NORMAL_HINTS"], check=True, text=True,
+                capture_output=True, timeout=4,
+            ).stdout
+            sizes = re.findall(r"(?im)^\s*program specified (minimum|maximum) size:\s*"
+                               r"(\d{1,4}) by (\d{1,4})\s*$", hints)
+            raise RuntimeError(f"owned client resize failed: requested={width}x{HEIGHT} "
+                               f"actual={actual} wm_size_hints={sizes[:2]}") from failed
+        self.sizes["probe"] = (width, HEIGHT)
+
+    def idle_pss(self, measure, editor):
+        if measure is None:
+            return None
+        # Same visible window and focused but untouched stock field in both runs.
+        self.aim_editor("probe")
+        self.media()
+        value = measure.sample(editor)
+        self.native_alive()
+        self.media()
+        require(self.x["focused"](self.win["probe"], self.child.pid), "measurement focus moved")
+        return value
+
+    def drive_html(self, mode, role, theme, measure):
+        self.page_sample_y = 240
+        self.windows()
+        self.aim_editor("peer")
+        peer = self.sample("peer", 0, "empty")
+        self.aim_editor("probe")
+        native = self.sample("probe", 0, "empty")
+        require(native["colors"] == peer["colors"], "stock native controls differ before the trial")
+        if mode == "stock-html-control":
+            x, y, w, h = self.control_row()
+            self.must_paint("probe", (x+15, y+6, 230, h-12), (0x35363A,), (9000,),
+                            "inert matched-area control row", report_colors=True)
+            self.resize_probe(440)
+            sx, sy, sw, sh = self.control_row()
+            require((sx, sy, sw, sh) == (x, y, w-80, h), "control did not resize consistently")
+            require(not receipts(self.log, HTML_EDITOR), "unexpected editor in native control run")
+            self.check_peer(peer)
+            self.media()
+            pss = self.idle_pss(measure, False)
+            self.drain(mode)
+            if measure is not None:
+                measure.finish(mode, role, pss)
+            print(f"PALETTE_HTML_MATCHED_CONTROL {role} {theme} {y} {h} {w} {sw}", flush=True)
+            return
+
+        if theme == "dark":
+            fill, ink, placeholder, accent, selected, surround = (
+                0x161616, 0xE3E3E3, 0xC7C7C7, 0xA8C7FA, 0x000000, 0x35363A)
+        else:
+            fill, ink, placeholder, accent, selected, surround = (
+                0xFFFFFF, 0x202124, 0x555555, 0x174EA6, 0xF1F4FF, 0xF5F4F4)
+        for label, a, b, threshold in (
+            ("ink", ink, fill, 4.5), ("placeholder", placeholder, fill, 4.5),
+            ("selected ink", selected, accent, 4.5), ("selected background", accent, fill, 3.0),
+            ("focus outside", accent, surround, 3.0),
+        ):
+            require(ratio(a, b) >= threshold, f"HTML fixture {label} contrast threshold")
+        x, y, w, h = self.html_witness(role, theme)
+        self.click("probe", x+48, y+26)
+        self.html_witness(role, theme, ("field", "empty", 0, 0))
+        self.send("probe", "key", "Tab")
+        self.html_witness(role, theme, ("anchor", "empty", 0, 0))
+        self.send("probe", "key", "shift+Tab")
+        self.html_witness(role, theme, ("field", "empty", 0, 0))
+        inner = (x+20, y+14, 226, 28)
+        focus = (x+32, y+3, 180, 6)
+        self.must_paint("probe", inner, (fill, placeholder), (3400, 8), "HTML fill and placeholder")
+        self.must_paint("probe", focus, (accent, surround), (40, 120), "keyboard focus ring and surrounding paint")
+
+        self.send("probe", "type", "--clearmodifiers", "MMMM HHHH")
+        self.html_witness(role, theme, ("field", "ascii", 9, 9))
+        self.must_paint("probe", inner, (fill, ink), (3800, 24), "unselected HTML glyphs and fill")
+        caret_rect = (x+12, y+9, 270, 40)
+        end_column = self.caret_column("probe", caret_rect, ink)
+        self.send("probe", "key", "Home")
+        self.html_witness(role, theme, ("field", "ascii", 0, 0))
+        start_column = self.caret_column("probe", caret_rect, ink)
+        require(end_column > start_column + 50, "HTML caret did not track physical Home")
+        self.send("probe", "key", "ctrl+a")
+        self.html_witness(role, theme, ("field", "ascii", 0, 9))
+        self.must_paint("probe", inner, (accent, selected), (180, 24), "HTML selected glyphs and background")
+        self.send("probe", "key", "End", "shift+Left", "shift+Left", "shift+Left", "shift+Left")
+        self.html_witness(role, theme, ("field", "ascii", 5, 9))
+        self.must_paint("probe", inner, (accent, selected, ink), (170, 12, 12), "scoped partial HTML selection")
+
+        self.resize_probe(440)
+        sx, sy, sw, sh = self.html_witness(role, theme, ("field", "ascii", 5, 9))
+        require((sx, sy, sw, sh) == (x, y, w-80, h), "HTML editor changed logical state or row on resize")
+        self.send("probe", "key", "ctrl+a")
+        self.html_witness(role, theme, ("field", "ascii", 0, 9))
+        self.send("probe", "type", "--clearmodifiers", "X")
+        self.html_witness(role, theme, ("field", "replacement", 1, 1))
+        self.check_peer(peer)
+        self.aim_editor("probe")
+        current = self.sample("probe", 0, "empty")
+        require(current["colors"] == native["colors"], "sibling stock native editor changed")
+        self.media()
+        pss = self.idle_pss(measure, True)
+        self.drain(mode)
+        if measure is not None:
+            measure.finish(mode, role, pss)
+        print(f"PALETTE_HTML_PROBE_VERIFIED {role} {theme} {y} {h} {w} {sw}", flush=True)
 
     def verify_stock_reference_roles(self, stock, peer):
         refs = stock["reference_roles"]
@@ -417,7 +591,8 @@ class Probe:
             raise RuntimeError("native contrast gates failed: " + ",".join(self.failures))
 
     def drain(self, mode):
-        require(mode in ("palette", "stock-reference-readback"), "unknown drain contract")
+        stock_modes = ("stock-reference-readback", "stock-html-control", "stock-html-editor")
+        require(mode in ("palette", *stock_modes), "unknown drain contract")
         for side in ("probe", "peer"):
             self.activate(side)
             self.send(side, "key", "alt+F4")
@@ -428,9 +603,11 @@ class Probe:
         exact = drained == [f"PALETTE_DRAINED {mode}"]
         require(status == 0 and exact,
                 f"standalone test normal window/browser drain failed: exit={status}, exact_receipt={exact}")
-        if mode == "stock-reference-readback":
+        if mode in stock_modes:
             require(not any(line.startswith("PALETTE_SWITCH ") for line in lines),
                     "stock-only run emitted a palette switch")
+        require(lines.count("PALETTE_HTML_CLOSED") == int(mode == "stock-html-editor"),
+                "missing or unexpected isolated editor close receipt")
         with self.server.receipt_lock:
             require(self.server.hits == Counter(probe=1, peer=1),
                     "normal drain should not cause additional traffic")
@@ -439,8 +616,13 @@ class Probe:
 def main(argv):
     global PHASE
     readback_only = len(argv) == 4 and argv[3] == "--stock-reference-readback"
-    require((len(argv) == 3 or readback_only) and argv[2] in ("address", "search"),
-            "expected dedicated fixture binary, exact libcef.so, role, and optional stock readback")
+    html_mode = (len(argv) == 5 and argv[3] in ("--stock-html-editor", "--stock-html-control")
+                 and argv[4] in ("light", "dark"))
+    if (html_mode and argv[2] in ("address", "search") and argv[4] == "dark"
+            and os.environ.get("SYMUL_FIXTURE_PSS") == "1"):
+        print(f"PALETTE_PSS_FIXTURE_ENTRY {argv[2]} {argv[3][2:]} dark", flush=True)
+    require((len(argv) == 3 or readback_only or html_mode) and argv[2] in ("address", "search"),
+            "expected fixture binary, libcef.so, role and optional isolated proof mode")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "only the authorized hosted disposable Linux fixture")
@@ -452,6 +634,11 @@ def main(argv):
             and binary.name.startswith("linux_textfield_palette_fixture-")
             and library.name == "libcef.so" and (library.parent / "resources.pak").is_file(),
             "not the dedicated compiled fixture and pinned CEF runtime")
+    pss = os.environ.get("SYMUL_FIXTURE_PSS")
+    require(pss is None or (pss == "1" and html_mode and argv[4] == "dark"),
+            "PSS is allowed only for the fixture's paired dark comparison")
+    pss_census = (runpy.run_path(str(ROOT / "linux-stock-html-pss-census.py"))["Census"]
+                  if pss else None)
     x = runpy.run_path(str(helper("linux-omnibox-surface-fixture.py")))
     wm_helper = helper("linux-offline-x11-ready.py")
     x["assert_private_display"]()
@@ -507,14 +694,26 @@ def main(argv):
                     )
                     if readback_only:
                         env["SYMUL_TEST_PALETTE_MODE"] = "stock-reference-readback"
+                    if html_mode:
+                        env["SYMUL_TEST_PALETTE_MODE"] = argv[3][2:]
+                        env["SYMUL_TEST_HTML_THEME"] = argv[4]
+                    if pss_census is not None:
+                        env["SYMUL_TEST_PSS_ROLE_WITNESS"] = "1"
                     with log.open("wb") as output:
+                        measure = pss_census(binary) if pss_census else None
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
                                                  stdout=output, stderr=subprocess.STDOUT,
                                                  start_new_session=True)
                         try:
+                            if measure is not None:
+                                measure.begin(child.pid)
                             frame = x["NativeFrame"]()
                             try:
-                                Probe(x, frame, child, log, server).drive(readback_only)
+                                probe = Probe(x, frame, child, log, server)
+                                if html_mode:
+                                    probe.drive_html(argv[3][2:], role, argv[4], measure)
+                                else:
+                                    probe.drive(readback_only)
                             finally:
                                 frame.close()
                         finally:
@@ -523,7 +722,9 @@ def main(argv):
                             worker.join(timeout=2)
             finally:
                 x["close_child"](wm)
-    if readback_only:
+    if html_mode:
+        print(f"Verified synthetic {role} {argv[4]} {argv[3][2:]}; no production UI or memory result.")
+    elif readback_only:
         print(f"Verified {role}: immutable stock role readback only; no dark editor was painted.")
     else:
         print(f"Verified {role}: native editing contrast and unchanged peer/page receipts.")

@@ -1,0 +1,46 @@
+name: Symul stock HTML editor PSS (one-off diagnostic)
+on:
+  pull_request:
+    branches: ['dot/symul-native-textfield-stock-readback']
+    paths: ['.github/workflows/dot-stock-html-editor-diagnostic.yml']
+permissions:
+  contents: read
+jobs:
+  native:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-stock-html-editor-diagnostic'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Pin the diagnostic checkout, base and only changed paths
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
+          test "$(git rev-parse HEAD^)" = '62294b90da652ef0318dc88d97d543b3198dbb18'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-pss-pairs.py' 'scripts/linux-textfield-palette-fixture.py')"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the standalone fixture against the existing locked SDK
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool x11-utils xvfb
+          rustup toolchain install stable --profile minimal --component rustfmt
+          cargo +stable fmt --all -- --check
+          if ! cargo +stable test --locked --features desktop --test linux-textfield-palette-fixture --no-run --message-format=json > "$RUNNER_TEMP/html-editor-build.json"; then
+            jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered // empty' "$RUNNER_TEMP/html-editor-build.json" >&2
+            exit 1
+          fi
+      - name: Measure three fresh pairs for each dark Address and Search fixture
+        shell: bash
+        run: |
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/html-editor-build.json")
+          test "${#libraries[@]}" -eq 1
+          test "${#executables[@]}" -eq 1
+          python3 -IB scripts/linux-stock-html-pss-pairs.py "${executables[0]}" "${libraries[0]}"
