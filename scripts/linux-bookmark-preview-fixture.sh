@@ -5,11 +5,12 @@ set -euo pipefail
 umask 077
 fail() { printf '%s\n' "Bookmark fixture: $1" >&2; exit 1; }
 
-paging=0 toolbar=0
+paging=0 toolbar=0 folders=0
 if (( $# == 3 )); then
   case "$3" in
     --paging) paging=1 ;;
     --toolbar) toolbar=1 ;;
+    --folders) folders=1 ;;
     *) fail 'Unknown native Bookmark fixture mode.' ;;
   esac
 else
@@ -31,6 +32,13 @@ runtime="${lib%/*}"
   fail 'The pinned runtime resources are incomplete.'
 scripts="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
 [[ -r $scripts/linux-offline-x11-ready.py ]] || fail 'The existing X11 readiness helper is unavailable.'
+
+# This is an assertion in the existing authenticated Foundation run, not an
+# optional diagnostic. The child completes its separate Openbox lifecycle
+# before the original paging fixture allocates scratch or touches the display.
+if (( paging == 1 )); then
+  bash "${BASH_SOURCE[0]}" "$binary" "$lib" --folders
+fi
 
 scratch="$(mktemp -d /tmp/symul-bookmark-fixture.XXXXXXXX)" || fail 'Could not allocate private scratch.'
 browser_pid='' server_pid='' wm_pid=''
@@ -108,7 +116,9 @@ step, raw_root, raw_ledger, *rest = sys.argv[1:]
 root = Path(raw_root)
 ledger = Path(raw_ledger)
 if step == "seed":
-    port, nonce = rest
+    port, nonce, *mode = rest
+    if mode not in ([], ["folders"]):
+        raise ValueError("unexpected fixture seed mode")
     if not port.isascii() or not port.isdecimal() or not 0 < int(port) <= 65535:
         raise ValueError("unexpected fixture port")
     if len(nonce) != 24 or any(c not in "0123456789abcdef" for c in nonce):
@@ -140,6 +150,27 @@ if step == "seed":
     }
     with (root / "pagination" / "bookmarks.json").open("x", encoding="ascii") as f:
         json.dump(pagination, f, ensure_ascii=True, separators=(",", ":"))
+    if mode == ["folders"]:
+        (root / "folders").mkdir(mode=0o700)
+        folder_records = [
+            {"kind": "folder", "id": order + 1, "parent": None, "order": order, "title": title}
+            for order, title in enumerate((
+                "Shared", "Shared", "Empty", "https://secret.invalid/a", "Green",
+                "Silver", "Yellow", "Last", "Beyond sample",
+            ))
+        ]
+        folder_records.extend(
+            {"kind": "link", "id": 10 + order, "parent": parent, "order": 9 if parent is None else 0,
+             "title": title, "url": f"http://127.0.0.1:{port}/trap/{nonce}/{marker}"}
+            for order, (parent, title, marker) in enumerate((
+                (1, "Proof Alpha", "folder-first"),
+                (2, "Proof Beta", "folder-second"),
+                (9, "Proof Delta", "folder-capped"),
+                (None, "Proof Tango", "folder-root"),
+            ))
+        )
+        with (root / "folders" / "bookmarks.json").open("x", encoding="ascii") as f:
+            json.dump({"version": 1, "records": folder_records}, f, ensure_ascii=True, separators=(",", ":"))
     with (root / "corrupt" / "bookmarks.json").open("xb") as f:
         f.write(b"{incomplete synthetic document\n")
     (root / "symlink" / "bookmarks.json").symlink_to("../link-target/bookmarks.json")
@@ -264,7 +295,7 @@ from pathlib import Path
 import sys
 
 port_path, ledger_path, trap_token = sys.argv[1:]
-fixtures = {"valid", "absent", "corrupt", "symlink", "default", "restart", "secondary", "pagination"}
+fixtures = {"valid", "absent", "corrupt", "symlink", "default", "restart", "secondary", "pagination", "folders"}
 page = b"""<!doctype html><meta charset=utf-8><meta http-equiv=Content-Security-Policy
 content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
 <link rel=icon href="data:,"><title>Bookmark Fixture Ready</title>
@@ -338,7 +369,7 @@ start_wm() {
 
 launch_owned_browser() {
   local case="$1" selected="$2" private="$scratch/profile-$1" turn
-  [[ $case =~ ^(valid|absent|corrupt|symlink|default|restart|pagination)$ ]] ||
+  [[ $case =~ ^(valid|absent|corrupt|symlink|default|restart|pagination|folders)$ ]] ||
     fail 'Unexpected fixed fixture case.'
   mkdir -m 700 -- "$private" "$private/home" "$private/tmp" "$private/cache" "$private/config" \
     "$private/data" "$private/state" "$private/run" 2>"$scratch/profile.log" ||
@@ -441,8 +472,9 @@ import time
 helper, raw_width, raw_limit, port_digits, window, operation, *fields = sys.argv[1:]
 xid = int(window)
 client_width, edge_limit = int(raw_width), int(raw_limit)
-if client_width not in (320, 900) or edge_limit not in (400, 510, 560) or port_digits not in ("4", "5"):
+if client_width not in (320, 900, 1000) or edge_limit not in (400, 510, 560) or port_digits not in ("4", "5"):
     raise SystemExit(1)
+client_height = 700 if client_width == 1000 else 620
 x = c.CDLL("libX11.so.6")
 ptr, wid = c.c_void_p, c.c_ulong
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -466,12 +498,12 @@ try:
     if not x.XGetGeometry(d, xid, c.byref(root), c.byref(left), c.byref(top),
                           c.byref(width), c.byref(height), c.byref(border), c.byref(depth)):
         raise SystemExit(1)
-    if (width.value, height.value, depth.value) != (client_width, 620, 24):
+    if (width.value, height.value, depth.value) != (client_width, client_height, 24):
         raise SystemExit(1)
 
     def pixels(left, top, width, height):
-        if not (0 <= left < client_width and 0 <= top < 620
-                and left + width <= client_width and top + height <= 620):
+        if not (0 <= left < client_width and 0 <= top < client_height
+                and left + width <= client_width and top + height <= client_height):
             raise SystemExit(1)
         image = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
         if not image:
@@ -485,12 +517,12 @@ try:
     if operation == "edge" and not fields:
         color = 0x17ac79
         ends = []
-        for pos in ((4, 308) if client_width == 320 else (260, 868)):
+        for pos in ((4, 308) if client_width == 320 else (260, client_width - 32)):
             stripe = pixels(pos, 0, 8, edge_limit + 30)
             full_green = [all(p == color for p in row) for row in stripe]
             faults = [i for i, is_green in enumerate(full_green) if not is_green]
             end = faults[-1] + 1 if faults else 0
-            tail = pixels(pos, 606, 8, 10)
+            tail = pixels(pos, client_height - 14, 8, 10)
             if not 40 <= end <= edge_limit or not all(p == color for row in tail for p in row):
                 raise SystemExit(1)
             ends.append(end)
@@ -551,6 +583,18 @@ try:
             "search titles": "search_prompt",
             "title matches 1 32 sampled": "search_one",
             "title matches 0 32 sampled": "search_zero",
+            "bookmarks 4 shown 4": "folder_all",
+            "browse folders": "folder_browse",
+            "next folder": "folder_next",
+            "all titles": "folder_return",
+            "folder 1 of 8 sampled shared 1 link": "folder_one",
+            "folder 2 of 8 sampled shared 1 link": "folder_two",
+            "folder 3 of 8 sampled empty 0 links": "folder_empty",
+            "folder 4 of 8 sampled untitled folder 0 links": "folder_redacted",
+            "folder 5 of 8 sampled green 0 links": "folder_green",
+            "folder 6 of 8 sampled silver 0 links": "folder_silver",
+            "folder 7 of 8 sampled yellow 0 links": "folder_yellow",
+            "folder 8 of 8 sampled last 0 links": "folder_last",
             f"at launch 1 folder 2 links {374 + 2 * int(port_digits)} html bytes": "valid_summary",
             f"at launch 0 folders 33 links {2993 + 33 * int(port_digits)} html bytes": "page_summary",
         }
@@ -682,7 +726,7 @@ require_lines() {
   local edge_samples=0 exact_edges=0 passing_ocr=0 last_edge=none
   shift 2
   case "$stage" in
-    stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable|page_first|page_second|page_third|search_result) ;;
+    stock_initial|stock_space|collapsed|valid_rows|valid_rows_after_click|absent|unavailable|page_first|page_second|page_third|search_result|folder_all|folder_selected|folder_reopened) ;;
     *) fail 'Unexpected fixed optical evidence stage.' ;;
   esac
   for turn in {1..12}; do
@@ -719,7 +763,7 @@ require_lines() {
     standard|first_open|disabled_previous|page_forward|reopened_paging|wide_search|cleared_search|escape_reopen|resize_compact|resize_wide) ;;
     *) diagnostic_phase=unknown ;;
   esac
-  case "$diagnostic_width" in 320|900) ;; *) diagnostic_width=unknown ;; esac
+  case "$diagnostic_width" in 320|900|1000) ;; *) diagnostic_width=unknown ;; esac
   printf 'BOOKMARK_OPTICAL phase=%s stage=%s width=%s expected_edge=%s observed_edge=%s edge_samples=%s exact_edges=%s passing_ocr=%s\n' \
     "$diagnostic_phase" "$stage" "$diagnostic_width" "$edge" "$last_edge" \
     "$edge_samples" "$exact_edges" "$passing_ocr" >&2
@@ -1154,6 +1198,107 @@ verify_secondary_stock() {
   window="$primary"
   timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null ||
     fail 'Primary owner did not remain alive after secondary close.'
+}
+
+# One user-owned browser at a time. No folder row appears in the compact
+# geometry already covered above; all action coordinates require exact crops.
+show_folders() {
+  local edge caption controls child
+  launch_owned_browser default ''
+  witness_width=1000
+  witness_limit=560
+  owned_active && xdotool windowsize "$window" 1000 700 2>/dev/null ||
+    fail 'Could not open the exact wider stock window for folder proof.'
+  stock_menu
+  local wide_delta="$stock_delta"
+  close_owned_browser
+  assert_requests 'default'
+  launch_owned_browser folders "$store_root/folders"
+  check_owned_helper_boundary "$store_root/folders"
+  witness_width=1000
+  owned_active && xdotool windowsize "$window" 1000 700 2>/dev/null ||
+    fail 'Could not open the exact wider folder window.'
+  stock_delta="$wide_delta"
+  opted_menu
+  click_owned 89 "$((stock + 17))"
+  # Status, four titles, global read-only launch summary and one action.
+  edge=$((collapsed + 6 * 21 + 26))
+  require_lines folder_all "$edge" \
+    8 "$((collapsed + 2))" 304 17 'bookmarks 4 shown 4' \
+    8 "$((collapsed + 22))" 164 24 'browse folders' \
+    8 "$((collapsed + 49))" 304 17 'proof alpha' \
+    8 "$((collapsed + 112))" 304 17 'proof tango'
+  local ordinal
+  for ordinal in {1..8}; do
+    click_owned 90 "$((collapsed + 34))"
+    controls='next folder'
+    edge=$((collapsed + 2 * 21 + 26))
+    child=''
+    case "$ordinal" in
+      1) caption='shared 1 link'; child='proof alpha' ;;
+      2) caption='shared 1 link'; child='proof beta' ;;
+      3) caption='empty 0 links' ;;
+      4) caption='untitled folder 0 links' ;;
+      5) caption='green 0 links' ;;
+      6) caption='silver 0 links' ;;
+      7) caption='yellow 0 links' ;;
+      8) caption='last 0 links'; controls='all titles' ;;
+    esac
+    if [[ -n $child ]]; then
+      require_lines folder_selected "$((edge + 21))" \
+        8 "$((collapsed + 2))" 304 17 "folder $ordinal of 8 sampled $caption" \
+        8 "$((collapsed + 22))" 164 24 "$controls" \
+        8 "$((collapsed + 49))" 304 17 "$child"
+      # The visible child row is a label, not a link to its private target.
+      click_owned 60 "$((collapsed + 55))"
+      require_lines folder_selected "$((edge + 21))" \
+        8 "$((collapsed + 2))" 304 17 "folder $ordinal of 8 sampled $caption" \
+        8 "$((collapsed + 49))" 304 17 "$child"
+    else
+      require_lines folder_selected "$edge" \
+        8 "$((collapsed + 2))" 304 17 "folder $ordinal of 8 sampled $caption" \
+        8 "$((collapsed + 22))" 164 24 "$controls"
+    fi
+  done
+  click_owned 90 "$((collapsed + 34))"
+  require_lines folder_all "$((collapsed + 6 * 21 + 26))" \
+    8 "$((collapsed + 2))" 304 17 'bookmarks 4 shown 4' \
+    8 "$((collapsed + 22))" 164 24 'browse folders'
+  click_owned 90 "$((collapsed + 34))"
+  require_lines folder_selected "$((collapsed + 3 * 21 + 26))" \
+    8 "$((collapsed + 2))" 304 17 'folder 1 of 8 sampled shared 1 link'
+  key_owned Escape
+  settled_edge "$closed" "$closed" >/dev/null || fail 'Folder overlay did not close.'
+  key_owned space
+  check_collapsed
+  click_owned 89 "$((stock + 17))"
+  require_lines folder_reopened "$((collapsed + 6 * 21 + 26))" \
+    8 "$((collapsed + 2))" 304 17 'bookmarks 4 shown 4' \
+    8 "$((collapsed + 22))" 164 24 'browse folders'
+  wait_title 'Symul | Bookmark Fixture Ready'
+  local expected=$'default\nfolders'
+  assert_requests "$expected"
+  assert_store_unchanged
+  assert_private_logs
+  close_owned_browser
+  assert_requests "$expected"
+  assert_store_unchanged
+  assert_private_logs
+  # Join the verified supervisor and prove this dedicated display is
+  # unmanaged again before the --paging caller's independent setup.
+  [[ -n $wm_pid ]] && kill -TERM "$wm_pid" 2>/dev/null && wait "$wm_pid" ||
+    fail 'Could not join the dedicated folder window-manager supervisor.'
+  wm_pid=''
+  env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -I -B - "$scripts/linux-offline-x11-ready.py" \
+    >"$scratch/wm-released.log" 2>&1 <<'PY' ||
+import runpy
+import sys
+probe = runpy.run_path(sys.argv[1])
+with probe["X11"]() as display:
+    probe["unmanaged"](display, set())
+PY
+    fail 'The dedicated folder display did not return to an unmanaged state.'
+  printf '%s\n' 'Native bookmark folders: exact duplicate ordinals, direct counts, redaction and eight-folder cap; no bookmark requests or writes.'
 }
 
 # One bounded run; case names and requests have fixed synthetic labels.
