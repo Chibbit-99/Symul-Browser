@@ -33,7 +33,17 @@ def one(binary, libcef, role, case, round_no):
     if status is None:
         raise RuntimeError("malformed fixture PSS receipt")
     cause, value, roles = status.groups()
-    return geometry[0], cause, int(value) if value else None, roles
+    category = [row for row in rows if row.startswith("PALETTE_PSS_COMMANDS ")]
+    counts = None
+    if category:
+        safe = (re.fullmatch(rf"PALETTE_PSS_COMMANDS {case} {role} "
+                             r"([a-z0-9-]+:[a-z0-9-]+:[1-9][0-9]*"
+                             r"(?:,[a-z0-9-]+:[a-z0-9-]+:[1-9][0-9]*)*)", category[0])
+                if len(category) == 1 and len(category[0]) <= 1024 and cause else None)
+        if safe is None:
+            raise RuntimeError("malformed owned command-count receipt")
+        counts = safe.group(1)
+    return geometry[0], cause, int(value) if value else None, roles, counts
 
 
 def digest(file):
@@ -60,14 +70,15 @@ def main(args):
             if base[0] != candidate[0]:
                 raise RuntimeError("control and editor native client geometry diverged")
             if base[1] or candidate[1]:
-                errors += [(role, case, receipt[1]) for case, receipt in result.items() if receipt[1]]
+                errors += [(role, case, receipt[1], receipt[4] or "none")
+                           for case, receipt in result.items() if receipt[1]]
             else:
                 pairs[role].append((base, candidate))
     if errors:
         print("PSS unavailable; no estimate. Every sample must have a complete, readable, "
               "stable owned process group and normal shutdown.")
-        for role, case, reason in sorted(set(errors)):
-            print(f"  {role} / {case}: {reason}")
+        for role, case, reason, counts in sorted(set(errors)):
+            print(f"  {role} / {case}: {reason}; owned command categories={counts}")
     else:
         for role, values in pairs.items():
             control = [base[2] for base, _ in values]

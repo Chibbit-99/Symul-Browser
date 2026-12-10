@@ -27,6 +27,7 @@ def small_file(path, limit):
 PROC = Path("/proc")
 TYPES = {"zygote", "renderer", "gpu-process", "utility", "broker",
          "ppapi", "ppapi-broker", "crashpad-handler"}
+BROKERS = {"renderer-broker", "gpu-process-broker", "utility-broker", "zygote-broker"}
 READ_ERRORS = (OSError, ValueError, IndexError, UnicodeError, Unavailable)
 
 
@@ -83,13 +84,50 @@ def membership(all_pids, observer, root, older, first_start, closing=False):
     return {pid: identity(all_pids[pid]) for pid in owned}
 
 
+def classify(raw, binary, root):
+    if not raw.endswith(b"\0"):
+        return "unterminated", None
+    fields = raw[:-1].split(b"\0")
+    cmd, args = fields[0], fields[1:]
+    exact = (binary, b"/proc/self/exe")
+    if cmd in exact:
+        shape = "argv-fixture" if cmd == binary else "argv-proc-exe"
+    elif not args and (prefix := next((x for x in exact if cmd.startswith(x + b" ")), None)):
+        # Pinned Chromium Linux overwrites argv with one space-joined title.
+        # Exact executable prefix and a unique complete --type= token only.
+        shape = "flat-fixture" if prefix == binary else "flat-proc-exe"
+        args = cmd[len(prefix) + 1:].split(b" ")
+    else:
+        basename = os.path.basename(cmd.split(b" ", 1)[0])
+        if basename == os.path.basename(binary):
+            return "fixture-basename-only", None
+        if basename == b"chrome-sandbox":
+            return "sandbox-basename", None
+        if basename == b"chrome_crashpad_handler":
+            return "crashpad-basename", None
+        return "other-basename" if basename else "empty", None
+    if any(arg == b"--no-sandbox" or arg.startswith(b"--no-sandbox=") for arg in args):
+        return "sandbox-disabled", None
+    tags = [arg[7:] for arg in args if arg.startswith(b"--type=")]
+    if root:
+        return (shape, "browser") if not tags else (shape, None)
+    if len(tags) == 1 and re.fullmatch(rb"[a-z0-9-]{1,32}", tags[0]):
+        value = tags[0].decode("ascii")
+        if value in TYPES | BROKERS:
+            return shape, value
+    return shape, None
+
+
 class Census:
     def __init__(self, binary):
         self.binary = os.fsencode(binary)
         self.observer = os.getpid()
         self.error = None
         self.root = self.start = None
+        self.classes = None
         try:
+            file = binary.stat()
+            self.executable = (file.st_dev, file.st_ino)
             mountinfo = small_file(PROC / "self/mountinfo", 1_000_000)
             proc = [line.split() for line in mountinfo.splitlines()
                     if line.split()[4:5] == [b"/proc"]]
@@ -118,15 +156,15 @@ class Census:
             self.note(failed)
 
     def kind(self, pid):
-        fields = small_file(PROC / str(pid) / "cmdline", 32768).split(b"\0")
-        verify(fields[-1] == b"" and fields[0] == self.binary
-               and b"--no-sandbox" not in fields, "unrecognized-owned-command")
-        tags = [part[7:].decode("ascii") for part in fields[1:-1] if part.startswith(b"--type=")]
-        if pid == self.root:
-            verify(not tags, "browser-role-mismatch")
-            return "browser"
-        verify(len(tags) == 1 and tags[0] in TYPES, "unknown-owned-process-role")
-        return tags[0]
+        raw = small_file(PROC / str(pid) / "cmdline", 32768)
+        return classify(raw, self.binary, pid == self.root)
+
+    def require_executable(self, pid, role):
+        try:
+            file = (PROC / str(pid) / "exe").stat()
+        except OSError:
+            raise Unavailable(f"executable-unreadable-{role}") from None
+        verify((file.st_dev, file.st_ino) == self.executable, "fixture-executable-inode-mismatch")
 
     def sample(self, editor):
         if self.error:
@@ -139,11 +177,17 @@ class Census:
                 if repeat:
                     time.sleep(0.5)
                 members = membership(census(), self.observer, self.root, self.older, self.start)
-                roles = {pid: self.kind(pid) for pid in sorted(members)}
+                commands = {pid: self.kind(pid) for pid in sorted(members)}
+                self.classes = ",".join(f"{shape}:{role or 'unknown'}:{count}"
+                                        for (shape, role), count in sorted(
+                                            Counter(commands.values()).items(),
+                                            key=lambda row: (row[0][0], row[0][1] or "")))
+                roles = {pid: role for pid, (_, role) in commands.items()}
+                verify(all(roles.values()), "unrecognized-owned-command")
                 counts = Counter(roles.values())
                 verify(counts["browser"] == 1 and counts["renderer"] >= (2 if editor else 1),
                        "required-browser-or-renderer-missing")
-                row = (members, roles)
+                row = (members, commands)
                 verify(exact_rows is None or exact_rows == row, "membership-changed-between-samples")
                 exact_rows = row
                 total = 0
@@ -156,7 +200,8 @@ class Census:
                     matched = re.findall(rb"(?m)^Pss:\s+([0-9]+) kB\s*$", raw)
                     verify(len(matched) == 1 and int(matched[0]) > 0, "invalid-owned-pss-record")
                     total += int(matched[0])
-                    verify(identity(stat(pid)) == members[pid] and self.kind(pid) == roles[pid],
+                    self.require_executable(pid, roles[pid])
+                    verify(identity(stat(pid)) == members[pid] and self.kind(pid) == commands[pid],
                            "member-changed-after-smaps")
                 verify(membership(census(), self.observer, self.root, self.older, self.start)
                        == members, "membership-changed-during-sample")
@@ -181,6 +226,8 @@ class Census:
                         break
                     time.sleep(0.1)
         if self.error:
+            if self.classes:
+                print(f"PALETTE_PSS_COMMANDS {mode} {role} {self.classes}", flush=True)
             print(f"PALETTE_PSS {mode} {role} unavailable {self.error}", flush=True)
         else:
             print(f"PALETTE_PSS {mode} {role} measured {value[0]} {value[1]}", flush=True)
