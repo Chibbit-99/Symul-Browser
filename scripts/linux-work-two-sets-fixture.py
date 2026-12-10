@@ -194,11 +194,30 @@ def exercise(binary, lib, root, frame, server):
                                     *([c.POINTER(i)]*4), c.POINTER(u)]
         x.XQueryPointer.restype = i
         xr, child, rx, ry, lx, ly, mask = w(), w(), i(), i(), i(), i(), u()
-        assert focused(win, proc.pid)
+        assert focused(win, proc.pid), "pointer witness lost its owned foreground/focus window"
         assert x.XQueryPointer(frame.display, win, *(c.byref(v) for v in
-                               (xr, child, rx, ry, lx, ly, mask)))
-        assert bool(mask.value & 0x100) == exp
+                               (xr, child, rx, ry, lx, ly, mask))), "pointer left the X screen"
+        expected_mask = 0x100 if exp else 0
+        assert mask.value == expected_mask, (
+            f"pointer at {(lx.value, ly.value)}, X mask {mask.value:#x}, "
+            f"wanted Button1-only/no modifiers {expected_mask:#x}"
+        )
         return lx.value, ly.value
+
+    def held_key(win, point, chord):
+        # xdotool --clearmodifiers releases held mouse buttons as well as keys.
+        # Use raw XTEST keyboard input inside this one uninterrupted hold.
+        x = frame.x
+        x.XQueryKeymap.argtypes = [c.c_void_p, c.POINTER(c.c_char)]
+        x.XQueryKeymap.restype = c.c_int
+        for side in ("before", "after"):
+            pos = held(win, True)
+            assert pos == point, f"{side} held {chord}: pointer moved from {point} to {pos}"
+            keys = c.create_string_buffer(32)
+            assert x.XQueryKeymap(frame.display, keys), "XQueryKeymap failed"
+            assert not any(keys.raw), f"{side} held {chord}: unexpected down key: {keys.raw.hex()}"
+            if side == "before":
+                deliver(win, proc.pid, "key", chord)
 
     def search_rings(win, width, base):
         if edge(win, width) != base+44+32*2:
@@ -274,16 +293,21 @@ def exercise(binary, lib, root, frame, server):
             PHASE = "held switch: close and explicitly refocus the stock Search editor"
             # Resize retires Work and repaints Search, but it does not promise
             # editor focus. Use the stock Escape/shortcut, with no pointer release.
-            key(win, "Escape")
+            held_key(win, switch, "Escape")
             wait(lambda: edge(win, 900) == base)
-            assert title(win, "Beta Report") and traffic() and held(win, True) == switch
-            key(win, "ctrl+shift+a")
+            assert title(win, "Beta Report"), "dismissing stock Search changed the active page"
+            assert traffic()
+            assert held(win, True) == switch, "pointer moved after closing stock Search"
+            held_key(win, switch, "ctrl+shift+a")
             wait(lambda: search_rings(win, 900, base))
             wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
-            assert title(win, "Beta Report") and traffic() and held(win, True) == switch
+            assert title(win, "Beta Report"), "reopening stock Search changed the active page"
+            assert traffic()
+            assert held(win, True) == switch, "pointer moved after reopening stock Search"
             PHASE = "held switch: recreate Research through native Tab and Space"
             # Tab order from focused Search is Work, +, Recent at this width.
-            key(win, "Tab", "space")
+            held_key(win, switch, "Tab")
+            held_key(win, switch, "space")
             verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
             PHASE = "held switch: recreated command at the identical owned pointer point"
             assert wait(lambda: group_hit(win, base, "switch to second set")) == switch
