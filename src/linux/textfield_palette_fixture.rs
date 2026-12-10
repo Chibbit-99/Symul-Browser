@@ -411,7 +411,7 @@ wrap_textfield_delegate! {
     }
 }
 
-wrap_label_button_delegate! {
+wrap_button_delegate! {
     struct FocusAnchor {
         state: Weak<State>,
         side: Side,
@@ -436,7 +436,6 @@ wrap_label_button_delegate! {
     }
 
     impl ButtonDelegate {}
-    impl LabelButtonDelegate {}
 }
 
 wrap_app! {
