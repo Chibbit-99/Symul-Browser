@@ -22,8 +22,8 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '2219400409e25392b49189253736935cd42aa67b'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'src/linux/stock_html_editor_fixture.rs')"
+          test "$(git rev-parse HEAD^)" = '5aa98c5c121beeb9739bc190447eba278db529a3'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/textfield_palette_fixture.rs')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
@@ -43,6 +43,19 @@ jobs:
           mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/html-editor-build.json")
           test "${#libraries[@]}" -eq 1
           test "${#executables[@]}" -eq 1
+          old_wrapper="$(mktemp scripts/.stock-ime-legacy.XXXXXXXX)"
+          old_log="$(mktemp "$RUNNER_TEMP/symul-ime-long-path.XXXXXXXX")"
+          trap 'rm -f -- "$old_wrapper" "$old_log"' EXIT
+          git show HEAD^:scripts/linux-stock-html-ime-session.sh > "$old_wrapper"
+          test "$(git hash-object -- "$old_wrapper")" = 3c753f901217b11572d3141caf0b2c4c29fa17c8
+          legacy_status=0
+          xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash "$old_wrapper" "${executables[0]}" "${libraries[0]}" address > "$old_log" 2>&1 || legacy_status=$?
+          if (( legacy_status != 0 )) && grep -q 'singleton-socket-path-too-long' "$old_log"; then
+            grep -E 'singleton-path-bytes=[0-9]+ linux-limit=107|IME startup status=-?[0-9]+; phase=[a-z-]+; owned-window-receipts=[0-9]+; native-categories=[a-z,-]+' "$old_log"
+            printf 'DARK_EDITOR_IME long-path fatal confirmed; code=%s\n' "$legacy_status"
+          else
+            printf 'DARK_EDITOR_IME long-path causal comparison inconclusive; code=%s\n' "$legacy_status"
+          fi
           result=0
           for role in address search; do
             status=0

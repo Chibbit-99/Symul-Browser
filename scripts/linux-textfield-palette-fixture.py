@@ -129,6 +129,37 @@ def receipts(log, pattern):
     return [matched.groups() for line in current_log(log) if (matched := pattern.fullmatch(line))]
 
 
+def ime_exit_evidence(log, status):
+    # The ephemeral child log can contain paths and service diagnostics.
+    # Report only fixed, exact-stage labels and bounded numeric evidence.
+    with log.open("rb") as stream:
+        raw = stream.read(400_001)
+    if len(raw) > 400_000:
+        return f"IME startup status={status}; child evidence exceeds bound"
+    phase = "no-primary-entry"
+    categories = set()
+    windows = set()
+    for line in raw.decode(errors="replace").splitlines():
+        if line in ("PALETTE_IME_START primary", "PALETTE_IME_START initialize",
+                    "PALETTE_IME_START message-loop", "PALETTE_IME_START loop-returned"):
+            phase = line.split()[-1]
+        if matched := WINDOW.fullmatch(line):
+            windows.add(matched[1])
+        if re.fullmatch(r"\[[^\]\r\n]{1,180}:FATAL:process_singleton_posix\.cc:\d+\]"
+                        r" Socket path too long: .{1,256}\.", line):
+            categories.add("singleton-socket-path-too-long")
+        if re.fullmatch(r"\[[^\]\r\n]{1,180}:FATAL:[^\]\r\n]{1,180}\].{0,512}", line):
+            categories.add("cef-fatal")
+        if line.startswith("PALETTE_REJECT "):
+            categories.add("native-receipt-rejected")
+        if "error while loading shared libraries:" in line:
+            categories.add("dynamic-loader")
+        if re.fullmatch(r"thread '[^'\r\n]{1,80}'(?: \(\d+\))? panicked at .{1,300}", line):
+            categories.add("rust-panic")
+    return (f"IME startup status={status}; phase={phase}; owned-window-receipts={len(windows)};"
+            f" native-categories={','.join(sorted(categories)) or 'none'}")
+
+
 class Probe:
     def __init__(self, x, frame, child, log, server):
         self.x, self.frame, self.child, self.log, self.server = x, frame, child, log, server
@@ -141,7 +172,10 @@ class Probe:
         self.failures = []
 
     def native_alive(self):
-        require(self.child.poll() is None, "fixture exited before a measured receipt")
+        status = self.child.poll()
+        if status is not None and os.environ.get("SYMUL_FIXTURE_IME") == "1":
+            raise RuntimeError(ime_exit_evidence(self.log, status))
+        require(status is None, "fixture exited before a measured receipt")
         current_log(self.log)
 
     def media(self):
@@ -799,6 +833,9 @@ def main(argv):
                         for key in ("DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "GTK_IM_MODULE", "XMODIFIERS"):
                             env[key] = os.environ[key]
                         env["SYMUL_TEST_HTML_IME"] = "1"
+                        socket = Path(env["TMPDIR"]) / "org.chromium.Chromium.XXXXXX" / "SingletonSocket"
+                        socket_bytes = len(os.fsencode(socket))
+                        print(f"PALETTE_IME_START singleton-path-bytes={socket_bytes} linux-limit=107", flush=True)
                     with log.open("wb") as output:
                         measure = pss_census(binary) if pss_census else None
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,

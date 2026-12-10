@@ -34,8 +34,12 @@ auth="$(realpath -e -- "$XAUTHORITY")"
     -f "$cef" && ${cef##*/} == libcef.so && -f "$auth" && ! -L "$auth" ]]
 for tool in dbus-daemon gdbus ibus ibus-daemon python3; do [[ -x "/usr/bin/$tool" ]]; done
 /usr/bin/python3 -IB -c 'import gi; gi.require_version("Atspi","2.0"); from gi.repository import Atspi'
-private="$(mktemp -d "${RUNNER_TEMP%/}/symul-ime.XXXXXXXX")"
-[[ "$private" == "$(realpath -- "$private")" && "$private" =~ ^/[A-Za-z0-9_./-]+$ ]]
+# CEF appends a chromium temp directory and a SingletonSocket basename
+# to its child TMPDIR; Unix pathname sockets have 107 usable bytes.
+[[ ! -L /tmp && -d /tmp && $(stat -c '%u:%a' -- /tmp) == 0:1777 ]]
+private="$(mktemp -d /tmp/symul-ime.XXXXXXXX)"
+[[ "$private" == "$(realpath -- "$private")" && "$private" =~ ^/tmp/symul-ime\.[A-Za-z0-9]{8}$ &&
+    $(stat -c '%u:%a' -- "$private") == "$(id -u):700" ]]
 mkdir -m 700 -- "$private"/{home,tmp,config,data,cache,ime-run}
 export RUNNER_TEMP="$private" HOME="$private/home"
 export XDG_CONFIG_HOME="$private/config" XDG_DATA_HOME="$private/data"

@@ -735,6 +735,9 @@ pub(crate) fn run() -> u8 {
         -1 => {}
         _ => return 1,
     }
+    if env::var_os("SYMUL_TEST_HTML_IME").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        eprintln!("PALETTE_IME_START primary");
+    }
     if run_primary(main).is_some() { 0 } else { 1 }
 }
 
@@ -817,10 +820,20 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         failed: Cell::new(false),
     });
     let mut app = AppHost::new(Rc::clone(&state));
+    let ime = html_plan.is_some_and(|plan| plan.ime);
+    if ime {
+        eprintln!("PALETTE_IME_START initialize");
+    }
     if initialize(Some(main), Some(&settings), Some(&mut app), ptr::null_mut()) != 1 {
         return None;
     }
+    if ime {
+        eprintln!("PALETTE_IME_START message-loop");
+    }
     run_message_loop();
+    if ime {
+        eprintln!("PALETTE_IME_START loop-returned");
+    }
     let expected_mode = if stock_readback { 0 } else { 3 };
     let complete = !state.failed.get()
         && state.mounts.borrow().is_empty()
