@@ -161,8 +161,12 @@ def exercise(binary, lib, root, frame, server):
     def group_hit(win, base, label):
         return hit(win, 900, (572, base+10, 223, 22), label)
 
+    def merge_hit(win, base, label):
+        # The new sibling sits to the left of the unchanged Switch/Name controls.
+        return hit(win, 900, (369, base+10, 203, 22), label)
+
     def heading(win, base, label):
-        return hit(win, 900, (12, base+10, 450, 22), label)
+        return hit(win, 900, (12, base+10, 348, 22), label)
 
     def work_row(win, base, ordinal, label):
         return hit(win, 900, (12, base+10+33*ordinal, 852, 22), label)
@@ -180,6 +184,11 @@ def exercise(binary, lib, root, frame, server):
         for ordinal, item in enumerate(rows, 3):
             wait(lambda: work_row(win, base, ordinal, item))
         assert traffic()
+
+    def arm_merge(win, base):
+        click(win, wait(lambda: merge_hit(win, base, "merge into first")))
+        verify_work(win, base, "remove second grouping and name", ["tab 2 beta report"], "Alpha Report")
+        return wait(lambda: merge_hit(win, base, "keep tabs open and merge"))
 
     def open_work(win, count):
         base = observe("base deck at 900px before opening Work",
@@ -395,8 +404,117 @@ def exercise(binary, lib, root, frame, server):
                 lambda: group_hit(other, second_base, "create second set"))
         assert title(win, "Alpha Report"), "opening the other Work view changed Alpha's title"
         assert traffic()
-        key(other, "Escape", "alt+F4")
+        key(other, "Escape")
+        observe("the independent normal window remains open without its picker",
+                lambda: focused(other, proc.pid) and edge(other, 900) == second_base
+                and title(other, "Other Report"))
         xdo("windowactivate", "--sync", win)
+
+        PHASE = "review second-set merge without closing, activating or requesting a tab"
+        base = open_work(win, 2)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report")
+        click(win, wait(lambda: group_hit(win, base, "switch to writing")))
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report")
+        confirmation = arm_merge(win, base)
+        assert traffic()
+
+        PHASE = "a held confirmation becomes stale on the existing 899px cutoff"
+        move(win, confirmation)
+        assert held(win, False) == confirmation
+        deliver(win, proc.pid, "mousedown", 1)
+        try:
+            assert held(win, True) == confirmation
+            resize(win, 899)
+            wait(lambda: edge(win, 899) == base+44+32*2)
+            assert held(win, True) == confirmation and traffic()
+        finally:
+            deliver(win, proc.pid, "mouseup", 1)
+        assert title(win, "Alpha Report") and traffic()
+        resize(win, 900)
+        key(win, "Escape")
+        base = open_work(win, 2)
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report")
+
+        PHASE = "Tab moves between Work controls without retiring the armed review"
+        arm_merge(win, base)
+        for chord in ("Tab", "shift+Tab"):
+            key(win, chord)
+            verify_work(win, base, "remove second grouping and name",
+                        ["tab 2 beta report"], "Alpha Report")
+            wait(lambda: merge_hit(win, base, "keep tabs open and merge"))
+
+        PHASE = "Escape retires the armed owned review before an old button release"
+        confirmation = wait(lambda: merge_hit(win, base, "keep tabs open and merge"))
+        move(win, confirmation)
+        assert held(win, False) == confirmation
+        deliver(win, proc.pid, "mousedown", 1)
+        try:
+            held_key(win, confirmation, "Escape")
+            observe("Escape hid both native picker and review",
+                    lambda: edge(win, 900) == base and title(win, "Alpha Report"))
+            assert held(win, True) == confirmation and traffic()
+        finally:
+            deliver(win, proc.pid, "mouseup", 1)
+        assert held(win, False) == confirmation
+        assert edge(win, 900) == base and traffic()
+        base = open_work(win, 2)
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report")
+        wait(lambda: merge_hit(win, base, "merge into first"))
+
+        PHASE = "deactivation to the other owned window retires the armed review"
+        confirmation = arm_merge(win, base)
+        move(win, confirmation)
+        assert held(win, False) == confirmation
+        deliver(win, proc.pid, "mousedown", 1)
+        try:
+            assert held(win, True) == confirmation
+            xdo("windowactivate", "--sync", other)
+            observe("the other exact foreground window retains its own page and deck",
+                    lambda: focused(other, proc.pid) and not focused(win, proc.pid)
+                    and edge(other, 900) == second_base and title(other, "Other Report"))
+            assert title(win, "Alpha Report") and traffic()
+            xdo("windowactivate", "--sync", win)
+            observe("reactivation sees a closed picker before the stale release",
+                    lambda: focused(win, proc.pid) and edge(win, 900) == base
+                    and title(win, "Alpha Report"))
+            assert held(win, True) == confirmation
+        finally:
+            if not focused(win, proc.pid):
+                xdo("windowactivate", "--sync", win)
+            deliver(win, proc.pid, "mouseup", 1)
+        assert held(win, False) == confirmation
+        assert edge(win, 900) == base and title(other, "Other Report") and traffic()
+        base = open_work(win, 2)
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report")
+        wait(lambda: merge_hit(win, base, "merge into first"))
+
+        PHASE = "fresh explicit confirmation merges both live memberships without changing Alpha"
+        click(win, arm_merge(win, base))
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report", "tab 2 beta report"],
+                    "Alpha Report")
+        wait(lambda: group_hit(win, base, "create second set"))
+        click(win, wait(lambda: work_row(win, base, 4, "tab 2 beta report")))
+        wait(lambda: title(win, "Beta Report") and edge(win, 900) == base)
+        assert traffic()
+
+        PHASE = "merged Alpha still owns the original mounted editor draft"
+        base = open_work(win, 2)
+        click(win, wait(lambda: work_row(win, base, 3, "tab 1 alpha report")))
+        wait(lambda: title(win, "Alpha Report") and edge(win, 900) == base)
+        click(win, (380, 361))
+        key(win, "F2")
+        wait(lambda: title(win, "Draft Retained"))
+        key(win, "F4")
+        wait(lambda: title(win, "Alpha Report"))
+        assert traffic()
+
+        PHASE = "normal close of the independent surviving window does not touch Alpha"
+        xdo("windowactivate", "--sync", other)
+        assert focused(other, proc.pid) and title(other, "Other Report") and traffic()
+        key(other, "alt+F4")
+        xdo("windowactivate", "--sync", win)
+        assert focused(win, proc.pid) and title(win, "Alpha Report") and traffic()
+
         resize(win, 320)
         PHASE = "320px keeps the stock live Search and never exposes a group action"
         compact_base = wait(lambda: (y if (y:=edge(win,320)) in (86,87) else None))

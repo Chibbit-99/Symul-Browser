@@ -222,3 +222,54 @@ fn second_set_receipts_are_window_local_and_default_names_do_not_collide() {
     assert!(work.observe(other).is_none());
     assert!(WorkSets::new(number(2)).other().is_none());
 }
+
+#[test]
+fn merging_second_deduplicates_live_members_without_switching_the_native_tab() {
+    let mut chrome = Chrome::default();
+    let a = chrome.open_tab("Alpha").unwrap();
+    let b = chrome.open_tab("Beta").unwrap();
+    let c = chrome.open_tab("Cedar").unwrap();
+    let order = [a, b, c];
+    let active_a = live(1, 1, a, &order);
+    let active_b = live(1, 2, b, &order);
+    let active_c = live(1, 3, c, &order);
+    let mut work = WorkSets::new(number(1));
+    let first = work.observe(active_b).unwrap();
+    assert!(work.set_active_member(&first, active_b, true));
+    let first = work.observe(active_a).unwrap();
+    assert!(work.set_active_member(&first, active_a, true));
+    let first = work.observe(active_a).unwrap();
+    assert!(work.rename(&first, active_a, Some("Research".into())));
+    let first = work.observe(active_a).unwrap();
+    assert!(!work.merge_second(&first, active_a));
+    assert!(work.create_second(&first, active_a));
+    let first = work.observe(active_a).unwrap();
+    assert!(work.switch(&first, active_a, WorkSetSlot::Second));
+    let second = work.observe(active_a).unwrap();
+    assert!(work.set_active_member(&second, active_a, true));
+    let second = work.observe(active_c).unwrap();
+    assert!(work.set_active_member(&second, active_c, true));
+    let second = work.observe(active_c).unwrap();
+    assert!(work.rename(&second, active_c, Some("Writing".into())));
+    assert!(!work.merge_second(&second, active_c));
+    let writing = work.observe(active_c).unwrap();
+    assert_eq!(writing.rows(), &[a, c]);
+    assert!(!work.merge_second(&writing, live(2, 3, c, &order)));
+    assert!(!work.merge_second(&writing, live(1, 4, c, &order)));
+    assert!(!work.merge_second(&writing, live(1, 3, c, &[b, a, c])));
+    assert!(!work.merge_second(&writing, live(1, 3, a, &order)));
+    assert!(work.merge_second(&writing, active_c));
+
+    let merged = work.observe(active_c).unwrap();
+    assert_eq!(merged.rows(), &[a, b, c]);
+    assert!(merged.active_is_member());
+    assert_eq!(work.current_name(), Some("Research"));
+    assert!(work.other().is_none());
+    assert_eq!(work.chosen_member(&writing, active_c, c), None);
+    assert_eq!(chrome.view(u32::MAX).active, Some(c));
+    assert!(work.create_second(&merged, active_c));
+    let first = work.observe(active_c).unwrap();
+    assert!(work.switch(&first, active_c, WorkSetSlot::Second));
+    assert_eq!(work.current_label(), Some("Second set"));
+    assert!(work.observe(active_c).unwrap().rows().is_empty());
+}

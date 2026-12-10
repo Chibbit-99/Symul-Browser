@@ -283,6 +283,39 @@ impl WorkSets {
         true
     }
 
+    pub fn can_merge_second(&self, shown: &WorkSetsView, current: LiveTabs<'_>) -> bool {
+        self.current == WorkSetSlot::Second
+            && self.is_current(shown, current)
+            && self.first.members.owner == current.owner
+            && self.revision < u64::MAX - 1
+            && self.first.members.revision < u64::MAX - 1
+    }
+
+    /// Drop only the second set's label and grouping. Membership becomes the
+    /// union of exact mounted tab IDs in the original native tab order.
+    pub fn merge_second(&mut self, shown: &WorkSetsView, current: LiveTabs<'_>) -> bool {
+        if !self.can_merge_second(shown, current) {
+            return false;
+        }
+        let Some(second) = self.second.as_ref() else {
+            return false;
+        };
+        let members = current
+            .ordered
+            .iter()
+            .copied()
+            .filter(|id| {
+                self.first.members.members.contains(id) || second.members.members.contains(id)
+            })
+            .collect();
+        self.first.members.members = members;
+        self.first.members.revision += 1;
+        self.revision += 1;
+        self.current = WorkSetSlot::First;
+        self.second = None;
+        true
+    }
+
     pub fn can_rename(
         &self,
         shown: &WorkSetsView,
@@ -397,6 +430,33 @@ fn valid_name(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_exhaustion_does_not_drop_the_second_group() {
+        let owner = NonZeroU64::MIN;
+        let tab = TabId(1);
+        let ordered = [tab];
+        let live = LiveTabs::new(owner, NonZeroU64::MIN, tab, &ordered).unwrap();
+        for first_exhausted in [false, true] {
+            let mut sets = WorkSets::new(owner);
+            let first = sets.observe(live).unwrap();
+            assert!(sets.create_second(&first, live));
+            let first = sets.observe(live).unwrap();
+            assert!(sets.switch(&first, live, WorkSetSlot::Second));
+            let second = sets.observe(live).unwrap();
+            assert!(sets.set_active_member(&second, live, true));
+            if first_exhausted {
+                sets.first.members.revision = u64::MAX - 1;
+            } else {
+                sets.revision = u64::MAX - 1;
+            }
+            let shown = sets.observe(live).unwrap();
+            assert!(!sets.merge_second(&shown, live));
+            assert_eq!(sets.observe(live).unwrap().rows(), &[tab]);
+            assert!(sets.first.members.members.is_empty());
+            assert!(sets.second.is_some());
+        }
+    }
 
     #[test]
     fn exhaustion_retires_outstanding_rows_without_mutating_membership() {

@@ -31,6 +31,8 @@ pub(super) struct NameRow {
     heading: LabelButton,
     name: LabelButton,
     group: Option<LabelButton>,
+    merge: Option<LabelButton>,
+    reviewing_merge: bool,
     draft: RefCell<Option<Rc<Draft>>>,
     retired: RefCell<Option<Rc<Draft>>>,
 }
@@ -41,6 +43,8 @@ impl NameRow {
         serial: NonZeroU64,
         empty: bool,
         group: Option<LabelButton>,
+        merge: Option<LabelButton>,
+        reviewing_merge: bool,
     ) -> Option<Self> {
         let row = panel_create(None)?;
         let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -60,8 +64,8 @@ impl NameRow {
         let mut view = View::from(&heading);
         row.add_child_view(Some(&mut view));
         layout.set_flex_for_view(Some(&mut view), 1);
-        if let Some(group) = &group {
-            row.add_child_view(Some(&mut View::from(group)));
+        for control in [&merge, &group].into_iter().flatten() {
+            row.add_child_view(Some(&mut View::from(control)));
         }
         row.add_child_view(Some(&mut View::from(&name)));
         Some(Self {
@@ -73,6 +77,8 @@ impl NameRow {
             heading,
             name,
             group,
+            merge,
+            reviewing_merge,
             draft: RefCell::new(None),
             retired: RefCell::new(None),
         })
@@ -105,6 +111,7 @@ impl NameRow {
         }
         let editing = self.draft.borrow().is_some();
         let caption = match (fits, name, self.empty) {
+            (true, _, _) if self.reviewing_merge => "Remove second grouping and name?".to_owned(),
             // This heading is deliberately bounded independently of any web title.
             (true, Some(name), _) => format!("Work tabs: {name}"),
             (_, _, true) => "Work tabs: no marked tabs".to_owned(),
@@ -114,15 +121,16 @@ impl NameRow {
         self.heading.set_text(Some(&text));
         self.heading.set_accessible_name(Some(&text));
         self.heading.set_visible(i32::from(!editing));
-        self.name.set_enabled(i32::from(fits && !editing));
+        self.name
+            .set_enabled(i32::from(fits && !editing && !self.reviewing_merge));
         self.name.set_visible(i32::from(fits && !editing));
         paint_label(appearance, &self.heading);
         appearance.apply_tab(&self.name, false);
-        if let Some(group) = &self.group {
+        for control in [&self.merge, &self.group].into_iter().flatten() {
             let available = !editing && window.is_some_and(group_fits);
-            group.set_enabled(i32::from(available));
-            group.set_visible(i32::from(available));
-            appearance.apply_tab(group, false);
+            control.set_enabled(i32::from(available));
+            control.set_visible(i32::from(available));
+            appearance.apply_tab(control, false);
         }
         let draft = self.draft.borrow().clone();
         if let Some(draft) = draft {
