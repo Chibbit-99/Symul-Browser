@@ -9,7 +9,7 @@ use std::{
 
 use cef::*;
 use symul_portable::focus_timer::{
-    FocusTimer, Observation, Preset, Receipt, State, View as TimerView,
+    FocusTimer, Observation, Preset, Receipt, Round, RoundEnd, RoundPhase, State, View as TimerView,
 };
 
 use super::{
@@ -25,6 +25,9 @@ pub(super) const CLIENT_MIN: i32 = 432;
 const PRESET_CLIENT_MIN: i32 = 560;
 // The 15-minute preset gets its own slot without displacing either existing preset.
 const ALL_PRESETS_CLIENT_MIN: i32 = 632;
+// The 622px Ready row with all three presets, plus an 86px slot and a 6px gap.
+const ROUNDS_CLIENT_MIN: i32 = 716;
+const ROUND_WIDTH: i32 = 86;
 const PRESETS: [Preset; 3] = [Preset::ShortBreak, Preset::Focus15, Preset::DeepFocus];
 const MENU_BUTTON: i32 = 9020;
 const PANEL: i32 = 9021;
@@ -37,6 +40,10 @@ const SHORT_BREAK: i32 = 9027;
 const DEEP_FOCUS: i32 = 9028;
 const FOCUS_15: i32 = 9029;
 const RESTART: i32 = 9030;
+const ROUNDS_START: i32 = 9031;
+const ROUNDS_END: i32 = 9032;
+const ROUNDS_BREAK: i32 = 9033;
+const ROUNDS_FOCUS: i32 = 9034;
 const STATUS_WIDTH: i32 = 188;
 const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
@@ -151,6 +158,7 @@ pub(super) struct FocusPanel {
     done: LabelButton,
     restart: LabelButton,
     presets: [LabelButton; PRESETS.len()],
+    rounds: [LabelButton; ROUND_ACTIONS.len()],
     appearance: ChromeAppearance,
 }
 
@@ -273,6 +281,43 @@ impl FocusPanel {
             button.set_visible(0);
             panel.add_child_view(Some(&mut View::from(button)));
         }
+        // Each role gets its own native object. An End phase release cannot be
+        // reinterpreted as Start break or Next focus after a repaint.
+        let rounds = [
+            round_control(
+                &tabs,
+                RoundAction::Start,
+                ROUNDS_START,
+                "Rounds",
+                "Start a 25-minute focus and 5-minute break cycle",
+            )?,
+            round_control(
+                &tabs,
+                RoundAction::End,
+                ROUNDS_END,
+                "End early",
+                "End the current phase early without starting another",
+            )?,
+            round_control(
+                &tabs,
+                RoundAction::Break,
+                ROUNDS_BREAK,
+                "Start break",
+                "Start the five-minute break",
+            )?,
+            round_control(
+                &tabs,
+                RoundAction::Focus,
+                ROUNDS_FOCUS,
+                "Next focus",
+                "Start the next 25-minute focus period",
+            )?,
+        ];
+        for button in &rounds {
+            button.set_enabled(0);
+            button.set_visible(0);
+            panel.add_child_view(Some(&mut View::from(button)));
+        }
         panel.set_visible(0);
         Some(Self {
             owner,
@@ -293,6 +338,7 @@ impl FocusPanel {
             done,
             restart,
             presets,
+            rounds,
             appearance,
         })
     }
@@ -379,6 +425,7 @@ impl FocusPanel {
         ]
         .into_iter()
         .chain(self.presets.iter())
+        .chain(self.rounds.iter())
         .any(|control| control.has_focus() != 0)
     }
 
@@ -412,6 +459,7 @@ impl FocusPanel {
             Action::Pause => &self.pause,
             Action::Resume => &self.resume,
             Action::Restart => &self.restart,
+            Action::Round(action) => &self.rounds[action.index()],
             Action::Stop => &self.stop,
             Action::Done => &self.done,
             Action::Menu => return false,
@@ -428,9 +476,15 @@ impl FocusPanel {
         }
         let presentation = self.presentation.get();
         let shown = self.shown.get();
-        if matches!(action, Action::Preset(_) | Action::Restart) {
+        if matches!(
+            action,
+            Action::Preset(_) | Action::Restart | Action::Round(_)
+        ) {
             let eligible = || {
-                let current = self.model.borrow().view();
+                let (current, round) = {
+                    let timer = self.model.borrow();
+                    (timer.view(), timer.round())
+                };
                 shown == Some(current.receipt)
                     && match action {
                         Action::Preset(preset) => {
@@ -442,6 +496,11 @@ impl FocusPanel {
                             window.is_active() != 0
                                 && restart_fits(self.preset_width(window), current.state)
                         }
+                        Action::Round(action) => {
+                            window.is_active() != 0
+                                && round_action(self.preset_width(window), current.state, round)
+                                    == Some(action)
+                        }
                         _ => false,
                     }
             };
@@ -449,7 +508,7 @@ impl FocusPanel {
                 return false;
             }
             // A held key must not fall through to another action when the
-            // preset or Restart disappears after the transition.
+            // pressed optional control disappears after the transition.
             if pressed.has_focus() != 0 && !self.focus_inert_status() {
                 return false;
             }
@@ -476,6 +535,14 @@ impl FocusPanel {
                 Action::Pause => timer.pause(receipt, now),
                 Action::Resume => timer.resume(receipt, now),
                 Action::Restart => timer.restart_paused(receipt, now),
+                Action::Round(RoundAction::Start) => timer.start_rounds(receipt, now),
+                Action::Round(RoundAction::End) => timer.end_round_early(receipt, now),
+                Action::Round(RoundAction::Break) => {
+                    timer.advance_round(receipt, now, RoundPhase::Break)
+                }
+                Action::Round(RoundAction::Focus) => {
+                    timer.advance_round(receipt, now, RoundPhase::Focus)
+                }
                 Action::Stop => timer.stop(receipt, now),
                 Action::Done | Action::Menu => return false,
             };
@@ -496,13 +563,13 @@ impl FocusPanel {
     }
 
     fn sample_and_paint(&self, window: &Window, from_live_tick: bool) -> bool {
-        let (observation, view) = {
+        let (observation, view, round) = {
             let mut timer = self.model.borrow_mut();
             let receipt = timer.view().receipt;
             let Ok(observation) = timer.observe(receipt, self.origin.elapsed()) else {
                 return false;
             };
-            (observation, timer.view())
+            (observation, timer.view(), timer.round())
         };
         // The tick dispatcher already checked ownership, the running model
         // receipt, and the exact presentation before sampling. A display
@@ -512,7 +579,7 @@ impl FocusPanel {
             && !self.theme_dirty.get()
             && self.layout_matches(true)
         {
-            self.paint_status(view.state, true);
+            self.paint_status(view.state, true, round);
         } else {
             self.paint(window);
         }
@@ -531,12 +598,20 @@ impl FocusPanel {
             && (self.resume.is_visible() != 0) == active
     }
 
-    fn paint_status(&self, state: State, active_layout: bool) {
-        let caption = caption(state, active_layout);
+    fn paint_status(&self, state: State, active_layout: bool, round: Option<Round>) {
+        let caption = round.map_or_else(
+            || caption(state, active_layout),
+            |round| round_caption(state, round),
+        );
         self.status
             .set_text(Some(&CefString::from(caption.as_str())));
         let name = if active_layout {
-            format!("Focus timer: {caption}")
+            let paused = if round.is_some() && matches!(state, State::Paused { .. }) {
+                ", paused"
+            } else {
+                ""
+            };
+            format!("Focus timer: {caption}{paused}")
         } else {
             caption
         };
@@ -548,7 +623,10 @@ impl FocusPanel {
         // A native theme notification during the pass must stay dirty for
         // the next owned update; don't clear the signal after native calls.
         self.theme_dirty.set(false);
-        let view = self.model.borrow().view();
+        let (view, round) = {
+            let model = self.model.borrow();
+            (model.view(), model.round())
+        };
         let running = matches!(view.state, State::Running { .. });
         let paused = matches!(view.state, State::Paused { .. });
         let mut active_layout = running || paused;
@@ -577,8 +655,9 @@ impl FocusPanel {
             self.pause.set_visible(i32::from(active_layout));
             self.resume.set_visible(i32::from(active_layout));
         }
-        self.paint_status(view.state, active_layout);
-        self.start.set_enabled(i32::from(!active_layout));
+        self.paint_status(view.state, active_layout, round);
+        self.start
+            .set_enabled(i32::from(!active_layout && round.is_none()));
         self.stop.set_enabled(i32::from(view.state != State::Ready));
         self.appearance.apply_tab_strip(&self.panel);
         for control in [
@@ -648,11 +727,21 @@ impl FocusPanel {
     }
 
     fn optional_controls(&self, width: i32) -> impl Iterator<Item = (&LabelButton, bool)> {
-        let restart = restart_fits(width, self.model.borrow().view().state);
+        let (view, round) = {
+            let model = self.model.borrow();
+            (model.view(), model.round())
+        };
+        let restart = restart_fits(width, view.state);
+        let round = round_action(width, view.state, round);
         self.presets
             .iter()
             .zip(self.preset_visibility(width))
             .chain(std::iter::once((&self.restart, restart)))
+            .chain(
+                self.rounds
+                    .iter()
+                    .zip(ROUND_ACTIONS.map(|action| round == Some(action))),
+            )
     }
 
     fn sync_optional_controls(&self, window: &Window) -> bool {
@@ -669,8 +758,10 @@ impl FocusPanel {
             .optional_controls(width)
             .any(|(control, show)| !show && control.has_focus() != 0)
         {
-            self.focus_inert_status();
-            if self.presentation.get() != presentation
+            let focus_on_round = self.rounds.iter().any(|control| control.has_focus() != 0);
+            let moved = self.focus_inert_status();
+            if (focus_on_round && !moved)
+                || self.presentation.get() != presentation
                 || self.shown.get() != shown
                 || !self.registered(window)
                 || self.panel.is_drawn() == 0
@@ -802,6 +893,83 @@ fn caption(state: State, active_layout: bool) -> String {
     }
 }
 
+fn round_caption(state: State, round: Round) -> String {
+    let (name, clock) = match round.phase {
+        RoundPhase::Focus => ("Focus", "focus"),
+        RoundPhase::Break => ("Break", "break"),
+    };
+    match state {
+        State::Running { remaining_seconds } | State::Paused { remaining_seconds } => {
+            clock_caption(remaining_seconds, clock)
+        }
+        State::Finished => match round.ended {
+            Some(RoundEnd::Elapsed) => format!("{name} finished"),
+            Some(RoundEnd::Early) => format!("{name} ended early"),
+            None => "Round unavailable".to_owned(),
+        },
+        State::Ready => "Focus timer: 25:00 ready".to_owned(),
+    }
+}
+
+fn round_action(width: i32, state: State, round: Option<Round>) -> Option<RoundAction> {
+    if width < ROUNDS_CLIENT_MIN {
+        return None;
+    }
+    match (state, round) {
+        (State::Ready | State::Finished, None) => Some(RoundAction::Start),
+        (State::Running { .. } | State::Paused { .. }, Some(Round { ended: None, .. })) => {
+            Some(RoundAction::End)
+        }
+        (
+            State::Finished,
+            Some(Round {
+                phase,
+                ended: Some(_),
+            }),
+        ) => Some(match phase {
+            RoundPhase::Focus => RoundAction::Break,
+            RoundPhase::Break => RoundAction::Focus,
+        }),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum RoundAction {
+    Start,
+    End,
+    Break,
+    Focus,
+}
+
+const ROUND_ACTIONS: [RoundAction; 4] = [
+    RoundAction::Start,
+    RoundAction::End,
+    RoundAction::Break,
+    RoundAction::Focus,
+];
+
+impl RoundAction {
+    fn index(self) -> usize {
+        match self {
+            Self::Start => 0,
+            Self::End => 1,
+            Self::Break => 2,
+            Self::Focus => 3,
+        }
+    }
+}
+
+fn round_control(
+    tabs: &Weak<Tabs>,
+    action: RoundAction,
+    id: i32,
+    caption: &str,
+    name: &str,
+) -> Option<LabelButton> {
+    control(tabs, Action::Round(action), id, caption, name, ROUND_WIDTH)
+}
+
 fn clock_caption(seconds: u64, state: &str) -> String {
     format!("{:02}:{:02} {state}", seconds / 60, seconds % 60)
 }
@@ -836,6 +1004,7 @@ enum Action {
     Pause,
     Resume,
     Restart,
+    Round(RoundAction),
     Stop,
     Done,
 }
@@ -1036,6 +1205,43 @@ mod tests {
             "24:59 paused"
         );
         assert_eq!(caption(State::Finished, false), "Focus timer: Finished");
+    }
+
+    #[test]
+    fn round_controls_never_share_a_role_or_appear_below_their_fit() {
+        let width = ROUNDS_CLIENT_MIN;
+        let mut round = Round {
+            phase: RoundPhase::Focus,
+            ended: None,
+        };
+        assert_eq!(round_action(width - 1, State::Ready, None), None);
+        assert_eq!(
+            round_action(width, State::Ready, None),
+            Some(RoundAction::Start)
+        );
+        assert_eq!(
+            round_action(
+                width,
+                State::Running {
+                    remaining_seconds: 1499,
+                },
+                Some(round),
+            ),
+            Some(RoundAction::End)
+        );
+        round.ended = Some(RoundEnd::Elapsed);
+        assert_eq!(
+            round_action(width, State::Finished, Some(round)),
+            Some(RoundAction::Break)
+        );
+        assert_eq!(round_action(width - 1, State::Finished, Some(round)), None);
+        round.phase = RoundPhase::Break;
+        round.ended = Some(RoundEnd::Early);
+        assert_eq!(
+            round_action(width, State::Finished, Some(round)),
+            Some(RoundAction::Focus)
+        );
+        assert_eq!(round_caption(State::Finished, round), "Break ended early");
     }
 
     #[test]
