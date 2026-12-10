@@ -21,6 +21,7 @@ openbox_bin="$(type -P openbox)"
 scratch="$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-find-replace.XXXXXX")"
 fixture_pid='' wm_pid='' wm_owner_pid='' browser_pid='' browser_group=''
 phase='startup'
+held_find_enter=''
 export TMPDIR="$scratch"
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -41,6 +42,9 @@ stop_child() {
 cleanup() {
   local rc=$?
   trap - EXIT
+  if [[ -n "$held_find_enter" ]] && declare -F owned_focus >/dev/null && owned_focus; then
+    timeout 2 xdotool keyup Return Shift_L >/dev/null 2>&1 || true
+  fi
   # Only the new, positively identified browser session we launched.
   if [[ -n "$browser_group" ]] && kill -0 -- "-$browser_group" 2>/dev/null; then
     kill -TERM -- "-$browser_group" 2>/dev/null || true
@@ -115,10 +119,17 @@ def step_page(label, word):
         ('<p>' + word + '</p>') * 3 + '<p>control</p>' +
         '<input aria-label="Fixture draft" autocomplete=off>' +
         '<script>const editor = document.querySelector("input"); let bodyPress = 0;'
+        'let heldTitle = null;'
         'document.addEventListener("keydown", e => {'
         'if (e.isTrusted && e.target === document.body && e.key === "j")'
         'document.title = "Find Step ' + label + ' Body " + ++bodyPress;'
-        '});'
+        'if (e.isTrusted && e.target === document.body && e.key === "Enter" && e.repeat && !heldTitle) {'
+        'heldTitle = document.title; document.title = heldTitle + " Enter Repeat";'
+        '}});'
+        'document.addEventListener("keyup", e => {'
+        'if (e.isTrusted && e.key === "Enter" && heldTitle) {'
+        'document.title = heldTitle; heldTitle = null;'
+        '}});'
         'editor.addEventListener("input", e => {'
         'if (e.isTrusted && editor.value === "qr")'
         'document.title = "Find Step ' + label + ' Draft";'
@@ -498,6 +509,13 @@ keys ctrl+shift+g
 expect_quiet closed "$closed_chrome"
 keys j
 wait_title 'Find Step Primary Body 2'
+phase='calibrate-physical-enter-repeat-on-the-owned-web-body'
+held_find_enter=yes
+owned_focus && timeout 5 xdotool keydown Return
+wait_title 'Find Step Primary Body 2 Enter Repeat'
+owned_focus && timeout 5 xdotool keyup Return
+held_find_enter=''
+wait_title 'Find Step Primary Body 2'
 keys ctrl+n
 
 phase='physical-find-step-second-owner'
@@ -582,6 +600,30 @@ step_ready "$next"
 keys shift+Return
 step_ready "$first"
 
+hold_find_enter() {
+  local want="$1" shifted="$2"
+  held_find_enter=yes
+  owned_focus
+  if [[ "$shifted" == yes ]]; then timeout 5 xdotool keydown Shift_L; fi
+  timeout 5 xdotool keydown Return
+  step_ready "$want"
+  for _ in {1..10}; do
+    owned_focus
+    step_sample && [[ "$marker" == "$want" && "$painted" == 3 && "$control" == 0 ]] ||
+      fail 'A held Enter moved beyond its one expected Find result.'
+    sleep 0.12
+  done
+  owned_focus && timeout 5 xdotool keyup Return
+  if [[ "$shifted" == yes ]]; then timeout 5 xdotool keyup Shift_L; fi
+  held_find_enter=''
+  step_ready "$want"
+  cmp -s "$scratch/expected" "$scratch/ledger" || fail 'A held Find Enter changed the request ledger.'
+}
+phase='held-enter-steps-once-in-the-exact-focused-find-field'
+hold_find_enter "$next" no
+phase='held-shift-enter-steps-back-once-in-the-exact-focused-find-field'
+hold_find_enter "$first" yes
+
 phase='physical-find-keys-with-the-bar-open-and-the-web-body-focused'
 click_owned 565 "$((top + 300))"
 keys j
@@ -657,4 +699,5 @@ cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
 echo 'Physical F3/Shift+F3 stepped exact live Find matches from each owned Find field at 900 px.'
 echo 'Physical F3/Shift+F3 left closed, blank, zero-result and web-body Find states unchanged.'
+echo 'Trusted X repeat was calibrated on the web body; held Return and Shift+Return each stepped only once in native Find.'
 echo 'Physical Ctrl+G/Ctrl+Shift+G stepped only the exact focused Find field; independent owners and the exact request ledger were unchanged.'

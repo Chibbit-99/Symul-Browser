@@ -390,7 +390,7 @@ try:
                 word_box(pixels(244, base+4, 63, 28), 244, base+4, "mute")
             else:
                 raise SystemExit("invalid Menu witness")
-        elif mode in ("row", "calc"):
+        elif mode in ("row", "row-at", "calc"):
             if edge - base not in (33, 34, 35):
                 raise SystemExit(f"wrong one-row suggestion height: {edge-base}")
             # Like the verified calculator fixture, locate the strip on both
@@ -406,7 +406,15 @@ try:
             # Isolate the entire one-row panel: 2px top inset, 28px native
             # row, 4px bottom inset. Left-aligned text cannot be assumed to
             # start safely inside an already inset crop; keep both 8px gutters.
-            print(*word_box(pixels(0, top, expected_width, 34), 0, top, expected))
+            glyph = word_box(pixels(0, top, expected_width, 34), 0, top, expected)
+            if mode == "row-at":
+                px, py = map(int, sys.argv[6:8])
+                # The real full-width native button has 8px side insets and
+                # starts after the panel's 2px inset. Use an interior point.
+                if not (10 <= px < expected_width-10 and top+4 <= py < top+28):
+                    raise SystemExit("the old physical hit is outside the freshly painted row")
+            else:
+                print(*glyph)
         else:
             raise SystemExit("invalid fixture mode")
 finally:
@@ -575,12 +583,36 @@ point "$primary" "$row_x" "$row_y" && wait_for 10 title "$primary" 'Alpha Page' 
   wait_for 8 closed "$primary" 616 && requests_exact ||
   fail 'The current row could not activate its existing tab on a new deliberate press.'
 
+phase='typing retargets the same row without lending it a held click'
+# Keep Alpha and Ordinary open behind a third, exactly identified foreground tab.
+key "$primary" ctrl+t && wait_for 10 title "$primary" Start &&
+  visit "$primary" 616 /beta 'Beta Page' &&
+  hold_real_row "$primary" || fail 'Could not establish the old physical Alpha press.'
+ordinary_label="ordinarypage127001$port"
+# Edit the address field in place while the non-focusable row retains the old press.
+# Do not dismiss, switch tab, open a Menu, or toggle the preference.
+at "$primary" && xdo key ctrl+a && at "$primary" &&
+  xdo type -- 'Ordinary Page' &&
+  wait_for 8 probe "$primary" 616 "$base" row-at "$ordinary_label" "$old_x" "$old_y" &&
+  pointer_state "$primary" 1 && title "$primary" 'Beta Page' &&
+  title "$secondary" 'Side Alpha' && owners_are && requests_exact ||
+  fail 'The old physical press did not survive the in-place query retarget.'
+at "$primary" && xdo mouseup 1 || fail 'Could not release on the repainted exact hit.'
+held_window=''
+pointer_state "$primary" 0 &&
+  wait_for 8 probe "$primary" 616 "$base" row-at "$ordinary_label" "$old_x" "$old_y" &&
+  title "$primary" 'Beta Page' && title "$secondary" 'Side Alpha' && owners_are && requests_exact ||
+  fail 'Releasing the old Alpha press selected the newly displayed Ordinary row.'
+point "$primary" "$old_x" "$old_y" && wait_for 10 title "$primary" 'Ordinary Page' &&
+  wait_for 8 closed "$primary" 616 && requests_exact ||
+  fail 'A new deliberate click at the same point did not pick the existing Ordinary tab.'
+
 phase='normal close of both exact clients with exact unchanged ledger'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 12 gone "$secondary" &&
-  front "$primary" && title "$primary" 'Alpha Page' && requests_exact &&
+  front "$primary" && title "$primary" 'Ordinary Page' && requests_exact &&
   key "$primary" alt+F4 && wait_for 16 browser_gone &&
   owns_wm && gone "$primary" && gone "$secondary" || fail 'The two owned clients did not close normally.'
 wait "$browser" || fail 'The original browser did not exit cleanly.'
 browser=''
 requests_exact || fail 'The normal window close changed the exact request ledger.'
-printf '%s\n' 'Open-tab suggestions: scoped preference, compact input/calculator, two windows, and stale physical hits before and after re-enable.'
+printf '%s\n' 'Open-tab suggestions: scoped preference, compact input/calculator, two windows, and stale physical hits after re-enable and after an in-place query retarget.'
