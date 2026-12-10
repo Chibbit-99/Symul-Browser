@@ -100,6 +100,83 @@ def membership(all_pids, observer, root, older, first_start, *, phase, closing=F
     return {pid: identity(all_pids[pid]) for pid in owned}
 
 
+def closure_candidates(all_pids, observer, root, older, sampled):
+    """Only terminal direct children already attested by the last complete sample."""
+    verify(root not in all_pids, "browser-pid-still-present")
+    owned = {pid for pid, row in all_pids.items() if row[2] == root or row[3] == root}
+    adopted = {pid for pid, row in all_pids.items()
+               if row[1] == observer and identity(row) != older.get(pid)}
+    verify(adopted <= owned, "adopted-child-left-fixture-session")
+    verify(not any(row[1] in owned and pid not in owned for pid, row in all_pids.items()),
+           "descendant-left-fixture-session")
+    terminal = {}
+    for pid in owned:
+        row = all_pids[pid]
+        prior = sampled.get(pid)
+        # PPID is the only expected transition: same PID generation and exact
+        # group/session, now a waitable child of this observer. Unknown exits
+        # never qualify, even if they happen to be in the right group.
+        verify(pid not in older and prior is not None and row[2:] == prior[1:]
+               and row[2:4] == (root, root), "normal-close-new-or-changed-owned-member")
+        verify(row[0] == b"Z" and row[1] == observer,
+               "normal-close-member-not-terminal-adopted")
+        terminal[pid] = row
+    return terminal
+
+
+def no_terminal_mm(pid, expected):
+    path = PROC / str(pid)
+    data = small_file(path / "stat", 8192)
+    end = data.rfind(b") ")
+    verify(end > 0, "bad-terminal-stat")
+    fields = data[end + 2:].split()
+    verify((fields[0], *(int(value) for value in fields[1:4]), int(fields[19])) == expected,
+           "normal-close-member-identity-changed")
+    verify((int(fields[20]), int(fields[21])) == (0, 0), "terminal-memory-not-zero")
+    statm = small_file(path / "statm", 128).split()
+    verify(len(statm) == 7 and all(int(value) == 0 for value in statm), "terminal-pages-not-zero")
+    # The kernel returns ESRCH for a no-mm task. That errno is useful only
+    # while we can still positively identify the same unreaped zombie here.
+    try:
+        small_file(path / "smaps_rollup", 16384)
+    except ProcessLookupError:
+        verify(stat(pid) == expected, "terminal-gone-during-no-mm-check")
+    else:
+        raise Unavailable("terminal-smaps-still-present")
+
+
+def reap_verified_terminals(terminal, observer, root, older, sampled, first_start):
+    if not terminal:
+        membership(census(), observer, root, older, first_start, phase="normal-drain", closing=True)
+        return 0
+    verify(hasattr(os, "pidfd_open") and hasattr(os, "P_PIDFD"), "terminal-pidfd-unavailable")
+    fds = {}
+    flags = os.WEXITED | os.WNOHANG
+    try:
+        for pid, expected in sorted(terminal.items()):
+            fds[pid] = os.pidfd_open(pid, 0)
+            verify(stat(pid) == expected, "normal-close-member-identity-changed")
+            info = os.waitid(os.P_PIDFD, fds[pid], flags | os.WNOWAIT)
+            verify(info is not None and (info.si_pid, info.si_code, info.si_status)
+                   == (pid, os.CLD_EXITED, 0), "terminal-not-clean-normal-exit")
+            no_terminal_mm(pid, expected)
+        # Re-see all of them together before the first destructive wait.
+        # A new, live, foreign or previously unmeasured member must stop the lane.
+        verify(closure_candidates(census(), observer, root, older, sampled) == terminal,
+               "normal-close-roster-changed-before-reap")
+        for pid, expected in sorted(terminal.items()):
+            verify(stat(pid) == expected, "normal-close-member-identity-changed")
+            info = os.waitid(os.P_PIDFD, fds[pid], flags)
+            verify(info is not None and (info.si_pid, info.si_code, info.si_status)
+                   == (pid, os.CLD_EXITED, 0), "verified-terminal-reap-unconfirmed")
+        # Do not convert a category-level receipt into empty-session proof.
+        membership(census(), observer, root, older, first_start, phase="normal-drain", closing=True)
+        return len(terminal)
+    finally:
+        for fd in fds.values():
+            os.close(fd)
+
+
 def classify(raw, binary, root):
     if not raw.endswith(b"\0"):
         return "unterminated", None
@@ -141,6 +218,7 @@ class Census:
         self.error = None
         self.root = self.start = None
         self.classes = None
+        self.sampled = None
         try:
             file = binary.stat()
             self.executable = (file.st_dev, file.st_ino)
@@ -196,7 +274,7 @@ class Census:
             return None
         try:
             # No input, sampling callbacks, or data loading during this bounded interval.
-            time.sleep(1.0)
+            time.sleep(3.0)
             all_values, exact_rows = [], None
             for repeat in range(3):
                 if repeat:
@@ -239,6 +317,7 @@ class Census:
                                   phase=f"sample{repeat + 1}-post") == members,
                        "membership-changed-during-sample")
                 all_values.append(total)
+            self.sampled = dict(exact_rows[0])
             return int(statistics.median(all_values)), ",".join(
                 f"{name}:{count}" for name, count in sorted(counts.items()))
         except READ_ERRORS as failed:
@@ -246,22 +325,31 @@ class Census:
             return None
 
     def finish(self, mode, role, value):
+        clean_reaps = None
         if self.error is None:
-            deadline = time.monotonic() + 2
-            while True:
-                try:
-                    membership(census(), self.observer, self.root, self.older, self.start,
-                               phase="normal-drain", closing=True)
-                    verify(value is not None, "missing-pss-sample")
-                    break
-                except READ_ERRORS as failed:
-                    if time.monotonic() >= deadline:
-                        self.note(failed)
+            try:
+                verify(value is not None and self.sampled is not None, "missing-pss-sample")
+                # The caller has already witnessed both normal native closes,
+                # the isolated-editor teardown when applicable, root status 0,
+                # and the final traffic ledger. This wait is not PSS sampling.
+                deadline = time.monotonic() + 2
+                while True:
+                    try:
+                        terminal = closure_candidates(
+                            census(), self.observer, self.root, self.older, self.sampled)
                         break
-                    time.sleep(0.1)
+                    except READ_ERRORS:
+                        if time.monotonic() >= deadline:
+                            raise
+                        time.sleep(0.1)
+                clean_reaps = reap_verified_terminals(
+                    terminal, self.observer, self.root, self.older, self.sampled, self.start)
+            except READ_ERRORS as failed:
+                self.note(failed)
         if self.error:
             if self.classes:
                 print(f"PALETTE_PSS_COMMANDS {mode} {role} {self.classes}", flush=True)
             print(f"PALETTE_PSS {mode} {role} unavailable {self.error}", flush=True)
         else:
+            print(f"PALETTE_PSS_DRAIN {mode} {role} clean-adopted={clean_reaps} empty", flush=True)
             print(f"PALETTE_PSS {mode} {role} measured {value[0]} {value[1]}", flush=True)

@@ -58,6 +58,11 @@ def one(binary, libcef, role, case, round_no):
     if status is None:
         raise RuntimeError(f"{context}; case=incomplete; reason=pss-receipt-malformed")
     cause, value, roles = status.groups()
+    drains = [row for row in rows if row.startswith("PALETTE_PSS_DRAIN ")]
+    closed = (re.fullmatch(rf"PALETTE_PSS_DRAIN {case} {role} clean-adopted=(0|[1-9][0-9]?) empty",
+                           drains[0]) if len(drains) == 1 else None)
+    if (cause and drains) or (not cause and closed is None):
+        raise RuntimeError(f"{context}; case=incomplete; reason=normal-close-reap-receipt-unverified")
     category = [row for row in rows if row.startswith("PALETTE_PSS_COMMANDS ")]
     counts = None
     if category:
@@ -68,7 +73,9 @@ def one(binary, libcef, role, case, round_no):
         if safe is None:
             raise RuntimeError(f"{context}; case=incomplete; reason=command-categories-malformed")
         counts = safe.group(1)
-    print(f"{context}; case=receipts-recorded; pss-receipt={'unavailable' if cause else 'recorded'}",
+    clean_reaps = closed.group(1) if closed else "unverified"
+    print(f"{context}; case=receipts-recorded; pss-receipt={'unavailable' if cause else 'recorded'}; "
+          f"strict-empty-drain={clean_reaps}",
           flush=True)
     return geometry[0], cause, int(value) if value else None, roles, counts
 
@@ -88,6 +95,8 @@ def main(args):
     binary, libcef = (str(Path(arg).resolve(strict=True)) for arg in args)
     print(f"Compared fixture SHA-256 {digest(binary)} with stock libcef SHA-256 {digest(libcef)}",
           flush=True)
+    print("Every arm has the same predeclared 3.0 s untouched idle, then three complete samples; "
+          "no retry or subset selection.", flush=True)
     errors, pairs = [], {role: [] for role in ("address", "search")}
     for role in pairs:
         for round_no in range(1, 4):

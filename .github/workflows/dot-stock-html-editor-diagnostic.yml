@@ -1,29 +1,29 @@
-name: Symul stock HTML editor PSS (one-off diagnostic)
+name: Symul stock HTML editor PSS with strict owned drain (diagnostic only)
 on:
-  pull_request:
-    branches: ['dot/symul-native-textfield-stock-readback']
+  push:
+    branches: ['dot/diagnostic-dark-editor-strict-drain']
     paths: ['.github/workflows/dot-stock-html-editor-diagnostic.yml']
 permissions:
   contents: read
 jobs:
   native:
-    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-stock-html-editor-diagnostic'
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/diagnostic-dark-editor-strict-drain'
     runs-on: ubuntu-22.04
     timeout-minutes: 18
     env:
-      EXACT_HEAD: ${{ github.event.pull_request.head.sha }}
+      EXACT_HEAD: ${{ github.sha }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.sha }}
           fetch-depth: 2
           persist-credentials: false
       - name: Pin the diagnostic checkout, base and only changed paths
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '62294b90da652ef0318dc88d97d543b3198dbb18'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-pss-pairs.py' 'scripts/linux-textfield-palette-fixture.py')"
+          test "$(git rev-parse HEAD^)" = '5ae1d7df5563ba254095505c32ed9f558f9afe6f'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-pss-census.py' 'scripts/linux-stock-html-pss-pairs.py')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
