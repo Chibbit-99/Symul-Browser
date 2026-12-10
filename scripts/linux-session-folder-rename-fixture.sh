@@ -405,25 +405,49 @@ h = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))
 edge = runpy.run_path(str(here / "linux-deck-paint.py"))["viewport_top"]
 frame = h["NativeFrame"]()
 
-def words(rect):
+def words(rect, normalized=False, scale=4):
     x, y, w, height = rect
     rows = frame.capture(win, width, x, y, w, height)
-    scale = 4
-    rgb = b"".join(
-        bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
-        for row in rows
-    )
-    out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
-                         input=f"P6\n{w*scale} {height*scale}\n255\n".encode("ascii")+rgb,
-                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=2)
+    pad = 0
+    args = ["tesseract", "stdin", "stdout", "--psm", "7"]
+    if normalized:
+        # Same light-theme native pixels, preserving antialiasing as in the
+        # Session Links text witness. White padding helps isolate the row.
+        gray = [[(77*(p >> 16) + 150*((p >> 8)&255) + 29*(p&255)) >> 8 for p in row]
+                for row in rows]
+        ranked = sorted(v for row in gray for v in row)
+        dark, light = ranked[len(ranked)//200], ranked[len(ranked)*3//4]
+        if light-dark < 24:
+            return "", None
+        pad = 16
+        gray_width = w*scale + 2*pad
+        border = b"\xff"*pad
+        top_bottom = b"\xff"*(gray_width*pad)
+        pixels = []
+        for row in gray:
+            enlarged = bytes(v for p in row for v in (
+                max(0, min(255, (p-dark)*255//(light-dark))),
+            )*scale)
+            pixels.extend([border+enlarged+border]*scale)
+        data = (f"P5\n{gray_width} {height*scale+2*pad}\n255\n".encode("ascii")
+                + top_bottom + b"".join(pixels) + top_bottom)
+        args += ["-l", "eng", "--dpi", "300"]
+    else:
+        rgb = b"".join(
+            bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
+            for row in rows
+        )
+        data = f"P6\n{w*scale} {height*scale}\n255\n".encode("ascii") + rgb
+    out = subprocess.run(args+["tsv"], input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                         check=True, timeout=2)
     parsed = [parts for line in out.stdout.decode().splitlines()
               if len(parts := line.split("\t")) == 12 and parts[0] == "5" and parts[11].strip()]
     observed = re.sub("[^a-z0-9]", "", "".join(part[11] for part in parsed).casefold())
     boxes = [tuple(int(part[i]) for i in range(6, 10)) for part in parsed]
     if not boxes:
         return observed, None
-    l, t = min(v[0] for v in boxes), min(v[1] for v in boxes)
-    r, b = max(u+v for u, _, v, _ in boxes), max(v+h for _, v, _, h in boxes)
+    l, t = min(v[0] for v in boxes)-pad, min(v[1] for v in boxes)-pad
+    r, b = max(u+v for u, _, v, _ in boxes)-pad, max(v+h for _, v, _, h in boxes)-pad
     if not (0 < l < r < w*scale and 0 < t < b < height*scale):
         return observed, None
     return observed, (x+(l+r)//(2*scale), y+(t+b)//(2*scale))
@@ -438,9 +462,14 @@ try:
         for label, rect in (
                 ("entire action row", (8, base+6+4*28, width-16, 23)),
                 ("move action crop", (318, base+6+4*28, 126, 23)),
-                ("status", (8, base+6+2*28, 250, 23))):
+                ("status", (8, base+6+2*28, 250, 23)),
+                ("heading", (8, base+6, 200, 23)),
+                ("selected link between pagers", (64, base+6+3*28, width-128, 23))):
             observed, point = words(rect)
             print(f"{label}: {observed[:96]!r}, complete box center {point}", flush=True)
+            if label in ("heading", "selected link between pagers"):
+                observed, point = words(rect, normalized=True)
+                print(f"{label}, normalized: {observed[:96]!r}, complete box center {point}", flush=True)
         # Bounded contrast counts in the native action region distinguish
         # an empty house slot from a control whose caption was missed.
         row = frame.capture(win, width, 312, base+118, 132, 23)
@@ -477,6 +506,15 @@ try:
         else:
             raise SystemExit("unknown move witness")
         actual, point = words(rect)
+        if (actual != expected or point is None) and mode in ("heading", "entry"):
+            reads = [actual]
+            for raster in ({"normalized": True}, {"scale": 3}):
+                actual, point = words(rect, **raster)
+                reads.append(actual)
+                if actual == expected and point is not None:
+                    break
+            else:
+                raise SystemExit(f"expected complete {mode} {expected!r}, saw {reads!r}")
         if actual != expected or point is None:
             raise SystemExit(f"expected complete {mode} {expected!r}, saw {actual!r}")
         if mode == "action":
@@ -512,6 +550,9 @@ release_move() {
 }
 move_failure() {
   local report
+  if [[ -r "$scratch/move-paint.log" ]]; then
+    cat "$scratch/move-paint.log" >>"$scratch/move-diagnostic.log"
+  fi
   if report=$(wide_probe "$first" 456 diagnose); then
     printf '%s\n' "$report" >>"$scratch/move-diagnostic.log"
   else
@@ -520,12 +561,15 @@ move_failure() {
   fi
   fail "$*"
 }
-phase='wide setup: exact 456px named link was saved before attempting review'
-xdo windowsize "$first" 456 620 &&
-  wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
-  wait_until 8 wide_probe "$first" 456 status linknamesaved &&
-  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
-  requests_are "$baseline" || move_failure 'The exact named source did not settle at 456px.'
+phase='wide setup: exact 456px owned named-folder heading'
+xdo windowsize "$first" 456 620 && wait_until 8 wide_probe "$first" 456 heading folderedlinks ||
+  move_failure 'The complete Foldered links heading did not settle.'
+phase='wide setup: saved-name status in the exact 456px source'
+wait_until 8 wide_probe "$first" 456 status linknamesaved ||
+  move_failure 'The native saved-name status did not settle.'
+phase='wide setup: exact second named link and synthetic host before any Move'
+wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 && requests_are "$baseline" ||
+  move_failure 'The exact selected ordinal, name or host was not witnessed, or traffic changed.'
 phase='wide setup: locate the ordinary Move link before any preview or Escape input'
 wait_until 8 move_hit movelink || move_failure 'The initial Move link control was not witnessed.'
 phase='pointer arms exact move without changing source folder or ledger'
