@@ -312,16 +312,19 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 if edge(win, title) != menu:
                     stage("exact owned Menu edge or title lost before proving New focus")
                     return False
-                # The preceding native run measured exact blue spans x11..74
-                # across New's top, and x8/x77 down both sides. This unique
-                # 70px slot begins the second visual row of the stock Menu.
-                paint = frame.capture(win, width, 8, base+31, 70, 30)
-                top = any(all(px == BLUE for px in row[3:67]) for row in paint[:6])
-                left, right = (sum(row[x] == BLUE for row in paint[8:26])
-                               for x in (0, 69))
-                stage(f"New focus start at x8..77, y{base+31}..{base+60}: "
-                      f"exact top={top}, exact sides={left}/{right}")
-                return top and left >= 16 and right >= 16
+                # The verified New focus paint has paired horizontal rails:
+                # x11..74 at y115/152 and x8..77 at y116/151, relative to
+                # the 83px closed page edge from the calibration run.
+                y = base + 32
+                paint = frame.capture(win, width, 8, y, 70, 38)
+                outer_top, inner_top, inner_bottom, outer_bottom = (
+                    paint[0][3:67].count(BLUE), paint[1].count(BLUE),
+                    paint[36].count(BLUE), paint[37][3:67].count(BLUE),
+                )
+                stage(f"New focus at x8..77, y{y}..{y+37}: "
+                      f"exact top rails={outer_top}/64,{inner_top}/70; "
+                      f"exact bottom rails={inner_bottom}/70,{outer_bottom}/64")
+                return (outer_top, inner_top, inner_bottom, outer_bottom) == (64, 70, 70, 64)
 
             wait(new_is_focused)
             traffic()
