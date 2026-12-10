@@ -244,5 +244,8 @@ fn matching_rows(raw: &str, active: Option<TabId>, tabs: &[OpenTab<'_>]) -> Vec<
         );
         ranked.truncate(MAX_ROWS);
     }
-    ranked.into_iter().map(|(_, suggestion)| suggestion).collect()
+    ranked
+        .into_iter()
+        .map(|(_, suggestion)| suggestion)
+        .collect()
 }
