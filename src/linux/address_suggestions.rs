@@ -169,6 +169,33 @@ impl SuggestionList {
         rows.try_into().ok()
     }
 
+    /// A native button can keep a press through a repaint. Never give its
+    /// identity to a different row presentation (or re-enable a retired row).
+    fn replace_rows(&self) -> bool {
+        let Some(fresh) = Self::new_rows(&self.tabs) else {
+            return false;
+        };
+        let retired = self.rows.replace(fresh.clone());
+        for button in &retired {
+            button.set_enabled(0);
+            if button
+                .parent_view()
+                .is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
+            {
+                self.panel.remove_child_view(Some(&mut View::from(button)));
+            }
+        }
+        for (index, button) in fresh.iter().enumerate() {
+            self.panel
+                .add_child_view_at(Some(&mut View::from(button)), index as i32);
+        }
+        fresh.iter().enumerate().all(|(index, expected)| {
+            self.panel
+                .child_view_at(index as i32)
+                .is_some_and(|child| child.is_same(Some(&mut View::from(expected))) != 0)
+        })
+    }
+
     pub(super) fn live_rows_enabled(&self) -> bool {
         self.live_rows_enabled.get()
     }
@@ -189,29 +216,9 @@ impl SuggestionList {
             self.render(window);
             return;
         }
-        let Some(fresh) = Self::new_rows(&self.tabs) else {
-            return;
-        };
-        // Retired buttons are never made eligible again. The calculator and
-        // panel themselves are not replaced, nor is a prior draft rematched.
-        let retired = self.rows.replace(fresh.clone());
-        for button in &retired {
-            if button
-                .parent_view()
-                .is_some_and(|mut parent| self.panel.is_same(Some(&mut parent)) != 0)
-            {
-                self.panel.remove_child_view(Some(&mut View::from(button)));
-            }
-        }
-        for (index, button) in fresh.iter().enumerate() {
-            self.panel
-                .add_child_view_at(Some(&mut View::from(button)), index as i32);
-        }
-        if !fresh.iter().enumerate().all(|(index, expected)| {
-            self.panel
-                .child_view_at(index as i32)
-                .is_some_and(|child| child.is_same(Some(&mut View::from(expected))) != 0)
-        }) {
+        // The calculator and panel themselves are not replaced, nor is a
+        // prior draft rematched.
+        if !self.replace_rows() {
             return;
         }
         self.live_rows_enabled.set(true);
@@ -262,8 +269,25 @@ impl SuggestionList {
         active: Option<TabId>,
         tabs: &[OpenTab<'_>],
     ) {
+        if !self.belongs_to_window(window) {
+            return;
+        }
         let calculator_hidden = self.reset_calculator();
-        let changed = self.state.borrow_mut().observe_input(text, active, tabs);
+        let (changed, rebind) = {
+            let mut state = self.state.borrow_mut();
+            if state.query() == text {
+                (false, false)
+            } else {
+                let previous = state.rows().to_vec();
+                let changed = state.observe_input(text, active, tabs);
+                (changed, !state.rows().is_empty() && previous.as_slice() != state.rows())
+            }
+        };
+        // Same targets only need a repaint (e.g. the highlight was cleared).
+        // A new, reopened or retargeted list must have fresh controls.
+        if rebind && !self.replace_rows() {
+            self.state.borrow_mut().hide();
+        }
         if changed || calculator_hidden {
             self.render(window);
         }
