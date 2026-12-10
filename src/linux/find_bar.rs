@@ -13,6 +13,7 @@ use super::{navigation::ACTIVE_VIEW_ID, tabs::Tabs};
 pub(super) const OPEN_FIND: i32 = 131;
 const KEY_F: i32 = 70;
 const KEY_G: i32 = 71;
+const KEY_RETURN: i32 = 13;
 const KEY_F3: i32 = 114;
 const FIELD_ID: i32 = 132;
 const STATUS_ID: i32 = 133;
@@ -42,6 +43,37 @@ fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> O
     match (key, modifiers & CTRL) {
         (KEY_F3, 0) | (KEY_G, CTRL) => Some(modifiers & SHIFT == 0),
         _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FindEnter {
+    Pass,
+    Consume,
+    Step(bool),
+}
+
+fn find_enter(kind: KeyEventType, modifiers: u32, system: i32) -> FindEnter {
+    use sys::cef_event_flags_t as Flag;
+    const SHIFT: u32 = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+    const REPEAT: u32 = Flag::CEF_EVENTFLAG_IS_REPEAT.0;
+    const ALLOWED: u32 = SHIFT
+        | REPEAT
+        | Flag::CEF_EVENTFLAG_IS_KEY_PAD.0
+        | Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+    if system != 0 || modifiers & !ALLOWED != 0 {
+        return FindEnter::Pass;
+    }
+    match kind {
+        KeyEventType::RAWKEYDOWN if modifiers & REPEAT == 0 => {
+            FindEnter::Step(modifiers & SHIFT == 0)
+        }
+        // A translated keydown or repetition must not step or fall through
+        // to a native default after the physical press has been handled.
+        KeyEventType::RAWKEYDOWN | KeyEventType::KEYDOWN => FindEnter::Consume,
+        _ => FindEnter::Pass,
     }
 }
 
@@ -786,6 +818,18 @@ wrap_textfield_delegate! {
                 return 0;
             }
             let Some(window) = field.window() else { return 0 };
+            if event.windows_key_code == KEY_RETURN {
+                return match find_enter(event.type_, event.modifiers, event.is_system_key) {
+                    FindEnter::Pass => 0,
+                    FindEnter::Consume => 1,
+                    FindEnter::Step(forward) => {
+                        if let Some(tabs) = self.tabs.upgrade() {
+                            tabs.step_live_find(&window, field, forward);
+                        }
+                        1
+                    }
+                };
+            }
             if let Some(forward) = live_step_key(event.type_, event.windows_key_code, event.modifiers, event.is_system_key) {
                 return i32::from(self.tabs.upgrade().is_some_and(|tabs| {
                     tabs.step_live_find(&window, field, forward)
@@ -800,11 +844,6 @@ wrap_textfield_delegate! {
             }
             match event.windows_key_code {
                 27 => i32::from(dismiss(&window, &state, true)),
-                13 => {
-                    let forward = event.modifiers & Flag::EVENTFLAG_SHIFT_DOWN.0 == 0;
-                    step(&window, &state, forward);
-                    1
-                }
                 _ => 0,
             }
         }
@@ -1005,6 +1044,50 @@ mod tests {
             KeyEventType::KEYDOWN,
         ] {
             assert_eq!(live_step_key(event, KEY_G, ctrl, 0), None);
+        }
+    }
+
+    #[test]
+    fn find_enter_steps_once_per_owned_physical_press_including_keypad() {
+        use sys::cef_event_flags_t as Flag;
+        let raw = KeyEventType::RAWKEYDOWN;
+        let shift = Flag::CEF_EVENTFLAG_SHIFT_DOWN.0;
+        let repeat = Flag::CEF_EVENTFLAG_IS_REPEAT.0;
+        let locks = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+        for permitted in [0, Flag::CEF_EVENTFLAG_IS_KEY_PAD.0, locks] {
+            assert_eq!(find_enter(raw, permitted, 0), FindEnter::Step(true));
+            assert_eq!(
+                find_enter(raw, permitted | shift, 0),
+                FindEnter::Step(false)
+            );
+            assert_eq!(find_enter(raw, permitted | repeat, 0), FindEnter::Consume);
+            assert_eq!(
+                find_enter(raw, permitted | shift | repeat, 0),
+                FindEnter::Consume
+            );
+            assert_eq!(
+                find_enter(KeyEventType::KEYDOWN, permitted | shift, 0),
+                FindEnter::Consume
+            );
+            assert_eq!(
+                find_enter(KeyEventType::KEYUP, permitted, 0),
+                FindEnter::Pass
+            );
+            assert_eq!(
+                find_enter(KeyEventType::CHAR, permitted, 0),
+                FindEnter::Pass
+            );
+        }
+        assert_eq!(find_enter(raw, 0, 1), FindEnter::Pass);
+        for modifier in [
+            Flag::CEF_EVENTFLAG_CONTROL_DOWN,
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+        ] {
+            assert_eq!(find_enter(raw, modifier.0, 0), FindEnter::Pass);
         }
     }
 
