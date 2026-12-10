@@ -280,7 +280,10 @@ impl SuggestionList {
             } else {
                 let previous = state.rows().to_vec();
                 let changed = state.observe_input(text, active, tabs);
-                (changed, !state.rows().is_empty() && previous.as_slice() != state.rows())
+                (
+                    changed,
+                    !state.rows().is_empty() && previous.as_slice() != state.rows(),
+                )
             }
         };
         // Same targets only need a repaint (e.g. the highlight was cleared).
