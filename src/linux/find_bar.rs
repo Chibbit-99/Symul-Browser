@@ -444,8 +444,10 @@ impl FindBar {
         show_case_option(&case_button, None);
         options.add_child_view(Some(&mut View::from(&case_button)));
         let mut clear_delegate = FindOptionButton::new(Rc::downgrade(&state), CLEAR_BUTTON_ID);
-        let clear =
-            label_button_create(Some(&mut clear_delegate), Some(&CefString::from("Clear query")))?;
+        let clear = label_button_create(
+            Some(&mut clear_delegate),
+            Some(&CefString::from("Clear query")),
+        )?;
         let clear_name = CefString::from("Clear Find query");
         clear.set_id(CLEAR_BUTTON_ID);
         clear.set_accessible_name(Some(&clear_name));
