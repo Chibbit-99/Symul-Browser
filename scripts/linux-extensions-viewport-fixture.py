@@ -68,18 +68,25 @@ def opening_snapshot_matches(text, width, height):
 
 
 def comparison_matches(text, width, height, ref_width, ref_height):
-    # Require all six numbers, signed deltas, labels and units. Only the
-    # raster separator glyphs may be OCR aliases, never a digit or sign.
+    # Require all six numbers, signed deltas, labels and units. The
+    # multiplication glyphs may look like x or «; a printed middle dot
+    # can OCR as a hyphen only between the complete DIP clauses.
     match = re.fullmatch(
         r"Viewport[ \t]*:[ \t]*([0-9]+)[ \t]*[×x=«»][ \t]*([0-9]+)[ \t]+DIP"
-        r"[ \t]*[·•|.]?[ \t]*Reference[ \t]+"
+        r"[ \t]*[·•|.-]?[ \t]*Reference[ \t]+"
         r"([0-9]+)[ \t]*[×x=«»][ \t]*([0-9]+)[ \t]+DIP"
-        r"[ \t]*[·•|.]?[ \t]*Change[ \t]+"
-        r"([+-][0-9]+)[ \t]*[×x=«»][ \t]*([+-][0-9]+)[ \t]+DIP",
-        text.strip().replace("−", "-"),
+        r"[ \t]*[·•|.-]?[ \t]*Change[ \t]+"
+        r"([+−-][0-9]+)[ \t]*[×x=«»][ \t]*([+−-][0-9]+)[ \t]+DIP",
+        text.strip(),
         re.IGNORECASE | re.ASCII,
     )
-    return match is not None and match.groups() == (
+    if match is None:
+        return False
+    *sizes, delta_width, delta_height = match.groups()
+    # Normalize a Unicode minus only in the two parsed signed deltas.
+    return (
+        *sizes, delta_width.replace("−", "-"), delta_height.replace("−", "-"),
+    ) == (
         str(width), str(height), str(ref_width), str(ref_height),
         f"{width - ref_width:+}", f"{height - ref_height:+}",
     )
@@ -177,8 +184,9 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         if snapshot is not None:
             return opening_snapshot_matches(decoded, *snapshot)
         if comparison is not None:
-            if observations is not None and len(observations) < 8:
-                observations.append(decoded.strip()[:115])
+            observed = decoded.strip()[:115]
+            if observations is not None and len(observations) < 8 and observed not in observations:
+                observations.append(observed)
             return comparison_matches(decoded, *comparison)
         text = re.sub(r"[^a-z0-9]+", "", decoded.lower())
         if observations is not None and len(observations) < 8 and text not in observations:
@@ -254,7 +262,12 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
                                 wanted, observations, comparison=comparison))
         except (RuntimeError, subprocess.SubprocessError):
             if focused(xid, proc.pid) and title(xid, caption):
-                print(f"Synthetic viewport readout: expected {comparison or wanted}, "
+                if comparison is not None:
+                    w_live, h_live, w_ref, h_ref = comparison
+                    expected = f"{comparison}, changes {w_live-w_ref:+}/{h_live-h_ref:+} DIP"
+                else:
+                    expected = wanted
+                print(f"Synthetic viewport readout: expected {expected}, "
                       f"observed {observations}", file=sys.stderr)
             raise
         traffic()
