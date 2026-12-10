@@ -21,6 +21,9 @@ wait, xdo, owned, focused, deliver = (X[name] for name in (
 FINAL = "/final?retry=exact"
 ORIGIN_KEYS = ("/source", "/sibling", "/redirect?case=background")
 WIDTH, HEIGHT = 900, 620
+# Cover both the initial one-second Chromium error reload and the five-second
+# retry if the first attempt was already refused before this listener opened.
+NO_CLICK_SECONDS = 6.5
 PHASE = "authenticate display"
 
 
@@ -268,7 +271,7 @@ def exercise(binary, library, workspace, frame, origin, target):
         # The previously background attempt was not a certifiable foreground failure.
         assert native("neutral") and served(origin) == full_origin and not served(target)
 
-        PHASE = "prepare one real press on the owned Reload toolbar button"
+        PHASE = "set up the no-click control on the exact owned error window"
         point = (96, 59)
         started = time.monotonic_ns()
         milestones = {"start": started}
@@ -290,15 +293,38 @@ def exercise(binary, library, workspace, frame, origin, target):
 
         try:
             mouse(*point)
-            pointer_receipt(frame, window, child.pid, point, False, "before press")
+            pointer_receipt(frame, window, child.pid, point, False, "before listening")
+            # No click or key is sent after pointing at Reload until this
+            # control ends. The final server is already listening when the
+            # press eventually happens, so bind/listen is no longer coupled
+            # to Button1 press or release.
+            PHASE = "no-click control: destination listening before any Reload input"
+            stamp("listener activation requested")
+            target_thread = start(target)
+            stamp("listener active")
+            deadline = time.monotonic() + NO_CLICK_SECONDS
+            while True:
+                pointer_receipt(frame, window, child.pid, point, False, "no-click sample")
+                assert not served(target), "destination received a GET without a Reload press"
+                assert served(origin) == full_origin, "origin received an extra GET without a Reload press"
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                time.sleep(min(0.20, remaining))
+            assert native("load-button") == reload_paint and error_deck(frame, window), (
+                "failed page or Reload control changed without a Reload press")
+            pointer_receipt(frame, window, child.pid, point, False, "end of no-click control")
+            assert not served(target), "destination received a GET without a Reload press"
+            assert served(origin) == full_origin, "origin received an extra GET without a Reload press"
+            stamp("no-click control finished")
+
+            PHASE = "press one real Reload on the owned native toolbar"
             stamp("press invoked")
             deliver(window, child.pid, "mousedown", 1)
             pointer_receipt(frame, window, child.pid, point, True, "press observed")
             stamp("press observed")
 
             PHASE = "destination listening while physical Reload Button1 remains held"
-            target_thread = start(target)
-            stamp("listener started")
             for index in range(5):
                 pointer_receipt(frame, window, child.pid, point, True, f"hold sample {index + 1}")
                 assert not served(target), "destination received a GET while Button1 was held"
