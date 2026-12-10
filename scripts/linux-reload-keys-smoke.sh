@@ -21,6 +21,8 @@ browser_bin=$1
 runtime=$(dirname -- "$2")
 [[ -f "$runtime/resources.pak" && -d "$runtime/locales" ]] ||
   fail 'The pinned CEF runtime is incomplete.'
+# Run the independent redirected-failure case before this fixture owns the display.
+python3 -IB "$script_dir/linux-redirect-recovery-fixture.py" "$1" "$2"
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-reload-keys.XXXXXX")
 export TMPDIR="$scratch"
 browser_pid='' fixture_pid='' wm_pid=''
