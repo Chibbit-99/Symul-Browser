@@ -1,7 +1,7 @@
 //! Native in-window tab search. This module never creates or destroys a browser.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     rc::{Rc, Weak},
 };
 
@@ -13,7 +13,7 @@ use super::{
     appearance::ChromeAppearance,
     closed_pages::ReopenEntry,
     concept_titlebar, tab_audio,
-    tabs::{PinPickerTarget, Tabs},
+    tabs::{PinPickerTarget, Tabs, ToolbarReceipt},
 };
 
 mod row_shape;
@@ -42,6 +42,8 @@ const KEY_DOWN: i32 = 40;
 const MAX_QUERY_CHARS: usize = 128;
 const NEW_TAB_WIDTH: i32 = 44;
 const PIN_WIDTH: i32 = 136;
+const RECENT_CLEAR_MIN_WIDTH: i32 = 456;
+const RECENT_CLEAR_WIDTH: i32 = 108;
 const RESULT_TITLE_CHARS: usize = 52;
 const MUTED_RESULT_PREFIX: &str = "Muted · ";
 const PINNED_RESULT_PREFIX: &str = "Pinned · ";
@@ -225,8 +227,24 @@ pub(super) struct Picker {
     // A visible row never changes URLs as new closes arrive. Tabs rechecks
     // snapshot identities against the live bounded stack before opening.
     recent: Rc<RefCell<Option<Vec<ReopenEntry>>>>,
+    recent_clear: Rc<RecentClear>,
     empty: LabelButton,
     results: Vec<ResultControl>,
+}
+
+#[derive(Default)]
+struct RecentClear {
+    tabs: Weak<Tabs>,
+    button: RefCell<Option<RecentClearButton>>,
+    retired: RefCell<Option<LabelButton>>,
+    review: Cell<Option<(ToolbarReceipt, u64)>>,
+    revision: Cell<u64>,
+    syncing: Cell<bool>,
+}
+
+struct RecentClearButton {
+    view: LabelButton,
+    token: Rc<()>,
 }
 
 #[derive(Clone)]
@@ -363,7 +381,7 @@ impl Picker {
         empty.set_visible(0);
         panel.add_child_view(Some(&mut View::from(&empty)));
         panel.set_visible(0);
-        let work = Rc::new(WorkPicker::new(tabs, &panel, &header, &new_tab));
+        let work = Rc::new(WorkPicker::new(tabs.clone(), &panel, &header, &new_tab));
         Some(Self {
             summary,
             summary_shape,
@@ -379,6 +397,10 @@ impl Picker {
             new_tab,
             mode,
             recent: Rc::new(RefCell::new(None)),
+            recent_clear: Rc::new(RecentClear {
+                tabs,
+                ..RecentClear::default()
+            }),
             empty,
             results,
         })
@@ -400,7 +422,7 @@ impl Picker {
 
     pub(super) fn reset_query(&self) {
         self.search.set_text(Some(&CefString::from("")));
-        let _ = self.recent.borrow_mut().take();
+        self.set_recent(None);
     }
 
     pub(super) fn recent_mode(&self) -> bool {
@@ -408,7 +430,198 @@ impl Picker {
     }
 
     pub(super) fn set_recent(&self, entries: Option<Vec<ReopenEntry>>) {
+        self.reset_recent_clear(None);
         let _ = self.recent.replace(entries);
+    }
+
+    fn reset_recent_clear(&self, review: Option<(ToolbarReceipt, u64)>) {
+        let state = &self.recent_clear;
+        state.review.set(review);
+        state.revision.set(state.revision.get().saturating_add(1));
+        let current = state.button.borrow_mut().take();
+        if let Some(current) = current {
+            state.retired.replace(Some(current.view));
+        }
+    }
+
+    pub(super) fn review_recent_clear(&self, receipt: (ToolbarReceipt, u64)) {
+        self.reset_recent_clear(Some(receipt));
+    }
+
+    pub(super) fn revoke_recent_clear(
+        &self,
+        window: &Window,
+        appearance: ChromeAppearance,
+        can_open: bool,
+    ) {
+        if !self.recent_mode()
+            || (self.recent_clear.review.get().is_none()
+                && self.recent_clear.button.borrow().is_none())
+        {
+            return;
+        }
+        // Invalidate the exact button and every queued action even if the
+        // stock Recent list stays open in this inactive native window.
+        self.reset_recent_clear(None);
+        self.sync_recent_clear(window, self.panel.is_drawn() != 0, appearance, can_open);
+        window.layout();
+    }
+
+    fn sync_recent_clear(
+        &self,
+        window: &Window,
+        available: bool,
+        appearance: ChromeAppearance,
+        can_open: bool,
+    ) {
+        if self.recent_clear.syncing.replace(true) {
+            return;
+        }
+        self.paint_recent_clear(window, available, appearance);
+        self.recent_clear.syncing.set(false);
+        let empty = self.recent.borrow().as_ref().map(Vec::is_empty);
+        if let Some(empty) = empty {
+            let status = if self.recent_clear.review.get().is_some() {
+                "Clear this window's list only?"
+            } else if empty {
+                "No recently closed tabs"
+            } else if !can_open {
+                "Tab limit reached"
+            } else {
+                "Recently closed"
+            };
+            let status = CefString::from(status);
+            self.recent_status.set_text(Some(&status));
+            self.recent_status.set_accessible_name(Some(&status));
+            appearance.apply_tab(&self.recent_status, false);
+        }
+    }
+
+    fn paint_recent_clear(&self, window: &Window, available: bool, appearance: ChromeAppearance) {
+        let state = &self.recent_clear;
+        let should_show = available
+            && window.client_area_bounds_in_screen().width >= RECENT_CLEAR_MIN_WIDTH
+            && self
+                .recent
+                .borrow()
+                .as_ref()
+                .is_some_and(|entries| !entries.is_empty())
+            && state.revision.get() != u64::MAX;
+        if !should_show && (state.review.get().is_some() || state.button.borrow().is_some()) {
+            self.reset_recent_clear(None);
+        }
+        let retired = state.retired.borrow_mut().take();
+        if let Some(retired) = retired {
+            retired.set_enabled(0);
+            retired.set_visible(0);
+            self.header
+                .remove_child_view(Some(&mut View::from(&retired)));
+        }
+        if !should_show {
+            return;
+        }
+        let existing = state
+            .button
+            .borrow()
+            .as_ref()
+            .map(|button| button.view.clone());
+        if let Some(existing) = existing {
+            appearance.apply_tab(&existing, false);
+            return;
+        }
+        let revision = state.revision.get();
+        let mode = View::from(&self.mode);
+        let Some(index) = (0..self.header.child_view_count())
+            .filter_map(|index| i32::try_from(index).ok())
+            .find(|&index| {
+                self.header
+                    .child_view_at(index)
+                    .is_some_and(|child| child.is_same(Some(&mut mode.clone())) != 0)
+            })
+        else {
+            return;
+        };
+        let token = Rc::new(());
+        let mut delegate = RecentClearAction::new(state.tabs.clone(), Rc::clone(&token));
+        let name = CefString::from(if state.review.get().is_some() {
+            "Confirm clear"
+        } else {
+            "Clear list"
+        });
+        let Some(view) = label_button_create(Some(&mut delegate), Some(&name)) else {
+            return;
+        };
+        view.set_accessible_name(Some(&name));
+        view.set_tooltip_text(Some(&CefString::from(
+            "Recently closed in this window only; open tabs and history stay unchanged",
+        )));
+        view.set_focusable(1);
+        appearance.apply_tab(&view, false);
+        if state.revision.get() == revision {
+            state.button.replace(Some(RecentClearButton {
+                view: view.clone(),
+                token,
+            }));
+            self.header
+                .add_child_view_at(Some(&mut View::from(&view)), index);
+        }
+    }
+
+    pub(super) fn recent_clear_rows(
+        &self,
+        window: &Window,
+        source: &Button,
+        token: &Rc<()>,
+        receipt: (ToolbarReceipt, u64),
+    ) -> Option<(bool, Vec<ReopenEntry>)> {
+        if currently_on(ThreadId::UI) == 0
+            || window.is_valid() == 0
+            || window.is_active() == 0
+            || window.is_closed() != 0
+            || source.is_valid() == 0
+        {
+            return None;
+        }
+        let review = self.recent_clear.review.get();
+        let client = window.client_area_bounds_in_screen();
+        if client.width < RECENT_CLEAR_MIN_WIDTH
+            || self.panel.is_drawn() == 0
+            || self.header.is_drawn() == 0
+            || source.is_drawn() == 0
+            || source.is_enabled() == 0
+            || review.is_some_and(|expected| expected != receipt)
+            || !contains_drawn_rect(&client, &source.bounds_in_screen())
+            || self
+                .panel
+                .window()?
+                .is_same(Some(&mut View::from(window)))
+                == 0
+            || self.header.is_same(Some(&mut source.parent_view()?)) == 0
+        {
+            return None;
+        }
+        let button = {
+            let current = self.recent_clear.button.try_borrow().ok()?;
+            let current = current.as_ref()?;
+            (Rc::ptr_eq(token, &current.token)).then(|| current.view.clone())?
+        };
+        if button.is_same(Some(&mut View::from(source))) == 0 {
+            return None;
+        }
+        let rows = self.recent.try_borrow().ok()?.as_ref()?.clone();
+        if rows.is_empty() || rows.len() > self.results.len() {
+            return None;
+        }
+        for (shown, result) in rows.iter().zip(&self.results) {
+            let target = result.target.try_borrow().ok()?.clone();
+            if !matches!(target, Some(ResultTarget::Recent(entry)) if entry.same(shown))
+                || result.button.is_drawn() == 0
+                || !contains_drawn_rect(&client, &result.button.bounds_in_screen())
+            {
+                return None;
+            }
+        }
+        Some((review.is_some(), rows))
     }
 
     pub(super) fn owns_live_new_tab(&self, window: &Window, button: &Button) -> bool {
@@ -641,8 +854,8 @@ impl Picker {
         normal_picker: bool,
         work_context: Option<&WorkContext>,
     ) {
-        if !view.expanded {
-            let _ = self.recent.borrow_mut().take();
+        if !view.expanded && self.recent_mode() {
+            self.set_recent(None);
         }
         let is_recent = self.recent_mode();
         self.summary
@@ -684,6 +897,7 @@ impl Picker {
 
         self.search.set_visible(i32::from(!is_recent));
         self.recent_status.set_visible(i32::from(is_recent));
+        self.sync_recent_clear(window, normal_picker && view.expanded, appearance, can_open_tab);
         let show_new_tab = normal_picker && view.expanded && !is_recent;
         self.new_tab.set_visible(i32::from(show_new_tab));
         self.new_tab
@@ -707,19 +921,6 @@ impl Picker {
 
         let compact = !concept_titlebar::fits(window);
         let recent = self.recent.borrow();
-        if let Some(entries) = recent.as_deref() {
-            let status = if entries.is_empty() {
-                "No recently closed tabs"
-            } else if !can_open_tab {
-                "Tab limit reached"
-            } else {
-                "Recently closed"
-            };
-            self.recent_status.set_text(Some(&CefString::from(status)));
-            self.recent_status
-                .set_accessible_name(Some(&CefString::from(status)));
-            appearance.apply_tab(&self.recent_status, false);
-        }
         for (index, result) in self.results.iter().enumerate() {
             let (target, caption, accessible_name, selected, enabled) =
                 if let Some(entries) = recent.as_deref() {
@@ -899,6 +1100,49 @@ wrap_button_delegate! {
                 (self.tabs.upgrade(), button.and_then(|button| button.window()))
             {
                 tabs.toggle_recent_picker(&window);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct RecentClearAction {
+        tabs: Weak<Tabs>,
+        token: Rc<()>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: RECENT_CLEAR_WIDTH, height: 34 }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(tabs), Some(button)) = (self.tabs.upgrade(), button) else { return };
+            let Some(window) = button.window() else { return };
+            let Some(receipt) = tabs.recent_clear_source(&window) else { return };
+            let mut task = FinishRecentClear::new(
+                Rc::downgrade(&tabs), window, button.clone(), Rc::clone(&self.token), receipt,
+            );
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_task! {
+    struct FinishRecentClear {
+        tabs: Weak<Tabs>,
+        window: Window,
+        source: Button,
+        token: Rc<()>,
+        receipt: (ToolbarReceipt, u64),
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = self.tabs.upgrade() {
+                tabs.finish_recent_clear(&self.window, &self.source, &self.token, self.receipt);
             }
         }
     }

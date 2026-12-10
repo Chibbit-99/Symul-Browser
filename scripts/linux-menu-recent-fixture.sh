@@ -65,7 +65,8 @@ from threading import Lock
 import sys
 
 root = Path(sys.argv[1])
-routes = {"/a": "Active Page", "/seed": "Seed Archive", "/remote": "Other Page"}
+routes = {"/a": "Active Page", "/seed": "Seed Archive", "/remote": "Other Page",
+          "/clear-peer": "Clear Peer", "/side-archive": "Side Archive"}
 lock = Lock()
 
 class Fixture(BaseHTTPRequestHandler):
@@ -221,20 +222,56 @@ try:
                 word_box(pixels(244, base+4, 63, 28), 244, base+4, "mute")
             else:
                 raise SystemExit("invalid Menu witness")
-        elif mode in ("recent-row", "recent-empty", "live"):
+        elif mode == "repeat-return":
+            x.XAutoRepeatOn.argtypes = [ptr]
+            x.XSync.argtypes = [ptr, ii]
+            x.XkbSetAutoRepeatRate.argtypes = [ptr, uu, uu, uu]
+            x.XkbGetAutoRepeatRate.argtypes = [ptr, uu, c.POINTER(uu), c.POINTER(uu)]
+            if not x.XkbSetAutoRepeatRate(d, 0x0100, 180, 55):
+                raise SystemExit("could not set the private Xvfb repeat rate")
+            x.XAutoRepeatOn(d)
+            x.XSync(d, 0)
+            delay, interval = uu(), uu()
+            if not x.XkbGetAutoRepeatRate(d, 0x0100, c.byref(delay), c.byref(interval)) or (
+                    delay.value, interval.value) != (180, 55):
+                raise SystemExit("unexpected private key-repeat settings")
+        elif mode == "pointer-mask":
+            wanted = tuple(map(int, sys.argv[5:]))
+            x.XQueryPointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                                        *([c.POINTER(ii)] * 4), c.POINTER(uu)]
+            x.XQueryPointer.restype = ii
+            r, child, rx, ry, lx, ly, mask = wid(), wid(), ii(), ii(), ii(), ii(), uu()
+            if not x.XQueryPointer(d, xid, *(c.byref(v) for v in (r, child, rx, ry, lx, ly, mask))):
+                raise SystemExit("pointer left the exact private display")
+            actual = (lx.value, ly.value, mask.value)
+            if actual != wanted:
+                raise SystemExit(f"owned pointer {actual!r}, wanted {wanted!r}")
+        elif mode in ("recent-row", "recent-empty", "live", "recent-two",
+                      "recent-confirm", "recent-peer"):
+
             added = edge - base
             if mode == "recent-empty" and not 33 <= added <= 55:
                 raise SystemExit(f"empty Recent does not have its header-only height: {added}")
-            if mode in ("live", "recent-row") and not 62 <= added <= 89:
+            if mode in ("live", "recent-row", "recent-peer") and not 62 <= added <= 89:
                 raise SystemExit(f"expected one row with a header: {added}")
+            if mode in ("recent-two", "recent-confirm") and not 90 <= added <= 117:
+                raise SystemExit(f"expected exactly two rows with a header: {added}")
             # The header uses an 8px panel inset and a 120px trailing mode
             # switch. Read the words in either half without admitting a sibling.
             if mode == "live":
                 left = expected_width-126
                 word_box(pixels(left, base+6, 116, 28), left, base+6, "recentlyclosed")
             else:
-                label = "norecentlyclosedtabs" if mode == "recent-empty" else "recentlyclosed"
-                width = expected_width-140
+                width = expected_width - 140
+                label = "recentlyclosed"
+                if mode == "recent-empty":
+                    label = "norecentlyclosedtabs"
+                elif expected_width >= 456:
+                    # Do not include the independent Clear button in the
+                    # status OCR; the original Open tabs crop stays unchanged.
+                    width -= 114
+                if mode == "recent-confirm":
+                    label = "clearthiswindowslistonly"
                 word_box(pixels(8, base+6, width, 28), 8, base+6, label)
                 left = expected_width-126
                 word_box(pixels(left, base+6, 116, 28), left, base+6, "opentabs")
@@ -242,8 +279,14 @@ try:
                 # Live rows show page titles. Recent rows deliberately show
                 # host, port and path, not the document title "Seed Archive".
                 # This OCR normalization removes the numeric loopback host/port.
-                label = "activepage" if mode == "live" else "seed"
+                label = {"live": "activepage", "recent-peer": "sidearchive"}.get(mode, "seed")
                 word_box(pixels(8, edge-36, expected_width-16, 29), 8, edge-36, label)
+            if mode in ("recent-two", "recent-confirm"):
+                word_box(pixels(8, edge-64, expected_width-16, 29), 8, edge-64, "clearpeer")
+                if expected_width == 456:
+                    left = expected_width - 242
+                    caption = "confirmclear" if mode == "recent-confirm" else "clearlist"
+                    print(*word_box(pixels(left, base+6, 106, 28), left, base+6, caption))
         else:
             raise SystemExit("invalid fixture mode")
 finally:
@@ -267,6 +310,33 @@ button_hit() {
   got=$(probe "$1" 456 "$stock_base" menu-recent) &&
     [[ "$got" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   read -r hit_x hit_y <<<"$got"
+}
+open_recent() {
+  open_menu "$1" 456 && wait_for 8 button_hit "$1" &&
+    point "$1" "$hit_x" "$hit_y" && wait_for 8 probe "$1" 456 "$stock_base" "$2"
+}
+clear_hit() {
+  local got
+  got=$(probe "$1" 456 "$first_base" "$2") &&
+    [[ "$got" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r clear_x clear_y <<<"$got"
+}
+arm_clear() {
+  wait_for 8 clear_hit "$first" recent-two &&
+    point "$first" "$clear_x" "$clear_y" &&
+    wait_for 8 clear_hit "$first" recent-confirm &&
+    current_page "$first" 'Active Page' && requests_are "$baseline"
+}
+hold_clear() {
+  heldx=$clear_x heldy=$clear_y
+  at "$first" && xdo mousemove --window "$first" "$heldx" "$heldy" &&
+    probe "$first" 456 "$first_base" pointer-mask "$heldx" "$heldy" 0 &&
+    xdo mousedown 1 &&
+    probe "$first" 456 "$first_base" pointer-mask "$heldx" "$heldy" 256
+}
+release_clear() {
+  at "$first" && xdo mouseup 1 &&
+    probe "$first" 456 "$first_base" pointer-mask "$heldx" "$heldy" 0
 }
 current_page() { title "$1" "$2" && at "$1"; }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
@@ -333,6 +403,73 @@ front "$other" && xdo windowsize "$other" 456 620 && open_menu "$other" 456 &&
   current_page "$other" 'Other Page' && title "$first" 'Active Page' &&
   key "$other" Escape && wait_for 8 closed "$other" 456 && requests_are "$baseline" ||
   fail 'Opening and cancelling an empty window-local Recent view changed scope or requests.'
+
+phase='seed exact primary and independent closed records without reopening'
+front "$first" && xdo windowsize "$first" 456 620 && wait_for 8 closed "$first" 456 &&
+  key "$first" ctrl+t && wait_for 8 title "$first" Start &&
+  go "$first" clear-peer && wait_for 8 title "$first" 'Clear Peer' &&
+  key "$first" ctrl+w && wait_for 8 title "$first" 'Active Page' ||
+  fail 'Could not add the second reviewed native record.'
+baseline+=$'\n/clear-peer'
+front "$other" && key "$other" ctrl+t && wait_for 8 title "$other" Start &&
+  go "$other" side-archive && wait_for 8 title "$other" 'Side Archive' &&
+  key "$other" ctrl+w && wait_for 8 title "$other" 'Other Page' &&
+  open_recent "$other" recent-peer ||
+  fail 'Could not seed the distinct other-window native record.'
+other_base=$stock_base
+baseline+=$'\n/side-archive'
+requests_are "$baseline" || fail 'Adding the second window record changed the exact ledger.'
+
+phase='review and Escape keep both rows and leave the live page untouched'
+front "$first" && open_recent "$first" recent-two || fail 'Both exact review rows were not painted.'
+first_base=$stock_base
+key "$first" shift+Tab && key "$first" space &&
+  wait_for 8 clear_hit "$first" recent-confirm && current_page "$first" 'Active Page' &&
+  requests_are "$baseline" && key "$first" Escape && wait_for 8 closed "$first" 456 &&
+  open_recent "$first" recent-two ||
+  fail 'Keyboard review or Escape lost a row, changed focus scope, or requested a page.'
+
+phase='holding the review key cannot also confirm the clear'
+probe "$first" 456 "$first_base" repeat-return && key "$first" shift+Tab &&
+  at "$first" && xdo keydown Return && sleep 0.72 && at "$first" && xdo keyup Return &&
+  key "$first" Escape && wait_for 8 closed "$first" 456 &&
+  open_recent "$first" recent-two && current_page "$first" 'Active Page' && requests_are "$baseline" ||
+  fail 'A held Review key was enough to remove records or changed the live page.'
+
+phase='an authentic held confirmation is revoked below 456 and stays revoked on return'
+arm_clear && hold_clear && xdo windowsize "$first" 455 620 &&
+  wait_for 8 probe "$first" 455 "$first_base" recent-two &&
+  probe "$first" 455 "$first_base" pointer-mask "$heldx" "$heldy" 256 &&
+  xdo windowsize "$first" 456 620 && wait_for 8 clear_hit "$first" recent-two &&
+  probe "$first" 456 "$first_base" pointer-mask "$heldx" "$heldy" 256 &&
+  release_clear && wait_for 8 clear_hit "$first" recent-two && requests_are "$baseline" ||
+  fail 'A stale confirmation survived the existing narrow boundary or acted on release.'
+
+phase='real top-level activation change revokes a held confirmation but not ordinary Recent'
+arm_clear && hold_clear && front "$other" && ! at "$first" &&
+  wait_for 8 probe "$other" 456 "$other_base" recent-peer && current_page "$other" 'Other Page' &&
+  front "$first" && wait_for 8 clear_hit "$first" recent-two &&
+  probe "$first" 456 "$first_base" pointer-mask "$heldx" "$heldy" 256 && release_clear &&
+  wait_for 8 clear_hit "$first" recent-two && current_page "$first" 'Active Page' &&
+  requests_are "$baseline" ||
+  fail 'The in-window review or pending press outlived a real owner change, or rows were lost.'
+
+phase='fresh deliberate confirmation removes only the reviewed list'
+arm_clear && point "$first" "$clear_x" "$clear_y" &&
+  wait_for 8 probe "$first" 456 "$first_base" recent-empty &&
+  current_page "$first" 'Active Page' && requests_are "$baseline" &&
+  key "$first" Escape && wait_for 8 closed "$first" 456 &&
+  key "$first" ctrl+shift+t && open_recent "$first" recent-empty &&
+  current_page "$first" 'Active Page' && requests_are "$baseline" ||
+  fail 'Clear confirmation changed the live page, reopened something, or kept a row.'
+key "$first" Escape && wait_for 8 closed "$first" 456 &&
+  front "$other" && wait_for 8 probe "$other" 456 "$other_base" recent-peer &&
+  current_page "$other" 'Other Page' && requests_are "$baseline" &&
+  key "$other" Escape && wait_for 8 closed "$other" 456 &&
+  key "$other" ctrl+shift+t && wait_for 8 title "$other" 'Side Archive' ||
+  fail 'Clear changed the other window’s independently reopenable exact record.'
+baseline+=$'\n/side-archive'
+requests_are "$baseline" && title "$first" 'Active Page' || fail 'The independent reopen was not exact.'
 
 phase='close both exact clients normally'
 front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
