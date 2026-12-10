@@ -69,9 +69,18 @@ impl Selection {
         write!(next, "{self}")?;
         next.as_file().sync_all()?;
         let staged = next.into_temp_path();
+        #[cfg(target_os = "linux")]
+        let directory = File::open(root)?;
         platform::replace(&staged, &root.join("selection"))?;
         #[cfg(target_os = "linux")]
-        File::open(root)?.sync_all()?;
+        if let Err(error) = directory.sync_all() {
+            // The rename already made this selection visible. A directory
+            // sync error leaves durability uncertain after a system crash.
+            let _ = writeln!(
+                io::stderr().lock(),
+                "Warning: selection is visible but may not survive a crash: could not sync selection directory: {error}"
+            );
+        }
         Ok(())
     }
 }

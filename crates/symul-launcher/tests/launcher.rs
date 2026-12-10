@@ -191,6 +191,51 @@ fn failures_and_interruption_keep_last_good() {
 
 #[cfg(target_os = "linux")]
 #[test]
+#[ignore = "requires strace fault injection"]
+fn selection_directory_sync_failure_keeps_committed_session() {
+    let fixture = Fixture::new();
+    fixture.run(&["init", "A"], &opened("A"));
+    let trace = fixture.base.join("fsync.trace");
+    let mut strace = Command::new("strace");
+    fixture.configure(&mut strace);
+    // The first fsync is on the staged file. Fail the second, on the directory.
+    let output = strace
+        .args([
+            "-y",
+            "-e",
+            "trace=fsync",
+            "-e",
+            "inject=fsync:error=EIO:when=2",
+            "-o",
+        ])
+        .arg(&trace)
+        .arg(fixture.root.join(LAUNCHER))
+        .args(["trial", "B"])
+        .output()
+        .unwrap();
+    let trace = fs::read_to_string(trace).unwrap();
+    let directory = format!("<{}>", fixture.root.display());
+    assert!(
+        trace.lines().any(|line| {
+            line.contains(&directory) && line.contains("EIO") && line.contains("(INJECTED)")
+        }),
+        "{trace}"
+    );
+    let warning = String::from_utf8_lossy(&output.stderr).into_owned();
+    assert_success(output, &opened("B"));
+    assert!(
+        warning.contains("selection is visible but may not survive a crash"),
+        "{warning}"
+    );
+
+    fixture.run(&["status"], "B\nA\n");
+    fixture.run(&[], &opened("B"));
+    fixture.run(&["rollback"], &opened("A"));
+    fixture.run(&["status"], "A\nB\n");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
 #[ignore = "requires GIO and a disposable desktop session"]
 fn desktop_entry_opens_the_fixed_launcher() {
     let fixture = Fixture::new();

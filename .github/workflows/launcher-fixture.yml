@@ -34,10 +34,14 @@ jobs:
           test_exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' "$RUNNER_TEMP/launcher.json")
           # Runner provisioning creates the network namespace and drops to the runner UID before executing tests.
           sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- "$test_exe" --nocapture
-      - name: Open the Linux desktop entry on a disposable display
+      - name: Install fixture test dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libglib2.0-bin xauth xvfb
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin strace xauth xvfb
+      - name: Inject a selection directory sync error after activation
+        run: cargo +stable test --locked --test launcher selection_directory_sync_failure -- --ignored --nocapture
+      - name: Open the Linux desktop entry on a disposable display
+        run: |
           xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' cargo +stable test --locked --test launcher desktop_entry -- --ignored --nocapture
 
   windows:
