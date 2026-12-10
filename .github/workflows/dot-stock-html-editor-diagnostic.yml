@@ -1,4 +1,4 @@
-name: Symul native stock HTML editor (diagnostic only)
+name: Symul stock HTML editor PSS (one-off diagnostic)
 on:
   pull_request:
     branches: ['dot/symul-native-textfield-stock-readback']
@@ -16,16 +16,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 5
+          fetch-depth: 2
           persist-credentials: false
       - name: Pin the diagnostic checkout, base and only changed paths
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '01e9324a292f44fb0eec450685a3cff17f34f9a2'
-          test "$(git rev-parse HEAD~4)" = 'b9702b868310f220526255a2069a008f85b911af'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/textfield_palette_fixture.rs')"
-          test "$(git diff --name-only HEAD~4 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-editor-pair.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock-html-editor-probe.html' 'src/linux/stock_html_editor_fixture.rs' 'src/linux/textfield_palette_fixture.rs')"
+          test "$(git rev-parse HEAD^)" = '69ef1badee7fb72427c6fcaabbd76d06b2a73d6e'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-pss-census.py' 'scripts/linux-stock-html-pss-pairs.py' 'scripts/linux-textfield-palette-fixture.py')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
@@ -38,11 +36,11 @@ jobs:
             jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered // empty' "$RUNNER_TEMP/html-editor-build.json" >&2
             exit 1
           fi
-      - name: Compare exact stock control and isolated native editor windows
+      - name: Measure three fresh pairs for each dark Address and Search fixture
         shell: bash
         run: |
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
           mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/html-editor-build.json")
           test "${#libraries[@]}" -eq 1
           test "${#executables[@]}" -eq 1
-          bash scripts/linux-stock-html-editor-pair.sh "${executables[0]}" "${libraries[0]}"
+          python3 -IB scripts/linux-stock-html-pss-pairs.py "${executables[0]}" "${libraries[0]}"

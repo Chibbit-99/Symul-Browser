@@ -364,7 +364,19 @@ class Probe:
                                f"actual={actual} wm_size_hints={sizes[:2]}") from failed
         self.sizes["probe"] = (width, HEIGHT)
 
-    def drive_html(self, mode, role, theme):
+    def idle_pss(self, measure, editor):
+        if measure is None:
+            return None
+        # Same visible window and focused but untouched stock field in both runs.
+        self.aim_editor("probe")
+        self.media()
+        value = measure.sample(editor)
+        self.native_alive()
+        self.media()
+        require(self.x["focused"](self.win["probe"], self.child.pid), "measurement focus moved")
+        return value
+
+    def drive_html(self, mode, role, theme, measure):
         self.page_sample_y = 240
         self.windows()
         self.aim_editor("peer")
@@ -382,7 +394,10 @@ class Probe:
             require(not receipts(self.log, HTML_EDITOR), "unexpected editor in native control run")
             self.check_peer(peer)
             self.media()
+            pss = self.idle_pss(measure, False)
             self.drain(mode)
+            if measure is not None:
+                measure.finish(mode, role, pss)
             print(f"PALETTE_HTML_MATCHED_CONTROL {role} {theme} {y} {h} {w} {sw}", flush=True)
             return
 
@@ -438,7 +453,10 @@ class Probe:
         current = self.sample("probe", 0, "empty")
         require(current["colors"] == native["colors"], "sibling stock native editor changed")
         self.media()
+        pss = self.idle_pss(measure, True)
         self.drain(mode)
+        if measure is not None:
+            measure.finish(mode, role, pss)
         print(f"PALETTE_HTML_PROBE_VERIFIED {role} {theme} {y} {h} {w} {sw}", flush=True)
 
     def verify_stock_reference_roles(self, stock, peer):
@@ -613,6 +631,11 @@ def main(argv):
             and binary.name.startswith("linux_textfield_palette_fixture-")
             and library.name == "libcef.so" and (library.parent / "resources.pak").is_file(),
             "not the dedicated compiled fixture and pinned CEF runtime")
+    pss = os.environ.get("SYMUL_FIXTURE_PSS")
+    require(pss is None or (pss == "1" and html_mode and argv[4] == "dark"),
+            "PSS is allowed only for the fixture's paired dark comparison")
+    pss_census = (runpy.run_path(str(ROOT / "linux-stock-html-pss-census.py"))["Census"]
+                  if pss else None)
     x = runpy.run_path(str(helper("linux-omnibox-surface-fixture.py")))
     wm_helper = helper("linux-offline-x11-ready.py")
     x["assert_private_display"]()
@@ -672,15 +695,18 @@ def main(argv):
                         env["SYMUL_TEST_PALETTE_MODE"] = argv[3][2:]
                         env["SYMUL_TEST_HTML_THEME"] = argv[4]
                     with log.open("wb") as output:
+                        measure = pss_census(binary) if pss_census else None
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
                                                  stdout=output, stderr=subprocess.STDOUT,
                                                  start_new_session=True)
                         try:
+                            if measure is not None:
+                                measure.begin(child.pid)
                             frame = x["NativeFrame"]()
                             try:
                                 probe = Probe(x, frame, child, log, server)
                                 if html_mode:
-                                    probe.drive_html(argv[3][2:], role, argv[4])
+                                    probe.drive_html(argv[3][2:], role, argv[4], measure)
                                 else:
                                     probe.drive(readback_only)
                             finally:
