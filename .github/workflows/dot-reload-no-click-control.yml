@@ -1,0 +1,45 @@
+name: Symul redirected 503 deliberate Reload (diagnostic only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/dot-reload-no-click-control.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  witness:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-reload-no-click-control'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 3
+          persist-credentials: false
+      - name: Attest exact parent and test-only source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD~2)" = '902b289f2571149ea70017eed9111002bf0a06ed'
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD:scripts/linux-redirect-recovery-fixture.py)" = 'f68c509162d8c99742dbc7fb07b5172ca2761fcb'
+          test "$(git diff --name-only HEAD~2 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-reload-no-click-control.yml' 'scripts/linux-redirect-recovery-fixture.py')"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the pinned real Linux browser
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Observe exact no-click, held and released request phases
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          timeout -k 5s 90s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -dpi 96' \
+            python3 -IB 'scripts/linux-redirect-recovery-fixture.py' "$PWD/target/debug/symul" "${libraries[0]}"
