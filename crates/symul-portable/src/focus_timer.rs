@@ -1,4 +1,4 @@
-//! A window-local, one-shot focus countdown driven only by host samples.
+//! Window-local focus countdowns and deliberate rounds driven by host samples.
 //!
 //! The host supplies elapsed time from a monotonic origin that stays fixed
 //! for this owner. No timer is scheduled here. Time away from the UI does
@@ -7,6 +7,7 @@
 use std::{num::NonZeroU64, time::Duration};
 
 pub const FOCUS_DURATION: Duration = Duration::from_secs(25 * 60);
+const ROUND_BREAK: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Preset {
@@ -47,6 +48,40 @@ pub struct View {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoundPhase {
+    Focus,
+    Break,
+}
+
+impl RoundPhase {
+    fn next(self) -> Self {
+        match self {
+            Self::Focus => Self::Break,
+            Self::Break => Self::Focus,
+        }
+    }
+
+    fn duration(self) -> Duration {
+        match self {
+            Self::Focus => FOCUS_DURATION,
+            Self::Break => ROUND_BREAK,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoundEnd {
+    Elapsed,
+    Early,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Round {
+    pub phase: RoundPhase,
+    pub ended: Option<RoundEnd>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Observation {
     Sampled,
     Expired,
@@ -63,6 +98,8 @@ pub enum Rejection {
     NotRunning,
     NotPaused,
     DeadlineReached,
+    NotInRounds,
+    NotAtRoundBoundary,
 }
 
 #[derive(Clone, Copy)]
@@ -77,6 +114,7 @@ pub struct FocusTimer {
     receipt: Receipt,
     phase: Phase,
     period: Duration,
+    round: Option<Round>,
     last_sample: Option<Duration>,
 }
 
@@ -87,6 +125,7 @@ impl FocusTimer {
             receipt: Receipt { owner, revision: 0 },
             phase: Phase::Ready,
             period: FOCUS_DURATION,
+            round: None,
             last_sample: None,
         }
     }
@@ -133,10 +172,64 @@ impl FocusTimer {
         duration: Duration,
     ) -> Result<(), Rejection> {
         self.check(receipt, now)?;
-        if !matches!(self.phase, Phase::Ready | Phase::Finished) {
+        if self.round.is_some() || !matches!(self.phase, Phase::Ready | Phase::Finished) {
             return Err(Rejection::NotReadyToStart);
         }
         self.begin_period(now, duration)
+    }
+
+    pub fn round(&self) -> Option<Round> {
+        self.round
+    }
+
+    /// Opt into alternating periods; each later period needs its own press.
+    pub fn start_rounds(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
+        self.start_duration(receipt, now, FOCUS_DURATION)?;
+        self.round = Some(Round {
+            phase: RoundPhase::Focus,
+            ended: None,
+        });
+        Ok(())
+    }
+
+    /// End only the current period. This never starts the next period.
+    pub fn end_round_early(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
+        self.check(receipt, now)?;
+        let mut round = self.round.ok_or(Rejection::NotInRounds)?;
+        match self.phase {
+            Phase::Running { deadline } if now >= deadline => {
+                return Err(Rejection::DeadlineReached);
+            }
+            Phase::Running { .. } | Phase::Paused { .. } => {}
+            _ => return Err(Rejection::NotAtRoundBoundary),
+        }
+        self.transition(Phase::Finished, now)?;
+        round.ended = Some(RoundEnd::Early);
+        self.round = Some(round);
+        Ok(())
+    }
+
+    /// Confirm the exact next phase on the still-current boundary.
+    pub fn advance_round(
+        &mut self,
+        receipt: Receipt,
+        now: Duration,
+        next: RoundPhase,
+    ) -> Result<(), Rejection> {
+        self.check(receipt, now)?;
+        let round = self.round.ok_or(Rejection::NotInRounds)?;
+        if !matches!(self.phase, Phase::Finished)
+            || round.ended.is_none()
+            || round.phase.next() != next
+        {
+            return Err(Rejection::NotAtRoundBoundary);
+        }
+        self.begin_period(now, next.duration())?;
+        self.round = Some(Round {
+            phase: next,
+            ended: None,
+        });
+        Ok(())
     }
 
     /// Start the full original period again, only from an explicit pause.
@@ -199,7 +292,9 @@ impl FocusTimer {
         if matches!(self.phase, Phase::Ready) {
             return Err(Rejection::AlreadyReady);
         }
-        self.transition(Phase::Ready, now)
+        self.transition(Phase::Ready, now)?;
+        self.round = None;
+        Ok(())
     }
 
     /// Update the observed clock and emit the expiry only once. No elapsed
@@ -208,6 +303,9 @@ impl FocusTimer {
         self.check(receipt, now)?;
         if matches!(self.phase, Phase::Running { deadline } if now >= deadline) {
             self.transition(Phase::Finished, now)?;
+            if let Some(round) = &mut self.round {
+                round.ended = Some(RoundEnd::Elapsed);
+            }
             return Ok(Observation::Expired);
         }
         self.last_sample = Some(now);
@@ -244,6 +342,117 @@ fn ceiling_seconds(time: Duration) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rounds_wait_on_each_real_boundary_and_do_not_catch_up() {
+        let mut timer = FocusTimer::new(NonZeroU64::new(1).unwrap());
+        let mut other = FocusTimer::new(NonZeroU64::new(2).unwrap());
+        let ready = timer.view().receipt;
+        timer.start_rounds(ready, Duration::ZERO).unwrap();
+        let focus = timer.view().receipt;
+        assert_eq!(timer.round().unwrap().phase, RoundPhase::Focus);
+        assert_eq!(
+            timer.advance_round(focus, Duration::ZERO, RoundPhase::Break),
+            Err(Rejection::NotAtRoundBoundary)
+        );
+        assert_eq!(
+            other.advance_round(focus, Duration::ZERO, RoundPhase::Break),
+            Err(Rejection::StaleReceipt)
+        );
+        assert_eq!(
+            timer.end_round_early(focus, FOCUS_DURATION),
+            Err(Rejection::DeadlineReached)
+        );
+        assert_eq!(
+            timer.observe(focus, FOCUS_DURATION),
+            Ok(Observation::Expired)
+        );
+        assert_eq!(timer.round().unwrap().ended, Some(RoundEnd::Elapsed));
+        let boundary = timer.view().receipt;
+        let hours = Duration::from_secs(10_800);
+        assert_eq!(timer.observe(boundary, hours), Ok(Observation::Sampled));
+        assert_eq!(timer.view().state, State::Finished);
+        assert_eq!(
+            timer.advance_round(boundary, hours, RoundPhase::Focus),
+            Err(Rejection::NotAtRoundBoundary)
+        );
+        assert_eq!(
+            timer.start_preset(boundary, hours, Preset::ShortBreak),
+            Err(Rejection::NotReadyToStart)
+        );
+        timer
+            .advance_round(boundary, hours, RoundPhase::Break)
+            .unwrap();
+        assert_eq!(timer.round().unwrap().phase, RoundPhase::Break);
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 300
+            }
+        );
+        assert_eq!(
+            timer.advance_round(boundary, hours, RoundPhase::Break),
+            Err(Rejection::StaleReceipt)
+        );
+        assert_eq!(
+            timer.observe(timer.view().receipt, hours + ROUND_BREAK),
+            Ok(Observation::Expired)
+        );
+        assert_eq!(timer.round().unwrap().phase, RoundPhase::Break);
+        assert_eq!(timer.round().unwrap().ended, Some(RoundEnd::Elapsed));
+        timer
+            .advance_round(timer.view().receipt, hours + ROUND_BREAK, RoundPhase::Focus)
+            .unwrap();
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 1500
+            }
+        );
+        assert_eq!(other.view().state, State::Ready);
+        assert_eq!(other.round(), None);
+    }
+
+    #[test]
+    fn paused_round_can_restart_or_end_early_and_stop_exits_rounds() {
+        let mut timer = FocusTimer::new(NonZeroU64::new(1).unwrap());
+        let elapsed = Duration::from_secs(30);
+        assert_eq!(
+            timer.end_round_early(timer.view().receipt, elapsed),
+            Err(Rejection::NotInRounds)
+        );
+        timer
+            .start_rounds(timer.view().receipt, Duration::ZERO)
+            .unwrap();
+        timer.pause(timer.view().receipt, elapsed).unwrap();
+        let paused = timer.view().receipt;
+        timer.restart_paused(paused, elapsed).unwrap();
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 1500
+            }
+        );
+        timer.pause(timer.view().receipt, elapsed).unwrap();
+        timer
+            .end_round_early(timer.view().receipt, elapsed)
+            .unwrap();
+        assert_eq!(timer.view().state, State::Finished);
+        assert_eq!(timer.round().unwrap().ended, Some(RoundEnd::Early));
+        timer.stop(timer.view().receipt, elapsed).unwrap();
+        assert_eq!(timer.round(), None);
+        assert_eq!(timer.view().state, State::Ready);
+        timer
+            .start_preset(timer.view().receipt, elapsed, Preset::Focus15)
+            .unwrap();
+        assert_eq!(timer.round(), None);
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 900
+            }
+        );
+    }
 
     #[test]
     fn one_shot_presets_do_not_replace_the_default_or_a_running_countdown() {

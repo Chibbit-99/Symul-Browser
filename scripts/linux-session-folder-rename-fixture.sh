@@ -378,8 +378,10 @@ slot "$first" 44 "$origin" 3 && wait_until 8 edge "$first" "$((origin+146))" &&
   slot "$first" 132 "$origin" 4 && fill "$first" 'Inbox note' && slot "$first" 207 "$origin" 1 &&
   slot "$first" 208 "$origin" 0 && wait_until 8 edge "$first" "$((origin+118))" &&
   slot "$first" 140 "$origin" 3 && wait_until 8 edge "$first" "$((origin+146))" &&
-  slot "$first" 132 "$origin" 4 && fill "$first" 'Reference' && slot "$first" 207 "$origin" 1 &&
-  fill "$first" "http://127.0.0.1:$port/move-target?proof=exact#chosen" && slot "$first" 280 "$origin" 1 &&
+  slot "$first" 132 "$origin" 4 && fill "$first" 'Reference' &&
+  read_paint "$first" "$origin" 2 '' && reference_ready=$paint &&
+  slot "$first" 207 "$origin" 1 && read_paint "$first" "$origin" 2 "$reference_ready" &&
+  slot "$first" 80 "$origin" 1 && fill "$first" "http://127.0.0.1:$port/move-target?proof=exact#chosen" && slot "$first" 280 "$origin" 1 &&
   slot "$first" 132 "$origin" 4 && fill "$first" 'Transfer note' && slot "$first" 207 "$origin" 1 &&
   requests_are "$baseline" || fail 'Could not prepare the exact compact link records.'
 
