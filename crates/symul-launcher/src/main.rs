@@ -10,7 +10,7 @@ use std::{
 
 use symul_launcher::{BROWSER, LAUNCHER, READY, platform, user_root};
 
-const DEADLINE: Duration = Duration::from_secs(5);
+mod installed;
 
 #[derive(Copy, Clone, Eq, PartialEq)]
 enum Version {
@@ -65,24 +65,28 @@ impl Selection {
     }
 
     fn commit(self, root: &Path) -> io::Result<()> {
-        let mut next = tempfile::NamedTempFile::new_in(root)?;
-        write!(next, "{self}")?;
-        next.as_file().sync_all()?;
-        let staged = next.into_temp_path();
-        #[cfg(target_os = "linux")]
-        let directory = File::open(root)?;
-        platform::replace(&staged, &root.join("selection"))?;
-        #[cfg(target_os = "linux")]
-        if let Err(error) = directory.sync_all() {
-            // The rename already made this selection visible. A directory
-            // sync error leaves durability uncertain after a system crash.
-            let _ = writeln!(
-                io::stderr().lock(),
-                "Warning: selection is visible but may not survive a crash: could not sync selection directory: {error}"
-            );
-        }
-        Ok(())
+        write_selection(root, "selection", self)
     }
+}
+
+fn write_selection(root: &Path, name: &str, value: impl std::fmt::Display) -> io::Result<()> {
+    let mut next = tempfile::NamedTempFile::new_in(root)?;
+    write!(next, "{value}")?;
+    next.as_file().sync_all()?;
+    let staged = next.into_temp_path();
+    #[cfg(target_os = "linux")]
+    let directory = File::open(root)?;
+    platform::replace(&staged, &root.join(name))?;
+    #[cfg(target_os = "linux")]
+    if let Err(error) = directory.sync_all() {
+        // The rename already made this selection visible. A directory
+        // sync error leaves durability uncertain after a system crash.
+        let _ = writeln!(
+            io::stderr().lock(),
+            "Warning: selection is visible but may not survive a crash: could not sync selection directory: {error}"
+        );
+    }
+    Ok(())
 }
 
 impl std::fmt::Display for Selection {
@@ -98,6 +102,9 @@ impl std::fmt::Display for Selection {
 
 fn main() -> io::Result<()> {
     platform::ordinary_user()?;
+    if env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--installed")) {
+        return installed::run();
+    }
     let root = user_root()?;
     platform::plain_directory(&root)?;
     let launcher = root.join(LAUNCHER);
@@ -190,12 +197,13 @@ fn launch(root: &Path, version: Version, selection: Option<Selection>) -> io::Re
         .stdin(Stdio::piped());
     receiver.configure(&mut command);
     let mut child = command.spawn()?;
-    let result = wait_ready(&mut child, &mut receiver).and_then(|()| {
-        if let Some(selection) = selection {
-            selection.commit(root)?;
-        }
-        Ok(())
-    });
+    let result =
+        wait_ready(&mut child, &mut receiver, READY, Duration::from_secs(5)).and_then(|()| {
+            if let Some(selection) = selection {
+                selection.commit(root)?;
+            }
+            Ok(())
+        });
     if let Err(error) = result {
         let _ = child.kill();
         let _ = child.wait();
@@ -212,15 +220,20 @@ fn launch(root: &Path, version: Version, selection: Option<Selection>) -> io::Re
     Ok(())
 }
 
-fn wait_ready(child: &mut Child, receiver: &mut platform::Receiver) -> io::Result<()> {
+fn wait_ready(
+    child: &mut Child,
+    receiver: &mut platform::Receiver,
+    expected: &[u8],
+    deadline: Duration,
+) -> io::Result<()> {
     let start = Instant::now();
-    let mut buffer = [0u8; READY.len() + 1];
+    let mut buffer = vec![0; expected.len() + 1];
     let mut used = 0;
     loop {
         if child.try_wait()?.is_some() {
             return Err(io::Error::other("browser exited before readiness"));
         }
-        if start.elapsed() >= DEADLINE {
+        if start.elapsed() >= deadline {
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "browser readiness timed out",
@@ -230,10 +243,10 @@ fn wait_ready(child: &mut Child, receiver: &mut platform::Receiver) -> io::Resul
             Ok(0) => return Err(io::Error::other("browser disconnected before readiness")),
             Ok(count) => {
                 used += count;
-                if !READY.starts_with(&buffer[..used]) {
+                if !expected.starts_with(&buffer[..used]) {
                     return Err(io::Error::other("wrong readiness report"));
                 }
-                if used == READY.len() {
+                if used == expected.len() {
                     if child.try_wait()?.is_some() {
                         return Err(io::Error::other("browser exited before activation"));
                     }

@@ -1,7 +1,10 @@
 use std::{
     env, fs, io,
     io::{Read, Write},
-    os::unix::net::{UnixListener, UnixStream},
+    os::unix::{
+        fs::PermissionsExt,
+        net::{UnixListener, UnixStream},
+    },
     path::{Path, PathBuf},
     process::Command,
 };
@@ -50,7 +53,10 @@ pub struct Receiver {
 
 impl Receiver {
     pub fn new() -> io::Result<Self> {
-        let directory = tempfile::Builder::new().prefix("symul-ready-").tempdir()?;
+        let directory = tempfile::Builder::new()
+            .prefix("symul-ready-")
+            .permissions(fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let path = directory.path().join("ready");
         let listener = UnixListener::bind(&path)?;
         listener.set_nonblocking(true)?;
