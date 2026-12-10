@@ -105,8 +105,8 @@ jobs:
           $tests = Start-Process '.\fixture-tests.exe' -ArgumentList '--nocapture' -RedirectStandardOutput 'results\tests' -RedirectStandardError 'results\stderr' -Wait -PassThru
           Set-Content 'results\exit' $tests.ExitCode
           '@
-            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
-            $arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
+            $script | Set-Content -LiteralPath (Join-Path $stage 'test.ps1')
+            $arguments = '-NoProfile -NonInteractive -Command "& ([scriptblock]::Create([IO.File]::ReadAllText(''.\test.ps1'')))"'
             $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $stage -ArgumentList $arguments -PassThru
             if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Fixture run timed out' }
             Get-Content "$results\account"
