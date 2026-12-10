@@ -803,7 +803,15 @@ fn sync_controls(window: &Window, state: &RefCell<FindState>) {
     let ((label, accessible), step, mode, can_clear, can_undo) = {
         let state = state.borrow();
         state.session.as_ref().map_or_else(
-            || (Badge::Blank.captions(Mode::IgnoreCase), false, None, false, false),
+            || {
+                (
+                    Badge::Blank.captions(Mode::IgnoreCase),
+                    false,
+                    None,
+                    false,
+                    false,
+                )
+            },
             |session| {
                 (
                     session.badge.captions(session.mode),
