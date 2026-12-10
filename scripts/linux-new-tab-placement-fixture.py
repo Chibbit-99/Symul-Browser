@@ -118,11 +118,41 @@ def exercise(binary, lib, home, frame, server):
         return (focused(win, proc.pid) and current_width(win) == WIDE
                 and text(frame.capture(win, WIDE, 845, BASE + 5, 138, 26)) == caption)
 
-    def open_setting(win, caption):
+    def open_setting(win, context, caption):
+        global PHASE
+        PHASE = f"{context}: closed green page before opening Menu"
         wait(lambda: menu_closed(win))
+        PHASE = f"{context}: physical Alt+F routes to the ordinary window"
         keys(win, "alt+f")
+        PHASE = f"{context}: exact native {caption} caption paints"
         wait(lambda: setting(win, caption))
+        PHASE = f"{context}: exact loopback request ledger after opening Menu"
         traffic()
+
+    def diagnose_wide(win):
+        # Sample only the same authenticated, foreground synthetic client.
+        # The second crop is wholly inside the nominal x=834..981 button.
+        try:
+            actual = frame.bounds(win)
+            active = focused(win, proc.pid)
+            print(f"Wide placement: geometry={actual!r}, exact owner focus={active!r}",
+                  file=sys.stderr)
+            if actual != (WIDE, TALL, 24) or not active:
+                return
+            guide = frame.capture(win, WIDE, 678, BASE + 5, 145, 26)
+            original = frame.capture(win, WIDE, 845, BASE + 5, 138, 26)
+            inside = frame.capture(win, WIDE, 836, BASE + 5, 144, 26)
+            ink = [(836 + x, BASE + 5 + y) for y, row in enumerate(inside)
+                   for x, pixel in enumerate(row) if pixel < 0x808080]
+            extent = ((min(x for x, _ in ink), max(x for x, _ in ink),
+                       min(y for _, y in ink), max(y for _, y in ink)) if ink else None)
+            print(f"Wide placement: green seam={menu_closed(win)!r}, "
+                  f"original tab={exact(win, 'Pointer Page')!r}, "
+                  f"Guide OCR={text(guide)[:48]!r}, original placement OCR={text(original)[:48]!r}, "
+                  f"inside placement OCR={text(inside)[:48]!r}, absolute ink box={extent!r}",
+                  file=sys.stderr)
+        except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            print(f"Wide placement: diagnostic unavailable ({type(error).__name__})", file=sys.stderr)
 
     def pin(win, title, expected_order):
         resize(win, SNAPSHOT, TALL)
@@ -206,15 +236,27 @@ def exercise(binary, lib, home, frame, server):
                 print(f"Below cut-off: diagnostic unavailable ({type(error).__name__})", file=sys.stderr)
             raise
 
-        PHASE = "one real wide Menu press changes only future blank-tab placement"
-        resize(win, WIDE, TALL)
-        open_setting(win, "blanktabsend")
-        click(win, MENU_X, MENU_Y)
-        wait(lambda: menu_closed(win) and exact(win, "Pointer Page"))
-        assert rows(win, ["Pointer Page", "Keyboard Page", "Source Page"]) and traffic()
-        open_setting(win, "blanktabsbeside")
-        keys(win, "Escape")
-        wait(lambda: menu_closed(win))
+        try:
+            PHASE = "1080: exact owned resize and focus"
+            resize(win, WIDE, TALL)
+            open_setting(win, "1080 before press", "blanktabsend")
+            PHASE = "1080: physical pointer activation at the placement button"
+            click(win, MENU_X, MENU_Y)
+            PHASE = "1080 after press: Menu closes over the green page"
+            wait(lambda: menu_closed(win))
+            PHASE = "1080 after press: original native Pointer Page is still active"
+            wait(lambda: menu_closed(win) and exact(win, "Pointer Page"))
+            PHASE = "1080 after press: pinned prefix and original row order are unchanged"
+            assert rows(win, ["Pointer Page", "Keyboard Page", "Source Page"]), "exact row order"
+            PHASE = "1080 after press: exact loopback request ledger"
+            assert traffic()
+            open_setting(win, "1080 after press", "blanktabsbeside")
+            PHASE = "1080: physical Escape closes Menu over the same green page"
+            keys(win, "Escape")
+            wait(lambda: menu_closed(win))
+        except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            diagnose_wide(win)
+            raise
 
         PHASE = "Ctrl+T inserts after the entire real native pinned prefix"
         blank(win)
@@ -245,7 +287,7 @@ def exercise(binary, lib, home, frame, server):
         blank(other)
         visit(other, "five")
         slot(other, 1, "Other Page")
-        open_setting(other, "blanktabsend")
+        open_setting(other, "second ordinary window", "blanktabsend")
         keys(other, "Escape")
         wait(lambda: menu_closed(other))
         blank(other)
