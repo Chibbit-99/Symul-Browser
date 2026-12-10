@@ -1,13 +1,13 @@
-name: Symul stock HTML editor PSS with strict owned drain (diagnostic only)
+name: Symul dark editor native composition and accessibility (diagnostic only)
 on:
   push:
-    branches: ['dot/diagnostic-dark-editor-strict-drain']
+    branches: ['dot/diagnostic-dark-editor-ime']
     paths: ['.github/workflows/dot-stock-html-editor-diagnostic.yml']
 permissions:
   contents: read
 jobs:
   native:
-    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/diagnostic-dark-editor-strict-drain'
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/diagnostic-dark-editor-ime'
     runs-on: ubuntu-22.04
     timeout-minutes: 18
     env:
@@ -22,25 +22,32 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '5ae1d7df5563ba254095505c32ed9f558f9afe6f'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-pss-census.py' 'scripts/linux-stock-html-pss-pairs.py')"
+          test "$(git rev-parse HEAD^)" = '9115b23c696a36315a2213d495a00381c0bb213b'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-atspi.py' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock-html-editor-probe.html' 'src/linux/stock_html_editor_fixture.rs' 'src/linux/textfield_palette_fixture.rs')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool x11-utils xvfb
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool x11-utils xvfb dbus ibus ibus-gtk3 at-spi2-core gir1.2-atspi-2.0 python3-gi
           rustup toolchain install stable --profile minimal --component rustfmt
           cargo +stable fmt --all -- --check
           if ! cargo +stable test --locked --features desktop --test linux-textfield-palette-fixture --no-run --message-format=json > "$RUNNER_TEMP/html-editor-build.json"; then
             jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered // empty' "$RUNNER_TEMP/html-editor-build.json" >&2
             exit 1
           fi
-      - name: Measure three fresh pairs for each dark Address and Search fixture
+      - name: Observe real composition and platform accessibility in each isolated input
         shell: bash
         run: |
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
           mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/html-editor-build.json")
           test "${#libraries[@]}" -eq 1
           test "${#executables[@]}" -eq 1
-          python3 -IB scripts/linux-stock-html-pss-pairs.py "${executables[0]}" "${libraries[0]}"
+          result=0
+          for role in address search; do
+            status=0
+            xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash scripts/linux-stock-html-ime-session.sh "${executables[0]}" "${libraries[0]}" "$role" || status=$?
+            printf 'DARK_EDITOR_IME role=%s exit=%s\n' "$role" "$status"
+            (( status == 0 )) || result=1
+          done
+          exit "$result"

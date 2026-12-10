@@ -17,6 +17,7 @@ pub(super) struct Plan {
     pub(super) role: &'static str,
     pub(super) theme: &'static str,
     pub(super) control: bool,
+    pub(super) ime: bool,
 }
 
 impl Plan {
@@ -29,7 +30,8 @@ impl Plan {
         let html = include_str!("stock-html-editor-probe.html")
             .replace("__ROLE__", self.role)
             .replace("__THEME__", self.theme)
-            .replace("__LABEL__", label);
+            .replace("__LABEL__", label)
+            .replace("__IME__", if self.ime { "on" } else { "off" });
         let encoded = byte_serialize(html.as_bytes())
             .collect::<String>()
             .replace('+', "%20");
@@ -115,7 +117,6 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     let [kind, role, theme, focus, draft, a, b, colors, css_width] =
         std::array::from_fn(|_| parts.next().unwrap_or(""));
     if kind != "SymulHtmlProbe"
-        || parts.next().is_some()
         || !matches!(focus, "field" | "anchor" | "other" | "inactive")
         || !matches!(
             draft,
@@ -128,6 +129,7 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
         return None;
     }
     let css_width = css_width.parse::<i32>().ok()?;
+    let tail: Vec<_> = parts.collect();
     let mounts = state.mounts.borrow();
     let mount = mounts
         .iter()
@@ -136,6 +138,30 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     if aux.closed.get() || (role, theme) != (aux.plan.role, aux.plan.theme) {
         return None;
     }
+    let ime = if aux.plan.ime {
+        let [starts, updates, ends, inputs, active, actions, preedit, result, value] = tail.as_slice()
+        else {
+            return None;
+        };
+        if [starts, updates, ends, inputs, actions].iter().any(|number| {
+            number
+                .parse::<u16>()
+                .ok()
+                .filter(|value| *value <= 500)
+                .is_none_or(|value| value.to_string() != **number)
+        }) || !matches!(*active, "0" | "1")
+            || [preedit, result, value].iter().any(|kind| {
+                !matches!(**kind, "none" | "empty" | "kana-a" | "kana-i" | "hex-a" | "hex-i" | "other")
+            })
+        {
+            return None;
+        }
+        Some(tail.join(" "))
+    } else if tail.is_empty() {
+        None
+    } else {
+        return None;
+    };
     let mut owned = aux.view.browser()?;
     let frame = browser.main_frame()?;
     let frame_id = CefString::from(&frame.identifier()).to_string();
@@ -181,8 +207,17 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
         // Ignore legitimate early title/layout races, never report their input state.
         return Some(());
     }
+    let first_receipt = aux.browser.get().is_none();
     aux.browser.set(Some(browser.identifier()));
     *aux.frame.borrow_mut() = Some(frame_id);
+    let enable_native_ax = aux.plan.ime && first_receipt;
+    drop(mounts);
+    if enable_native_ax {
+        browser.host()?.set_accessibility_state(cef::State::ENABLED);
+    }
+    if let Some(ime) = ime {
+        println!("PALETTE_IME {role} {theme} {focus} {ime}");
+    }
     println!(
         "PALETTE_HTML {role} {theme} {focus} {draft} {a} {b} {colors} {x} {y} {} {}",
         row.width, row.height

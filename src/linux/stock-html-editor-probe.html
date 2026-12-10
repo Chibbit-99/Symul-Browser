@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-6fGJEfEKtbOg77rF1t+lRbrf59V6tRaDwSxMMCDHlo8='; script-src 'sha256-99y/5v9g+nhwTeigaNCSBNi0JOQGV6kDFs0HFMsMbzE='; form-action 'none'; base-uri 'none'; connect-src 'none'; frame-src 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-6fGJEfEKtbOg77rF1t+lRbrf59V6tRaDwSxMMCDHlo8='; script-src 'sha256-XULa83CxeZ5vTwvtKc85Zzw//2QOkqCYB9JnrOptwZI='; form-action 'none'; base-uri 'none'; connect-src 'none'; frame-src 'none'">
 <meta name="referrer" content="no-referrer">
 <title>SymulHtmlProbe:uninitialized</title>
 <style>
@@ -38,7 +38,7 @@ label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path
 }
 </style>
 </head>
-<body data-role="__ROLE__" data-theme="__THEME__">
+<body data-role="__ROLE__" data-theme="__THEME__" data-ime="__IME__">
 <div class="grid">
 <label for="editor">__LABEL__</label>
 <input id="editor" type="text" maxlength="32" autocomplete="off"
@@ -55,6 +55,27 @@ if (!["address", "search"].includes(role) || !["light", "dark"].includes(theme))
   throw new Error("unexpected fixture role");
 }
 const media = matchMedia("(forced-colors: active)");
+const observeIme = document.body.dataset.ime === "on";
+const ime = { starts: 0, updates: 0, ends: 0, inputs: 0, active: 0,
+              keyActions: 0, preedit: "none", result: "none" };
+function imeClass(data) {
+  return data === "" ? "empty" : data === "\u3042" ? "kana-a" : data === "\u3044" ? "kana-i" :
+    /^[uU]3042$/.test(data) ? "hex-a" : /^[uU]3044$/.test(data) ? "hex-i" : "other";
+}
+if (observeIme) {
+  for (const type of ["compositionstart", "compositionupdate", "compositionend", "input", "keydown"]) {
+    editor.addEventListener(type, event => {
+      if (!event.isTrusted) return;
+      if (type === "compositionstart") { ime.starts++; ime.active = 1; ime.preedit = "none"; }
+      if (type === "compositionupdate") { ime.updates++; ime.preedit = imeClass(event.data); }
+      if (type === "compositionend") { ime.ends++; ime.active = 0; ime.result = imeClass(event.data); }
+      if (type === "input" && event.isComposing) ime.inputs++;
+      if (type === "keydown" && !event.isComposing && !ime.active &&
+          (event.key === "Enter" || event.key === "Escape")) ime.keyActions++;
+      queueMicrotask(receipt);
+    });
+  }
+}
 function receipt() {
   const value = editor.value;
   const kind = value === "" ? "empty" :
@@ -70,8 +91,11 @@ function receipt() {
   if (![a, b].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 32)) {
     throw new Error("unexpected synthetic selection");
   }
-  document.title = ["SymulHtmlProbe", role, theme, focused, kind, a, b,
-                    media.matches ? "forced" : "normal", innerWidth].join(":");
+  const fields = ["SymulHtmlProbe", role, theme, focused, kind, a, b,
+                  media.matches ? "forced" : "normal", innerWidth];
+  if (observeIme) fields.push(ime.starts, ime.updates, ime.ends, ime.inputs, ime.active,
+                              ime.keyActions, ime.preedit, ime.result, imeClass(value));
+  document.title = fields.join(":");
 }
 for (const type of ["focusin", "focusout", "selectionchange", "select", "input", "keyup"]) {
   document.addEventListener(type, event => {

@@ -762,6 +762,11 @@ fn run_primary(main: &MainArgs) -> Option<()> {
                 _ => return None,
             };
             let control = mode == "stock-html-control";
+            let ime = match env::var("SYMUL_TEST_HTML_IME") {
+                Err(env::VarError::NotPresent) => false,
+                Ok(value) if value == "1" && !control && theme == "dark" => true,
+                _ => return None,
+            };
             let receipt = if control {
                 "stock-html-control"
             } else {
@@ -773,6 +778,7 @@ fn run_primary(main: &MainArgs) -> Option<()> {
                     role,
                     theme,
                     control,
+                    ime,
                 }),
                 receipt,
             )

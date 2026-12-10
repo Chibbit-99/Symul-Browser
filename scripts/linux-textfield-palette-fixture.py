@@ -40,6 +40,11 @@ HTML_EDITOR = re.compile(r"PALETTE_HTML (address|search) (light|dark) (field|anc
                          r" (empty|ascii|replacement|unicode|other)"
                          r" (\d+) (\d+) (normal|forced) (\d+) (\d+) (\d+) (\d+)")
 HTML_CONTROL = re.compile(r"PALETTE_HTML_CONTROL (\d+) (\d+) (\d+) (\d+)")
+IME = re.compile(
+    r"PALETTE_IME (address|search) (dark) (field|anchor|other|inactive)"
+    r" ([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3}) ([0-9]{1,3}) ([01]) ([0-9]{1,3})"
+    + r" (none|empty|kana-a|kana-i|hex-a|hex-i|other)" * 3
+)
 PHASE = "preflight"
 
 
@@ -376,7 +381,81 @@ class Probe:
         require(self.x["focused"](self.win["probe"], self.child.pid), "measurement focus moved")
         return value
 
-    def drive_html(self, mode, role, theme, measure):
+    def atspi_ime_witness(self, role, focused, value):
+        self.native_alive()
+        require(self.x["focused"](self.win["probe"], self.child.pid),
+                "AX query did not have the exact foreground native owner")
+        command = ["/usr/bin/python3", "-IB", str(ROOT / "linux-stock-html-ime-atspi.py"),
+                   str(self.child.pid), role, str(int(focused)), value]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=12, check=False)
+        require(result.returncode == 0 and result.stdout.splitlines() == ["PALETTE_ATSPI_EDITABLE"],
+                "exact AT-SPI role/name/state/value witness unavailable")
+        self.native_alive()
+        require(self.x["focused"](self.win["probe"], self.child.pid),
+                "AX query lost its exact foreground native owner")
+
+    def ime(self, role, x, y):
+        # Require the fixture actually mapped the installed GTK input module.
+        # Configuration variables alone do not prove the native route exists.
+        with Path(f"/proc/{self.child.pid}/maps").open("rb") as stream:
+            mappings = stream.read(2_000_001)
+        require(len(mappings) <= 2_000_000 and re.search(
+            rb"(?m) /usr/lib/(?:[a-z0-9_+-]+/)?gtk-3\.0/[0-9.]+/immodules/im-ibus\.so$", mappings),
+                "owned CEF process did not map the installed Gtk IBus input module")
+
+        def observe(predicate):
+            def witness():
+                self.native_alive()
+                require(self.x["focused"](self.win["probe"], self.child.pid),
+                        "native composition lost the exact foreground window")
+                rows = receipts(self.log, IME)
+                if not rows:
+                    return None
+                source, theme, focus, *fields = rows[-1]
+                require((source, theme) == (role, "dark"), "wrong isolated IME fixture identity")
+                starts, updates, ends, inputs, active, keys = map(int, fields[:6])
+                preedit, result, value = fields[6:]
+                data = (focus, starts, updates, ends, inputs, active, keys, preedit, result, value)
+                return data if predicate(data) else None
+            return self.wait(witness)
+
+        self.send("probe", "key", "ctrl+a", "BackSpace")
+        observe(lambda row: row == ("field", 0, 0, 0, 0, 0, 0, "none", "none", "empty"))
+        self.atspi_ime_witness(role, True, "empty")
+        self.send("probe", "key", "Tab")
+        self.html_witness(role, "dark", ("anchor", "empty", 0, 0))
+        self.atspi_ime_witness(role, False, "empty")
+        self.send("probe", "key", "shift+Tab")
+        self.html_witness(role, "dark", ("field", "empty", 0, 0))
+        self.atspi_ime_witness(role, True, "empty")
+
+        # Actual XTEST key presses, interpreted by the native IBus/GTK route.
+        # Waiting for trusted preedit *before* commit distinguishes this from
+        # pasted Unicode, DOM-dispatched CompositionEvents, and plain typing.
+        self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "2")
+        pre = observe(lambda row: row[0] == "field" and row[1] == 1 and row[2] >= 2
+                      and row[3] == 0 and row[4] > 0 and row[5:9] == (1, 0, "hex-a", "none"))
+        self.must_paint("probe", (x+22, y+15, 190, 25), (0x161616, 0xE3E3E3), (2900, 10),
+                        "native IME preedit ink and dark field")
+        self.send("probe", "key", "Return")
+        observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
+                and row[4] >= pre[4] and row[5:7] == (0, 0) and row[8:] == ("kana-a", "kana-a"))
+        self.atspi_ime_witness(role, True, "kana-a")
+        self.send("probe", "key", "ctrl+a", "BackSpace")
+        observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
+                and row[5:7] == (0, 0) and row[9] == "empty")
+        self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "4")
+        observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 1
+                and row[4] > pre[4] and row[5:8] == (1, 0, "hex-i"))
+        self.send("probe", "key", "Escape")
+        observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 2
+                and row[5:7] == (0, 0) and row[8:] == ("empty", "empty"))
+        self.atspi_ime_witness(role, True, "empty")
+        self.media()
+        print(f"PALETTE_IME_NATIVE_AND_ATSPI {role} ibus-gtk-x11 hex-preedit commit cancel keyboard-focus",
+              flush=True)
+
+    def drive_html(self, mode, role, theme, measure, ime=False):
         self.page_sample_y = 240
         self.windows()
         self.aim_editor("peer")
@@ -452,6 +531,11 @@ class Probe:
         self.aim_editor("probe")
         current = self.sample("probe", 0, "empty")
         require(current["colors"] == native["colors"], "sibling stock native editor changed")
+        if ime:
+            self.click("probe", sx+48, sy+26)
+            self.html_witness(role, theme, ("field", "replacement", 1, 1))
+            self.ime(role, sx, sy)
+            self.check_peer(peer)
         self.media()
         pss = self.idle_pss(measure, True)
         self.drain(mode)
@@ -635,6 +719,9 @@ def main(argv):
             and library.name == "libcef.so" and (library.parent / "resources.pak").is_file(),
             "not the dedicated compiled fixture and pinned CEF runtime")
     pss = os.environ.get("SYMUL_FIXTURE_PSS")
+    ime = os.environ.get("SYMUL_FIXTURE_IME")
+    require(ime is None or (ime == "1" and html_mode and not pss
+            and argv[3:] == ["--stock-html-editor", "dark"]), "native IME requires its private editor case")
     require(pss is None or (pss == "1" and html_mode and argv[4] == "dark"),
             "PSS is allowed only for the fixture's paired dark comparison")
     pss_census = (runpy.run_path(str(ROOT / "linux-stock-html-pss-census.py"))["Census"]
@@ -648,6 +735,15 @@ def main(argv):
             "Xvfb authorization file is not private")
 
     temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+    if ime:
+        expected = {"DBUS_SESSION_BUS_ADDRESS": temp / "ime-run" / "session.sock",
+                    "IBUS_ADDRESS": temp / "ime-run" / "ibus.sock"}
+        require(os.environ.get("GTK_IM_MODULE") == "ibus" and os.environ.get("XMODIFIERS") == "@im=ibus",
+                "expected explicit private GTK IBus input method")
+        for key, socket in expected.items():
+            require(socket.is_socket() and socket.parent.stat().st_uid == os.getuid()
+                    and stat.S_IMODE(socket.parent.stat().st_mode) == 0o700
+                    and os.environ.get(key) == f"unix:path={socket}", "unowned IME service boundary")
     with tempfile.TemporaryDirectory(prefix="symul-native-palette-", dir=temp) as tmp:
         root = Path(tmp)
         wm_receipt = root / "wm.ready"
@@ -699,6 +795,10 @@ def main(argv):
                         env["SYMUL_TEST_HTML_THEME"] = argv[4]
                     if pss_census is not None:
                         env["SYMUL_TEST_PSS_ROLE_WITNESS"] = "1"
+                    if ime:
+                        for key in ("DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "GTK_IM_MODULE", "XMODIFIERS"):
+                            env[key] = os.environ[key]
+                        env["SYMUL_TEST_HTML_IME"] = "1"
                     with log.open("wb") as output:
                         measure = pss_census(binary) if pss_census else None
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
@@ -711,7 +811,7 @@ def main(argv):
                             try:
                                 probe = Probe(x, frame, child, log, server)
                                 if html_mode:
-                                    probe.drive_html(argv[3][2:], role, argv[4], measure)
+                                    probe.drive_html(argv[3][2:], role, argv[4], measure, ime=bool(ime))
                                 else:
                                     probe.drive(readback_only)
                             finally:
