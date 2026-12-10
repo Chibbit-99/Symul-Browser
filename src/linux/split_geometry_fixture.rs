@@ -298,24 +298,35 @@ fn find_child(window: &Window, view: &View) -> Option<i32> {
         .find(|&index| child_is(window.child_view_at(index), view))
 }
 
-fn committed_fixture(browser: &Browser, expected: &str) -> Option<(Frame, i64)> {
-    if browser.is_valid() == 0 || browser.is_loading() != 0 {
-        return None;
+fn committed_fixture(browser: &Browser, expected: &str) -> Result<(Frame, i64), &'static str> {
+    if browser.is_valid() == 0 {
+        return Err("browser invalid");
     }
-    let frame = browser.main_frame()?;
-    let entry = browser.host()?.visible_navigation_entry()?;
-    if frame.is_valid() == 0
-        || frame.is_main() == 0
-        || entry.is_valid() == 0
-        || entry.http_status_code() != 200
-        || entry.has_post_data() != 0
-        || !exact_url(&frame.url(), expected)
-        || !exact_url(&entry.url(), expected)
-    {
-        return None;
+    if browser.is_loading() != 0 {
+        return Err("browser still loading");
+    }
+    let frame = browser.main_frame().ok_or("missing main frame")?;
+    let entry = browser
+        .host()
+        .ok_or("missing host")?
+        .visible_navigation_entry()
+        .ok_or("missing visible navigation entry")?;
+    if frame.is_valid() == 0 || frame.is_main() == 0 {
+        return Err("not a valid main frame");
+    }
+    if entry.is_valid() == 0 {
+        return Err("visible entry invalid");
+    }
+    if entry.http_status_code() != 200 || entry.has_post_data() != 0 {
+        return Err("visible entry was not HTTP 200 or carried POST data");
+    }
+    if !exact_url(&frame.url(), expected) || !exact_url(&entry.url(), expected) {
+        return Err("frame or entry URL does not match the owned fixture");
     }
     let completion = entry.completion_time().val;
-    (completion > 0).then_some((frame, completion))
+    (completion > 0)
+        .then_some((frame, completion))
+        .ok_or("entry has no completion time")
 }
 
 pub(super) fn recovery_document_identity(
@@ -325,7 +336,7 @@ pub(super) fn recovery_document_identity(
 ) -> Option<(String, i64)> {
     let path = if right { TRAILING_PATH } else { LEADING_PATH };
     let expected = format!("http://127.0.0.1:{port}{path}");
-    let (frame, completion) = committed_fixture(browser, &expected)?;
+    let (frame, completion) = committed_fixture(browser, &expected).ok()?;
     let identifier = frame.identifier();
     let data: Option<&sys::_cef_string_utf16_t> = (&identifier).into();
     let units = data?.length;
@@ -345,32 +356,57 @@ fn identities(window: &Window, members: &DeckMembers, port: u16) -> Option<[(Tab
         || !child_is(window.view_for_id(ACTIVE_VIEW_ID), &View::from(leading))
         || trailing.id() != 0
     {
+        eprintln!("Split fixture preflight: exact active and trailing tab roles are not present.");
         return None;
     }
-    for view in [leading, trailing] {
-        if view.is_valid() == 0
-            || view.is_attached() == 0
-            || view.runtime_style() != RuntimeStyle::ALLOY
-            || !same(&View::from(&view.window()?), &View::from(window))
-        {
+    for (role, view) in [("leading", leading), ("trailing", trailing)] {
+        if view.is_valid() == 0 || view.is_attached() == 0 {
+            eprintln!("Split fixture preflight: {role} view detached or invalid.");
             return None;
         }
-        let preferred = view.preferred_size();
-        if preferred.width != i32::try_from(MIN_PANE_WIDTH).ok()? || preferred.height != 1 {
+        if view.runtime_style() != RuntimeStyle::ALLOY {
+            eprintln!("Split fixture preflight: {role} view did not use Alloy.");
+            return None;
+        }
+        if !view
+            .window()
+            .is_some_and(|owned| same(&View::from(&owned), &View::from(window)))
+        {
+            eprintln!("Split fixture preflight: {role} view has the wrong window.");
+            return None;
+        }
+        // Only the legacy fixture assigns both BrowserViews a 240x1 hint.
+        // Exact-deck checks its intentionally unequal hints and actual Box
+        // rectangles in its own later calibration, before enabling constraints.
+        if !constraints_enabled() {
+            let preferred = view.preferred_size();
+            if preferred.width != i32::try_from(MIN_PANE_WIDTH).ok()? || preferred.height != 1 {
+                eprintln!("Split fixture preflight: {role} legacy sizing hint changed.");
+                return None;
+            }
+        }
+    }
+    let (Some(mut first), Some(second)) = (leading.browser(), trailing.browser()) else {
+        eprintln!("Split fixture preflight: missing mounted browser.");
+        return None;
+    };
+    let leading_address = format!("http://127.0.0.1:{port}{LEADING_PATH}");
+    let trailing_address = format!("http://127.0.0.1:{port}{TRAILING_PATH}");
+    for (role, browser, address) in [
+        ("leading", &first, &leading_address),
+        ("trailing", &second, &trailing_address),
+    ] {
+        if let Err(reason) = committed_fixture(browser, address) {
+            eprintln!("Split fixture preflight: {role} document rejected: {reason}.");
             return None;
         }
     }
-    let mut first = leading.browser()?;
-    let second = trailing.browser()?;
-    let leading_address = format!("http://127.0.0.1:{port}{LEADING_PATH}");
-    let trailing_address = format!("http://127.0.0.1:{port}{TRAILING_PATH}");
-    if committed_fixture(&first, &leading_address).is_none()
-        || committed_fixture(&second, &trailing_address).is_none()
-        || first.identifier() <= 0
+    if first.identifier() <= 0
         || second.identifier() <= 0
         || first.identifier() == second.identifier()
         || second.is_same(Some(&mut first)) != 0
     {
+        eprintln!("Split fixture preflight: browser identities are not distinct and positive.");
         return None;
     }
     Some([

@@ -1,5 +1,6 @@
 name: One-time single-writer split deck experiment (not for merge)
 on:
+  # Intentional diagnostic of the exact-mode input gate; never merged.
   push:
     branches: [dot/diagnostic-exact-split-deck]
     paths: [".github/workflows/diagnostic-exact-split-deck.yml"]
