@@ -984,7 +984,9 @@ impl LinkShelf {
         let mut editor = LinkEditor::new(Rc::clone(&driver), false);
         let input = textfield_create(Some(&mut editor))?;
         input.set_id(INPUT);
-        input.set_accessible_name(Some(&CefString::from("Session link URL")));
+        input.set_accessible_name(Some(&CefString::from(
+            "Session link URL. Page Up and Page Down select saved links.",
+        )));
         input.set_placeholder_text(Some(&CefString::from("https://example.com")));
         add_flexible(&form, &form_layout, View::from(&input));
         let add = control(&driver, appearance, Action::Add, 0, "Add", 62)?;
@@ -1009,10 +1011,14 @@ impl LinkShelf {
         let (list, list_layout) = row()?;
         list.set_id(LINK_LIST);
         let previous = control(&driver, appearance, Action::Previous, PREVIOUS, "Prev", 50)?;
-        previous.set_accessible_name(Some(&CefString::from("Previous session link")));
+        let previous_name = CefString::from("Previous session link. Page Up from the URL field.");
+        previous.set_accessible_name(Some(&previous_name));
+        previous.set_tooltip_text(Some(&previous_name));
         let entry = control(&driver, appearance, Action::Display, ENTRY, "", 128)?;
         let next = control(&driver, appearance, Action::Next, NEXT, "Next", 50)?;
-        next.set_accessible_name(Some(&CefString::from("Next session link")));
+        let next_name = CefString::from("Next session link. Page Down from the URL field.");
+        next.set_accessible_name(Some(&next_name));
+        next.set_tooltip_text(Some(&next_name));
         list.add_child_view(Some(&mut View::from(&previous)));
         add_flexible(&list, &list_layout, View::from(&entry));
         list.add_child_view(Some(&mut View::from(&next)));
@@ -3089,15 +3095,32 @@ wrap_task! {
     }
 }
 
-fn link_url_submit_key(event: &KeyboardInputEvent) -> bool {
+fn plain_link_url_key(event: &KeyboardInputEvent) -> bool {
     use sys::cef_event_flags_t as Flag;
     const LOCKS: u32 = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0;
     event.type_ == KeyEventType::RAWKEYDOWN
+        && event.is_system_key == 0
+        && event.modifiers & !LOCKS == 0
+}
+
+fn link_url_submit_key(event: &KeyboardInputEvent) -> bool {
+    plain_link_url_key(event)
         && event.dom_code == *DomCode::ENTER.as_ref() as u32
         && event.dom_key == *DomKey::ENTER.as_ref() as u32
         && event.windows_key_code == 13
-        && event.is_system_key == 0
-        && event.modifiers & !LOCKS == 0
+}
+
+fn link_url_page_key(event: &KeyboardInputEvent) -> Option<bool> {
+    if !plain_link_url_key(event) {
+        return None;
+    }
+    let (code, key, forward) = match event.windows_key_code {
+        33 => (DomCode::PAGE_UP, DomKey::PAGE_UP, false),
+        34 => (DomCode::PAGE_DOWN, DomKey::PAGE_DOWN, true),
+        _ => return None,
+    };
+    (event.dom_code == *code.as_ref() as u32 && event.dom_key == *key.as_ref() as u32)
+        .then_some(forward)
 }
 
 wrap_textfield_delegate! {
@@ -3118,11 +3141,13 @@ wrap_textfield_delegate! {
             input: Option<&mut Textfield>,
             event: Option<&KeyboardInputEvent>,
         ) -> i32 {
-            // Require physical and logical Return. Linux IME-filtered Return
-            // is dispatched as Process, not as the logical Enter key.
+            // Match physical and logical keys; an IME-filtered key
+            // dispatched as Process is left to the existing editor.
+            let Some(event) = event else { return 0 };
+            let page = link_url_page_key(event);
             if self.for_folder
                 || currently_on(ThreadId::UI) == 0
-                || !event.is_some_and(link_url_submit_key)
+                || (page.is_none() && !link_url_submit_key(event))
                 || !links_mode(&self.driver)
             {
                 return 0;
@@ -3135,9 +3160,31 @@ wrap_textfield_delegate! {
             if input.id() != INPUT || !name_source(&window, &View::from(&*input), LINK_FORM, false) {
                 return 0;
             }
-            // Add may repaint the selection and replace the Open button, but
-            // leaves this input and its parent mounted and does not move focus.
-            dispatch(&window, &self.driver, Action::Add);
+            if let Some(forward) = page {
+                if window
+                    .focused_view()
+                    .is_none_or(|mut focused| input.is_same(Some(&mut focused)) == 0)
+                {
+                    return 0;
+                }
+                let changed = {
+                    let Ok(mut links) = self.driver.links.try_borrow_mut() else { return 0 };
+                    let before = links.selected;
+                    links.step(forward);
+                    links.selected != before
+                };
+                // Unlike the pointer pager, keep focus in the draft editor.
+                // Repainting rebinds Open to the exact new record. It neither
+                // edits the draft nor visits the previous or next link.
+                if changed {
+                    discard_undo(&window, &self.driver);
+                    render(&window, &self.driver);
+                }
+            } else {
+                // Add may repaint the selection and replace the Open button,
+                // but leaves this input and its parent mounted.
+                dispatch(&window, &self.driver, Action::Add);
+            }
             1
         }
 
@@ -3216,6 +3263,52 @@ mod tests {
         ] {
             event.type_ = kind;
             assert!(!link_url_submit_key(&event));
+        }
+    }
+
+    #[test]
+    fn link_url_paging_accepts_only_matching_plain_physical_page_keys() {
+        use sys::cef_event_flags_t as Flag;
+        let mut event = KeyboardInputEvent {
+            type_: KeyEventType::RAWKEYDOWN,
+            dom_code: *DomCode::PAGE_UP.as_ref() as u32,
+            dom_key: *DomKey::PAGE_UP.as_ref() as u32,
+            windows_key_code: 33,
+            ..Default::default()
+        };
+        assert_eq!(link_url_page_key(&event), Some(false));
+        assert!(!link_url_submit_key(&event));
+        event.windows_key_code = 34;
+        assert_eq!(link_url_page_key(&event), None);
+        event.dom_code = *DomCode::PAGE_DOWN.as_ref() as u32;
+        assert_eq!(link_url_page_key(&event), None);
+        event.dom_key = *DomKey::PAGE_DOWN.as_ref() as u32;
+        assert_eq!(link_url_page_key(&event), Some(true));
+
+        for modifier in [
+            Flag::CEF_EVENTFLAG_SHIFT_DOWN,
+            Flag::CEF_EVENTFLAG_CONTROL_DOWN,
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+            Flag::CEF_EVENTFLAG_IS_REPEAT,
+            Flag::CEF_EVENTFLAG_IS_KEY_PAD,
+        ] {
+            event.modifiers = modifier.0;
+            assert_eq!(link_url_page_key(&event), None);
+        }
+        event.modifiers = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0 | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0;
+        assert_eq!(link_url_page_key(&event), Some(true));
+        event.is_system_key = 1;
+        assert_eq!(link_url_page_key(&event), None);
+        event.is_system_key = 0;
+        for kind in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            event.type_ = kind;
+            assert_eq!(link_url_page_key(&event), None);
         }
     }
 
