@@ -13,7 +13,7 @@ toolchain=1.100.1
 baseline=d7ad0685dc3f55275d23abb78ad4909765c69ecb
 target=x86_64-unknown-linux-gnu
 [[ "$commit" =~ ^[a-f0-9]{40}$ && "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-[[ "$mode" == rehearsal || "$mode" == protected ]]
+[[ "$mode" == rehearsal || "$mode" == manual ]]
 [[ $(id -u) -ne 0 && $(uname -m) == x86_64 ]]
 [[ $(git rev-parse HEAD) == "$commit" ]]
 [[ -z $(git status --porcelain --untracked-files=normal) ]]

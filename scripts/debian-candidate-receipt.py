@@ -82,8 +82,8 @@ def validate_build(build):
     need(type(build["built_at"]) is int and type(build["expires_at"]) is int
          and build["built_at"] <= now < build["expires_at"] <= build["built_at"] + 7 * 86400,
          "Expired or invalid candidate lifetime")
-    need(build["mode"] in {"rehearsal", "protected"} and type(build["producer_run"]) is str
-         and (build["mode"] != "protected" or re.fullmatch(r"[1-9][0-9]{0,19}", build["producer_run"])),
+    need(build["mode"] in {"rehearsal", "manual"} and type(build["producer_run"]) is str
+         and (build["mode"] != "manual" or re.fullmatch(r"[1-9][0-9]{0,19}", build["producer_run"])),
          "Invalid producer identity")
 
 
@@ -125,9 +125,16 @@ def record(root):
     (root / "SHA256SUMS").write_text(sums(inventory), encoding="ascii")
 
 
-def check(root):
+def check(root, approved_commit="", approved_run="", approved_version=""):
     build = read_json(root / "build.json")
     validate_build(build)
+    if approved_commit or approved_run or approved_version:
+        need(COMMIT.fullmatch(approved_commit) and re.fullmatch(r"[1-9][0-9]{0,19}", approved_run)
+             and VERSION.fullmatch(approved_version), "Supply the approved commit, run ID and version")
+        need(build["mode"] == "manual", "Signing requires a manually built candidate")
+        need(build["commit"] == approved_commit, "Candidate does not match the approved main commit")
+        need(build["producer_run"] == approved_run, "Candidate does not match the approved Actions run")
+        need(build["version"] == approved_version, "Candidate does not match the approved version")
     names = asset_names(build) | {"build.json", "debian13-vm.json", "debian13-vm.log"}
     for name in names | {"SHA256SUMS"}:
         path = root / name
@@ -157,6 +164,7 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     for arg in ("commit", "version", "baseline", "mode", "producer-run"):
         parser.add_argument("--" + arg, default="")
+    parser.add_argument("--require-approved", action="store_true")
     args = parser.parse_args()
     root = args.work / "candidate/assets"
     if args.operation == "build":
@@ -172,7 +180,9 @@ def main():
     elif args.operation == "record":
         record(root)
     else:
-        print(json.dumps(check(root), sort_keys=True))
+        if args.require_approved and not all((args.commit, args.producer_run, args.version)):
+            parser.error("--require-approved needs --commit, --producer-run and --version")
+        print(json.dumps(check(root, args.commit, args.producer_run, args.version), sort_keys=True))
 
 
 if __name__ == "__main__":

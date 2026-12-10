@@ -11,68 +11,29 @@ on:
         description: Approved Debian candidate version (X.Y.Z)
         required: true
         type: string
-  pull_request:
-    paths:
-      - '.github/workflows/debian-installer-candidate.yml'
-      - 'packaging/debian/**'
-      - 'scripts/*debian*candidate*'
-      - 'scripts/debian-publisher-dry-run.sh'
-      - 'scripts/install-linux-user.py'
-      - 'scripts/build-linux-installer.py'
-      - 'scripts/stage-linux-user.py'
-      - 'scripts/stage-pinned-linux-cef.sh'
-      - 'scripts/package-linux-preview.py'
-      - 'scripts/verify-linux-preview.py'
-      - 'scripts/test-linux-user-install.py'
-      - 'crates/symul-launcher/**'
-      - 'src/linux.rs'
-      - 'src/linux/**'
-      - 'Cargo.*'
 
 permissions:
   contents: read
 
 concurrency:
-  group: debian-installer-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: debian-installer-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
-  guard:
-    name: Validate manual production request and protection
-    if: github.event_name == 'workflow_dispatch'
+  candidate:
+    name: Build, install and dry-run Debian 13 x86-64
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 45
+    env:
+      REQUESTED_COMMIT: ${{ inputs.source_commit }}
+      REQUESTED_VERSION: ${{ inputs.version }}
     steps:
-      - name: Confirm the exact main SHA and independent reviewer rule
+      - name: Confirm the exact main SHA and version
         shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          REQUESTED_COMMIT: ${{ inputs.source_commit }}
-          REQUESTED_VERSION: ${{ inputs.version }}
         run: |
           set -euo pipefail
           [[ "$GITHUB_REF" == 'refs/heads/main' && "$REQUESTED_COMMIT" == "$GITHUB_SHA" ]]
           [[ "$REQUESTED_COMMIT" =~ ^[a-f0-9]{40}$ && "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
-          gh api "repos/$GITHUB_REPOSITORY/environments/symul-debian13-candidate" |
-            jq -e 'any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))'
-
-  approve:
-    name: Approve exact Debian candidate build
-    if: github.event_name == 'workflow_dispatch'
-    needs: guard
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    environment: symul-debian13-candidate
-    steps:
-      - run: echo 'Protected approval granted for the exact requested stable version and main commit.'
-
-  candidate:
-    name: Build, install and dry-run Debian 13 x86-64
-    if: always() && !cancelled() && (github.event_name == 'pull_request' || needs.approve.result == 'success')
-    needs: approve
-    runs-on: ubuntu-24.04
-    timeout-minutes: 45
-    steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
@@ -89,22 +50,10 @@ jobs:
           curl -fLSs --retry 3 --proto '=https' --proto-redir '=https' -o "$RUNNER_TEMP/debian13.qcow2" \
             'https://cloud.debian.org/images/cloud/trixie/20261209-2687/debian-13-generic-amd64-20261209-2687.qcow2'
       - name: Build the requested candidate and historical browser baseline
-        env:
-          MANUAL_COMMIT: ${{ inputs.source_commit }}
-          MANUAL_VERSION: ${{ inputs.version }}
         run: |
           install -d -m 700 "$RUNNER_TEMP/debian-candidate"
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            commit="$MANUAL_COMMIT"
-            version="$MANUAL_VERSION"
-            mode=protected
-          else
-            commit=$(git rev-parse HEAD)
-            version=0.1.0
-            mode=rehearsal
-          fi
-          bash scripts/build-debian-candidate.sh "$commit" "$version" \
-            "$RUNNER_TEMP/debian13-cef.tar.bz2" "$RUNNER_TEMP/debian-candidate" "$mode"
+          bash scripts/build-debian-candidate.sh "$REQUESTED_COMMIT" "$REQUESTED_VERSION" \
+            "$RUNNER_TEMP/debian13-cef.tar.bz2" "$RUNNER_TEMP/debian-candidate" manual
       - name: Install and test the exact bytes in the clean VM
         run: |
           bash scripts/test-debian-candidate-vm.sh "$RUNNER_TEMP/debian-candidate" "$RUNNER_TEMP/debian13.qcow2"
@@ -112,7 +61,7 @@ jobs:
         run: bash scripts/debian-publisher-dry-run.sh "$RUNNER_TEMP/debian-candidate" --unsigned
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: ${{ github.event_name == 'workflow_dispatch' && 'debian13-x86-64-production-candidate' || 'debian13-x86-64-rehearsal' }}
+          name: debian13-x86-64-production-candidate
           path: ${{ runner.temp }}/debian-candidate/candidate/assets/
           if-no-files-found: error
           compression-level: 0

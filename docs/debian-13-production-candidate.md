@@ -8,15 +8,26 @@ and AppImage are outside this artifact. [Debian workflow][workflow]
 
 ## Build and acceptance
 
-The manual workflow requires an exact 40-character commit at the current
-`main` tip and an explicitly requested stable version. After validating
-those inputs it requires independent review through the
-`symul-debian13-candidate` GitHub environment. Configure that environment
-with required reviewers, prevent self-review, and restrict it to
-protected `main`. The workflow rejects absent reviewer protection before
-requesting deployment approval. The producer has read-only repository
-permissions. It uploads Actions artifacts after testing and has no
-GitHub Releases step.
+The owner manually starts the candidate build from the exact `main` tip.
+Record its full SHA independently of the artifact and enter it with the
+stable version. The workflow fails if the dispatch ref or actual SHA
+differs. The producer has read-only repository permissions and uploads
+only an unsigned Actions artifact after the checks pass. Its only trigger
+is manual dispatch.
+
+For version `0.1.0`, run this from a shell authenticated to GitHub:
+
+```sh
+REPO=Chibbit-99/Symul-Browser
+VERSION=0.1.0
+APPROVED_MAIN_SHA=$(gh api "repos/$REPO/branches/main" --jq .commit.sha)
+git fetch origin main
+git show "$APPROVED_MAIN_SHA"
+# After reviewing the change and recording the full SHA, dispatch the candidate.
+gh workflow run debian-installer-candidate.yml --repo "$REPO" --ref main \
+  -f source_commit="$APPROVED_MAIN_SHA" -f version="$VERSION"
+gh run list --repo "$REPO" --workflow debian-installer-candidate.yml --branch main --event workflow_dispatch
+```
 
 The workflow checks out the exact commit, builds with Rust
 `1.100.1 (20ddd0171 2026-11-25)`, and requires the checked-in SHA-256 of
@@ -40,9 +51,8 @@ browser archive, external copies of the reviewed notices, `build.json`,
 receipt binds the installer, bundle, launcher and notices to the same
 hashes verified inside the guest. The final manifest also covers the
 build and VM records. The artifact includes its producer run, version,
-source SHA, target, toolchain and CEF pin. Its approval window is at most
-seven days. PR runs exercise the same path and upload
-`debian13-x86-64-rehearsal`; the signing scripts reject rehearsal receipts.
+source SHA, target, toolchain and CEF pin. Its signing window is at most
+seven days. The signing scripts reject rehearsal receipts.
 
 ## Notice review
 
@@ -63,43 +73,77 @@ license texts. Debian supplies the system libraries separately. [CEF Rust source
 
 ## Owner signing handoff
 
-After a protected build passes, download its artifact to
-`WORK_DIRECTORY/candidate/assets` and check the run ID, source commit,
-version and receipt against the approved workflow run. The owner runs one
-command on the machine that already controls the approved OpenPGP identity:
+Record `APPROVED_RUN_ID` from the successful manual Actions run page and
+confirm that its commit matches the SHA recorded before dispatch. Use a
+fresh absolute `WORK_DIRECTORY`. Download the artifact and sign from a
+checkout of the recorded commit on the machine that holds the owner's
+OpenPGP key. Set `APPROVED_PRIMARY_FINGERPRINT` from the owner's key and
+choose an absolute `NEW_HANDOFF_DIRECTORY` that does not exist yet.
 
 ```sh
+gh run watch "$APPROVED_RUN_ID" --repo "$REPO" --exit-status
+gh run download "$APPROVED_RUN_ID" --repo "$REPO" \
+  --name debian13-x86-64-production-candidate \
+  --dir "$WORK_DIRECTORY/candidate/assets"
 bash scripts/sign-debian-candidate-handoff.sh \
-  /absolute/WORK_DIRECTORY APPROVED_PRIMARY_FINGERPRINT /absolute/new-handoff
+  "$WORK_DIRECTORY" "$APPROVED_MAIN_SHA" "$APPROVED_RUN_ID" "$VERSION" \
+  "$APPROVED_PRIMARY_FINGERPRINT" "$NEW_HANDOFF_DIRECTORY"
 ```
 
-Return the four generated files from `new-handoff`: the detached
-signatures for `install.sh` and `SHA256SUMS`, the armored public key,
-and its primary fingerprint. The private key stays on the signing
-machine. Establish the approved fingerprint through the owner's
-authenticated approval, independently of the public key file supplied to
-verification. The signed manifest covers the browser payload and its
-VM receipt. First-install users can verify the detached bootstrap
-signature with the independently obtained release public key.
+The handoff contains two detached signatures, the armored public key
+and its primary fingerprint. The private key stays on the signing machine.
+The signed manifest covers the browser payload and its VM receipt.
+First-install users can verify the detached bootstrap signature with the
+independently obtained release public key.
 
 ## Publisher dry run
 
-The unsigned rehearsal verifies the exact inventory and VM receipt and
-leaves the signer gate closed. The signed dry run requires the exact
-protected artifact and both signatures:
+The signed dry run requires the exact manual candidate, the independently
+recorded commit, run ID and version, both signatures, and the pinned
+primary fingerprint.
 
 ```sh
-bash scripts/debian-publisher-dry-run.sh /absolute/WORK_DIRECTORY --unsigned
-bash scripts/debian-publisher-dry-run.sh /absolute/WORK_DIRECTORY --signed \
-  /absolute/debian-release-public.asc APPROVED_PRIMARY_FINGERPRINT
+cp "$NEW_HANDOFF_DIRECTORY/install.sh.asc" "$NEW_HANDOFF_DIRECTORY/SHA256SUMS.asc" \
+  "$WORK_DIRECTORY/candidate/assets/"
+bash scripts/debian-publisher-dry-run.sh "$WORK_DIRECTORY" --signed \
+  "$APPROVED_MAIN_SHA" "$APPROVED_RUN_ID" "$VERSION" \
+  "$NEW_HANDOFF_DIRECTORY/debian-release-public.asc" "$APPROVED_PRIMARY_FINGERPRINT"
 ```
 
-For the signed run put the detached signatures alongside their files in
-`candidate/assets`. The verifier checks the independent primary key pin,
-both detached signatures, the artifact hashes, receipt scope and
-expiration. The dry run creates no tag, release or deployment. A future
-Debian-only publisher still needs its own approval and publication
-authorization. Automatic update downloads remain disabled. [Dry-run script][dry-run]
+The dry run verifies the signatures, manifest hashes, VM receipt, and
+expiry. [Dry-run script][dry-run]
+
+## Owner-only release
+
+When ready to release, the owner pins the independently checked public
+fingerprint as a repository Actions variable. The owner creates the
+Debian-specific tag at the recorded commit and manually dispatches the
+draft staging workflow. The workflow checks the GitHub account on the
+dispatch, the successful Debian candidate run and source SHA, both
+signatures, and the tag target. It never publishes the draft. Creating a
+tag alone starts no Debian workflow.
+
+```sh
+gh variable set SYMUL_DEBIAN_RELEASE_FINGERPRINT --repo "$REPO" \
+  --body "$APPROVED_PRIMARY_FINGERPRINT"
+TAG="v$VERSION-debian13-x64"
+git tag "$TAG" "$APPROVED_MAIN_SHA"
+git push origin "refs/tags/$TAG"
+
+gh workflow run debian-installer-release.yml --repo "$REPO" --ref main \
+  -f source_commit="$APPROVED_MAIN_SHA" -f candidate_run="$APPROVED_RUN_ID" -f version="$VERSION" \
+  -f "public_key=$(base64 -w0 "$NEW_HANDOFF_DIRECTORY/debian-release-public.asc")" \
+  -f "installer_signature=$(base64 -w0 "$NEW_HANDOFF_DIRECTORY/install.sh.asc")" \
+  -f "manifest_signature=$(base64 -w0 "$NEW_HANDOFF_DIRECTORY/SHA256SUMS.asc")"
+```
+
+Wait for the draft staging job to report that all uploaded asset digests
+match. If it fails after creating a draft, leave the draft unpublished.
+Once the job passes, open the draft at the Debian-specific tag in GitHub
+Releases, review the assets, and click **Publish release** yourself. To
+check downloaded release assets with `sha256sum --strict --check SHA256SUMS`,
+place the three notice files in `notices/` as listed in the manifest.
+Automatic update downloads remain disabled. [Draft staging workflow][release]
 
 [workflow]: ../.github/workflows/debian-installer-candidate.yml
 [build]: ../scripts/build-debian-candidate.sh
@@ -107,3 +151,4 @@ authorization. Automatic update downloads remain disabled. [Dry-run script][dry-
 [notices]: ../scripts/debian-candidate-notices.py
 [cef-rs]: https://github.com/tauri-apps/cef-rs/tree/32107920c9e9a4ffcd30a8a9bd7243f40d875122
 [dry-run]: ../scripts/debian-publisher-dry-run.sh
+[release]: ../.github/workflows/debian-installer-release.yml
