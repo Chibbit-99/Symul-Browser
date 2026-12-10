@@ -177,11 +177,14 @@ import sys
 
 xid, left, top, width = map(int, sys.argv[1:5])
 wanted, mode = sys.argv[5:]
-height = {"arrow": 28, "arrow-focus": 36, "canvas": 8, "status-focus": 34}.get(mode, 22)
+height = 300 - top if mode == "canvas" else {"arrow": 28, "arrow-focus": 36, "status-focus": 34}.get(mode, 22)
 zoom = 4
 if mode == "status-focus":
     if (left, width, wanted) != (4, 312, "undoremove") or not 45 <= top <= 276:
         raise SystemExit("invalid bounded Undo focus frame")
+elif mode == "canvas":
+    if (left, width, wanted) != (4, 312, "") or not 239 <= top <= 291:
+        raise SystemExit("minimum chooser requires a bounded crop through row 299")
 elif not (8 <= left < left+width <= 312 and 45 <= top and top+height <= 310):
     raise SystemExit("unexpected chooser clip")
 x = c.CDLL("libX11.so.6")
@@ -195,6 +198,17 @@ x.XDestroyImage.argtypes = [ptr]
 d = x.XOpenDisplay(None)
 if not d:
     raise SystemExit("capture: no isolated display")
+if mode == "canvas":
+    x.XGetGeometry.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(ii), c.POINTER(ii),
+                               c.POINTER(uu), c.POINTER(uu), c.POINTER(uu), c.POINTER(uu)]
+    x.XGetGeometry.restype = ii
+    root, ox, oy = wid(), ii(), ii()
+    actual_w, actual_h, border, depth = uu(), uu(), uu(), uu()
+    if not x.XGetGeometry(d, xid, c.byref(root), c.byref(ox), c.byref(oy),
+                          c.byref(actual_w), c.byref(actual_h), c.byref(border), c.byref(depth)):
+        raise SystemExit("minimum chooser geometry is unavailable before capture")
+    if (actual_w.value, actual_h.value, depth.value) != (320, 300, 24):
+        raise SystemExit("minimum chooser geometry is not 320x300 at 24-bit depth before capture")
 img = x.XGetImage(d, xid, left, top, width, height, wid(-1), 2)
 if not img:
     raise SystemExit("capture: no owned chooser pixels")
@@ -277,10 +291,19 @@ if mode in ("arrow", "arrow-focus"):
     print(left + (x0+x1)//2, top + (y0+y1)//2)
     raise SystemExit(0)
 if mode == "canvas":
-    if width != 8 or top != 292 or any(p != (0x1D, 0x73, 0x58)
-                                      for row in native_pixels() for p in row):
-        raise SystemExit("the six-row minimum did not leave its green viewport strip")
-    print(left, top)
+    # Match the transition below all six rows, with at least eight
+    # remaining page rows at both edges and the center in one native frame.
+    page = (0x1D, 0x73, 0x58)
+    rows = native_pixels()
+    for column in (4, 156, 308):
+        offset = column - left
+        stripe = [row[offset:offset + 8] for row in rows]
+        if all(p == page for p in stripe[0]):
+            raise SystemExit(f"minimum viewport starts before row {top+1} at x={column}")
+        for y, row in enumerate(stripe[1:], top + 1):
+            if any(p != page for p in row):
+                raise SystemExit(f"minimum viewport green strip missing at x={column}, y={y}")
+    print(left, top + 1)
     raise SystemExit(0)
 
 def heading_shape(pixels, width, height, zoom):
@@ -472,6 +495,14 @@ client_height() {
     grep -Fxq -- "WINDOW=$1" <<<"$measured" &&
     grep -Fxq -- 'WIDTH=320' <<<"$measured" &&
     grep -Fxq -- "HEIGHT=$2" <<<"$measured" && at "$1"
+}
+minimum_edge() {
+  local expected=$(($2 + 34 + 28 * 6))
+  (( expected >= 240 && expected <= 292 )) && client_height "$1" 300 &&
+    seen "$1" 4 "$((expected - 1))" 312 '' canvas && client_height "$1" 300
+}
+minimum_chooser() {
+  open_choice "$1" "$2" && choice_header "$1" "$2" && wait_for 8 minimum_edge "$1" "$2"
 }
 heading_paint() { ocr "$1" 8 "$(($2 + 6))" "$3" '' heading; }
 stable_heading() {
@@ -678,8 +709,7 @@ for suffix in "${minimum_paths[@]}"; do
   add "$other" "$second_base" "$root/$suffix" || fail 'Could not seed six independent links.'
 done
 at "$other" && xdo windowsize "$other" 320 300 && wait_for 8 client_height "$other" 300 &&
-  chooser "$other" "$second_base" 6 &&
-  wait_for 8 seen "$other" 156 292 8 '' canvas ||
+  minimum_chooser "$other" "$second_base" ||
   fail 'The minimum chooser did not retain its complete header or remaining native page strip.'
 ordinal=0
 for suffix in "${minimum_paths[@]}"; do
@@ -690,10 +720,10 @@ done
 wait_for 8 order_arrow "$other" "$second_base" earlier &&
   point "$other" "$found_x" "$found_y" &&
   wait_for 8 seen "$other" 8 "$((second_base + 62))" 304 linkorderupdated all &&
-  chooser "$other" "$second_base" 6 &&
+  minimum_chooser "$other" "$second_base" &&
   wait_for 8 shown_row "$other" "$second_base" 5 ko route-inset &&
   wait_for 8 shown_row "$other" "$second_base" 6 ma route-inset &&
-  wait_for 8 seen "$other" 156 292 8 '' canvas &&
+  wait_for 8 minimum_edge "$other" "$second_base" &&
   client_height "$other" 300 && requests_are "$baseline" ||
   fail 'The minimum chooser did not move its exact fifth/sixth neighbors without a fetch.'
 phase='resized keyboard Move later: before Return'
