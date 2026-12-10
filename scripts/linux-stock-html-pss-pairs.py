@@ -11,6 +11,14 @@ import sys
 CASES = ("stock-html-control", "stock-html-editor")
 WITNESS = {"stock-html-control": "MATCHED_CONTROL", "stock-html-editor": "PROBE_VERIFIED"}
 DIR = Path(__file__).resolve().parent
+ENTRY = "PALETTE_PSS_FIXTURE_ENTRY "
+
+
+def fixture_entry(rows, role, case):
+    marks = [row for row in rows if row.startswith(ENTRY)]
+    if marks == [f"{ENTRY}{role} {case} dark"]:
+        return "observed"
+    return "invalid" if marks else "not-observed"
 
 
 def one(binary, libcef, role, case, round_no):
@@ -18,20 +26,37 @@ def one(binary, libcef, role, case, round_no):
     cmd = ["timeout", "-k", "5s", "110s", "xvfb-run", "-a", "-s",
            "-screen 0 1280x800x24 -nolisten tcp -dpi 96", sys.executable, "-IB",
            str(DIR / "linux-textfield-palette-fixture.py"), binary, libcef, role, "--" + case, "dark"]
-    done = subprocess.run(cmd, env=env, text=True, capture_output=True, timeout=118)
-    if done.returncode != 0:
-        raise RuntimeError(f"{role} {case} pair {round_no} failed native proof: "
-                           f"{done.stderr[-1400:].strip()}")
+    prefix = f"{role} {case} pair {round_no}"
+    try:
+        done = subprocess.run(cmd, env=env, text=True, errors="replace",
+                              capture_output=True, timeout=118)
+    except subprocess.TimeoutExpired as failed:
+        # TimeoutExpired may retain bytes even when subprocess.run used text=True.
+        output = failed.stdout or b""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        entry = fixture_entry(output.splitlines(), role, case)
+        raise RuntimeError(f"{prefix}: case=incomplete; wrapper-exit=unavailable; "
+                           f"fixture-entry={entry}; reason=wrapper-wall-timeout") from None
+    except OSError:
+        raise RuntimeError(f"{prefix}: case=incomplete; wrapper-exit=unavailable; "
+                           "fixture-entry=not-observed; reason=wrapper-launch-failed") from None
     rows = done.stdout.splitlines()
+    entry = fixture_entry(rows, role, case)
+    context = f"{prefix}: wrapper-exit={done.returncode}; fixture-entry={entry}"
+    if done.returncode != 0:
+        raise RuntimeError(f"{context}; case=incomplete; reason=wrapper-nonzero")
+    if entry != "observed":
+        raise RuntimeError(f"{context}; case=incomplete; reason=fixture-entry-unverified")
     line = [row for row in rows if row.startswith("PALETTE_PSS ")]
     geometry = [m.group(1) for row in rows if (m := re.fullmatch(
         rf"PALETTE_HTML_{WITNESS[case]} {role} dark ([0-9]+ 60 496 416)", row))]
     if len(line) != 1 or len(geometry) != 1:
-        raise RuntimeError("missing exact paired PSS/native layout receipts")
+        raise RuntimeError(f"{context}; case=incomplete; reason=exact-receipts-missing")
     status = re.fullmatch(rf"PALETTE_PSS {case} {role} "
                           r"(?:unavailable ([a-z0-9-]+)|measured ([1-9][0-9]*) ([a-z0-9:,-]+))", line[0])
     if status is None:
-        raise RuntimeError("malformed fixture PSS receipt")
+        raise RuntimeError(f"{context}; case=incomplete; reason=pss-receipt-malformed")
     cause, value, roles = status.groups()
     category = [row for row in rows if row.startswith("PALETTE_PSS_COMMANDS ")]
     counts = None
@@ -41,8 +66,10 @@ def one(binary, libcef, role, case, round_no):
                              r"(?:,[a-z0-9-]+:[a-z0-9-]+:[1-9][0-9]*)*)", category[0])
                 if len(category) == 1 and len(category[0]) <= 1024 and cause else None)
         if safe is None:
-            raise RuntimeError("malformed owned command-count receipt")
+            raise RuntimeError(f"{context}; case=incomplete; reason=command-categories-malformed")
         counts = safe.group(1)
+    print(f"{context}; case=receipts-recorded; pss-receipt={'unavailable' if cause else 'recorded'}",
+          flush=True)
     return geometry[0], cause, int(value) if value else None, roles, counts
 
 
@@ -94,5 +121,7 @@ def main(args):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+    except RuntimeError as error:
         sys.exit(str(error))
+    except (OSError, subprocess.SubprocessError):
+        sys.exit("Scoped diagnostic stopped: input or wrapper receipt unavailable")

@@ -618,6 +618,9 @@ def main(argv):
     readback_only = len(argv) == 4 and argv[3] == "--stock-reference-readback"
     html_mode = (len(argv) == 5 and argv[3] in ("--stock-html-editor", "--stock-html-control")
                  and argv[4] in ("light", "dark"))
+    if (html_mode and argv[2] in ("address", "search") and argv[4] == "dark"
+            and os.environ.get("SYMUL_FIXTURE_PSS") == "1"):
+        print(f"PALETTE_PSS_FIXTURE_ENTRY {argv[2]} {argv[3][2:]} dark", flush=True)
     require((len(argv) == 3 or readback_only or html_mode) and argv[2] in ("address", "search"),
             "expected fixture binary, libcef.so, role and optional isolated proof mode")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
