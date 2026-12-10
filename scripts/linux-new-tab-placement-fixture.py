@@ -171,7 +171,9 @@ def exercise(binary, lib, home, frame, server):
             PHASE = "1039: physical Alt+F routes to the ordinary window"
             keys(win, "alt+f")
             PHASE = "1039: exact existing New tabs Guide caption paints"
-            wait(lambda: text(frame.capture(win, 1039, 688, BASE + 5, 140, 26)) == "newtabsguide")
+            # The Guide button occupies x=676..827. Its first painted glyph
+            # starts at x=683; keep its leading pixels and both blank margins.
+            wait(lambda: text(frame.capture(win, 1039, 678, BASE + 5, 145, 26)) == "newtabsguide")
             PHASE = "1039: uniform empty placement slot"
             empty = frame.capture(win, 1039, 845, BASE + 5, 164, 26)
             unequal = [index for index, row in enumerate(empty)
@@ -190,7 +192,7 @@ def exercise(binary, lib, home, frame, server):
                 if actual == (1039, TALL, 24) and active:
                     deck = frame.capture(win, 1039, 500, 79, 1, 44)
                     green = [79 + index for index, row in enumerate(deck) if row[0] == GREEN]
-                    guide = frame.capture(win, 1039, 688, BASE + 5, 140, 26)
+                    guide = frame.capture(win, 1039, 678, BASE + 5, 145, 26)
                     wider = frame.capture(win, 1039, 655, BASE + 2, 176, 34)
                     ink = [(x, y) for y, row in enumerate(wider)
                            for x, pixel in enumerate(row) if pixel < 0x808080]

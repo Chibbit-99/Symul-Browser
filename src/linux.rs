@@ -486,6 +486,7 @@ wrap_window_delegate! {
                     self.tabs.dismiss_bookmark_create_review(window);
                     self.tabs.dismiss_work_picker(window);
                     self.tabs.revoke_recent_clear_review(window);
+                    self.tabs.revoke_shelf_scope_move(window);
                     self.tabs.dismiss_address_calculation(window);
                 }
             }
