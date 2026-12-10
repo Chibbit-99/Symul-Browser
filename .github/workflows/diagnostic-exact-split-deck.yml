@@ -28,8 +28,12 @@ jobs:
           mapfile -t libs < <(find "$CEF_PATH" -type f -name libcef.so -print)
           [[ "${#libs[@]}" -eq 1 ]]
           lib="$(realpath -e -- "${libs[0]}")"
+          runtime="$(dirname -- "$lib")"
+          test -r "$runtime/resources.pak"
+          test -d "$runtime/locales"
+          export SYMUL_CEF_RESOURCES="$runtime"
+          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           sha256sum -- "$lib"
-          shopt -u lastpipe
           result=0
           for lane in legacy exact-deck; do
             args=()
