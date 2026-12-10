@@ -17,8 +17,8 @@ jobs:
       - name: Verify checkout scope and existing runtime prerequisites
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = "cc2f7d3ff71a144d3d240d1903c55b13a5aa7571"
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/diagnostic-detached-split-overlay.yml'
+          test "$(git rev-parse HEAD^)" = "b136c71881305ce6f2f8e57298cc6902a136eb0d"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'src/linux_split_overlay_test.rs')"
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb

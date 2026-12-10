@@ -311,7 +311,7 @@ mod fixture {
         let mut delegate = PaneStyle::new(Rc::downgrade(state), index);
         let mut client = PaneClient::new(Rc::downgrade(state), index, address.clone());
         browser_view_create(
-            Some(&mut client), Some(&CefString::from(address)),
+            Some(&mut client), Some(&CefString::from(address.as_str())),
             Some(&BrowserSettings::default()), None, None, Some(&mut delegate),
         )
     }
