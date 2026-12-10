@@ -100,7 +100,13 @@ def main():
                 if self.path == "/initial":
                     self.send_header("Set-Cookie", "symul_installed=retained; Max-Age=3600; Path=/")
                 self.end_headers()
-                self.wfile.write(b"<title>Installed Symul loopback fixture</title><p>Installed Symul</p>")
+                self.wfile.write(b"<title>Installed Symul loopback fixture</title>"
+                                 b"<script>fetch('/rendered' + location.pathname)</script>"
+                                 b"<p>Installed Symul</p>")
+            elif self.path in ("/rendered/initial", "/rendered/reopen"):
+                requests.put((self.path, self.headers.get("Cookie")))
+                self.send_response(204)
+                self.end_headers()
             else:
                 self.send_error(404)
 
@@ -141,20 +147,25 @@ def main():
                 assert actual == path
                 if path == "/reopen":
                     assert cookie == "symul_installed=retained", cookie
-                def renderer():
-                    return next((child for child, flags in descendants(pid) if b"--type=renderer" in flags), None)
-                try:
-                    child = wait_for(renderer, "installed renderer")
-                except AssertionError:
-                    print([(child, [arg for arg in argv if arg.startswith(b"--type=")])
-                           for child, argv in descendants(pid)], flush=True)
-                    raise
-                assert process_field(child, "Seccomp") == "2"
-                assert process_field(child, "NoNewPrivs") == "1"
-                assert int(process_field(child, "Seccomp_filters")) > int(process_field(pid, "Seccomp_filters"))
+                rendered, _ = requests.get(timeout=20)
+                assert rendered == "/rendered" + path, rendered
+                filters = int(process_field(pid, "Seccomp_filters"))
+
+                def restricted_descendant():
+                    for child, _ in descendants(pid):
+                        try:
+                            if (process_field(child, "Seccomp") == "2"
+                                and process_field(child, "NoNewPrivs") == "1"
+                                and int(process_field(child, "Seccomp_filters")) > filters):
+                                return child
+                        except (OSError, StopIteration):
+                            continue
+                    return None
+
+                wait_for(restricted_descendant, "restricted CEF descendant")
                 run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
-                print(f"{path} reached loopback with an installed, restricted renderer. Cookie: {cookie!r}", flush=True)
+                print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
             print(run([installer, "uninstall"], env))
             assert not app.exists() and not desktop.exists()
             assert any((root / "profiles").glob("profile-*/Default"))

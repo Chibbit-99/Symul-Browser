@@ -13,4 +13,5 @@ tar -xjf "$archive" -C "$scratch" --no-same-owner --no-same-permissions
 mkdir -m 700 "$destination"
 cp -R -- "$scratch/$name/Release/." "$scratch/$name/Resources/." "$destination/"
 cp -- "$scratch/$name/LICENSE.txt" "$scratch/$name/CREDITS.html" "$destination/"
+cp -R -- "$scratch/$name/include" "$scratch/$name/cmake" "$scratch/$name/libcef_dll" "$scratch/$name/CMakeLists.txt" "$destination/"
 printf '{"type":"minimal","name":"%s.tar.bz2","sha1":"ec558d6b418d5e31c8ee630f53c3983128d1cbe0"}\n' "$name" > "$destination/archive.json"

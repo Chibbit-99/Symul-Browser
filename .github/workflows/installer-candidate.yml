@@ -9,6 +9,7 @@ on:
       - 'scripts/*release*'
       - 'crates/symul-launcher/**'
       - 'crates/symul-windows-client/**'
+      - 'packaging/windows/**'
       - 'src/linux.rs'
       - 'src/linux/**'
       - 'Cargo.*'
@@ -20,6 +21,7 @@ on:
       - 'scripts/*release*'
       - 'crates/symul-launcher/**'
       - 'crates/symul-windows-client/**'
+      - 'packaging/windows/**'
       - 'src/linux.rs'
       - 'src/linux/**'
       - 'Cargo.*'
@@ -103,10 +105,31 @@ jobs:
           if ($LASTEXITCODE) { throw 'Windows client typecheck failed' }
           cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path crates/symul-launcher/Cargo.toml --bin symul-launcher
           if ($LASTEXITCODE) { throw 'Windows launcher build failed' }
+      - name: Link the guarded x64 native client against the pinned SDK for static audit
+        shell: pwsh
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'symul-win-sdk'
+          python -BI scripts/stage-windows-cef-sdk.py $sdk
+          if ($LASTEXITCODE) { throw 'Pinned Windows SDK intake failed' }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:CEF_PATH = $sdk
+          $env:SYMUL_BUILD_COMMIT = git rev-parse HEAD
+          # No approved publisher is available for this compile-only candidate.
+          $env:SYMUL_WINDOWS_PUBLISHER_SHA1 = '0' * 40
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path crates/symul-windows-client/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Native Windows x64 client link failed' }
+          python -BI scripts/windows-pe-import-audit.py crates/symul-windows-client/target/x86_64-pc-windows-msvc/release/symul_windows_client.dll
+          if ($LASTEXITCODE) { throw 'Windows static PE audit failed' }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: windows-x64-launcher-compile-only
-          path: crates/symul-launcher/target/x86_64-pc-windows-msvc/release/symul-launcher.exe
+          name: windows-x64-compile-only
+          path: |
+            crates/symul-launcher/target/x86_64-pc-windows-msvc/release/symul-launcher.exe
+            crates/symul-windows-client/target/x86_64-pc-windows-msvc/release/symul_windows_client.dll
           if-no-files-found: error
 
   release-dry-run:

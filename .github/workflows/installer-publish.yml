@@ -1,32 +1,190 @@
-name: Installer publication gate
+name: Publish approved installers
 
 on:
   workflow_dispatch:
     inputs:
       version:
-        description: Exact approved version
+        description: Exact approved stable version
         required: true
         type: string
       commit:
         description: Full approved main commit
         required: true
         type: string
+      artifact_run:
+        description: Successful Actions run containing the owner-approved production artifact
+        required: true
+        type: string
 
 permissions:
   contents: read
+  actions: read
+
+env:
+  REQUESTED_VERSION: ${{ inputs.version }}
+  REQUESTED_COMMIT: ${{ inputs.commit }}
+  ARTIFACT_RUN: ${{ inputs.artifact_run }}
 
 jobs:
-  gate:
+  verify:
     runs-on: ubuntu-22.04
-    if: github.ref == 'refs/heads/main'
     steps:
-      - name: Check the request and reject candidates without production evidence
+      - name: Require an exact main commit and a successful same-repository artifact run
         env:
-          REQUESTED_VERSION: ${{ inputs.version }}
-          REQUESTED_COMMIT: ${{ inputs.commit }}
-          RUN_COMMIT: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          [[ "$REQUESTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$REQUESTED_COMMIT" == "$RUN_COMMIT" ]]
-          echo "::error::Publication is gated on owner approval, independently verified signatures, complete notices and exact installed-platform receipts. Artifact-only installer candidates are ineligible."
-          exit 1
+          [[ "$GITHUB_REF" == refs/heads/main && "$REQUESTED_COMMIT" == "$GITHUB_SHA" ]]
+          [[ "$REQUESTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$ARTIFACT_RUN" =~ ^[1-9][0-9]{0,19}$ ]]
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ARTIFACT_RUN" |
+            jq -e --arg sha "$REQUESTED_COMMIT" --arg repo "$GITHUB_REPOSITORY" \
+              '.conclusion == "success" and .head_branch == "main" and .head_sha == $sha and .head_repository.full_name == $repo'
+          # The release environment must already have an independent approval rule.
+          gh api "repos/$GITHUB_REPOSITORY/environments/symul-release" |
+            jq -e 'any(.protection_rules[]; .type == "required_reviewers" and .prevent_self_review == true and (.reviewers | length > 0))'
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: production-installer-candidate
+          path: approved-release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run }}
+      - name: Verify the signed approval, installer and exact expiring targets
+        env:
+          SYMUL_RELEASE_APPROVER_FINGERPRINT: ${{ vars.SYMUL_RELEASE_APPROVER_FINGERPRINT }}
+          SYMUL_RELEASE_APPROVER_KEY: ${{ vars.SYMUL_RELEASE_APPROVER_KEY }}
+        run: |
+          bash scripts/verify-installer-release-signatures.sh approved-release
+          python3 -BI scripts/verify-approved-installer-release.py --input approved-release \
+            --version "$REQUESTED_VERSION" --commit "$REQUESTED_COMMIT" --artifact-run "$ARTIFACT_RUN"
+
+  windows-signatures:
+    needs: verify
+    runs-on: windows-2025
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: production-installer-candidate
+          path: approved-release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run }}
+      - name: Verify the exact signed setup and app-local browser PE files
+        shell: pwsh
+        run: |
+          $manifest = Get-Content approved-release/release-approval.json -Raw | ConvertFrom-Json
+          $publisher = $manifest.windows_publisher_sha1
+          $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $sign = (Get-ChildItem $sdk -Filter signtool.exe -Recurse | Where-Object {
+            $_.Directory.Name -eq 'x64'
+          } | Sort-Object FullName -Descending | Select-Object -First 1).FullName
+          if (-not $sign) { throw 'Windows SDK SignTool missing' }
+          $out = Join-Path $env:RUNNER_TEMP 'verified-pe'
+          New-Item -ItemType Directory $out | Out-Null
+          $approved = @('SymulBrowser.exe', 'SymulBrowser.dll', 'chrome_elf.dll', 'symul-launcher.exe')
+          $bundleName = "symul-${env:REQUESTED_VERSION}-windows-x86_64-$($env:REQUESTED_COMMIT.Substring(0,12)).zip"
+          $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path 'approved-release' $bundleName))
+          try {
+            $runtime = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+            $total = 0L
+            foreach ($entry in $zip.Entries) {
+              if ($entry.FullName -notlike 'cef/*' -or $entry.FullName.EndsWith('/')) { continue }
+              $name = $entry.FullName
+              if ($name -notmatch '^cef/(?:[A-Za-z0-9_-][A-Za-z0-9_.-]*/)*[A-Za-z0-9_-][A-Za-z0-9_.-]*$' -or
+                  ($name.Split('/') | Where-Object { $_.EndsWith('.') -or $_ -match '^(CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])(\.|$)' }) -or
+                  -not $runtime.Add($name) -or $entry.Length -gt 1GB) { throw "Unsafe runtime member $name" }
+              $total += $entry.Length
+              if ($total -gt 3GB -or $runtime.Count -gt 512) { throw 'Runtime exceeds staging limits' }
+              $target = Join-Path $out $name
+              New-Item -ItemType Directory (Split-Path -Parent $target) -Force | Out-Null
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+            }
+            foreach ($name in $approved) {
+              $entries = @($zip.Entries | Where-Object FullName -ceq $name)
+              if ($entries.Count -ne 1 -or $entries[0].Length -gt 100MB) { throw "Invalid app-local asset $name" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entries[0], (Join-Path $out $name))
+            }
+          } finally { $zip.Dispose() }
+          $vendor = '3906F72B1D5FA45A6334A8590495FAEB93347E5B'
+          $catalog = Join-Path $out 'cef/catalog.cat'
+          $lib = Join-Path $out 'cef/Release/libcef.dll'
+          if ((Get-FileHash -LiteralPath $lib -Algorithm SHA256).Hash -cne
+              '8457733934681583A44C0AED0CCDAA71685919326EAE0E133AD773DAF3A5FFCF') {
+            throw 'Pinned CEF runtime SHA-256 mismatch'
+          }
+          foreach ($path in @($catalog, $lib)) {
+            & $sign verify /pa /all $path
+            $code = $LASTEXITCODE
+            $auth = Get-AuthenticodeSignature -LiteralPath $path
+            if ($code -or $auth.Status -ne 'Valid' -or $auth.SignerCertificate.Thumbprint -cne $vendor) {
+              throw "Pinned CEF vendor signature missing for $path"
+            }
+          }
+          foreach ($name in $runtime) {
+            if ($name -ieq 'cef/catalog.cat') { continue }
+            & $sign verify /pa /c $catalog (Join-Path $out $name)
+            if ($LASTEXITCODE) { throw "CEF catalog does not cover $name" }
+          }
+          $files = @($approved | ForEach-Object { Join-Path $out $_ }) + 'approved-release/Symul-Setup.exe'
+          foreach ($path in $files) {
+            $log = & $sign verify /pa /all /tw /v $path
+            if ($LASTEXITCODE -or ($log -join "`n") -notmatch "SHA1 hash:\s*$publisher\b") {
+              throw "Embedded publisher signature or timestamp missing for $path"
+            }
+            $auth = Get-AuthenticodeSignature -LiteralPath $path
+            if ($auth.Status -ne 'Valid' -or $auth.SignatureType -ne 'Authenticode' -or $auth.SignerCertificate.Thumbprint -cne $publisher) {
+              throw "Unexpected Windows publisher for $path"
+            }
+          }
+
+  publish:
+    needs: [verify, windows-signatures]
+    runs-on: ubuntu-22.04
+    environment: symul-release
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: production-installer-candidate
+          path: approved-release
+          github-token: ${{ github.token }}
+          run-id: ${{ inputs.artifact_run }}
+      - name: Recheck the approved bytes and stage only under the existing exact tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SYMUL_RELEASE_APPROVER_FINGERPRINT: ${{ vars.SYMUL_RELEASE_APPROVER_FINGERPRINT }}
+          SYMUL_RELEASE_APPROVER_KEY: ${{ vars.SYMUL_RELEASE_APPROVER_KEY }}
+        run: |
+          bash scripts/verify-installer-release-signatures.sh approved-release
+          python3 -BI scripts/verify-approved-installer-release.py --input approved-release \
+            --version "$REQUESTED_VERSION" --commit "$REQUESTED_COMMIT" --artifact-run "$ARTIFACT_RUN"
+          tag="v$REQUESTED_VERSION"
+          git fetch --no-tags origin "refs/tags/$tag"
+          [[ "$(git rev-parse 'FETCH_HEAD^{commit}')" == "$REQUESTED_COMMIT" ]]
+          gh release create "$tag" approved-release/* --verify-tag --draft --title "Symul $REQUESTED_VERSION" \
+            --notes "Approved installers and exact tested browser bundles."
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" > "$RUNNER_TEMP/remote-assets.json"
+          python3 -BI - approved-release "$RUNNER_TEMP/remote-assets.json" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          local = {}
+          for path in Path(sys.argv[1]).iterdir():
+              with path.open("rb") as stream:
+                  digest = hashlib.sha256()
+                  for block in iter(lambda: stream.read(1024 * 1024), b""):
+                      digest.update(block)
+                  local[path.name] = "sha256:" + digest.hexdigest()
+          remote = {asset["name"]: asset["digest"] for asset in json.loads(Path(sys.argv[2]).read_text())["assets"]}
+          if remote != local:
+              raise SystemExit("GitHub's draft asset hashes do not match the approved files")
+          PY
+          gh release edit "$tag" --draft=false
