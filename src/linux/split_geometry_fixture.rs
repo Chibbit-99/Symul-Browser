@@ -75,6 +75,7 @@ struct Primary {
     pointer: bool,
     pointer_recovery: bool,
     constraints: bool,
+    boundary: bool,
     attached: bool,
     closed: bool,
     verdict: Verdict,
@@ -91,6 +92,7 @@ struct Progress {
     pair: SplitPair<TabId>,
     identities: [(TabId, i32); 2],
     next: usize,
+    automatic_boundary: Option<usize>,
 }
 
 /// Supplied by the read-only Tabs seam in existing creation/deck order.
@@ -171,9 +173,10 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
             Some(value) if value == "recover-bounds" => (true, true),
             _ => return Err(input_error()),
         };
-        let constraints = match env::var_os("SYMUL_TEST_SPLIT_DECK_CONSTRAINTS") {
-            None => false,
-            Some(value) if value == "1" && !pointer => true,
+        let (constraints, boundary) = match env::var_os("SYMUL_TEST_SPLIT_DECK_CONSTRAINTS") {
+            None => (false, false),
+            Some(value) if value == "1" && !pointer => (true, false),
+            Some(value) if value == "boundary" && !pointer => (true, true),
             _ => return Err(input_error()),
         };
         phase.set(Phase::Primary(Primary {
@@ -181,6 +184,7 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
             pointer,
             pointer_recovery,
             constraints,
+            boundary,
             attached: false,
             closed: false,
             verdict: Verdict::Ready,
@@ -463,6 +467,7 @@ fn initial_progress(members: &DeckMembers, ids: [(TabId, i32); 2]) -> Option<Pro
         pair,
         identities: ids,
         next: 0,
+        automatic_boundary: None,
     })
 }
 
@@ -638,6 +643,62 @@ fn verified_apply_window(button: &Button) -> Option<Window> {
     Some(window)
 }
 
+/// Existing window callback is deliberately late; this test checks whether
+/// that exact owner can settle visibility without an Apply input. It cannot
+/// erase any child layout that Chromium already ran for the resize.
+pub(super) fn observe_boundary_resize(window: &Window, tabs: &Tabs) {
+    let Phase::Primary(phase) = PHASE.with(Cell::get) else {
+        return;
+    };
+    if !phase.boundary || phase.verdict != Verdict::Ready || window.is_active() == 0 {
+        return;
+    }
+    let Some(index) = PROGRESS.with(|progress| {
+        let progress = progress.borrow();
+        let state = progress.as_ref()?;
+        (matches!(state.next, 3..=5) && state.automatic_boundary != Some(state.next))
+            .then_some(state.next)
+    }) else {
+        return;
+    };
+    let Some(plan) = GATES.get(index).copied() else { return };
+    let Some(members) = tabs.split_fixture_members(window) else { return };
+    if members.deck.bounds().width != plan.width {
+        return;
+    }
+    let Some(mut state) = PROGRESS.with(|progress| progress.borrow_mut().take()) else {
+        return;
+    };
+    let result = (|| {
+        let before = split_deck_constraints::below_gate_layouts()?;
+        if identities(window, &members, phase.port)? != state.identities
+            || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+            || (index == 3 && before == 0)
+        {
+            return None;
+        }
+        apply_projection(&state, &members, plan)?;
+        if identities(window, &members, phase.port)? != state.identities
+            || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+            || members.deck.bounds().width != plan.width
+        {
+            return None;
+        }
+        Some(before)
+    })();
+    if let Some(before) = result {
+        state.automatic_boundary = Some(index);
+        eprintln!(
+            "Split boundary settled before Apply: width={} paired={} early below-gate layouts={before}.",
+            plan.width,
+            plan.panes.is_some(),
+        );
+    } else {
+        eprintln!("Split boundary native owner or projection rejected at {}.", plan.width);
+    }
+    PROGRESS.with(|progress| *progress.borrow_mut() = Some(state));
+}
+
 fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
     let window = verified_apply_window(button)?;
     window.layout();
@@ -671,7 +732,11 @@ fn gate(tabs: &Tabs, button: &Button, port: u16) -> Option<bool> {
             }
         },
     };
-    if state.identities != ids || PARENT_NOTIFICATIONS.with(Cell::get) != 0 {
+    let boundary = PHASE.with(|phase| matches!(phase.get(), Phase::Primary(p) if p.boundary));
+    if state.identities != ids
+        || PARENT_NOTIFICATIONS.with(Cell::get) != 0
+        || (boundary && matches!(index, 3..=5) && state.automatic_boundary != Some(index))
+    {
         return None;
     }
     apply_projection(&state, &members, plan)?;

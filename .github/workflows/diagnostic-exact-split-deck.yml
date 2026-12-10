@@ -36,9 +36,9 @@ jobs:
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
           sha256sum -- "$lib"
           result=0
-          for lane in legacy exact-deck; do
+          for lane in legacy exact-deck exact-deck-boundary; do
             args=()
-            if [[ "$lane" == exact-deck ]]; then args=(exact-deck); fi
+            if [[ "$lane" != legacy ]]; then args=("$lane"); fi
             status=0
             printf 'SPLIT_DECK diagnostic lane=%s\n' "$lane"
             xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-geometry-fixture.sh "$native" "$lib" "${args[@]}" || status=$?

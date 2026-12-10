@@ -419,6 +419,8 @@ wrap_window_delegate! {
                 #[cfg(test)]
                 split_pointer_fixture::note_bounds_changed(window);
                 self.tabs.window_resized(window);
+                #[cfg(test)]
+                split_geometry_fixture::observe_boundary_resize(window, &self.tabs);
             }
         }
 

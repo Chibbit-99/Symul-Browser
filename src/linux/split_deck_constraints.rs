@@ -218,6 +218,14 @@ pub(super) fn has_two_exact_samples() -> bool {
     })
 }
 
+pub(super) fn below_gate_layouts() -> Option<u32> {
+    ACTIVE.with(|active| {
+        let active = active.borrow();
+        let state = active.as_ref()?;
+        (state.exact && !state.wrong).then_some(state.below_gate)
+    })
+}
+
 pub(super) fn retire() -> bool {
     ACTIVE.with(|active| {
         let Some(s) = active.borrow_mut().take() else { return false };

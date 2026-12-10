@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isolated test binary with fixed synthetic views; no product split mode.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && ( "$3" == pointer || "$3" == exact-deck ) ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
+[[ ( $# == 2 || ( $# == 3 && ( "$3" == pointer || "$3" == exact-deck || "$3" == exact-deck-boundary ) ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
@@ -71,6 +71,7 @@ mode_env=()
 case "${3:-}" in
   pointer) mode_env=(SYMUL_TEST_SPLIT_POINTER=1) ;;
   exact-deck) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=1) ;;
+  exact-deck-boundary) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=boundary) ;;
   "") ;;
   *) exit 2 ;;
 esac
@@ -120,8 +121,27 @@ split_client_width() {
     *) return 1 ;;
   esac
 }
+gate_paint() {
+  local width="$1" left="$2" right="$3" sample="" prior="" stable=0
+  for _ in {1..40}; do
+    if sample="$(python3 "$probe" "$window" "$width" "$left" "$right" 2>"$scratch/paint.log")"; then
+      if [[ "$sample" == "$prior" ]]; then stable=$((stable + 1))
+      else stable=1; prior="$sample"; fi
+      if (( stable >= 3 )); then break; fi
+    else stable=0; fi
+    sleep 0.15
+  done
+  if (( stable < 3 )); then
+    cat "$scratch/paint.log" >&2
+    printf 'Synthetic split partition failed at %s pixels.\n' "$width" >&2
+    return 1
+  fi
+}
+fixture_lane="${3:-}"
+gate_index=0
 apply_gate() {
-  local width="$1" left="$2" right="$3" client measured="" edge="" sample="" prior="" stable=0
+  local width="$1" left="$2" right="$3" client measured="" edge="" marker="" paired=false
+  gate_index=$((gate_index + 1))
   client="$(split_client_width "$width")" || return 1
   [[ "$(xdotool getactivewindow)" == "$window" ]]
   xdotool windowsize "$window" "$client" 650
@@ -136,21 +156,21 @@ apply_gate() {
     sleep 0.15
   done
   [[ "$edge" =~ ^[0-9]+$ ]] || { cat "$scratch/paint.log" >&2; return 1; }
+  if [[ "${fixture_lane:-}" == exact-deck-boundary ]] && (( gate_index >= 4 && gate_index <= 6 )); then
+    if (( right > 0 )); then paired=true; fi
+    marker="Split boundary settled before Apply: width=$width paired=$paired early below-gate layouts="
+    for _ in {1..40}; do
+      if grep -Fq "$marker" "$scratch/browser.log"; then break; fi
+      sleep 0.15
+    done
+    grep -F "$marker" "$scratch/browser.log"
+    gate_paint "$width" "$left" "$right"
+    count_fixture_requests
+    printf 'Exact owner painted %spx before Apply; ledger unchanged.\n' "$width"
+  fi
   # This 30px fixture-only button is directly above the existing deck.
   xdotool mousemove --window "$window" "$((client / 2))" "$((edge - 15))" click 1
-  for _ in {1..40}; do
-    if sample="$(python3 "$probe" "$window" "$width" "$left" "$right" 2>"$scratch/paint.log")"; then
-      if [[ "$sample" == "$prior" ]]; then stable=$((stable + 1))
-      else stable=1; prior="$sample"; fi
-      if (( stable >= 3 )); then break; fi
-    else stable=0; fi
-    sleep 0.15
-  done
-  if (( stable < 3 )); then
-    cat "$scratch/paint.log" >&2
-    printf 'Synthetic split partition failed at %s pixels.\n' "$width" >&2
-    return 1
-  fi
+  gate_paint "$width" "$left" "$right"
   count_fixture_requests
   printf 'Verified synthetic native split color partition at %s pixels.\n' "$width"
 }
@@ -240,7 +260,7 @@ wait "$browser_pid"
 browser_pid=''
 [[ "$(grep -xcF 'Symul native split geometry verified after normal close.' "$scratch/browser.log")" == 1 ]]
 count_fixture_requests
-if [[ "${3:-}" == exact-deck ]]; then
+if [[ "$fixture_lane" == exact-deck || "$fixture_lane" == exact-deck-boundary ]]; then
   grep -Fx 'Split constraint calibration: preferences=[1000, 748] Box rect widths=[622, 8, 370]' "$scratch/browser.log"
   grep -E '^Split constraint experiment: wrong paired layouts=false, both visible below gate=[0-9]+; diagnostic only, no atomic runtime suspension claim\.$' "$scratch/browser.log"
   echo 'Single-writer diagnostic completed; not product split or resize ownership acceptance.'
