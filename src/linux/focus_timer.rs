@@ -23,6 +23,9 @@ pub(super) const MENU_WIDTH: i32 = 112;
 pub(super) const CLIENT_MIN: i32 = 432;
 // The existing 412px Ready row plus two 64px buttons and two 6px gaps.
 const PRESET_CLIENT_MIN: i32 = 560;
+// The 15-minute preset gets its own slot without displacing either existing preset.
+const ALL_PRESETS_CLIENT_MIN: i32 = 632;
+const PRESETS: [Preset; 3] = [Preset::ShortBreak, Preset::Focus15, Preset::DeepFocus];
 const MENU_BUTTON: i32 = 9020;
 const PANEL: i32 = 9021;
 const START: i32 = 9022;
@@ -32,6 +35,7 @@ const PAUSE: i32 = 9025;
 const RESUME: i32 = 9026;
 const SHORT_BREAK: i32 = 9027;
 const DEEP_FOCUS: i32 = 9028;
+const FOCUS_15: i32 = 9029;
 const STATUS_WIDTH: i32 = 188;
 const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
@@ -144,7 +148,7 @@ pub(super) struct FocusPanel {
     resume: LabelButton,
     stop: LabelButton,
     done: LabelButton,
-    presets: [LabelButton; 2],
+    presets: [LabelButton; PRESETS.len()],
     appearance: ChromeAppearance,
 }
 
@@ -233,6 +237,14 @@ impl FocusPanel {
                 SHORT_BREAK,
                 "5 min",
                 "Start a five-minute break",
+                64,
+            )?,
+            control(
+                &tabs,
+                Action::Preset(Preset::Focus15),
+                FOCUS_15,
+                "15 min",
+                "Start a 15-minute focus timer",
                 64,
             )?,
             control(
@@ -381,7 +393,8 @@ impl FocusPanel {
         let expected = match action {
             Action::Start => &self.start,
             Action::Preset(Preset::ShortBreak) => &self.presets[0],
-            Action::Preset(Preset::DeepFocus) => &self.presets[1],
+            Action::Preset(Preset::Focus15) => &self.presets[1],
+            Action::Preset(Preset::DeepFocus) => &self.presets[2],
             Action::Pause => &self.pause,
             Action::Resume => &self.resume,
             Action::Stop => &self.stop,
@@ -400,9 +413,9 @@ impl FocusPanel {
         }
         let presentation = self.presentation.get();
         let shown = self.shown.get();
-        if matches!(action, Action::Preset(_)) {
+        if let Action::Preset(preset) = action {
             let current = self.model.borrow().view();
-            if !self.presets_fit(window)
+            if !self.preset_fits(window, preset)
                 || self.start.is_enabled() == 0
                 || shown != Some(current.receipt)
                 || !matches!(current.state, State::Ready | State::Finished)
@@ -416,7 +429,7 @@ impl FocusPanel {
             if !owns_press()
                 || self.presentation.get() != presentation
                 || self.shown.get() != shown
-                || !self.presets_fit(window)
+                || !self.preset_fits(window, preset)
             {
                 return false;
             }
@@ -589,19 +602,42 @@ impl FocusPanel {
         false
     }
 
-    fn presets_fit(&self, window: &Window) -> bool {
-        window.client_area_bounds_in_screen().width >= PRESET_CLIENT_MIN
-            && self.panel.bounds().width >= PRESET_CLIENT_MIN
+    fn preset_width(&self, window: &Window) -> i32 {
+        window
+            .client_area_bounds_in_screen()
+            .width
+            .min(self.panel.bounds().width)
+    }
+
+    fn preset_fits(&self, window: &Window, preset: Preset) -> bool {
+        self.preset_width(window) >= preset_min_width(preset)
+    }
+
+    fn preset_visibility(&self, width: i32) -> [bool; PRESETS.len()] {
+        let ready = self.start.is_enabled() != 0;
+        PRESETS.map(|preset| ready && width >= preset_min_width(preset))
+    }
+
+    fn presets_match(&self, show: [bool; PRESETS.len()]) -> bool {
+        self.presets
+            .iter()
+            .zip(show)
+            .all(|(control, visible)| control.is_visible() == i32::from(visible))
     }
 
     fn sync_presets(&self, window: &Window) -> bool {
-        let show = self.start.is_enabled() != 0 && self.presets_fit(window);
-        if self.presets[0].is_visible() == i32::from(show) {
+        let show = self.preset_visibility(self.preset_width(window));
+        if self.presets_match(show) {
             return false;
         }
         let presentation = self.presentation.get();
         let shown = self.shown.get();
-        if !show && self.presets.iter().any(|control| control.has_focus() != 0) {
+        if self
+            .presets
+            .iter()
+            .zip(show)
+            .any(|(control, visible)| !visible && control.has_focus() != 0)
+        {
             self.focus_inert_status();
             if self.presentation.get() != presentation
                 || self.shown.get() != shown
@@ -612,19 +648,21 @@ impl FocusPanel {
                 return false;
             }
         }
-        for control in &self.presets {
-            if show {
+        for (control, visible) in self.presets.iter().zip(show) {
+            if control.is_visible() == i32::from(visible) {
+                continue;
+            }
+            if visible {
                 self.appearance.apply_tab(control, false);
             }
-            control.set_enabled(i32::from(show));
-            control.set_visible(i32::from(show));
+            control.set_enabled(i32::from(visible));
+            control.set_visible(i32::from(visible));
         }
         true
     }
 
     fn queue_preset_layout(&self, width: i32) {
-        let show = self.start.is_enabled() != 0 && width >= PRESET_CLIENT_MIN;
-        if self.panel.is_visible() == 0 || self.presets[0].is_visible() == i32::from(show) {
+        if self.panel.is_visible() == 0 || self.presets_match(self.preset_visibility(width)) {
             return;
         }
         let presentation = self.presentation.get();
@@ -699,6 +737,13 @@ impl FocusPanel {
         if self.can_update(tabs, &window) {
             self.arm();
         }
+    }
+}
+
+fn preset_min_width(preset: Preset) -> i32 {
+    match preset {
+        Preset::ShortBreak | Preset::DeepFocus => PRESET_CLIENT_MIN,
+        Preset::Focus15 => ALL_PRESETS_CLIENT_MIN,
     }
 }
 
@@ -951,6 +996,16 @@ mod tests {
             "24:59 paused"
         );
         assert_eq!(caption(State::Finished, false), "Focus timer: Finished");
+    }
+
+    #[test]
+    fn compact_wide_and_all_preset_fit_boundaries_are_distinct() {
+        let visible = |width| PRESETS.map(|preset| width >= preset_min_width(preset));
+        assert_eq!(visible(432), [false, false, false]);
+        assert_eq!(visible(559), [false, false, false]);
+        assert_eq!(visible(560), [true, false, true]);
+        assert_eq!(visible(631), [true, false, true]);
+        assert_eq!(visible(632), [true, true, true]);
     }
 
     #[test]
