@@ -230,7 +230,7 @@ open_home "$other" 500 && wait_for 8 title "$other" Start &&
   fail 'Second window inherited the current primary override.'
 
 phase='cancel, invalid Apply, and compact resize retire drafts'
-front "$first" && form "$first" && key "$first" End && fill "$first" '-not-applied' &&
+front "$first" && form "$first" && key "$first" End && fill "$first" 'unapplied' &&
   key "$first" Tab && key "$first" Tab && key "$first" Tab && key "$first" space &&
   wait_for 8 edge "$first" 1000 "$menu_edge" &&
   key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" ||
