@@ -1,0 +1,32 @@
+name: Installer publication gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact approved version
+        required: true
+        type: string
+      commit:
+        description: Full approved main commit
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-22.04
+    if: github.ref == 'refs/heads/main'
+    steps:
+      - name: Check the request and reject candidates without production evidence
+        env:
+          REQUESTED_VERSION: ${{ inputs.version }}
+          REQUESTED_COMMIT: ${{ inputs.commit }}
+          RUN_COMMIT: ${{ github.sha }}
+        run: |
+          [[ "$REQUESTED_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$REQUESTED_COMMIT" =~ ^[0-9a-f]{40}$ && "$REQUESTED_COMMIT" == "$RUN_COMMIT" ]]
+          echo "::error::Publication is gated on owner approval, independently verified signatures, complete notices and exact installed-platform receipts. Artifact-only installer candidates are ineligible."
+          exit 1

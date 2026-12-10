@@ -1,0 +1,133 @@
+name: Installer candidates
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/installer-*.yml'
+      - 'scripts/*linux*'
+      - 'scripts/*windows*'
+      - 'scripts/*release*'
+      - 'crates/symul-launcher/**'
+      - 'crates/symul-windows-client/**'
+      - 'src/linux.rs'
+      - 'src/linux/**'
+      - 'Cargo.*'
+  push:
+    paths:
+      - '.github/workflows/installer-*.yml'
+      - 'scripts/*linux*'
+      - 'scripts/*windows*'
+      - 'scripts/*release*'
+      - 'crates/symul-launcher/**'
+      - 'crates/symul-windows-client/**'
+      - 'src/linux.rs'
+      - 'src/linux/**'
+      - 'Cargo.*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Intake the pinned Linux CEF archive
+        run: |
+          curl --fail --show-error --silent --retry 3 --proto '=https' \
+            --output "$RUNNER_TEMP/cef.tar.bz2" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$RUNNER_TEMP/cef.tar.bz2" "$RUNNER_TEMP/cef"
+      - name: Build and stage exact installed browser and launcher assets
+        run: |
+          rustup toolchain install stable --profile minimal
+          export CEF_PATH="$RUNNER_TEMP/cef" SYMUL_BUILD_COMMIT="$(git rev-parse HEAD)"
+          cargo +stable build --locked --release --bin symul --features desktop
+          cargo +stable build --locked --release --manifest-path crates/symul-launcher/Cargo.toml --bin symul-launcher
+          python3 -BI scripts/stage-linux-user.py --binary "$PWD/target/release/symul" \
+            --launcher "$PWD/crates/symul-launcher/target/release/symul-launcher" \
+            --runtime "$CEF_PATH" --commit "$SYMUL_BUILD_COMMIT" --version 0.1.0-test \
+            --output "$RUNNER_TEMP/installer-assets"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-x64-installer-test
+          path: ${{ runner.temp }}/installer-assets/
+          if-no-files-found: error
+          compression-level: 0
+
+  linux-installed:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    runs-on: ${{ matrix.runner }}
+    needs: linux-build
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-x64-installer-test
+          path: ${{ runner.temp }}/installer-assets
+      - name: Provision standard desktop and fixture libraries on the disposable runner
+        run: |
+          cat /etc/os-release
+          uname -sr
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libgbm1 libgtk-3-dev libnss3 libxss1 xauth xdotool x11-utils xvfb
+      - name: Verify, install, browse, reopen and uninstall as an ordinary user
+        run: |
+          assets="$RUNNER_TEMP/installer-assets"
+          (cd "$assets" && sha256sum --strict --check SHA256SUMS)
+          chmod u+x "$assets/install.sh"
+          xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            python3 -BI scripts/test-linux-user-install.py --assets "$assets" --commit "$(git rev-parse HEAD)"
+
+  windows-client:
+    runs-on: windows-2025
+    timeout-minutes: 17
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the guarded x64 browser client and build the x64 launcher
+        shell: pwsh
+        run: |
+          cargo check --locked --target x86_64-pc-windows-msvc --features typecheck --manifest-path crates/symul-windows-client/Cargo.toml
+          if ($LASTEXITCODE) { throw 'Windows client typecheck failed' }
+          cargo build --locked --release --target x86_64-pc-windows-msvc --manifest-path crates/symul-launcher/Cargo.toml --bin symul-launcher
+          if ($LASTEXITCODE) { throw 'Windows launcher build failed' }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-x64-launcher-compile-only
+          path: crates/symul-launcher/target/x86_64-pc-windows-msvc/release/symul-launcher.exe
+          if-no-files-found: error
+
+  release-dry-run:
+    runs-on: ubuntu-22.04
+    needs: linux-build
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-x64-installer-test
+          path: ${{ runner.temp }}/installer-assets
+      - name: Assemble the checksummed staging inventory
+        run: |
+          python3 -BI scripts/stage-installer-release.py --input "$RUNNER_TEMP/installer-assets" \
+            --output "$RUNNER_TEMP/dry-run" --commit "$(git rev-parse HEAD)" --version 0.1.0-test
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: installer-release-dry-run
+          path: ${{ runner.temp }}/dry-run/
+          if-no-files-found: error
+          compression-level: 0

@@ -1,0 +1,8 @@
+{
+  "appid": "{0aaf1e30-9c3c-413a-9bb8-d98edf8fa78f}",
+  "vmin": "158.0.6",
+  "vmax": "158.0.6",
+  "abi_hash": "289b33a8be8a12a3",
+  "bundled_cef_path": "cef",
+  "install_path": "cef-state"
+}

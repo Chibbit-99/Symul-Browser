@@ -1,0 +1,21 @@
+[package]
+name = "symul-windows-client"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+
+[features]
+typecheck = ["cef/dox"]
+
+[target.x86_64-pc-windows-msvc.dependencies]
+cef = { version = "=158.0.0", default-features = false, features = ["sandbox"] }
+cef-dll-sys = "=158.0.0"
+symul = { path = "../..", default-features = false }
+symul-chrome = { path = "../symul-chrome" }
+tempfile = "=3.27.0"
+
+[build-dependencies]
+cc = "1.1"
