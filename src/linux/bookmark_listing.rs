@@ -24,6 +24,9 @@ const SUMMARY_CLIENT_MIN: i32 = 480;
 // Allow the compact toolbar, all stock menu rows, About, our trigger and a
 // small layout margin even when the user shrinks the client to 300px.
 const RESERVED_HEIGHT: i32 = 256;
+const FOLDER_CLIENT_WIDTH: i32 = 960;
+const FOLDER_CLIENT_HEIGHT: i32 = 660;
+const FOLDER_CONTROL_HEIGHT: i32 = 26;
 
 fn title_slots(height: i32) -> usize {
     ((height.saturating_sub(RESERVED_HEIGHT) / LINE_HEIGHT).saturating_sub(1))
@@ -140,6 +143,12 @@ impl PageControls {
 }
 
 #[derive(Clone)]
+struct FolderControl {
+    button: LabelButton,
+    ordinal: Option<usize>,
+}
+
+#[derive(Clone)]
 pub(super) struct BookmarkListing(Rc<Listing>);
 
 impl std::ops::Deref for BookmarkListing {
@@ -163,6 +172,9 @@ pub(super) struct Listing {
     query: RefCell<TitleQuery>,
     clearing_search: Cell<bool>,
     page: Cell<Page>,
+    folder: Cell<Option<usize>>,
+    folder_control: RefCell<Option<FolderControl>>,
+    appearance: Cell<Option<ChromeAppearance>>,
 }
 
 impl BookmarkListing {
@@ -220,6 +232,9 @@ impl BookmarkListing {
             query: RefCell::default(),
             clearing_search: Cell::default(),
             page: Cell::new(Page::default()),
+            folder: Cell::default(),
+            folder_control: RefCell::default(),
+            appearance: Cell::default(),
         });
         listing.set_expanded_name(false);
         Some(Self(listing))
@@ -359,7 +374,7 @@ impl Listing {
         let bounds = window.client_area_bounds_in_screen();
         Page::for_view(
             bounds.width,
-            bounds.height,
+            bounds.height.saturating_sub(self.folder_height()),
             titles,
             anchor,
             can_page,
@@ -403,7 +418,140 @@ impl Listing {
             })
     }
 
-    fn search_eligible(window: &Window, preview: &BookmarkPreview) -> bool {
+    fn folder_eligible(window: &Window, preview: &BookmarkPreview) -> bool {
+        let bounds = window.client_area_bounds_in_screen();
+        bounds.width >= FOLDER_CLIENT_WIDTH
+            && bounds.height >= FOLDER_CLIENT_HEIGHT
+            && matches!(preview, BookmarkPreview::Ready(sample) if !sample.folders().is_empty())
+    }
+
+    fn folder_height(&self) -> i32 {
+        if self.folder_control.borrow().is_some() {
+            FOLDER_CONTROL_HEIGHT
+        } else {
+            0
+        }
+    }
+
+    fn retire_folder_control(&self, restore_focus: bool) {
+        let control = self.folder_control.replace(None);
+        if let Some(control) = control.filter(|control| control.button.is_valid() != 0) {
+            if restore_focus && control.button.has_focus() != 0 && self.button.is_drawn() != 0 {
+                self.button.request_focus();
+            }
+            control.button.set_enabled(0);
+            control.button.set_visible(0);
+            if control
+                .button
+                .parent_view()
+                .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
+            {
+                self.details.remove_child_view(Some(&mut View::from(&control.button)));
+            }
+        }
+    }
+
+    fn sync_folders(self: &Rc<Self>, window: &Window, preview: &BookmarkPreview) {
+        if !Self::folder_eligible(window, preview) {
+            self.retire_folder_control(true);
+            if self.folder.replace(None).is_some() {
+                self.retire_search(true);
+                self.page.set(Page::default());
+            }
+            return;
+        }
+        let BookmarkPreview::Ready(sample) = preview else {
+            return;
+        };
+        let ordinal = self.folder.get();
+        if self
+            .folder_control
+            .borrow()
+            .as_ref()
+            .is_some_and(|control| control.ordinal == ordinal)
+        {
+            return;
+        }
+        self.retire_folder_control(false);
+        let caption = match ordinal {
+            None => "Browse folders",
+            Some(index) if index + 1 < sample.folders().len() => "Next folder",
+            Some(_) => "All titles",
+        };
+        let label = CefString::from(caption);
+        let mut delegate = BookmarkFolderButton::new(Rc::downgrade(self));
+        let Some(button) = label_button_create(Some(&mut delegate), Some(&label)) else {
+            if self.folder.replace(None).is_some() {
+                self.retire_search(true);
+                self.page.set(Page::default());
+            }
+            return;
+        };
+        button.set_focusable(1);
+        button.set_accessible_name(Some(&label));
+        if let Some(appearance) = self.appearance.get() {
+            appearance.apply_tab(&button, false);
+        }
+        self.folder_control.replace(Some(FolderControl {
+            button: button.clone(),
+            ordinal,
+        }));
+        self.details.add_child_view_at(Some(&mut View::from(&button)), 1);
+    }
+
+    fn select_folder(self: &Rc<Self>, source: &Button) -> Option<()> {
+        let (tabs, window) = self.tabs.upgrade().zip(source.window())?;
+        let preview = tabs.bookmark_preview(&window)?;
+        let BookmarkPreview::Ready(sample) = preview else {
+            return None;
+        };
+        let control = self.folder_control.try_borrow().ok()?.clone()?;
+        if !self.preview_is_current(&window, preview)
+            || !Self::folder_eligible(&window, preview)
+            || self.details.is_drawn() == 0
+            || source.is_valid() == 0
+            || source.is_attached() == 0
+            || source.is_drawn() == 0
+            || source.is_enabled() == 0
+            || control.ordinal != self.folder.get()
+            || control.button.is_same(Some(&mut View::from(source))) == 0
+            || !source
+                .parent_view()
+                .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
+            || !view_inside_client(&window, &View::from(source))
+        {
+            return None;
+        }
+        let restore_focus = source.has_focus() != 0;
+        self.folder.set(match control.ordinal {
+            None => Some(0),
+            Some(index) if index + 1 < sample.folders().len() => Some(index + 1),
+            Some(_) => None,
+        });
+        self.retire_search(false);
+        self.page.set(Page::default());
+        self.present(&window, preview);
+        if !self.preview_is_current(&window, preview) {
+            return None;
+        }
+        if let Some(appearance) = self.appearance.get() {
+            self.paint(appearance);
+        }
+        window.layout();
+        if !self.preview_is_current(&window, preview) {
+            self.collapse();
+            return None;
+        }
+        if restore_focus {
+            let new_control = self.folder_control.borrow().clone();
+            if let Some(control) = new_control.filter(|c| c.button.is_drawn() != 0) {
+                control.button.request_focus();
+            }
+        }
+        Some(())
+    }
+
+    fn search_eligible(&self, window: &Window, preview: &BookmarkPreview) -> bool {
         let BookmarkPreview::Ready(sample) = preview else {
             return false;
         };
@@ -412,8 +560,11 @@ impl Listing {
         let bounds = window.client_area_bounds_in_screen();
         search_fits(
             bounds.width,
-            bounds.height,
-            sample.titles().len(),
+            bounds.height.saturating_sub(self.folder_height()),
+            self.folder
+                .get()
+                .and_then(|index| sample.folders().get(index))
+                .map_or(sample.titles().len(), |folder| folder.titles().len()),
             sample.launch_export_size().is_some(),
         )
     }
@@ -437,7 +588,7 @@ impl Listing {
                 .parent_view()
                 .is_some_and(|mut parent| self.details.is_same(Some(&mut parent)) != 0)
             && view_inside_client(window, &View::from(field))
-            && Self::search_eligible(window, preview)
+            && self.search_eligible(window, preview)
             && self.preview_is_current(window, preview)
     }
 
@@ -486,7 +637,7 @@ impl Listing {
     }
 
     fn sync_search(self: &Rc<Self>, window: &Window, preview: &BookmarkPreview) {
-        if !Self::search_eligible(window, preview) {
+        if !self.search_eligible(window, preview) {
             self.retire_search(true);
             return;
         }
@@ -531,13 +682,14 @@ impl Listing {
     }
 
     fn present(self: &Rc<Self>, window: &Window, preview: &BookmarkPreview) {
+        self.sync_folders(window, preview);
         self.sync_search(window, preview);
         if !self.preview_is_current(window, preview) {
             self.collapse();
             return;
         }
         let query = self.query.borrow().clone();
-        let titles = matching_titles(preview, &query);
+        let titles = folder_titles(preview, self.folder.get(), &query);
         let mut page = self.layout_page(window, preview, self.page.get().first, true, titles.len());
         if page.paged {
             let needs_controls = self.controls.borrow().is_none();
@@ -573,41 +725,70 @@ impl Listing {
         titles: &[&str],
     ) {
         self.page.set(page);
-        let status = match (preview, query) {
-            (BookmarkPreview::Ready(_), TitleQuery::Rejected) => "Search not accepted".to_owned(),
-            (BookmarkPreview::Ready(sample), TitleQuery::Literal(_)) => {
-                let count = titles.len();
-                let sampled = sample.titles().len();
-                if page.paged {
-                    format!(
-                        "Title matches: {count} / {sampled} sampled · {}/{}",
-                        page.first / page.slots + 1,
-                        count.div_ceil(page.slots)
-                    )
-                } else {
-                    format!("Title matches: {count} / {sampled} sampled")
+        let selected = match preview {
+            BookmarkPreview::Ready(sample) => self.folder.get().and_then(|index| {
+                sample
+                    .folders()
+                    .get(index)
+                    .map(|folder| (index, sample, folder))
+            }),
+            BookmarkPreview::Unavailable => None,
+        };
+        let status = if let Some((index, sample, folder)) = selected {
+            let sampled = sample.folders().len();
+            let prefix = if sampled < sample.total_folders() {
+                format!("Folder {} of {sampled} sampled", index + 1)
+            } else {
+                format!("Folder {} of {sampled}", index + 1)
+            };
+            match query {
+                TitleQuery::Rejected => format!("{prefix}: search not accepted"),
+                TitleQuery::Literal(_) => format!("{prefix}: {} title matches", titles.len()),
+                TitleQuery::All => {
+                    let count = folder.total();
+                    let noun = if count == 1 { "link" } else { "links" };
+                    format!("{prefix}: {} · {count} {noun}", folder.name())
                 }
             }
-            (BookmarkPreview::Unavailable, _) => "Bookmark preview unavailable".to_owned(),
-            (BookmarkPreview::Ready(sample), _) if sample.total() == 0 => {
-                "No bookmarks in preview".to_owned()
-            }
-            (BookmarkPreview::Ready(sample), _) if page.paged => {
-                let total = sample.total();
-                let sampled = sample.titles().len().min(total);
-                let name = if sampled < total {
-                    "Title sample"
-                } else {
-                    "Titles"
-                };
-                format!(
-                    "{name}: {} to {} of {sampled}",
-                    page.first + 1,
-                    page.first + page.shown
-                )
-            }
-            (BookmarkPreview::Ready(sample), _) => {
-                format!("Bookmarks: {} · Shown: {}", sample.total(), page.shown)
+        } else {
+            match (preview, query) {
+                (BookmarkPreview::Ready(_), TitleQuery::Rejected) => {
+                    "Search not accepted".to_owned()
+                }
+                (BookmarkPreview::Ready(sample), TitleQuery::Literal(_)) => {
+                    let count = titles.len();
+                    let sampled = sample.titles().len();
+                    if page.paged {
+                        format!(
+                            "Title matches: {count} / {sampled} sampled · {}/{}",
+                            page.first / page.slots + 1,
+                            count.div_ceil(page.slots)
+                        )
+                    } else {
+                        format!("Title matches: {count} / {sampled} sampled")
+                    }
+                }
+                (BookmarkPreview::Unavailable, _) => "Bookmark preview unavailable".to_owned(),
+                (BookmarkPreview::Ready(sample), _) if sample.total() == 0 => {
+                    "No bookmarks in preview".to_owned()
+                }
+                (BookmarkPreview::Ready(sample), _) if page.paged => {
+                    let total = sample.total();
+                    let sampled = sample.titles().len().min(total);
+                    let name = if sampled < total {
+                        "Title sample"
+                    } else {
+                        "Titles"
+                    };
+                    format!(
+                        "{name}: {} to {} of {sampled}",
+                        page.first + 1,
+                        page.first + page.shown
+                    )
+                }
+                (BookmarkPreview::Ready(sample), _) => {
+                    format!("Bookmarks: {} · Shown: {}", sample.total(), page.shown)
+                }
             }
         };
         set_line(&self.status, Some(&status));
@@ -691,7 +872,7 @@ impl Listing {
         }
         let preview = tabs.bookmark_preview(&window)?;
         let query = self.query.borrow().clone();
-        let titles = matching_titles(preview, &query);
+        let titles = folder_titles(preview, self.folder.get(), &query);
         let page = self.page.get();
         if self.layout_page(&window, preview, page.first, true, titles.len()) != page {
             return None;
@@ -721,6 +902,8 @@ impl Listing {
 
     fn collapse(&self) {
         self.details.set_visible(0);
+        self.retire_folder_control(false);
+        self.folder.set(None);
         self.retire_search(false);
         self.retire_controls(false);
         self.page.set(Page::default());
@@ -743,6 +926,11 @@ impl Listing {
     }
 
     pub(super) fn paint(&self, appearance: ChromeAppearance) {
+        self.appearance.set(Some(appearance));
+        let folder_control = self.folder_control.borrow().clone();
+        if let Some(control) = folder_control {
+            appearance.apply_tab(&control.button, false);
+        }
         appearance.apply_tab_strip(&self.row);
         appearance.apply_tab_strip(&self.details);
         appearance.apply_tab(&self.button, self.details.is_visible() != 0);
@@ -773,6 +961,27 @@ fn view_inside_client(window: &Window, view: &View) -> bool {
         && bounds.y >= client.y
         && bounds.x.saturating_add(bounds.width) <= client.x.saturating_add(client.width)
         && bounds.y.saturating_add(bounds.height) <= client.y.saturating_add(client.height)
+}
+
+fn folder_titles<'a>(
+    preview: &'a BookmarkPreview,
+    ordinal: Option<usize>,
+    query: &TitleQuery,
+) -> Vec<&'a str> {
+    let Some(ordinal) = ordinal else {
+        return matching_titles(preview, query);
+    };
+    let BookmarkPreview::Ready(sample) = preview else {
+        return Vec::new();
+    };
+    sample.folders().get(ordinal).map_or_else(Vec::new, |folder| {
+        folder
+            .titles()
+            .iter()
+            .filter(|title| query.matches(title))
+            .map(String::as_str)
+            .collect()
+    })
 }
 
 fn matching_titles<'a>(preview: &'a BookmarkPreview, query: &TitleQuery) -> Vec<&'a str> {
@@ -863,6 +1072,45 @@ wrap_button_delegate! {
         fn on_button_pressed(&self, button: Option<&mut Button>) {
             let (Some(listing), Some(button)) = (self.listing.upgrade(), button) else { return };
             let _ = listing.step(button, self.forward);
+        }
+    }
+}
+
+wrap_task! {
+    struct SelectBookmarkFolder {
+        listing: Weak<Listing>,
+        source: Button,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(listing) = self.listing.upgrade() {
+                let _ = listing.select_folder(&self.source);
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct BookmarkFolderButton {
+        listing: Weak<Listing>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: 164, height: FOLDER_CONTROL_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let Some(button) = button else { return };
+            if currently_on(ThreadId::UI) == 0 {
+                return;
+            }
+            // Finish CEF's native button dispatch before replacing its view.
+            let mut task = SelectBookmarkFolder::new(self.listing.clone(), button.clone());
+            let _ = post_task(ThreadId::UI, Some(&mut task));
         }
     }
 }
