@@ -1,0 +1,124 @@
+name: Shared launcher fixtures
+
+on:
+  push:
+    paths:
+      - 'crates/symul-launcher/**'
+      - '.github/workflows/launcher-fixture.yml'
+  pull_request:
+    paths:
+      - 'crates/symul-launcher/**'
+      - '.github/workflows/launcher-fixture.yml'
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    working-directory: crates/symul-launcher
+
+jobs:
+  linux:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build fixture
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable test --locked --test launcher --no-run --message-format=json > "$RUNNER_TEMP/launcher.json"
+      - name: Exercise A/B and rollback offline as an ordinary user
+        run: |
+          test_exe=$(jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' "$RUNNER_TEMP/launcher.json")
+          # Runner provisioning creates the network namespace and drops to the runner UID before executing tests.
+          sudo unshare --net --setgid "$(id -g)" --setuid "$(id -u)" -- "$test_exe" --nocapture
+      - name: Install fixture test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libglib2.0-bin strace xauth xvfb
+      - name: Inject a selection directory sync error after activation
+        run: cargo +stable test --locked --test launcher selection_directory_sync_failure -- --ignored --nocapture
+      - name: Open the Linux desktop entry on a disposable display
+        run: |
+          xvfb-run -a -s '-screen 0 1280x900x24 -nolisten tcp' cargo +stable test --locked --test launcher desktop_entry -- --ignored --nocapture
+
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Build fixtures and check their embedded manifests
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          $build = cargo +stable test --locked --target x86_64-pc-windows-msvc --test launcher --no-run --message-format=json
+          if ($LASTEXITCODE) { throw "Cargo failed: $LASTEXITCODE" }
+          $test = $build | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object { $_.reason -eq 'compiler-artifact' -and $_.target.kind -contains 'test' }
+          if (@($test).Count -ne 1) { throw 'Expected one test executable' }
+          $stage = Join-Path $env:PUBLIC ("SymulLauncherCI-" + [Guid]::NewGuid())
+          New-Item -ItemType Directory $stage | Out-Null
+          "SYMUL_TEST_STAGE=$stage" >> $env:GITHUB_ENV
+          Copy-Item -LiteralPath $test.executable -Destination (Join-Path $stage 'fixture-tests.exe')
+          $sdkBins = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
+          $mt = Get-ChildItem $sdkBins -Filter mt.exe -Recurse |
+            Where-Object { $_.Directory.Name -eq 'x64' } | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $mt) { throw 'Windows SDK mt.exe unavailable' }
+          foreach ($exe in @('symul-launcher.exe', 'symul-dummy.exe')) {
+            $binary = Join-Path 'target/x86_64-pc-windows-msvc/debug' $exe
+            $manifest = Join-Path $env:RUNNER_TEMP "$exe.manifest"
+            & $mt.FullName "-inputresource:$binary;#1" "-out:$manifest"
+            if ($LASTEXITCODE) { throw "Manifest extraction failed for $exe" }
+            $levels = ([xml](Get-Content -LiteralPath $manifest -Raw)).SelectNodes("//*[local-name()='requestedExecutionLevel']")
+            if ($levels.Count -ne 1 -or $levels[0].level -cne 'asInvoker' -or $levels[0].uiAccess -cne 'false') {
+              throw "Invalid execution level in $exe"
+            }
+            Write-Output "$exe embeds asInvoker, uiAccess=false"
+            Copy-Item -LiteralPath $binary -Destination $stage
+          }
+
+      - name: Exercise A/B and rollback with a disposable standard account
+        shell: pwsh
+        run: |
+          $stage = $env:SYMUL_TEST_STAGE
+          $username = 'symul' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+          $password = ConvertTo-SecureString ([Guid]::NewGuid().ToString('N') + '!s8mL') -AsPlainText -Force
+          $account = New-LocalUser -Name $username -Password $password
+          try {
+            $users = Get-LocalGroup -SID 'S-1-5-32-545'
+            if ($account.SID -notin (Get-LocalGroupMember -Group $users).SID) {
+              Add-LocalGroupMember -Group $users -Member $account
+            }
+            $credential = [pscredential]::new("$env:COMPUTERNAME\$username", $password)
+            $results = Join-Path $stage 'results'
+            New-Item -ItemType Directory $results | Out-Null
+            & icacls.exe $results /grant "${username}:(OI)(CI)M"
+            if ($LASTEXITCODE) { throw 'Could not set the results ACL' }
+            $script = @'
+          $ErrorActionPreference = 'Stop'
+          $env:SYMUL_TEST_BIN_DIR = (Get-Location).Path
+          $env:TEMP = (New-Item -ItemType Directory 'results\scratch').FullName
+          $env:TMP = $env:TEMP
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          Set-Content 'results\sid' $identity.User.Value
+          $enableLUA = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+          "Account $($identity.Name), EnableLUA=$enableLUA" | Set-Content 'results\account'
+          $tests = Start-Process '.\fixture-tests.exe' -ArgumentList '--nocapture' -RedirectStandardOutput 'results\tests' -RedirectStandardError 'results\stderr' -Wait -PassThru
+          Set-Content 'results\exit' $tests.ExitCode
+          '@
+            $script | Set-Content -LiteralPath (Join-Path $stage 'test.ps1')
+            $arguments = '-NoProfile -NonInteractive -Command "& ([scriptblock]::Create([IO.File]::ReadAllText(''.\test.ps1'')))"'
+            $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $stage -ArgumentList $arguments -PassThru
+            if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Fixture run timed out' }
+            Get-Content "$results\account"
+            if ((Get-Content "$results\sid") -ne $account.SID.Value) { throw 'Tests ran under the wrong Windows identity' }
+            Get-Content "$results\tests"
+            Get-Content "$results\stderr"
+            if ((Get-Content "$results\exit") -ne '0') { throw 'Standard-account fixture failed' }
+          } finally {
+            Remove-LocalUser -Name $username
+            Remove-Item -LiteralPath $stage -Recurse -Force
+          }

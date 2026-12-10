@@ -2,7 +2,7 @@ use std::num::NonZeroU64;
 
 use symul_chrome::{
     Chrome, FocusRequest, TabId,
-    work_tab_set::{LiveTabs, WorkTabs},
+    work_tab_set::{LiveTabs, WorkSetSlot, WorkSets, WorkTabs},
 };
 
 fn number(value: u64) -> NonZeroU64 {
@@ -156,4 +156,69 @@ fn admission_rejects_ambiguous_or_unbounded_live_inputs() {
     assert!(LiveTabs::new(owner, generation, a, &[a, b, a]).is_none());
     assert!(LiveTabs::new(owner, generation, a, &ids).is_none());
     assert!(LiveTabs::new(owner, generation, a, &ids[..6]).is_some());
+}
+
+#[test]
+fn two_sets_keep_selection_names_and_live_membership_independent() {
+    let mut chrome = Chrome::default();
+    let a = chrome.open_tab("A").unwrap();
+    let b = chrome.open_tab("B").unwrap();
+    let order = [a, b];
+    let mut work = WorkSets::new(number(1));
+    let active_a = live(1, 1, a, &order);
+    let initial = work.observe(active_a).unwrap();
+    assert!(work.current_label().is_none());
+    assert!(work.set_active_member(&initial, active_a, true));
+    let named = work.observe(active_a).unwrap();
+    assert!(work.rename(&named, active_a, Some("Research".into())));
+    let before_create = work.observe(active_a).unwrap();
+    assert!(work.create_second(&before_create, active_a));
+    assert_eq!(work.current_label(), Some("Research"));
+    assert_eq!(work.observe(active_a).unwrap().rows(), &[a]);
+    assert!(!work.switch(&before_create, active_a, WorkSetSlot::Second));
+    let first = work.observe(active_a).unwrap();
+    assert!(!work.create_second(&first, active_a));
+    assert!(work.switch(&first, active_a, WorkSetSlot::Second));
+    assert_eq!(work.current_label(), Some("Second set"));
+    assert!(work.observe(active_a).unwrap().rows().is_empty());
+    assert!(!work.set_active_member(&first, active_a, false));
+    assert_eq!(work.chosen_member(&first, active_a, a), None);
+
+    let active_b = live(1, 2, b, &order);
+    let second = work.observe(active_b).unwrap();
+    assert!(!work.can_rename(&second, active_b, Some("research")));
+    assert!(!work.can_rename(&second, active_b, Some("name/path")));
+    assert!(work.rename(&second, active_b, Some("Writing".into())));
+    let writing = work.observe(active_b).unwrap();
+    assert!(work.set_active_member(&writing, active_b, true));
+    let writing = work.observe(active_b).unwrap();
+    assert_eq!(writing.rows(), &[b]);
+    assert_eq!(work.chosen_member(&writing, active_b, b), Some(b));
+    assert!(work.switch(&writing, active_b, WorkSetSlot::First));
+    assert_eq!(work.current_label(), Some("Research"));
+    assert_eq!(work.other(), Some((WorkSetSlot::Second, "Writing")));
+    assert_eq!(work.observe(active_b).unwrap().rows(), &[a]);
+    assert!(!work.rename(&writing, active_b, Some("Stale".into())));
+    assert_eq!(chrome.view(u32::MAX).active, Some(b));
+}
+
+#[test]
+fn second_set_receipts_are_window_local_and_default_names_do_not_collide() {
+    let mut chrome = Chrome::default();
+    let a = chrome.open_tab("A").unwrap();
+    let order = [a];
+    let local = live(1, 1, a, &order);
+    let other = live(2, 1, a, &order);
+    let mut work = WorkSets::new(number(1));
+    let shown = work.observe(local).unwrap();
+    assert!(!work.create_second(&shown, other));
+    assert!(work.rename(&shown, local, Some("Second Set".into())));
+    let shown = work.observe(local).unwrap();
+    assert!(work.create_second(&shown, local));
+    assert_eq!(work.other(), Some((WorkSetSlot::Second, "Other set")));
+    let shown = work.observe(local).unwrap();
+    assert!(!work.switch(&shown, other, WorkSetSlot::Second));
+    assert!(work.switch(&shown, local, WorkSetSlot::Second));
+    assert!(work.observe(other).is_none());
+    assert!(WorkSets::new(number(2)).other().is_none());
 }
