@@ -50,6 +50,7 @@ cleanup() {
     printf 'Folder rename fixture stopped: stage=%s\n' "$phase" >&2
     [[ ! -r "$scratch/requests" ]] || cat "$scratch/requests" >&2
     [[ ! -r "$scratch/move-paint.log" ]] || cat "$scratch/move-paint.log" >&2
+    [[ ! -r "$scratch/move-diagnostic.log" ]] || cat "$scratch/move-diagnostic.log" >&2
   fi
   rm -rf -- "$scratch"
   exit "$status"
@@ -428,8 +429,24 @@ def words(rect):
 try:
     assert frame.bounds(win) == (width, 620, 24), "wrong owned move fixture geometry"
     green = 0x1d7358
-    assert edge(frame.capture(win, width, 4, 0, 8, 270),
-                frame.capture(win, width, width-12, 0, 8, 270), green) == base+146
+    actual_edge = edge(frame.capture(win, width, 4, 0, 8, 270),
+                       frame.capture(win, width, width-12, 0, 8, 270), green)
+    if mode == "diagnose":
+        print(f"owned 456px move diagnostic: expected page start {base+146}, actual {actual_edge}")
+        for label, rect in (
+                ("entire action row", (8, base+6+4*28, width-16, 23)),
+                ("move action crop", (318, base+6+4*28, 126, 23)),
+                ("status", (8, base+6+2*28, 250, 23))):
+            observed, point = words(rect)
+            print(f"{label}: {observed[:96]!r}, complete box center {point}", flush=True)
+        # Bounded contrast counts in the native action region distinguish
+        # an empty house slot from a control whose caption was missed.
+        row = frame.capture(win, width, 312, base+118, 132, 23)
+        for start in range(0, 132, 22):
+            ink = sum((p & 255) < 128 for scan in row for p in scan[start:start+22])
+            print(f"action band x={312+start}..{334+start}: dark samples={ink}")
+        raise SystemExit(0)
+    assert actual_edge == base+146
     for x in (4, width//2-4, width-12):
         assert all(value == green for row in frame.capture(win, width, x, 608, 8, 8) for value in row)
     if mode == "pointer":
@@ -491,10 +508,35 @@ release_move() {
   is_focused "$first" && xdo mouseup 1 &&
     wide_probe "$first" 456 pointer "$held_x" "$held_y" 0
 }
-phase='real wide review and Escape leave existing folder membership and no network'
-xdo windowsize "$first" 456 620 && review_move && press "$first" Escape &&
-  wait_until 8 move_hit movelink && wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
-  requests_are "$baseline" || fail 'Escape did not retire just the move review.'
+move_failure() {
+  local report
+  if report=$(wide_probe "$first" 456 diagnose); then
+    printf '%s\n' "$report" >>"$scratch/move-diagnostic.log"
+  else
+    printf '%s\n' 'Could not capture additional paint for the owned 456px primary.' \
+      >>"$scratch/move-diagnostic.log"
+  fi
+  fail "$*"
+}
+phase='wide setup: exact 456px named link was saved before attempting review'
+xdo windowsize "$first" 456 620 &&
+  wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  wait_until 8 wide_probe "$first" 456 status linknamesaved &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || move_failure 'The exact named source did not settle at 456px.'
+phase='wide setup: locate the ordinary Move link before any preview or Escape input'
+wait_until 8 move_hit movelink || move_failure 'The initial Move link control was not witnessed.'
+phase='pointer arms exact move without changing source folder or ledger'
+wide_click "$move_x" "$move_y" && wait_until 8 move_hit applymove &&
+  wait_until 8 wide_probe "$first" 456 status movetounfiled &&
+  wait_until 8 wide_probe "$first" 456 heading folderedlinks && requests_are "$baseline" ||
+  move_failure 'The explicit pointer did not produce the complete review.'
+phase='press Escape in the exact owned armed review'
+press "$first" Escape || move_failure 'The exact owned Escape could not be sent.'
+phase='after Escape: locate the fresh ordinary Move link while keeping both rows'
+wait_until 8 move_hit movelink && wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || move_failure 'Escape did not retire just the move review.'
 
 phase='held Apply is stale below 456px, after return, and after release'
 review_move && hold_move && xdo windowsize "$first" 455 620 &&
