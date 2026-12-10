@@ -11,6 +11,9 @@ use std::{
 use cef::sys::{cef_color_id_t as Color, cef_event_flags_t as Flags};
 use cef::*;
 
+#[path = "stock_html_editor_fixture.rs"]
+mod html;
+
 const BG: u32 = 0xff161616;
 const INK: u32 = 0xffe8eaed;
 const SHELL: u32 = 0xff35363a;
@@ -75,6 +78,7 @@ struct Mount {
     window: Window,
     field: Textfield,
     view: BrowserView,
+    alternate: Option<html::Bound>,
     browser_id: Option<i32>,
     browser_closed: bool,
     window_destroyed: bool,
@@ -84,6 +88,7 @@ struct State {
     port: u16,
     hint: &'static str,
     stock_readback: bool,
+    html_plan: Option<html::Plan>,
     mounts: RefCell<Vec<Mount>>,
     mode: Cell<u8>,
     theme_calls: Cell<u32>,
@@ -136,11 +141,25 @@ impl State {
             Some(&mut browser_delegate),
         )?;
         view.set_id(side.id() + 100);
+        let (alternate, row) = if side == Side::Probe {
+            match self.html_plan {
+                Some(plan) if plan.control => (None, Some(html::spacer(self)?)),
+                Some(plan) => {
+                    let alternate = html::Bound::new(self, plan)?;
+                    let row = alternate.row();
+                    (Some(alternate), Some(row))
+                }
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
         self.mounts.borrow_mut().push(Mount {
             side,
             window: window.clone(),
             field: field.clone(),
             view: view.clone(),
+            alternate,
             browser_id: None,
             browser_closed: false,
             window_destroyed: false,
@@ -150,6 +169,10 @@ impl State {
         window.add_child_view(Some(&mut View::from(&anchor)));
         let mut browser_view = View::from(&view);
         window.add_child_view(Some(&mut browser_view));
+        // Associate the ordinary profile before adding the isolated HTML row.
+        if let Some(mut row) = row {
+            window.add_child_view_at(Some(&mut row), 2);
+        }
         layout.set_flex_for_view(Some(&mut browser_view), 1);
         window.set_title(Some(&CefString::from(side.title())));
         window.show();
@@ -325,7 +348,11 @@ wrap_task! {
                 let mut mounts = state.mounts.borrow_mut();
                 let (closed, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut *mounts)
                     .into_iter()
-                    .partition(|m| m.browser_closed && m.window_destroyed);
+                    .partition(|m| {
+                        m.browser_closed
+                            && m.window_destroyed
+                            && m.alternate.as_ref().is_none_or(|aux| aux.closed.get())
+                    });
                 *mounts = keep;
                 closed
             };
@@ -665,14 +692,24 @@ fn run_primary(main: &MainArgs) -> Option<()> {
     if port == 0 || port.to_string() != raw {
         return None;
     }
-    let hint = match env::var("SYMUL_TEST_PALETTE_ROLE").ok()?.as_str() {
-        "address" => "Enter a web address",
-        "search" => "Search titles or sites",
+    let (role, hint) = match env::var("SYMUL_TEST_PALETTE_ROLE").ok()?.as_str() {
+        "address" => ("address", "Enter a web address"),
+        "search" => ("search", "Search titles or sites"),
         _ => return None,
     };
-    let stock_readback = match env::var("SYMUL_TEST_PALETTE_MODE") {
-        Err(env::VarError::NotPresent) => false,
-        Ok(mode) if mode == "stock-reference-readback" => true,
+    let (stock_readback, html_plan, receipt) = match env::var("SYMUL_TEST_PALETTE_MODE") {
+        Err(env::VarError::NotPresent) => (false, None, "palette"),
+        Ok(mode) if mode == "stock-reference-readback" => (true, None, "stock-reference-readback"),
+        Ok(mode) if matches!(mode.as_str(), "stock-html-editor" | "stock-html-control") => {
+            let theme = match env::var("SYMUL_TEST_HTML_THEME").ok()?.as_str() {
+                "light" => "light",
+                "dark" => "dark",
+                _ => return None,
+            };
+            let control = mode == "stock-html-control";
+            let receipt = if control { "stock-html-control" } else { "stock-html-editor" };
+            (true, Some(html::Plan { role, theme, control }), receipt)
+        }
         _ => return None,
     };
     let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
@@ -698,6 +735,7 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         port,
         hint,
         stock_readback,
+        html_plan,
         mounts: RefCell::new(Vec::new()),
         mode: Cell::new(0),
         theme_calls: Cell::new(0),
@@ -710,11 +748,7 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         return None;
     }
     run_message_loop();
-    let (expected_mode, receipt) = if stock_readback {
-        (0, "stock-reference-readback")
-    } else {
-        (3, "palette")
-    };
+    let expected_mode = if stock_readback { 0 } else { 3 };
     let complete = !state.failed.get()
         && state.mounts.borrow().is_empty()
         && state.closed.get() == 2

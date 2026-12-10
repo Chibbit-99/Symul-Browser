@@ -1,0 +1,90 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'sha256-6fGJEfEKtbOg77rF1t+lRbrf59V6tRaDwSxMMCDHlo8='; script-src 'sha256-99y/5v9g+nhwTeigaNCSBNi0JOQGV6kDFs0HFMsMbzE='; form-action 'none'; base-uri 'none'; connect-src 'none'; frame-src 'none'">
+<meta name="referrer" content="no-referrer">
+<title>SymulHtmlProbe:uninitialized</title>
+<style>
+:root { font: 16px system-ui; }
+body {
+  --outer: #f5f4f4; --fill: #ffffff; --ink: #202124;
+  --muted: #555555; --edge: #777777; --accent: #174ea6; --selected: #f1f4ff;
+  color-scheme: light;
+  margin: 0; padding: 9px 12px; background: var(--outer); color: var(--ink);
+}
+body[data-theme="dark"] {
+  --outer: #35363a; --fill: #161616; --ink: #e3e3e3;
+  --muted: #c7c7c7; --edge: #a5a6ab; --accent: #a8c7fa; --selected: #000000;
+  color-scheme: dark;
+}
+.grid { display: flex; gap: 10px; align-items: center; }
+label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(100%); }
+#editor {
+  flex: 1; min-width: 0; box-sizing: border-box;
+  height: 40px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 20px;
+  color: var(--ink); caret-color: var(--ink); background: var(--fill);
+  font: 20px DejaVu Sans Mono, monospace;
+}
+#editor::placeholder { color: var(--muted); opacity: 1; }
+#editor::selection { color: var(--selected); background: var(--accent); }
+#editor:focus-visible, #anchor:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#anchor { height: 34px; color: var(--ink); background: var(--fill); border: 1px solid var(--edge); border-radius: 17px; }
+@media (forced-colors: active) {
+  #editor, #anchor { background: Field; color: FieldText; border-color: FieldText; caret-color: auto; }
+  #editor::placeholder { color: GrayText; }
+  #editor::selection { background: Highlight; color: HighlightText; }
+  #editor:focus-visible, #anchor:focus-visible { outline-color: Highlight; }
+}
+</style>
+</head>
+<body data-role="__ROLE__" data-theme="__THEME__">
+<div class="grid">
+<label for="editor">__LABEL__</label>
+<input id="editor" type="text" maxlength="32" autocomplete="off"
+       spellcheck="false" enterkeyhint="done" placeholder="__LABEL__">
+<button id="anchor" type="button">Focus anchor</button>
+</div>
+<script>
+"use strict";
+const editor = document.getElementById("editor");
+const anchor = document.getElementById("anchor");
+const role = document.body.dataset.role;
+const theme = document.body.dataset.theme;
+if (!["address", "search"].includes(role) || !["light", "dark"].includes(theme)) {
+  throw new Error("unexpected fixture role");
+}
+const media = matchMedia("(forced-colors: active)");
+function receipt() {
+  const value = editor.value;
+  const kind = value === "" ? "empty" :
+    value === "MMMM HHHH" ? "ascii" :
+    value === "X" ? "replacement" :
+    value === "\u00e9\ud83c\udf88" ? "unicode" : "other";
+  const focused = document.hasFocus() ?
+    (document.activeElement === editor ? "field" :
+     document.activeElement === anchor ? "anchor" : "other") :
+    "inactive";
+  const a = editor.selectionStart;
+  const b = editor.selectionEnd;
+  if (![a, b].every(n => Number.isSafeInteger(n) && n >= 0 && n <= 32)) {
+    throw new Error("unexpected synthetic selection");
+  }
+  document.title = ["SymulHtmlProbe", role, theme, focused, kind, a, b,
+                    media.matches ? "forced" : "normal", innerWidth].join(":");
+}
+for (const type of ["focusin", "focusout", "selectionchange", "select", "input", "keyup"]) {
+  document.addEventListener(type, event => {
+    if (event.isTrusted) queueMicrotask(receipt);
+  }, true);
+}
+for (const type of ["blur", "focus", "resize"]) {
+  window.addEventListener(type, event => {
+    if (event.isTrusted) queueMicrotask(receipt);
+  });
+}
+media.addEventListener("change", receipt);
+receipt();
+</script>
+</body>
+</html>
