@@ -286,7 +286,17 @@ view() {
   python3 - "$here/linux-history-text.py" "$window" "$phase" "$history_origin" <<'PY'
 import importlib.util
 import os
+import re
 import sys
+
+def exact_row(observed, wanted):
+    # The OCR helper removes punctuation, so a dotted loopback prefix can
+    # arrive as four octets or a joined token. Accept only those boundaries
+    # for the specific expected host; all text after the host stays exact.
+    host, separator, _ = wanted.partition(" ")
+    if separator and re.fullmatch(r"12700[1-4]", host):
+        observed = re.sub(rf"^127 *0 *0 *{host[-1]}(?= )", host, observed, count=1)
+    return observed == wanted
 
 path, xid, phase, header_top = sys.argv[1:]
 spec = importlib.util.spec_from_file_location("fixture_pixels", path)
@@ -327,7 +337,7 @@ for i, (rgb, phrase) in enumerate(zip(rows, expected, strict=True)):
         # Status begins near x8; both fixed 54px pager controls follow x196.
         rgb = [row[:176] + [row[175]] * (len(row) - 176) for row in rgb]
     observed = sample.optical_line(rgb, env)
-    if observed != phrase:
+    if not exact_row(observed, phrase):
         raise SystemExit(
             f"Owned History sites {phase}, edge {edge}, slot {i+1}: "
             f"expected {phrase!r}, observed {observed[:100]!r}."
