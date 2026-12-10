@@ -163,15 +163,46 @@ def exercise(binary, lib, home, frame, server):
         keys(win, "Escape")
         wait(lambda: menu_closed(win))
 
-        PHASE = "the owned Menu at 1039 has the old setting and a blank placement slot"
-        resize(win, 1039, TALL)
-        wait(lambda: menu_closed(win))
-        keys(win, "alt+f")
-        wait(lambda: text(frame.capture(win, 1039, 688, BASE + 5, 140, 26)) == "newtabsguide")
-        empty = frame.capture(win, 1039, 845, BASE + 5, 164, 26)
-        assert all(pixel == row[-1] for row in empty for pixel in row[:138])
-        keys(win, "Escape")
-        wait(lambda: menu_closed(win))
+        try:
+            PHASE = "1039: exact owned resize and focus"
+            resize(win, 1039, TALL)
+            PHASE = "1039: closed green page before opening Menu"
+            wait(lambda: menu_closed(win))
+            PHASE = "1039: physical Alt+F routes to the ordinary window"
+            keys(win, "alt+f")
+            PHASE = "1039: exact existing New tabs Guide caption paints"
+            wait(lambda: text(frame.capture(win, 1039, 688, BASE + 5, 140, 26)) == "newtabsguide")
+            PHASE = "1039: uniform empty placement slot"
+            empty = frame.capture(win, 1039, 845, BASE + 5, 164, 26)
+            unequal = [index for index, row in enumerate(empty)
+                       if any(pixel != row[-1] for pixel in row[:138])]
+            assert not unequal, f"placement slot has ink on native crop rows {unequal}"
+            PHASE = "1039: physical Escape closes Menu over the same green page"
+            keys(win, "Escape")
+            wait(lambda: menu_closed(win))
+        except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError):
+            # Keep the failed predicate. Sample only bounded synthetic client
+            # regions and never make a second UI gesture for diagnostics.
+            try:
+                actual = frame.bounds(win)
+                active = focused(win, proc.pid)
+                print(f"Below cut-off: geometry={actual!r}, exact owner focus={active!r}", file=sys.stderr)
+                if actual == (1039, TALL, 24) and active:
+                    deck = frame.capture(win, 1039, 500, 79, 1, 44)
+                    green = [79 + index for index, row in enumerate(deck) if row[0] == GREEN]
+                    guide = frame.capture(win, 1039, 688, BASE + 5, 140, 26)
+                    wider = frame.capture(win, 1039, 655, BASE + 2, 176, 34)
+                    ink = [(x, y) for y, row in enumerate(wider)
+                           for x, pixel in enumerate(row) if pixel < 0x808080]
+                    extent = ((min(x for x, _ in ink), max(x for x, _ in ink),
+                               min(y for _, y in ink), max(y for _, y in ink)) if ink else None)
+                    print(f"Below cut-off: green page at x=500 rows={green}; "
+                          f"wider-guide crop ink box={extent!r}; "
+                          f"Guide OCR exact={text(guide)[:48]!r}, wider={text(wider)[:72]!r}",
+                          file=sys.stderr)
+            except (AssertionError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+                print(f"Below cut-off: diagnostic unavailable ({type(error).__name__})", file=sys.stderr)
+            raise
 
         PHASE = "one real wide Menu press changes only future blank-tab placement"
         resize(win, WIDE, TALL)
