@@ -263,10 +263,13 @@ fn surround_layout(concept: bool) -> BoxLayoutSettings {
 }
 
 pub(super) fn paint_toolbar(window: &Window, colors: ConceptColors, concept: bool) {
+    // The backing surfaces under the native editor follow the actual toolbar.
+    for id in [TOOLBAR, ADDRESS_SURROUND] {
+        if let Some(view) = window.view_for_id(id) {
+            view.set_background_color(toolbar_fill(&view, colors, concept));
+        }
+    }
     for (id, color) in [
-        (TOOLBAR, colors.toolbar),
-        // Only paint the app-owned surface beneath the native editor.
-        (ADDRESS_SURROUND, colors.toolbar),
         (CONCEPT_TRAILING, if concept { colors.toolbar } else { 0 }),
         (CONCEPT_RULE, if concept { colors.border } else { 0 }),
     ] {
@@ -294,7 +297,50 @@ pub(super) fn paint_toolbar(window: &Window, colors: ConceptColors, concept: boo
     }
 }
 
+fn chrome_color(view: &View, id: sys::cef_color_id_t, fallback: u32) -> u32 {
+    let value = view.theme_color(id as i32);
+    if value >> 24 == 255 && value != 0xffff_0000 {
+        value
+    } else {
+        fallback
+    }
+}
+
+fn legacy_dark(colors: ConceptColors) -> bool {
+    colors.toolbar == 0xff35_363a
+}
+
+fn toolbar_fill(view: &View, colors: ConceptColors, concept: bool) -> u32 {
+    if concept || legacy_dark(colors) {
+        colors.toolbar
+    } else {
+        // Keep the native compact Light surface distinct from the white
+        // suggestion list below it. Wide concept chrome owns both palettes.
+        chrome_color(
+            view,
+            sys::cef_color_id_t::CEF_ColorPrimaryBackground,
+            0xfff6_f5f4,
+        )
+    }
+}
+
 fn paint_legacy_button(button: &LabelButton, colors: ConceptColors, focused: bool) {
+    if !legacy_dark(colors) {
+        use sys::cef_color_id_t as Color;
+        let view = View::from(button);
+        button.set_background_color(toolbar_fill(&view, colors, false));
+        // Explicitly restore the native label colors after a switch from Dark.
+        button.set_enabled_text_colors(chrome_color(
+            &view,
+            Color::CEF_ColorLabelForeground,
+            0xff20_2124,
+        ));
+        button.set_text_color(
+            ButtonState::DISABLED,
+            chrome_color(&view, Color::CEF_ColorLabelForegroundDisabled, 0xff5f_6368),
+        );
+        return;
+    }
     let (fill, ink) = if focused && button.is_enabled() != 0 {
         // A visible local keyboard-focus surface supplements, rather than
         // replaces, the native ring, which can be dark blue on a light host.
@@ -302,14 +348,9 @@ fn paint_legacy_button(button: &LabelButton, colors: ConceptColors, focused: boo
     } else {
         (colors.toolbar, colors.text)
     };
-    let disabled = if colors.toolbar == 0xff35_363a {
-        0xffb1_b5ba
-    } else {
-        0xff5f_6368
-    };
     button.set_background_color(fill);
     button.set_enabled_text_colors(ink);
-    button.set_text_color(ButtonState::DISABLED, disabled);
+    button.set_text_color(ButtonState::DISABLED, 0xffb1_b5ba);
 }
 
 fn repaint_legacy(view: Option<&mut View>, tabs: &Weak<Tabs>, focused: Option<bool>) {
@@ -465,7 +506,11 @@ wrap_panel_delegate! {
     impl ViewDelegate {
         fn on_theme_changed(&self, view: Option<&mut View>) {
             if let (Some(view), Some(tabs)) = (view, self.tabs.upgrade()) {
-                view.set_background_color(tabs.work_picker_appearance().concept().toolbar);
+                let colors = tabs.work_picker_appearance().concept();
+                let concept = view
+                    .window()
+                    .is_some_and(|window| concept_titlebar::is_presented(&window));
+                view.set_background_color(toolbar_fill(view, colors, concept));
             }
         }
     }

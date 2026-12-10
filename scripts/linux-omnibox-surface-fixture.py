@@ -16,7 +16,9 @@ import time
 
 GREEN = 0x17AC79
 TOOLBAR = {"light": 0xFFFFFF, "dark": 0x35363A}
-TOOLBAR_FOCUS = {"light": 0x1A73E8, "dark": 0x8AB4F8}
+# Stock Ubuntu/CEF Light stays visibly distinct from a pure-white suggestion.
+COMPACT_TOOLBAR = {"light": 0xF6F5F4, "dark": 0x35363A}
+COMPACT_DARK_FOCUS = 0x8AB4F8
 RAIL = {"light": 0xDEE1E6, "dark": 0x1F1F23}
 FIXTURE_TITLE = "Symul | Omnibox Fixture"
 TIMEOUT = 12
@@ -121,7 +123,7 @@ class NativeFrame:
             # These pixels are the untouched top inset of the legacy toolbar,
             # not the native text field, tab row, content, or OS decoration.
             return (self.pixel(xid, width, 12, 265) == GREEN
-                    and all(self.pixel(xid, width, x, y) == color
+                    and all(self.pixel(xid, width, x, y) == COMPACT_TOOLBAR[theme]
                             for x in (3, width // 2, width - 4) for y in (2, 3, 4)))
         return (
             self.pixel(xid, width, 251, 265) == RAIL[theme]
@@ -141,7 +143,7 @@ class NativeFrame:
         return all(self.pixel(xid, 900, x, y) == TOOLBAR[theme] for x, y in anchors)
 
     def compact_home_focus(self, xid, theme, focused):
-        expected = TOOLBAR_FOCUS[theme] if focused else TOOLBAR[theme]
+        expected = COMPACT_DARK_FOCUS if focused and theme == "dark" else COMPACT_TOOLBAR[theme]
         # x=140 begins the fourth 38px legacy button; avoid the glyph and
         # native ring by taking pixels inside its top left area.
         return all(self.pixel(xid, 320, x, y) == expected
@@ -309,8 +311,16 @@ def exercise(binary, lib, base, frame, server, theme, count):
         wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
         assert xdo("getwindowname", which) == FIXTURE_TITLE
         traffic()
-        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
-        wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, False))
+        if theme == "dark":
+            deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
+            wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, False))
+            deliver(which, p.pid, "key", "--clearmodifiers", "shift+Tab")
+            wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
+        traffic()
+        # Focus itself did not navigate. The first deliberate key on that
+        # actual toolbar control is Home, whose default destination is local.
+        deliver(which, p.pid, "key", "--clearmodifiers", "Return")
+        wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == "Symul | Start")
         traffic()
         deliver(which, p.pid, "key", "--clearmodifiers", "alt+F4")
         assert p.wait(timeout=TIMEOUT) == 0
