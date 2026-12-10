@@ -2,18 +2,13 @@ name: Symul AppImage inspection preview
 
 on:
   workflow_dispatch:
-    inputs:
-      age_recipient:
-        description: "Public age recipient (age1…); never paste your private key"
-        required: true
-        type: string
 
 permissions:
   contents: read
 
 jobs:
   preview:
-    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:
@@ -23,15 +18,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check the public recipient and prepare the isolated runner
-        env:
-          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+      - name: Prepare the isolated runner
         run: |
           set -euo pipefail
-          [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo 'Enter an age1 public recipient, not an identity.' >&2; exit 1; }
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends age squashfs-tools libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
-          printf '' | age --encrypt --recipient "$AGE_RECIPIENT" > /dev/null
+          sudo apt-get install -y --no-install-recommends squashfs-tools libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
           umask 077
           mkdir "$RUNNER_TEMP/symul-appimage"
           printf 'CEF_PATH=%s/symul-appimage/cef-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -109,25 +100,23 @@ jobs:
           app="$RUNNER_TEMP/symul-appimage/extract/squashfs-root"
           "$app/AppRun" --check
           xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "${libraries[0]}"
-      - name: Encrypt the inspected image for the supplied recipient
-        env:
-          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+      - name: Prepare the inspected AppImage for download
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/symul-appimage"
           image="$work/Symul-inspection-x86_64.AppImage"
           mkdir "$work/delivery"
-          age --encrypt --recipient "$AGE_RECIPIENT" --output "$work/delivery/Symul-inspection-x86_64.AppImage.age" "$image"
+          install -m 0755 "$image" "$work/delivery/Symul-inspection-x86_64.AppImage"
           {
             printf '%s\n' 'This Linux x86-64 inspection preview is not a release.' ''
             printf 'Source: %s\n\n' "$GITHUB_SHA"
-            printf '%s\n' 'Decrypt with your age identity; then make the AppImage executable and extract it as your own user.' \
+            printf '%s\n' 'Make the downloaded AppImage executable and extract it as your own user.' \
               'CEF is not bundled. Use the separately obtained pinned runtime from a trusted Symul checkout.' \
               'Launch squashfs-root/AppRun with SYMUL_INSPECTION_CEF_DIR set to the absolute runtime directory.' \
               'No installed or FUSE-mounted execution was verified; never disable the browser sandbox.'
             printf '\nAppImage SHA-256: %s\n' "$(sha256sum "$image" | cut -d ' ' -f1)"
           } > "$work/delivery/README.txt"
-      - name: Upload the encrypted inspection artifact
+      - name: Upload the inspection artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: symul-appimage-inspection
