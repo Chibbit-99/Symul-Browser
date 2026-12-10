@@ -60,11 +60,26 @@ impl RoundPhase {
             Self::Break => Self::Focus,
         }
     }
+}
 
-    fn duration(self) -> Duration {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RoundCadence {
+    Standard,
+    Short,
+}
+
+impl RoundCadence {
+    pub fn focus_minutes(self) -> u64 {
         match self {
-            Self::Focus => FOCUS_DURATION,
-            Self::Break => ROUND_BREAK,
+            Self::Standard => 25,
+            Self::Short => 15,
+        }
+    }
+
+    fn duration(self, phase: RoundPhase) -> Duration {
+        match phase {
+            RoundPhase::Focus => Duration::from_secs(self.focus_minutes() * 60),
+            RoundPhase::Break => ROUND_BREAK,
         }
     }
 }
@@ -77,6 +92,7 @@ pub enum RoundEnd {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Round {
+    pub cadence: RoundCadence,
     pub phase: RoundPhase,
     pub ended: Option<RoundEnd>,
 }
@@ -184,8 +200,19 @@ impl FocusTimer {
 
     /// Opt into alternating periods; each later period needs its own press.
     pub fn start_rounds(&mut self, receipt: Receipt, now: Duration) -> Result<(), Rejection> {
-        self.start_duration(receipt, now, FOCUS_DURATION)?;
+        self.start_rounds_with_cadence(receipt, now, RoundCadence::Standard)
+    }
+
+    /// Choose an immutable cadence for this one window-local rounds run.
+    pub fn start_rounds_with_cadence(
+        &mut self,
+        receipt: Receipt,
+        now: Duration,
+        cadence: RoundCadence,
+    ) -> Result<(), Rejection> {
+        self.start_duration(receipt, now, cadence.duration(RoundPhase::Focus))?;
         self.round = Some(Round {
+            cadence,
             phase: RoundPhase::Focus,
             ended: None,
         });
@@ -224,8 +251,9 @@ impl FocusTimer {
         {
             return Err(Rejection::NotAtRoundBoundary);
         }
-        self.begin_period(now, next.duration())?;
+        self.begin_period(now, round.cadence.duration(next))?;
         self.round = Some(Round {
+            cadence: round.cadence,
             phase: next,
             ended: None,
         });
@@ -344,6 +372,94 @@ mod tests {
     use super::*;
 
     #[test]
+    fn short_rounds_keep_their_exact_cadence_across_pause_restart_and_boundaries() {
+        let mut timer = FocusTimer::new(NonZeroU64::new(51).unwrap());
+        let mut other = FocusTimer::new(NonZeroU64::new(52).unwrap());
+        let now = Duration::ZERO;
+        let pristine = timer.view().receipt;
+        timer
+            .start_rounds_with_cadence(pristine, now, RoundCadence::Short)
+            .unwrap();
+        assert_eq!(timer.round().unwrap().cadence, RoundCadence::Short);
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 900
+            }
+        );
+        assert_eq!(
+            timer.start_rounds(pristine, now),
+            Err(Rejection::StaleReceipt)
+        );
+        assert_eq!(
+            timer.start_rounds(timer.view().receipt, now),
+            Err(Rejection::NotReadyToStart)
+        );
+        other.start_rounds(other.view().receipt, now).unwrap();
+        assert_eq!(other.round().unwrap().cadence, RoundCadence::Standard);
+        assert_eq!(
+            other.view().state,
+            State::Running {
+                remaining_seconds: 1500
+            }
+        );
+
+        let paused_at = Duration::from_secs(3);
+        timer.pause(timer.view().receipt, paused_at).unwrap();
+        timer
+            .restart_paused(timer.view().receipt, paused_at)
+            .unwrap();
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 900
+            }
+        );
+        timer
+            .end_round_early(timer.view().receipt, paused_at)
+            .unwrap();
+        assert_eq!(timer.view().state, State::Finished);
+        let finished = timer.view().receipt;
+        timer
+            .advance_round(finished, paused_at, RoundPhase::Break)
+            .unwrap();
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 300
+            }
+        );
+        assert_eq!(
+            timer.advance_round(finished, paused_at, RoundPhase::Focus),
+            Err(Rejection::StaleReceipt)
+        );
+        timer
+            .end_round_early(timer.view().receipt, paused_at)
+            .unwrap();
+        timer
+            .advance_round(timer.view().receipt, paused_at, RoundPhase::Focus)
+            .unwrap();
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 900
+            }
+        );
+        assert_eq!(timer.round().unwrap().cadence, RoundCadence::Short);
+
+        timer.stop(timer.view().receipt, paused_at).unwrap();
+        assert!(timer.round().is_none());
+        timer.start_rounds(timer.view().receipt, paused_at).unwrap();
+        assert_eq!(timer.round().unwrap().cadence, RoundCadence::Standard);
+        assert_eq!(
+            timer.view().state,
+            State::Running {
+                remaining_seconds: 1500
+            }
+        );
+    }
+
+    #[test]
     fn rounds_wait_on_each_real_boundary_and_do_not_catch_up() {
         let mut timer = FocusTimer::new(NonZeroU64::new(1).unwrap());
         let mut other = FocusTimer::new(NonZeroU64::new(2).unwrap());
@@ -426,7 +542,9 @@ mod tests {
             .unwrap();
         timer.pause(timer.view().receipt, elapsed).unwrap();
         let paused = timer.view().receipt;
-        timer.restart_paused(paused, elapsed).unwrap();
+        timer
+            .restart_paused(paused, elapsed)
+            .unwrap();
         assert_eq!(
             timer.view().state,
             State::Running {
@@ -617,7 +735,9 @@ mod tests {
                 Err(Rejection::DeadlineOverflow)
             );
             assert_eq!(timer.view(), paused);
-            timer.restart_paused(paused.receipt, later).unwrap();
+            timer
+            .restart_paused(paused.receipt, later)
+            .unwrap();
             let restarted = timer.view();
             assert_eq!(
                 restarted.state,
