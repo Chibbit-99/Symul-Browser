@@ -99,7 +99,9 @@ jobs:
           export SYMUL_INSPECTION_CEF_DIR="$(dirname "${libraries[0]}")"
           app="$RUNNER_TEMP/symul-appimage/extract/squashfs-root"
           "$app/AppRun" --check
-          xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "${libraries[0]}"
+          # The later smoke phases start the extracted executable directly.
+          env SYMUL_CEF_RESOURCES="$SYMUL_INSPECTION_CEF_DIR" LD_LIBRARY_PATH="$SYMUL_INSPECTION_CEF_DIR" \
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "${libraries[0]}"
       - name: Prepare the inspected AppImage for download
         run: |
           set -euo pipefail
