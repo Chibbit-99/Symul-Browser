@@ -100,7 +100,8 @@ impl RowShape {
             self.slot.parent_view(),
             button.window(),
             self.slot.window(),
-        ) else {
+        )
+        else {
             return false;
         };
         self.paint.button.is_same(Some(&mut View::from(button))) != 0
@@ -114,19 +115,20 @@ impl RowShape {
     pub(super) fn shows_selected(&self, color: u32) -> bool {
         let local = self.slot.bounds();
         self.selected_color() == Some(color)
-            && band_bounds(local.width, local.height, self.paint.face.get().rounded)
-                .is_some_and(|areas| {
+            && band_bounds(local.width, local.height, self.paint.face.get().rounded).is_some_and(
+                |areas| {
                     self.paint.bands.iter().zip(areas).all(|(band, area)| {
                         band.is_drawn() != 0
                             && band.is_focusable() == 0
                             && band.is_enabled() == 0
-                            && band.parent_view().is_some_and(|mut parent| {
-                                self.slot.is_same(Some(&mut parent)) != 0
-                            })
+                            && band
+                                .parent_view()
+                                .is_some_and(|mut parent| self.slot.is_same(Some(&mut parent)) != 0)
                             && band.background_color() == color
                             && same_rect(&band.bounds(), &area)
                     })
-                })
+                },
+            )
     }
 }
 
@@ -178,24 +180,26 @@ fn band_bounds(width: i32, height: i32, rounded: bool) -> Option<[Rect; BANDS]> 
     if width < 10 || height < 8 {
         return None;
     }
-    Some([
-        (0, 1, 4),
-        (1, 1, 2),
-        (2, 1, 1),
-        (3, height - 6, 0),
-        (height - 3, 1, 1),
-        (height - 2, 1, 2),
-        (height - 1, 1, 4),
-    ]
-    .map(|(y, height, inset)| {
-        let inset = if rounded { inset } else { 0 };
-        Rect {
-            x: inset,
-            y,
-            width: width - 2 * inset,
-            height,
-        }
-    }))
+    Some(
+        [
+            (0, 1, 4),
+            (1, 1, 2),
+            (2, 1, 1),
+            (3, height - 6, 0),
+            (height - 3, 1, 1),
+            (height - 2, 1, 2),
+            (height - 1, 1, 4),
+        ]
+        .map(|(y, height, inset)| {
+            let inset = if rounded { inset } else { 0 };
+            Rect {
+                x: inset,
+                y,
+                width: width - 2 * inset,
+                height,
+            }
+        }),
+    )
 }
 
 fn same_rect(left: &Rect, right: &Rect) -> bool {

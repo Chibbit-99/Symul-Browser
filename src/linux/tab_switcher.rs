@@ -347,7 +347,11 @@ impl Picker {
             let shape = RowShape::new(&button)?;
             shape.set_visible(false);
             shape.attach(&panel);
-            results.push(ResultControl { button, shape, target });
+            results.push(ResultControl {
+                button,
+                shape,
+                target,
+            });
         }
         let mut empty_delegate = EmptyStatus::new();
         let empty = label_button_create(
