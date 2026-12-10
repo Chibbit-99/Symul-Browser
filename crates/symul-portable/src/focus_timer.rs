@@ -434,7 +434,9 @@ mod tests {
             }
         );
         timer.pause(timer.view().receipt, elapsed).unwrap();
-        timer.end_round_early(timer.view().receipt, elapsed).unwrap();
+        timer
+            .end_round_early(timer.view().receipt, elapsed)
+            .unwrap();
         assert_eq!(timer.view().state, State::Finished);
         assert_eq!(timer.round().unwrap().ended, Some(RoundEnd::Early));
         timer.stop(timer.view().receipt, elapsed).unwrap();
@@ -451,7 +453,6 @@ mod tests {
             }
         );
     }
-
 
     #[test]
     fn one_shot_presets_do_not_replace_the_default_or_a_running_countdown() {

@@ -476,7 +476,10 @@ impl FocusPanel {
         }
         let presentation = self.presentation.get();
         let shown = self.shown.get();
-        if matches!(action, Action::Preset(_) | Action::Restart | Action::Round(_)) {
+        if matches!(
+            action,
+            Action::Preset(_) | Action::Restart | Action::Round(_)
+        ) {
             let eligible = || {
                 let (current, round) = {
                     let timer = self.model.borrow();
@@ -653,7 +656,8 @@ impl FocusPanel {
             self.resume.set_visible(i32::from(active_layout));
         }
         self.paint_status(view.state, active_layout, round);
-        self.start.set_enabled(i32::from(!active_layout && round.is_none()));
+        self.start
+            .set_enabled(i32::from(!active_layout && round.is_none()));
         self.stop.set_enabled(i32::from(view.state != State::Ready));
         self.appearance.apply_tab_strip(&self.panel);
         for control in [
@@ -916,7 +920,13 @@ fn round_action(width: i32, state: State, round: Option<Round>) -> Option<RoundA
         (State::Running { .. } | State::Paused { .. }, Some(Round { ended: None, .. })) => {
             Some(RoundAction::End)
         }
-        (State::Finished, Some(Round { phase, ended: Some(_) })) => Some(match phase {
+        (
+            State::Finished,
+            Some(Round {
+                phase,
+                ended: Some(_),
+            }),
+        ) => Some(match phase {
             RoundPhase::Focus => RoundAction::Break,
             RoundPhase::Break => RoundAction::Focus,
         }),
