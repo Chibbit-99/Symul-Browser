@@ -23,8 +23,10 @@ const CLOSE_ID: i32 = 136;
 const PANEL_ID: i32 = 137;
 pub(super) const OPEN_FIND_CASE: i32 = 138;
 const CASE_BUTTON_ID: i32 = 139;
+const CLEAR_BUTTON_ID: i32 = 140;
 const CASE_WIDTH: i32 = 144;
-const CASE_HEIGHT: i32 = 24;
+const OPTION_HEIGHT: i32 = 24;
+const CLEAR_WIDTH: i32 = 96;
 const MAX_QUERY_CHARS: usize = 256;
 
 fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> Option<bool> {
@@ -330,6 +332,14 @@ impl FindState {
         Some(Self::start(session, track, forward, true))
     }
 
+    fn clear_visible(&mut self, browser: i32, displayed: &str) -> Option<Command> {
+        let session = self.session.as_ref()?;
+        if session.browser != browser || displayed.is_empty() || session.desired != displayed {
+            return None;
+        }
+        self.edit(browser, String::new())
+    }
+
     fn step_visible(&mut self, browser: i32, displayed: &str, forward: bool) -> Option<Command> {
         let session = self.session.as_ref()?;
         if session.browser != browser
@@ -416,6 +426,7 @@ impl FindBar {
         let options = panel_create(None)?;
         options.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
+            between_child_spacing: 6,
             inside_border_insets: Insets {
                 left: 8,
                 right: 8,
@@ -423,7 +434,7 @@ impl FindBar {
             },
             ..BoxLayoutSettings::default()
         }))?;
-        let mut case_delegate = FindCaseButton::new(Rc::downgrade(&state));
+        let mut case_delegate = FindOptionButton::new(Rc::downgrade(&state), CASE_BUTTON_ID);
         let case_button = label_button_create(
             Some(&mut case_delegate),
             Some(&CefString::from(Mode::IgnoreCase.option_labels().0)),
@@ -432,6 +443,16 @@ impl FindBar {
         case_button.set_focusable(1);
         show_case_option(&case_button, None);
         options.add_child_view(Some(&mut View::from(&case_button)));
+        let mut clear_delegate = FindOptionButton::new(Rc::downgrade(&state), CLEAR_BUTTON_ID);
+        let clear =
+            label_button_create(Some(&mut clear_delegate), Some(&CefString::from("Clear query")))?;
+        let clear_name = CefString::from("Clear Find query");
+        clear.set_id(CLEAR_BUTTON_ID);
+        clear.set_accessible_name(Some(&clear_name));
+        clear.set_tooltip_text(Some(&clear_name));
+        clear.set_enabled(0);
+        clear.set_focusable(1);
+        options.add_child_view(Some(&mut View::from(&clear)));
         panel.add_child_view(Some(&mut View::from(&options)));
 
         let search_row = panel_create(None)?;
@@ -683,15 +704,16 @@ fn show_case_option(button: &LabelButton, mode: Option<Mode>) {
 }
 
 fn sync_controls(window: &Window, state: &RefCell<FindState>) {
-    let ((label, accessible), step, mode) = {
+    let ((label, accessible), step, mode, can_clear) = {
         let state = state.borrow();
         state.session.as_ref().map_or_else(
-            || (Badge::Blank.captions(Mode::IgnoreCase), false, None),
+            || (Badge::Blank.captions(Mode::IgnoreCase), false, None, false),
             |session| {
                 (
                     session.badge.captions(session.mode),
                     session.badge.can_step(),
                     Some(session.mode),
+                    !session.desired.is_empty(),
                 )
             },
         )
@@ -714,6 +736,9 @@ fn sync_controls(window: &Window, state: &RefCell<FindState>) {
         .and_then(|button| button.as_label_button())
     {
         show_case_option(&option, mode);
+    }
+    if let Some(button) = window.view_for_id(CLEAR_BUTTON_ID) {
+        button.set_enabled(i32::from(can_clear));
     }
     for id in [PREVIOUS_ID, NEXT_ID] {
         if let Some(button) = window.view_for_id(id) {
@@ -850,7 +875,7 @@ wrap_textfield_delegate! {
     }
 }
 
-fn case_owner(window: &Window, button: &Button) -> Option<Browser> {
+fn option_owner(window: &Window, button: &Button, id: i32) -> Option<Browser> {
     if window.is_valid() == 0 || window.is_closed() != 0 || window.is_active() == 0 {
         return None;
     }
@@ -859,7 +884,7 @@ fn case_owner(window: &Window, button: &Button) -> Option<Browser> {
     if panel.is_drawn() == 0
         || panel.is_same(Some(&mut option_row_parent)) == 0
         || window
-            .view_for_id(CASE_BUTTON_ID)?
+            .view_for_id(id)?
             .is_same(Some(&mut View::from(button)))
             == 0
     {
@@ -879,16 +904,73 @@ fn case_owner(window: &Window, button: &Button) -> Option<Browser> {
     (owner.is_same(Some(&mut View::from(window))) != 0).then_some(browser)
 }
 
+fn clear_query(
+    window: &Window,
+    button: &Button,
+    browser: &Browser,
+    field: &Textfield,
+    state: &RefCell<FindState>,
+) {
+    let field_is_live = || {
+        let view = View::from(field);
+        view.is_valid() != 0
+            && view.is_drawn() != 0
+            && view.is_enabled() != 0
+            && view
+                .parent_view()
+                .and_then(|parent| parent.parent_view())
+                .is_some_and(|mut parent| {
+                    window
+                        .view_for_id(PANEL_ID)
+                        .is_some_and(|panel| panel.is_same(Some(&mut parent)) != 0)
+                })
+    };
+    if !field_is_live() {
+        return;
+    }
+    let displayed = CefString::from(&field.text()).to_string();
+    let Some(stop) = state
+        .borrow_mut()
+        .clear_visible(browser.identifier(), &displayed)
+    else {
+        return;
+    };
+    dispatch(browser, Some(stop));
+    let still_owned = || {
+        field_is_live()
+            && option_owner(window, button, CLEAR_BUTTON_ID)
+                .is_some_and(|mut current| browser.is_same(Some(&mut current)) != 0)
+            && state.borrow().session.as_ref().is_some_and(|session| {
+                session.browser == browser.identifier() && session.desired.is_empty()
+            })
+    };
+    if still_owned() {
+        field.set_text(Some(&CefString::from("")));
+        if still_owned() {
+            // Before disabling the now-empty Clear control, restore input focus.
+            field.request_focus();
+            if still_owned() {
+                sync_controls(window, state);
+            }
+        }
+    }
+}
+
 wrap_button_delegate! {
-    struct FindCaseButton {
+    struct FindOptionButton {
         state: Weak<RefCell<FindState>>,
+        id: i32,
     }
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size {
-                width: CASE_WIDTH,
-                height: CASE_HEIGHT,
+                width: if self.id == CLEAR_BUTTON_ID {
+                    CLEAR_WIDTH
+                } else {
+                    CASE_WIDTH
+                },
+                height: OPTION_HEIGHT,
             }
         }
     }
@@ -903,8 +985,13 @@ wrap_button_delegate! {
                 return;
             }
             let Some(window) = button.window() else { return };
-            let (Some(browser), Some(field)) = (case_owner(&window, button), input(&window))
+            let (Some(browser), Some(field)) =
+                (option_owner(&window, button, self.id), input(&window))
             else { return };
+            if self.id == CLEAR_BUTTON_ID {
+                clear_query(&window, button, &browser, &field, &state);
+                return;
+            }
             let Ok((mode, command)) = state.borrow_mut().toggle_mode(browser.identifier())
             else { return };
             set_field_mode(&field, mode);
@@ -1116,6 +1203,31 @@ mod tests {
         assert_eq!(state.step_visible(7, "amber", true), None);
         assert_eq!(state.close(), Some(7));
         assert_eq!(state.step_visible(7, "amber", true), None);
+    }
+
+    #[test]
+    fn clear_visible_keeps_mode_and_rejects_stale_owner_query_and_result() {
+        let mut state = FindState::default();
+        assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
+        assert_eq!(state.clear_visible(7, ""), None);
+        assert!(state.edit(7, "AMBER".into()).is_some());
+        assert_eq!(state.result(7, 10, 1, 1, false), None);
+        assert_eq!(state.clear_visible(8, "AMBER"), None);
+        assert_eq!(state.clear_visible(7, "amber"), None);
+        assert_eq!(state.clear_visible(7, "AMBER"), Some(Command::Stop));
+        assert_eq!(badge(&state), &Badge::Blank);
+        assert_eq!(state.result(7, 10, 1, 1, true), None);
+        assert_eq!(badge(&state), &Badge::Blank);
+        assert_eq!(state.clear_visible(7, ""), None);
+        assert_eq!(
+            state.edit(7, "AMBER".into()),
+            Some(Command::Find {
+                text: "AMBER".into(),
+                mode: Mode::MatchCase,
+                forward: true,
+                next: false,
+            })
+        );
     }
 
     fn badge(state: &FindState) -> &Badge {

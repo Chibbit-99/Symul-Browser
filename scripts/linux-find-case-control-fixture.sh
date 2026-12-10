@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Find case control on a real ordinary Symul window; no renderer or profile hooks.
+# Find case and clear controls on an ordinary Symul window; no renderer or profile hooks.
 set -euo pipefail
 fail() { printf 'Find case control fixture (%s): %s\n' "$phase" "$*" >&2; exit 1; }
 phase='startup'
@@ -186,7 +186,7 @@ fresh_mask() {
   return 1
 }
 menu_ready() { metrics "$1" && [[ "$mask" == 0 ]] && (( edge == base + 102 )); }
-painted_case() {
+painted_option() {
   at "$1" || return 1
   timeout -k 1s 4s python3 - "$1" "$base" "$2" <<'PROBE'
 import ctypes as c
@@ -195,7 +195,8 @@ import subprocess
 import sys
 
 xid, base, want = int(sys.argv[1]), int(sys.argv[2]), sys.argv[3]
-left, top, width, height, zoom = 8, base, 144, 24, 4
+left, width = (158, 96) if want == "clearquery" else (8, 144)
+top, height, zoom = base, 24, 4
 x = c.CDLL("libX11.so.6")
 ptr, wid, ii, uu = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
 x.XOpenDisplay.argtypes, x.XOpenDisplay.restype = [c.c_char_p], ptr
@@ -225,21 +226,45 @@ out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
 words = [f for line in out.stdout.decode().splitlines()
          if len(f := line.split("\t")) == 12 and f[0] == "5"]
 caption = re.sub(r"[^a-z]", "", "".join(f[11] for f in words).casefold())
-if caption != "matchcase"+want:
-    raise SystemExit(f"expected visible Match case {want}, got OCR {caption[:32]!r}")
+if caption != want:
+    raise SystemExit(f"expected visible option {want!r}, got OCR {caption[:32]!r}")
 boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
 if not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom for u,v,w,h in boxes):
     raise SystemExit("case label not completely inside its measured row")
 l, t = min(x[0] for x in boxes), min(x[1] for x in boxes)
 r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
+if want == "clearquery":
+    # Require distinct high-contrast ink and background in the actual label
+    # crop, not just in the surrounding focus ring or the neighboring button.
+    def linear(c):
+        return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+    lut = [linear(channel / 255) for channel in range(256)]
+    luminance = []
+    for y in range(t, b, zoom):
+        for u in range(l, r, zoom):
+            i = 3 * (y * width * zoom + u)
+            red, green, blue = (lut[v] for v in pixels[i:i+3])
+            luminance.append(0.2126*red + 0.7152*green + 0.0722*blue)
+    luminance.sort()
+    lower = luminance[len(luminance)//20]
+    upper = luminance[(len(luminance)-1)*9//10]
+    if (upper + 0.05) / (lower + 0.05) < 4.5:
+        raise SystemExit("visible Clear query label failed the 4.5:1 paint check")
 print(left + (l+r)//(2*zoom), top + (t+b)//(2*zoom))
 PROBE
 }
 case_label() {
   local sample
-  sample=$(painted_case "$1" "$2" 2>"$scratch/label.log") || return 1
+  sample=$(painted_option "$1" "matchcase$2" 2>"$scratch/label.log") || return 1
   [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
   read -r case_x case_y <<<"$sample"
+}
+clear_label() {
+  local sample
+  sample=$(painted_option "$1" clearquery 2>"$scratch/label.log") || return 1
+  [[ "$sample" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r clear_x clear_y <<<"$sample"
 }
 click_case() {
   local width
@@ -290,13 +315,33 @@ requests_are "$baseline" || fail 'Unexpected seed requests.'
 for width in 320 900; do
   phase="physical click and keyboard case inverse at ${width}px"
   resize "$first" "$width" && open_find "$first" || fail 'Missing exact open Find case control.'
+  key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 0 &&
+    wait_for 8 case_label "$first" on ||
+    fail 'The disabled empty Clear must not prevent reaching Match case from the editor.'
+  blank_case_status=$status
+  key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 0 &&
+    wait_for 8 case_label "$first" off || fail 'Could not restore the empty default mode.'
   at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 7 ||
     fail 'Case-insensitive search did not paint exactly three matching rows.'
   click_case "$first" && fresh_mask "$first" 2 &&
     wait_for 8 case_label "$first" on ||
     fail 'The physical case click did not retain the query and paint only the uppercase row.'
   opened_x=$click_case_x opened_y=$click_case_y
-  key "$first" shift+Tab && key "$first" space && fresh_mask "$first" 7 &&
+  phase="clear an exact owned query at ${width}px"
+  wait_for 8 clear_label "$first" || fail 'The enabled Clear query caption was not readable.'
+  if [[ "$width" == 320 ]]; then
+    point "$first" "$clear_x" "$clear_y" || fail 'Could not click the painted Clear query control.'
+  else
+    key "$first" shift+Tab && key "$first" space ||
+      fail 'Could not keyboard-activate the Clear query control from the input.'
+  fi
+  fresh_mask "$first" 0 && [[ "$status" == "$blank_case_status" ]] &&
+    wait_for 8 case_label "$first" on && requests_are "$baseline" ||
+    fail 'Clear did not restore the exact empty count, remove highlights and retain mode and layout.'
+  at "$first" && xdo type --clearmodifiers AMBER && fresh_mask "$first" 2 ||
+    fail 'Typing immediately after Clear did not begin a fresh query in the same focused editor.'
+  key "$first" shift+Tab && key "$first" shift+Tab && key "$first" space &&
+    fresh_mask "$first" 7 &&
     wait_for 8 case_label "$first" off ||
     fail 'Keyboard could not activate the same focusable case control.'
   key "$first" Escape && wait_for 8 reverted "$first" ||
@@ -334,4 +379,4 @@ front "$first" && key "$first" alt+F4 && wait_for 12 browser_gone ||
   fail 'Could not normally close the last owner.'
 wait "$browser"
 browser=''
-echo 'Find Match case control: 320px/900px physical pointer and keyboard, exact three/one highlight rows, no reload, preserved draft and isolated tab/window.'
+echo 'Find controls: 320px/900px physical pointer and keyboard, exact three/one/zero highlight rows, preserved case/focus, no reload, isolated tab/window.'
