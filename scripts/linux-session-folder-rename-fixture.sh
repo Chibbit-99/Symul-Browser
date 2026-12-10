@@ -497,6 +497,8 @@ try:
         y = base+6
         if mode == "action":
             rect = (318, y+4*28, 126, 23)
+        elif mode == "remove":
+            rect = (164, y+4*28, 76, 23)
         elif mode == "status":
             rect = (8, y+2*28, 250, 23)
         elif mode == "heading":
@@ -517,7 +519,7 @@ try:
                 raise SystemExit(f"expected complete {mode} {expected!r}, saw {reads!r}")
         if actual != expected or point is None:
             raise SystemExit(f"expected complete {mode} {expected!r}, saw {actual!r}")
-        if mode == "action":
+        if mode in ("action", "remove"):
             print(*point)
 finally:
     frame.close()
@@ -532,6 +534,26 @@ move_hit() {
 wide_click() {
   is_focused "$first" && xdo mousemove --window "$first" "$1" "$2" &&
     is_focused "$first" && xdo click 1
+}
+show_folders() {
+  wide_click 344 "$((origin+17))" && wait_until 8 edge "$first" "$((origin+118))"
+}
+choose_named_by_focus() {
+  # Folders explicitly focuses Use folder. No coordinate or click to repair
+  # keyboard focus; the exact returned heading proves the actual activation.
+  show_folders && press "$first" Return &&
+    wait_until 8 wide_probe "$first" 456 heading folderedlinks
+}
+choose_unfiled_by_pointer() {
+  show_folders && wide_click 44 "$((origin+17+3*28))" &&
+    wait_until 8 wide_probe "$first" 456 heading sessionlinks
+}
+remove_named_probe() {
+  local result x y
+  result=$(wide_probe "$first" 456 remove remove) &&
+    [[ "$result" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r x y <<<"$result"
+  wide_click "$x" "$y"
 }
 review_move() {
   wait_until 8 move_hit movelink && wide_click "$move_x" "$move_y" &&
@@ -570,6 +592,12 @@ wait_until 8 wide_probe "$first" 456 status linknamesaved ||
 phase='wide setup: exact second named link and synthetic host before any Move'
 wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 && requests_are "$baseline" ||
   move_failure 'The exact selected ordinal, name or host was not witnessed, or traffic changed.'
+phase='restore the exact named-folder selection across physical scope switches'
+choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 11inboxnote127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || move_failure 'Scope selection lost the exact named row or fetched.'
+
 phase='wide setup: locate the ordinary Move link before any preview or Escape input'
 wait_until 8 move_hit movelink || move_failure 'The initial Move link control was not witnessed.'
 phase='pointer arms exact move without changing source folder or ledger'
@@ -613,15 +641,28 @@ review_move && wide_click "$move_x" "$move_y" &&
   wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
   requests_are "$baseline" || fail 'Move changed the exact record, sibling order or network.'
 
-phase='the source folder retained only its untouched existing link'
-wide_click 344 "$((origin+17))" && wide_click 140 "$((origin+17+3*28))" &&
-  wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
-  wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
-  wide_click 344 "$((origin+17))" && wide_click 44 "$((origin+17+3*28))" &&
+phase='discard the moved ID from its old scope and revisit the exact unfiled selection'
+choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  wide_click 31 "$((origin+17+3*28))" &&
   wait_until 8 wide_probe "$first" 456 entry 12inboxnote127001 &&
   wide_click 428 "$((origin+17+3*28))" &&
   wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
-  requests_are "$baseline" || fail 'The source retained a duplicate or lost the original sibling.'
+  requests_are "$baseline" || fail 'Scope memory lost the current identity or an unaffected sibling.'
+
+phase='retire a selected temporary link without resurrecting it, navigating or switching owners'
+slot "$first" 80 "$origin" 1 && fill "$first" "http://127.0.0.1:$port/selection-memory-unused" &&
+  slot "$first" 280 "$origin" 1 &&
+  slot "$first" 132 "$origin" 4 && fill "$first" 'Selection probe' && slot "$first" 207 "$origin" 1 &&
+  wait_until 8 wide_probe "$first" 456 entry 33selectionprobe127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 33selectionprobe127001 &&
+  wait_until 8 wide_probe "$first" 456 remove remove && remove_named_probe &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  visible_owned "$second" 'Rename fixture Second' && requests_are "$baseline" ||
+  move_failure 'The removed selection leaked across scopes or owners, or changed the exact ledger.'
 
 phase='only the original explicit Open fetches the exact moved query and fragment'
 wide_click 65 "$((origin+17+4*28))" &&
