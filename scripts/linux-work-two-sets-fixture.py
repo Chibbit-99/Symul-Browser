@@ -200,6 +200,15 @@ def exercise(binary, lib, root, frame, server):
         assert bool(mask.value & 0x100) == exp
         return lx.value, ly.value
 
+    def search_rings(win, width, base):
+        if edge(win, width) != base+44+32*2:
+            return False
+        # The actual native Search field, not the window's X focus alone.
+        pix = frame.capture(win, width, 150, base+2, 96, 38)
+        blue = 0x0B57D0
+        return (any(all(p == blue for p in row[10:88]) for row in pix[1:4])
+                and any(all(p == blue for p in row[10:88]) for row in pix[34:37]))
+
     def held_detail(win, base):
         if not owned(win, proc.pid):
             return "native source no longer owned"
@@ -211,13 +220,7 @@ def exercise(binary, lib, root, frame, server):
             return detail
         width = size[0]
         observed = edge(win, width)
-        ring = False
-        if observed == base+44+32*2:
-            # An exact native Search focus witness, not merely X focus.
-            pix = frame.capture(win, width, 150, base+2, 96, 38)
-            blue = 0x0B57D0
-            ring = (any(all(p == blue for p in row[10:88]) for row in pix[1:4])
-                    and any(all(p == blue for p in row[10:88]) for row in pix[34:37]))
+        ring = search_rings(win, width, base) if observed == base+44+32*2 else None
         return (f"{detail}, deck edge={observed}, original Beta={title(win, 'Beta Report')}, "
                 f"stock Search focus rings={ring}")
 
@@ -267,9 +270,19 @@ def exercise(binary, lib, root, frame, server):
             PHASE = "held switch: restored stock two rows and exact Work tabs trigger"
             wait(lambda: edge(win, 900) == base+44+32*2)
             wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
+            assert title(win, "Beta Report") and traffic() and held(win, True) == switch
+            PHASE = "held switch: close and explicitly refocus the stock Search editor"
+            # Resize retires Work and repaints Search, but it does not promise
+            # editor focus. Use the stock Escape/shortcut, with no pointer release.
+            key(win, "Escape")
+            wait(lambda: edge(win, 900) == base)
+            assert title(win, "Beta Report") and traffic() and held(win, True) == switch
+            key(win, "ctrl+shift+a")
+            wait(lambda: search_rings(win, 900, base))
+            wait(lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
+            assert title(win, "Beta Report") and traffic() and held(win, True) == switch
             PHASE = "held switch: recreate Research through native Tab and Space"
-            # Recreate through the owned Search keyboard path while Button1 is held.
-            # Tab order from Search is Work, +, Recent at this width.
+            # Tab order from focused Search is Work, +, Recent at this width.
             key(win, "Tab", "space")
             verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Beta Report")
             PHASE = "held switch: recreated command at the identical owned pointer point"
