@@ -96,17 +96,23 @@ jobs:
             $script = @'
           $ErrorActionPreference = 'Stop'
           $env:SYMUL_TEST_BIN_DIR = (Get-Location).Path
+          $env:TEMP = (New-Item -ItemType Directory 'results\scratch').FullName
+          $env:TMP = $env:TEMP
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          Set-Content 'results\sid' $identity.User.Value
           $enableLUA = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
-          "Account $env:USERNAME, EnableLUA=$enableLUA" | Set-Content 'results\account'
-          & ".\fixture-tests.exe" --nocapture *> 'results\tests'
-          Set-Content 'results\exit' $LASTEXITCODE
+          "Account $($identity.Name), EnableLUA=$enableLUA" | Set-Content 'results\account'
+          $tests = Start-Process '.\fixture-tests.exe' -ArgumentList '--nocapture' -RedirectStandardOutput 'results\tests' -RedirectStandardError 'results\stderr' -Wait -PassThru
+          Set-Content 'results\exit' $tests.ExitCode
           '@
             $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
             $arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
             $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $stage -ArgumentList $arguments -PassThru
             if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Fixture run timed out' }
             Get-Content "$results\account"
+            if ((Get-Content "$results\sid") -ne $account.SID.Value) { throw 'Tests ran under the wrong Windows identity' }
             Get-Content "$results\tests"
+            Get-Content "$results\stderr"
             if ((Get-Content "$results\exit") -ne '0') { throw 'Standard-account fixture failed' }
           } finally {
             Remove-LocalUser -Name $username
