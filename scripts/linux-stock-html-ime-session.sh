@@ -21,6 +21,11 @@ cleanup() {
 }
 trap cleanup EXIT
 trap 'exit 124' TERM INT
+scope=dual
+if [[ $# == 4 && "$4" == --composition-only ]]; then
+    scope=composition-only
+    set -- "$1" "$2" "$3"
+fi
 [[ $# == 3 && $(id -u) != 0 && ${GITHUB_ACTIONS:-} == true &&
     ${RUNNER_ENVIRONMENT:-} == github-hosted && -n ${DISPLAY:-} && -n ${XAUTHORITY:-} &&
     -n ${RUNNER_TEMP:-} && ( "$3" == address || "$3" == search ) ]]
@@ -53,7 +58,7 @@ private_env=(
     XDG_CONFIG_HOME="$XDG_CONFIG_HOME" XDG_DATA_HOME="$XDG_DATA_HOME" XDG_CACHE_HOME="$XDG_CACHE_HOME"
     XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" TMPDIR="$TMPDIR"
     DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" IBUS_ADDRESS="$IBUS_ADDRESS"
-    GTK_IM_MODULE=ibus XMODIFIERS=@im=ibus SYMUL_FIXTURE_IME=1
+    GTK_IM_MODULE=ibus XMODIFIERS=@im=ibus SYMUL_FIXTURE_IME=1 SYMUL_FIXTURE_IME_SCOPE="$scope"
 )
 exec_private() { /usr/bin/env -i "${private_env[@]}" "$@"; }
 wait_socket() {
@@ -105,6 +110,7 @@ esac
 printf 'PALETTE_IME_SETUP private X11, IBus xkb:us::eng and owned AT-SPI registry ready; desktop default=%s\n' \
     "$default_state"
 stage=owned-native-fixture
+printf 'PALETTE_IME_SETUP proof scope=%s\n' "$scope"
 exec_private /usr/bin/timeout -k 8s 100s /usr/bin/python3 -IB "$driver" \
     "$binary" "$cef" "$3" --stock-html-editor dark
 [[ "$(exec_private /usr/bin/timeout 8s /usr/bin/ibus engine)" == xkb:us::eng ]]

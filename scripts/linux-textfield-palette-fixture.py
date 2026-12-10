@@ -434,16 +434,33 @@ class Probe:
                       "value-length", "value", "owner-end", "tree-bound"}
             failure = result.stdout.splitlines()
             phase = (failure[0].removeprefix("PALETTE_ATSPI_WITHHELD ")
-                     if len(failure) == 1 and failure[0].startswith("PALETTE_ATSPI_WITHHELD ")
+                     if len(failure) in (1, 2) and failure[0].startswith("PALETTE_ATSPI_WITHHELD ")
                      else "unclassified")
             if phase not in stages:
                 phase = "unclassified"
+            roles = ("application", "frame", "window", "internal_frame", "panel", "filler",
+                     "embedded", "document_frame", "document_web", "entry", "text", "other")
+            if len(failure) == 2 and phase != "unclassified":
+                pattern = "PALETTE_ATSPI_OWNED_ROLES" + "".join(fr" {name}=([0-9]{{1,3}})" for name in roles)
+                count = re.fullmatch(pattern, failure[1])
+                if count and 1 <= sum(map(int, count.groups())) <= 400:
+                    print(failure[1], flush=True)
             raise RuntimeError(f"exact AT-SPI witness withheld at {phase} (status {result.returncode})")
         self.native_alive()
         require(self.x["focused"](self.win["probe"], self.child.pid),
                 "AX query lost its exact foreground native owner")
 
-    def ime(self, role, x, y):
+    def ime(self, role, x, y, scope):
+        def step(name):
+            global PHASE
+            PHASE = f"{role} native IME {name} ({scope})"
+            print(f"PALETTE_IME_STEP {role} {scope} {name}", flush=True)
+
+        def accessibility(focused, value):
+            if scope == "dual":
+                self.atspi_ime_witness(role, focused, value)
+
+        step("owned-gtk-module")
         # Require the fixture actually mapped the installed GTK input module.
         # Configuration variables alone do not prove the native route exists.
         with Path(f"/proc/{self.child.pid}/maps").open("rb") as stream:
@@ -474,41 +491,53 @@ class Probe:
                                        rb"[.0-9]*$", mappings) else "not-observed"
         print(f"PALETTE_IME_PREAX {role} owned windows, GTK IBus module and focused empty editor;"
               f" GTK accessibility bridge={bridge}", flush=True)
-        self.atspi_ime_witness(role, True, "empty")
+        step("focused-empty")
+        accessibility(True, "empty")
+        step("tab-away")
         self.send("probe", "key", "Tab")
         self.html_witness(role, "dark", ("anchor", "empty", 0, 0))
-        self.atspi_ime_witness(role, False, "empty")
+        accessibility(False, "empty")
+        step("shift-tab-return")
         self.send("probe", "key", "shift+Tab")
         self.html_witness(role, "dark", ("field", "empty", 0, 0))
-        self.atspi_ime_witness(role, True, "empty")
+        accessibility(True, "empty")
 
         # Actual XTEST key presses, interpreted by the native IBus/GTK route.
         # Waiting for trusted preedit *before* commit distinguishes this from
         # pasted Unicode, DOM-dispatched CompositionEvents, and plain typing.
+        step("first-preedit")
         self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "2")
         pre = observe(lambda row: row[0] == "field" and row[1] == 1 and row[2] >= 2
                       and row[3] == 0 and row[4] > 0 and row[5:9] == (1, 0, "hex-a", "none"))
         self.must_paint("probe", (x+22, y+15, 190, 25), (0x161616, 0xE3E3E3), (2900, 10),
                         "native IME preedit ink and dark field")
+        step("commit")
         self.send("probe", "key", "Return")
         observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
                 and row[4] >= pre[4] and row[5:7] == (0, 0) and row[8:] == ("kana-a", "kana-a"))
-        self.atspi_ime_witness(role, True, "kana-a")
+        accessibility(True, "kana-a")
+        step("clear-committed-value")
         self.send("probe", "key", "ctrl+a", "BackSpace")
         observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
                 and row[5:7] == (0, 0) and row[9] == "empty")
+        step("second-preedit")
         self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "4")
         observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 1
                 and row[4] > pre[4] and row[5:8] == (1, 0, "hex-i"))
+        step("cancel")
         self.send("probe", "key", "Escape")
         observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 2
                 and row[5:7] == (0, 0) and row[8:] == ("empty", "empty"))
-        self.atspi_ime_witness(role, True, "empty")
+        accessibility(True, "empty")
         self.media()
-        print(f"PALETTE_IME_NATIVE_AND_ATSPI {role} ibus-gtk-x11 hex-preedit commit cancel keyboard-focus",
-              flush=True)
+        if scope == "dual":
+            print(f"PALETTE_IME_NATIVE_AND_ATSPI {role} ibus-gtk-x11 hex-preedit commit cancel keyboard-focus",
+                  flush=True)
+        else:
+            print(f"PALETTE_IME_NATIVE_ONLY {role} ibus-gtk-x11 hex-preedit commit cancel;"
+                  " AT-SPI not tested; not a shipping gate", flush=True)
 
-    def drive_html(self, mode, role, theme, measure, ime=False):
+    def drive_html(self, mode, role, theme, measure, ime_scope=None):
         self.page_sample_y = 240
         self.windows()
         self.aim_editor("peer")
@@ -584,10 +613,10 @@ class Probe:
         self.aim_editor("probe")
         current = self.sample("probe", 0, "empty")
         require(current["colors"] == native["colors"], "sibling stock native editor changed")
-        if ime:
+        if ime_scope:
             self.click("probe", sx+48, sy+26)
             self.html_witness(role, theme, ("field", "replacement", 1, 1))
-            self.ime(role, sx, sy)
+            self.ime(role, sx, sy, ime_scope)
             self.check_peer(peer)
         self.media()
         pss = self.idle_pss(measure, True)
@@ -773,8 +802,12 @@ def main(argv):
             "not the dedicated compiled fixture and pinned CEF runtime")
     pss = os.environ.get("SYMUL_FIXTURE_PSS")
     ime = os.environ.get("SYMUL_FIXTURE_IME")
-    require(ime is None or (ime == "1" and html_mode and not pss
-            and argv[3:] == ["--stock-html-editor", "dark"]), "native IME requires its private editor case")
+    ime_scope = os.environ.get("SYMUL_FIXTURE_IME_SCOPE")
+    require((ime is None and ime_scope is None)
+            or (ime == "1" and html_mode and not pss
+                and argv[3:] == ["--stock-html-editor", "dark"]
+                and ime_scope in {"dual", "composition-only"}),
+            "native IME requires its explicit private editor scope")
     require(pss is None or (pss == "1" and html_mode and argv[4] == "dark"),
             "PSS is allowed only for the fixture's paired dark comparison")
     pss_census = (runpy.run_path(str(ROOT / "linux-stock-html-pss-census.py"))["Census"]
@@ -871,7 +904,7 @@ def main(argv):
                             try:
                                 probe = Probe(x, frame, child, log, server)
                                 if html_mode:
-                                    probe.drive_html(argv[3][2:], role, argv[4], measure, ime=bool(ime))
+                                    probe.drive_html(argv[3][2:], role, argv[4], measure, ime_scope=ime_scope)
                                 else:
                                     probe.drive(readback_only)
                             finally:

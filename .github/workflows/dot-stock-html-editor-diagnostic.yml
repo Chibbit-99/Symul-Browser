@@ -22,7 +22,7 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '11fa4fd124f5e8f7b21539fde7a8cb829d1fc29c'
+          test "$(git rev-parse HEAD^)" = '1d478359899ce60817e79e846e32fcdf6fed3708'
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-atspi.py' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
@@ -44,10 +44,14 @@ jobs:
           test "${#libraries[@]}" -eq 1
           test "${#executables[@]}" -eq 1
           result=0
-          for role in address search; do
-            status=0
-            xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash scripts/linux-stock-html-ime-session.sh "${executables[0]}" "${libraries[0]}" "$role" || status=$?
-            printf 'DARK_EDITOR_IME role=%s exit=%s\n' "$role" "$status"
-            (( status == 0 )) || result=1
+          for scope in dual composition-only; do
+            args=()
+            if [[ "$scope" == composition-only ]]; then args=(--composition-only); fi
+            for role in address search; do
+              status=0
+              xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash scripts/linux-stock-html-ime-session.sh "${executables[0]}" "${libraries[0]}" "$role" "${args[@]}" || status=$?
+              printf 'DARK_EDITOR_IME scope=%s role=%s exit=%s\n' "$scope" "$role" "$status"
+              (( status == 0 )) || result=1
+            done
           done
           exit "$result"

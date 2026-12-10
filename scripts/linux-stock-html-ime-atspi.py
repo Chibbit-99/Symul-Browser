@@ -1,10 +1,16 @@
 """Read-only native AT-SPI witness for the exact hosted IBus fixture."""
+from collections import Counter
 import os
 from pathlib import Path
 import re
 import stat
 import sys
 import time
+
+
+# Fixed roles only, no names, values, coordinates, process IDs, or raw errors.
+ROLES = ("APPLICATION", "FRAME", "WINDOW", "INTERNAL_FRAME", "PANEL", "FILLER",
+         "EMBEDDED", "DOCUMENT_FRAME", "DOCUMENT_WEB", "ENTRY", "TEXT")
 
 
 class Withheld(RuntimeError):
@@ -20,6 +26,7 @@ class Trace:
 
     def __init__(self):
         self.phase = "arguments"
+        self.inventory = None
 
     def at(self, stage):
         if self.order.index(stage) > self.order.index(self.phase):
@@ -51,6 +58,8 @@ def inspect(t, Atspi, pid, label, focused, expected_value):
     t.require(len(apps) == 1)
     t.at("document-role")
     pending, visited, matches = [(apps[0], False, 0)], 0, []
+    fixed_roles = {getattr(Atspi.Role, name): name.lower() for name in ROLES}
+    inventory = Counter()
     while pending:
         node, under_document, depth = pending.pop()
         visited += 1
@@ -59,6 +68,7 @@ def inspect(t, Atspi, pid, label, focused, expected_value):
             raise Withheld()
         node.clear_cache()
         role = node.get_role()
+        inventory[fixed_roles.get(role, "other")] += 1
         if role == Atspi.Role.DOCUMENT_WEB:
             t.at("document-name")
             if node.get_name().startswith("SymulHtmlProbe:"):
@@ -76,6 +86,7 @@ def inspect(t, Atspi, pid, label, focused, expected_value):
             child = node.get_child_at_index(index)
             if child:
                 pending.append((child, under_document, depth + 1))
+    t.inventory = inventory
     if not matches:
         return False
     t.at("editor-unique")
@@ -164,4 +175,8 @@ if __name__ == "__main__":
         main(trace)
     except (ImportError, OSError, RuntimeError, ValueError, KeyError, AttributeError, TypeError):
         print(f"PALETTE_ATSPI_WITHHELD {trace.phase}", flush=True)
+        if trace.inventory is not None:
+            roles = [name.lower() for name in ROLES] + ["other"]
+            summary = " ".join(f"{name}={trace.inventory[name]}" for name in roles)
+            print(f"PALETTE_ATSPI_OWNED_ROLES {summary}", flush=True)
         sys.exit(1)
