@@ -591,11 +591,7 @@ impl Picker {
             || source.is_enabled() == 0
             || review.is_some_and(|expected| expected != receipt)
             || !contains_drawn_rect(&client, &source.bounds_in_screen())
-            || self
-                .panel
-                .window()?
-                .is_same(Some(&mut View::from(window)))
-                == 0
+            || self.panel.window()?.is_same(Some(&mut View::from(window))) == 0
             || self.header.is_same(Some(&mut source.parent_view()?)) == 0
         {
             return None;
@@ -897,7 +893,12 @@ impl Picker {
 
         self.search.set_visible(i32::from(!is_recent));
         self.recent_status.set_visible(i32::from(is_recent));
-        self.sync_recent_clear(window, normal_picker && view.expanded, appearance, can_open_tab);
+        self.sync_recent_clear(
+            window,
+            normal_picker && view.expanded,
+            appearance,
+            can_open_tab,
+        );
         let show_new_tab = normal_picker && view.expanded && !is_recent;
         self.new_tab.set_visible(i32::from(show_new_tab));
         self.new_tab

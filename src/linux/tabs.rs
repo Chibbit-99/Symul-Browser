@@ -3149,7 +3149,10 @@ impl Tabs {
         let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) else {
             return;
         };
-        if picker.recent_clear_rows(window, source, token, expected).is_none() {
+        if picker
+            .recent_clear_rows(window, source, token, expected)
+            .is_none()
+        {
             return;
         }
         // A held key must not land on Confirm when the Review button retires.
