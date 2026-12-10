@@ -395,7 +395,13 @@ impl HistoryPanel {
         clear_filter.set_visible(0);
         add_flex(&filter_row, &filter_layout, View::from(&input));
         filter_row.add_child_view(Some(&mut View::from(&clear_filter)));
-        let order = button(&weak, Command::ToggleOrder, ORDER, "Oldest first", ORDER_WIDTH)?;
+        let order = button(
+            &weak,
+            Command::ToggleOrder,
+            ORDER,
+            "Oldest first",
+            ORDER_WIDTH,
+        )?;
         order.set_enabled(0);
         order.set_visible(0);
         filter_row.add_child_view(Some(&mut View::from(&order)));
@@ -1291,7 +1297,13 @@ mod tests {
 
     #[test]
     fn reversing_visible_chronology_preserves_filter_and_restarts_paging() {
-        let mut state = session(&["Trail One", "Other", "Trail Three", "Trail Four", "Trail Five"]);
+        let mut state = session(&[
+            "Trail One",
+            "Other",
+            "Trail Three",
+            "Trail Four",
+            "Trail Five",
+        ]);
         assert_eq!(state.edit_filter(Some("Trail".into())), FilterEdit::Changed);
         state.page = 1;
         assert!(state.toggle_order());
