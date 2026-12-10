@@ -24,6 +24,13 @@ const COLORS: [Color; 7] = [
     Color::CEF_ColorFocusableBorderFocused,
     Color::CEF_ColorTextfieldBackground,
 ];
+// Read-only reference roles for a possible instance-local CEF adapter.
+const REFERENCE_ROLES: [Color; 4] = [
+    Color::CEF_ColorRefNeutral0,
+    Color::CEF_ColorRefNeutral80,
+    Color::CEF_ColorRefNeutral90,
+    Color::CEF_ColorRefPrimary80,
+];
 const MODS: u32 = Flags::CEF_EVENTFLAG_SHIFT_DOWN.0
     | Flags::CEF_EVENTFLAG_CONTROL_DOWN.0
     | Flags::CEF_EVENTFLAG_ALT_DOWN.0
@@ -234,7 +241,7 @@ impl State {
             rect.width,
             rect.height,
         );
-        for id in COLORS {
+        for id in COLORS.into_iter().chain(REFERENCE_ROLES) {
             print!(" {:08x}", read(field, id));
         }
         println!();

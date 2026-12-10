@@ -1,0 +1,53 @@
+name: Symul stock native role readback (diagnostic only)
+
+on:
+  pull_request:
+    branches: ['dot/symul-native-editable-palette-proof']
+    paths: ['.github/workflows/dot-native-textfield-stock-readback.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-native-textfield-stock-readback'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact checkout and test-only paths
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = 'dc7de8c543c13d0d6b144e7c345f6af9e5de0e11'
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-native-textfield-stock-readback.yml' scripts/linux-textfield-palette-fixture.py src/linux/textfield_palette_fixture.rs)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the standalone CEF test executable
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox xauth xdotool x11-utils xvfb
+          rustup toolchain install stable --profile minimal --component rustfmt
+          cargo +stable fmt --all -- --check
+          if ! cargo +stable test --locked --features desktop --test linux-textfield-palette-fixture --no-run --message-format=json > "$RUNNER_TEMP/palette-build.json"; then
+            jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered // empty' "$RUNNER_TEMP/palette-build.json" >&2
+            exit 1
+          fi
+      - name: Read stock native palette roles in independent Address and Search fixtures
+        run: |
+          set -u
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/palette-build.json")
+          test "${#libraries[@]}" -eq 1 && test "${#executables[@]}" -eq 1 || exit 1
+          status=0
+          for fixture in address search; do
+            timeout -k 5s 105s xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' \
+              python3 -IB scripts/linux-textfield-palette-fixture.py "${executables[0]}" "${libraries[0]}" "$fixture" --stock-reference-readback || status=1
+          done
+          exit "$status"
