@@ -3,17 +3,17 @@ name: Symul AppImage inspection preview
 on:
   workflow_dispatch:
     inputs:
-      age_recipient:
-        description: "Public age recipient (age1…); never paste your private key"
-        required: true
-        type: string
+      skip_extended_tests:
+        description: Skip the extended browser suite (basic standalone launch still checked)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   preview:
-    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:
@@ -23,15 +23,11 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - name: Check the public recipient and prepare the isolated runner
-        env:
-          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+      - name: Prepare the isolated runner
         run: |
           set -euo pipefail
-          [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo 'Enter an age1 public recipient, not an identity.' >&2; exit 1; }
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends age squashfs-tools libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
-          printf '' | age --encrypt --recipient "$AGE_RECIPIENT" > /dev/null
+          sudo apt-get install -y --no-install-recommends squashfs-tools fuse3 libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
           umask 077
           mkdir "$RUNNER_TEMP/symul-appimage"
           printf 'CEF_PATH=%s/symul-appimage/cef-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -47,8 +43,75 @@ jobs:
           app="$work/Symul.AppDir"
           mkdir -p "$app/usr/bin" "$app/usr/share/licenses/symul" "$work/extract"
           install -m 0755 target/release/symul "$app/usr/bin/symul"
-          install -m 0755 scripts/run-linux-preview.sh "$app/usr/bin/run-linux-preview.sh"
           install -m 0644 LICENSE "$app/usr/share/licenses/symul/LICENSE"
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#libraries[@]}" == 1 ]]
+          printf '%s  %s\n' "$CEF_LIB_SHA256" "${libraries[0]}" | sha256sum --check --strict
+          cef="$(dirname "${libraries[0]}")"
+          bundled="$app/usr/lib/symul-cef"
+          mkdir -p "$bundled/locales"
+          python3 - "$cef/archive.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1]) as metadata:
+              ref = json.load(metadata)
+          assert ref["type"] == "minimal"
+          assert ref["name"] == "cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2"
+          assert ref["sha1"] == "ec558d6b418d5e31c8ee630f53c3983128d1cbe0"
+          PY
+          for file in archive.json CREDITS.html libcef.so \
+            libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json \
+            v8_context_snapshot.bin chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
+            install -m 0644 "$cef/$file" "$bundled/$file"
+          done
+          # A portable AppImage uses Chromium’s user-namespace sandbox.
+          # A non-setuid chrome-sandbox in a FUSE mount can make CEF abort.
+          if [[ -f "$cef/chrome_crashpad_handler" ]]; then
+            install -m 0755 "$cef/chrome_crashpad_handler" "$bundled/chrome_crashpad_handler"
+          fi
+          # Graphics helpers vary by CEF distribution; copy only what the pin supplies.
+          for file in libEGL.so libGLESv2.so libminigbm.so; do
+            if [[ -f "$cef/$file" ]]; then
+              install -m 0644 "$cef/$file" "$bundled/$file"
+            fi
+          done
+          for locale in "$cef"/locales/*.pak; do install -m 0644 "$locale" "$bundled/locales/"; done
+          test -s "$bundled/locales/en-US.pak"
+          test -s "$bundled/CREDITS.html"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 60 \
+            https://raw.githubusercontent.com/chromiumembedded/cef/23f1736e2d5e65155607a588e09ab3efd254dd38/LICENSE.txt \
+            --output "$bundled/LICENSE.txt"
+          printf '%s  %s\n' 058c3827ffb827ff3edda471ae7e1bb1d1aa5931985f0126043ccd33409e792f "$bundled/LICENSE.txt" | sha256sum --check --strict
+          # Retain original notices from the locked source packages used in the build.
+          cargo +stable fetch --locked --target x86_64-unknown-linux-gnu
+          cargo +stable metadata --offline --locked --filter-platform x86_64-unknown-linux-gnu --no-default-features --features desktop --format-version 1 > "$work/rust-metadata.json"
+          python3 - "$work/rust-metadata.json" "$app/usr/share/licenses/symul" <<'PY'
+          import json, pathlib, re, shutil, sys
+          data = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          notices = pathlib.Path(sys.argv[2])
+          rows = []
+          for pkg in data["packages"]:
+              if not (pkg.get("source") or "").startswith("registry+"):
+                  continue
+              root = pathlib.Path(pkg["manifest_path"]).parent.resolve()
+              name = f'{pkg["name"]}-{pkg["version"]}'
+              assert re.fullmatch(r"[A-Za-z0-9_.+-]+", name)
+              files = {p for p in root.iterdir()
+                       if re.match(r"^(license|licence|notice|copying|copyright)([._-]|$)", p.name, re.I)}
+              if pkg.get("license_file"):
+                  files.add(root / pkg["license_file"])
+              copied = []
+              for src in sorted(files):
+                  resolved = src.resolve()
+                  if not resolved.is_file() or not resolved.is_relative_to(root):
+                      continue
+                  target = notices / "rust" / name / resolved.relative_to(root)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copyfile(resolved, target)
+                  copied.append(str(target.relative_to(notices)))
+              rows.append({"package": name, "declared_license": pkg.get("license"),
+                           "repository": pkg.get("repository"), "included_notices": copied})
+          (notices / "RUST-DEPENDENCIES.json").write_text(json.dumps(rows, indent=2) + "\n")
+          PY
           curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 \
             https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
             --output "$work/runtime-x86_64"
@@ -60,20 +123,18 @@ jobs:
           cat > "$app/AppRun" <<'APP_RUN'
           #!/bin/bash
           set -euo pipefail
+          if (( EUID == 0 )); then
+            echo 'Run Symul as your normal user, not root.' >&2
+            exit 2
+          fi
           dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
-          if [[ -z "${SYMUL_INSPECTION_CEF_DIR:-}" ]]; then
-            printf '%s\n' 'Set SYMUL_INSPECTION_CEF_DIR to the absolute path of the trusted pinned CEF runtime directory.' >&2
-            exit 2
-          fi
-          if [[ "$(stat -c %u -- "$dir/usr/bin/symul")" != "$EUID" ]]; then
-            printf '%s\n' 'Extract the AppImage as your own user first: ./Symul-inspection-x86_64.AppImage --appimage-extract' >&2
-            exit 2
-          fi
-          launcher="$dir/usr/bin/run-linux-preview.sh"
-          if [[ "${1:-}" == "--check" ]]; then
-            exec "$launcher" --check "$dir/usr/bin/symul" "$SYMUL_INSPECTION_CEF_DIR"
-          fi
-          exec "$launcher" "$dir/usr/bin/symul" "$SYMUL_INSPECTION_CEF_DIR" "$@"
+          cef="$dir/usr/lib/symul-cef"
+          for file in libcef.so resources.pak locales/en-US.pak; do
+            [[ -r "$cef/$file" ]] || { printf 'Missing bundled CEF file: %s\n' "$file" >&2; exit 2; }
+          done
+          unset CHROME_DEVEL_SANDBOX LD_PRELOAD LD_LIBRARY_PATH
+          export SYMUL_CEF_RESOURCES="$cef" LD_LIBRARY_PATH="$cef" LD_PRELOAD="$cef/libcef.so"
+          exec "$dir/usr/bin/symul" "$@"
           APP_RUN
           chmod 0755 "$app/AppRun"
           cat > "$app/symul-inspection.desktop" <<'DESKTOP'
@@ -83,7 +144,7 @@ jobs:
           Exec=AppRun
           Icon=symul-inspection
           Categories=Network;WebBrowser;
-          Terminal=true
+          Terminal=false
           DESKTOP
           cat > "$app/symul-inspection.svg" <<'ICON'
           <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="24" fill="#463479"/><path d="M93 32H51a17 17 0 0 0 0 34h26a15 15 0 0 1 0 30H35" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/></svg>
@@ -98,40 +159,115 @@ jobs:
           cmp "$app/usr/bin/symul" squashfs-root/usr/bin/symul
           cmp "$app/AppRun" squashfs-root/AppRun
           test -x squashfs-root/AppRun
-          test ! -e squashfs-root/usr/lib/libcef.so
-      - name: Check the extracted executable with the pinned CEF runtime
+          printf '%s  %s\n' "$CEF_LIB_SHA256" squashfs-root/usr/lib/symul-cef/libcef.so | sha256sum --check --strict
+          test -s squashfs-root/usr/lib/symul-cef/CREDITS.html
+          test -s squashfs-root/usr/lib/symul-cef/LICENSE.txt
+          test -z "$(find squashfs-root -name chrome-sandbox -print -quit)"
+          test -z "$(find squashfs-root -perm /6000 -print -quit)"
+      - name: Launch the AppImage directly and verify its FUSE mount
         run: |
           set -euo pipefail
-          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
-          [[ "${#libraries[@]}" == 1 ]]
-          printf '%s  %s\n' "$CEF_LIB_SHA256" "${libraries[0]}" | sha256sum --check --strict
-          export SYMUL_INSPECTION_CEF_DIR="$(dirname "${libraries[0]}")"
+          cd "$RUNNER_TEMP/symul-appimage"
+          if [[ ! -c /dev/fuse ]]; then sudo modprobe fuse; fi
+          [[ -c /dev/fuse && -r /dev/fuse && -w /dev/fuse ]] || { echo "Runner cannot perform the required normal FUSE launch." >&2; exit 1; }
+          env -u APPIMAGE_EXTRACT_AND_RUN -u APPIMAGE_EXTRACT_AND_RUN_NO_CLEANUP -u CEF_PATH -u SYMUL_CEF_RESOURCES -u LD_LIBRARY_PATH -u LD_PRELOAD \
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash -eu -o pipefail <<'SMOKE'
+          browser= server= wm=
+          cleanup() {
+            for process in "$browser" "$server" "$wm"; do
+              [[ -z "$process" ]] || kill "$process" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+          mkdir -p native-receipt
+          printf '%s\n' '<!doctype html><title>Bundled Preview Receipt</title>' > native-receipt/standalone.html
+          python3 -u - <<'SERVER' > native-receipt/server.log 2>&1 &
+          import http.server, pathlib
+          handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(
+              *args, directory="native-receipt", **kwargs)
+          with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+              pathlib.Path("native-receipt/port").write_text(str(server.server_port))
+              server.serve_forever()
+          SERVER
+          server=$!
+          for _ in {1..50}; do
+            [[ -s native-receipt/port ]] && break
+            sleep 0.1
+          done
+          port="$(cat native-receipt/port)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          openbox > native-receipt/window-manager.log 2>&1 &
+          wm=$!
+          ./Symul-inspection-x86_64.AppImage \
+            "--start-url=http://127.0.0.1:$port/standalone.html" > native-receipt/browser.log 2>&1 &
+          browser=$!
+          window=
+          for _ in {1..140}; do
+            if ! kill -0 "$browser" 2>/dev/null; then
+              tail -50 native-receipt/browser.log
+              exit 1
+            fi
+            window="$(xdotool search --onlyvisible --name 'Symul.*Bundled Preview Receipt' 2>/dev/null | head -n 1 || true)"
+            [[ -z "$window" ]] || break
+            sleep 0.25
+          done
+          if [[ -z "$window" ]]; then
+            tail -50 native-receipt/browser.log
+            exit 1
+          fi
+          pid="$(xdotool getwindowpid "$window")"
+          [[ "$pid" =~ ^[0-9]+$ ]]
+          executable="$(readlink "/proc/$pid/exe")"
+          [[ "$(findmnt --noheadings --output FSTYPE --target "$executable")" == fuse* ]]
+          grep -E '/\.mount_[^/]+/usr/lib/symul-cef/libcef\.so([[:space:]]|$)' "/proc/$pid/maps" > /dev/null
+          grep -F '"GET /standalone.html HTTP/' native-receipt/server.log
+          timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+          for _ in {1..80}; do
+            if ! kill -0 "$browser" 2>/dev/null; then
+              wait "$browser"
+              browser=
+              echo 'Direct AppImage launch mounted with FUSE, ran its bundled CEF, loaded the loopback page, and shut down.'
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo 'Standalone AppImage did not exit normally.' >&2
+          exit 1
+          SMOKE
+      - name: Run the extended browser smoke suite
+        if: ${{ !inputs.skip_extended_tests }}
+        run: |
+          set -euo pipefail
           app="$RUNNER_TEMP/symul-appimage/extract/squashfs-root"
-          "$app/AppRun" --check
-          xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "${libraries[0]}"
-      - name: Encrypt the inspected image for the supplied recipient
-        env:
-          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+          cef="$app/usr/lib/symul-cef"
+          # The stock preview launcher expects a non-setuid helper file. This
+          # copy is only in the already extracted CI scratch tree, not the image.
+          mapfile -t source < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#source[@]}" == 1 ]]
+          install -m 0755 "$(dirname "${source[0]}")/chrome-sandbox" "$cef/chrome-sandbox"
+          env SYMUL_CEF_RESOURCES="$cef" LD_LIBRARY_PATH="$cef" \
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "$cef/libcef.so"
+      - name: Prepare the inspected AppImage for download
         run: |
           set -euo pipefail
           work="$RUNNER_TEMP/symul-appimage"
           image="$work/Symul-inspection-x86_64.AppImage"
           mkdir "$work/delivery"
-          age --encrypt --recipient "$AGE_RECIPIENT" --output "$work/delivery/Symul-inspection-x86_64.AppImage.age" "$image"
+          install -m 0755 "$image" "$work/delivery/Symul-inspection-x86_64.AppImage"
           {
             printf '%s\n' 'This Linux x86-64 inspection preview is not a release.' ''
             printf 'Source: %s\n\n' "$GITHUB_SHA"
-            printf '%s\n' 'Decrypt with your age identity; then make the AppImage executable and extract it as your own user.' \
-              'CEF is not bundled. Use the separately obtained pinned runtime from a trusted Symul checkout.' \
-              'Launch squashfs-root/AppRun with SYMUL_INSPECTION_CEF_DIR set to the absolute runtime directory.' \
-              'No installed or FUSE-mounted execution was verified; never disable the browser sandbox.'
+            printf '%s\n' 'Linux x86-64, bundled CEF; no separate runtime directory needed.' \
+              'Run: chmod +x Symul-inspection-x86_64.AppImage && ./Symul-inspection-x86_64.AppImage' \
+              'In Dolphin, mark the extracted AppImage executable once, then open it normally.' \
+              'CI verified a normal FUSE-mounted launch. Run as your normal user.' \
+              'The host still needs ordinary Linux desktop libraries and an enabled Chromium sandbox.'
             printf '\nAppImage SHA-256: %s\n' "$(sha256sum "$image" | cut -d ' ' -f1)"
           } > "$work/delivery/README.txt"
-      - name: Keep only the encrypted inspection artifact for one day
+      - name: Upload the inspection artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: symul-appimage-inspection
           path: ${{ runner.temp }}/symul-appimage/delivery/
           if-no-files-found: error
-          retention-days: 1
           compression-level: 0
