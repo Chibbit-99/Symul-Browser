@@ -237,8 +237,7 @@ impl FindState {
 
     fn replacement_end(&self, browser: i32, mode: Mode, displayed: &str) -> Option<u32> {
         let session = self.session.as_ref()?;
-        if mode != Mode::IgnoreCase
-            || session.mode != mode
+        if session.mode != mode
             || session.browser != browser
             || displayed.is_empty()
             || displayed.contains('\u{fffd}')
@@ -502,7 +501,7 @@ impl FindBar {
         let Some(field) = input(window) else {
             return false;
         };
-        if mode == Mode::IgnoreCase && self.select_visible_query(window, &view, &browser, &field) {
+        if self.select_visible_query(window, &view, &browser, &field, mode) {
             return true;
         }
         let Ok(change) = self.state.borrow_mut().open(browser.identifier(), mode) else {
@@ -527,6 +526,7 @@ impl FindBar {
         view: &BrowserView,
         browser: &Browser,
         field: &Textfield,
+        mode: Mode,
     ) -> bool {
         if currently_on(ThreadId::UI) == 0
             || window.is_active() == 0
@@ -563,7 +563,7 @@ impl FindBar {
             .state
             .try_borrow()
             .ok()
-            .and_then(|state| state.replacement_end(browser_id, Mode::IgnoreCase, &text));
+            .and_then(|state| state.replacement_end(browser_id, mode, &text));
         let Some(end) = end else {
             return false;
         };
@@ -1123,7 +1123,7 @@ mod tests {
     }
 
     #[test]
-    fn replacement_range_uses_only_the_same_ordinary_browser_query_and_utf16() {
+    fn replacement_range_requires_the_same_browser_and_mode_and_uses_utf16() {
         let mut state = FindState::default();
         assert_eq!(state.open(7, Mode::IgnoreCase), Ok(None));
         assert_eq!(state.replacement_end(7, Mode::IgnoreCase, ""), None);
@@ -1135,8 +1135,12 @@ mod tests {
         assert_eq!(state.edit(7, "é🎈".to_owned()), None);
         assert_eq!(state.open(7, Mode::MatchCase), Ok(None));
         assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::MatchCase, "é🎈"), Some(3));
+        assert_eq!(state.replacement_end(8, Mode::MatchCase, "é🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::MatchCase, "É🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::MatchCase, "é\u{fffd}"), None);
         assert_eq!(state.close(), Some(7));
-        assert_eq!(state.replacement_end(7, Mode::IgnoreCase, "é🎈"), None);
+        assert_eq!(state.replacement_end(7, Mode::MatchCase, "é🎈"), None);
     }
 
     #[test]

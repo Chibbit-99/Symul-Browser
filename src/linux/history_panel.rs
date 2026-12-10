@@ -61,7 +61,10 @@ enum Mode {
     #[default]
     Chronological,
     Sites,
-    Site { host: String, return_page: usize },
+    Site {
+        host: String,
+        return_page: usize,
+    },
 }
 
 impl Mode {

@@ -22,6 +22,8 @@ mod about;
 #[path = "bookmark_listing.rs"]
 mod bookmark_listing;
 mod home_settings;
+#[path = "keyboard_help.rs"]
+mod keyboard_help;
 use about::AboutDisclosure;
 use bookmark_listing::BookmarkListing;
 
@@ -147,6 +149,7 @@ pub(super) struct AppMenu {
     new_tab_page_suspended: Rc<Cell<bool>>,
     about: AboutDisclosure,
     home_settings: home_settings::HomeSettings,
+    keyboard_help: keyboard_help::KeyboardHelp,
     about_toolbar_origin: Rc<Cell<bool>>,
     bookmark_toolbar_origin: Rc<RefCell<Option<Button>>>,
     bookmarks: Rc<RefCell<Option<BookmarkSlot>>>,
@@ -363,6 +366,8 @@ impl AppMenu {
         // Optional wide-only settings follow all stock controls.
         let home_settings =
             home_settings::HomeSettings::build(tabs.clone(), &panel, &window_row, appearance)?;
+        // Keep the help above the existing command rows, out of their focus order.
+        let keyboard_help = keyboard_help::KeyboardHelp::build(&panel)?;
         // Keep the established action rows next to the web-page edge.
         panel.add_child_view(Some(&mut View::from(&window_row)));
         panel.add_child_view(Some(&mut View::from(&action_row)));
@@ -389,6 +394,7 @@ impl AppMenu {
             new_tab_page_suspended: Rc::new(Cell::new(false)),
             about,
             home_settings,
+            keyboard_help,
             about_toolbar_origin: Rc::default(),
             bookmark_toolbar_origin: Rc::default(),
             bookmarks: Rc::new(RefCell::new(None)),
@@ -474,6 +480,7 @@ impl AppMenu {
                 .and_then(|tabs| tabs.recent_menu_browser(window)),
         );
         self.panel.set_visible(1);
+        self.keyboard_help.sync(window, &self.panel);
         self.sync_recent(window);
         self.sync_tab_suggestions(window);
         self.sync_tab_order(window);
@@ -516,7 +523,8 @@ impl AppMenu {
         if self.home_settings.draft_open() && !self.home_settings.live(window) {
             self.close(window, window.is_active() != 0);
         }
-        if self.home_settings.sync_trigger(window) {
+        let settings_changed = self.home_settings.sync_trigger(window);
+        if self.keyboard_help.sync(window, &self.panel) || settings_changed {
             window.layout();
         }
     }
@@ -540,6 +548,7 @@ impl AppMenu {
     }
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        self.keyboard_help.hide();
         self.revoke_new_tab_page();
         self.home_settings.reset(window);
         let from_about_toolbar = self.about_toolbar_origin.replace(false);
@@ -1259,6 +1268,7 @@ impl AppMenu {
             }
         }
         self.about.paint(self.appearance);
+        self.keyboard_help.paint(self.appearance, concept);
         #[cfg(target_os = "linux")]
         self.paint_bookmark_create();
     }

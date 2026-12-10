@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Physical repeated Ctrl+F on the ordinary native Find field in private Xvfb.
+# Physical repeated Find commands on a native Find field in private Xvfb.
 set -euo pipefail
 set +m
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -150,6 +150,19 @@ routes = {
         '<script>addEventListener("keydown", e => {'
         'if (e.isTrusted && e.key === "j" && !e.altKey && !e.ctrlKey && !e.metaKey)'
         'document.title = "Find Replace Page Focus";'
+        '});</script>'
+    ),
+    "/query-case": (
+        "query-case",
+        '<!doctype html><title>Find Case Replace Ready</title>' + icon +
+        '<style>html{background:#17ac79}'
+        'body{margin:0;font:32px/56px sans-serif;color:#101010}'
+        'p{box-sizing:border-box;height:56px;margin:0;padding-left:24px}</style>'
+        '<p>alpha</p><p>ALPHA</p><p>bravo</p><p>BRAVO</p>'
+        '<script>addEventListener("keydown", e => {'
+        'if (e.isTrusted && e.target === document.body && e.key === "j" && '
+        '!e.altKey && !e.ctrlKey && !e.metaKey)'
+        'document.title = "Find Case Replace Page Focus";'
         '});</script>'
     ),
 }
@@ -326,6 +339,38 @@ keys ctrl+2
 wait_title 'Find Replace Page Focus'
 wait_mask 0 closed
 cmp -s "$scratch/expected" "$scratch/ledger"
+
+phase='physical-match-case-replacement'
+navigate query-case 'Find Case Replace Ready'
+printf 'query-case\n' >>"$scratch/expected"
+wait_mask 0 closed
+owned_focus
+timeout 5 xdotool mousemove --window "$window" 250 340 click 1
+keys ctrl+shift+f
+wait_mask 0 open
+owned_focus && timeout 5 xdotool type --clearmodifiers 'alpha'
+wait_mask 1 open
+case_chrome="$chrome"
+keys ctrl+shift+f
+wait_mask 1 open "$case_chrome"
+# No click, Ctrl+A, refocus or caret repair. The real shortcut must have
+# selected alpha so typing bravo matches only the lowercase third row.
+owned_focus && timeout 5 xdotool type --clearmodifiers 'bravo'
+wait_mask 4 open
+wait_title 'Find Case Replace Ready'
+cmp -s "$scratch/expected" "$scratch/ledger"
+
+phase='physical-mode-change-preserves-the-replaced-query'
+keys ctrl+f
+wait_mask 12 open
+keys ctrl+shift+f
+wait_mask 4 open
+keys Escape
+wait_mask 0 closed
+keys j
+wait_title 'Find Case Replace Page Focus'
+cmp -s "$scratch/expected" "$scratch/ledger"
+
 phase='physical-find-step-setup'
 primary="$window"
 click_owned() { owned_focus && timeout 5 xdotool mousemove --window "$window" "$1" "$2" click 1; }
@@ -491,7 +536,7 @@ expect_zero_matches() {
 }
 wide_client
 navigate step-primary 'Find Step Primary'
-printf 'other\nquery\nstep-primary\n' >"$scratch/expected"
+printf 'other\nquery\nquery-case\nstep-primary\n' >"$scratch/expected"
 click_owned 565 377
 keys j
 wait_title 'Find Step Primary Body 1'
@@ -538,7 +583,7 @@ click_owned 565 377
 start_step cedar
 other_base="$base_top"
 other_marker="$marker"
-printf 'other\nquery\nstep-primary\nstep-other\n' >"$scratch/expected"
+printf 'other\nquery\nquery-case\nstep-primary\nstep-other\n' >"$scratch/expected"
 cmp -s "$scratch/expected" "$scratch/ledger"
 
 phase='physical-find-keys-blank'
@@ -697,6 +742,7 @@ if kill -0 -- "-$browser_group" 2>/dev/null; then fail 'The isolated browser gro
 browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'Physical repeated Ctrl+F replaced alpha with bravo in one native Find field at 320 px.'
+echo 'Physical repeated Ctrl+Shift+F replaced the match-case query; mode changes retained it and Escape restored page focus.'
 echo 'Physical F3/Shift+F3 stepped exact live Find matches from each owned Find field at 900 px.'
 echo 'Physical F3/Shift+F3 left closed, blank, zero-result and web-body Find states unchanged.'
 echo 'Trusted X repeat was calibrated on the web body; held Return and Shift+Return each stepped only once in native Find.'
