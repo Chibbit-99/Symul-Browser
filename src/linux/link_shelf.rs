@@ -204,6 +204,7 @@ struct ScopeMove {
     records: Vec<LinkRecord>,
     next_order: u32,
     restores: u64,
+    folder_revision: u64,
 }
 
 impl ScopeMove {
@@ -215,7 +216,7 @@ impl ScopeMove {
             Some(_) => return None,
         };
         links.next_order.checked_add(1)?;
-        (links.restores != u64::MAX).then_some(())?;
+        (links.restores != u64::MAX && links.folder_revision != u64::MAX).then_some(())?;
         let selected = links.scoped().get(links.selected)?.id;
         Some(Self {
             source: Scope::new(owner, links.parent),
@@ -225,6 +226,7 @@ impl ScopeMove {
             records: links.records.clone(),
             next_order: links.next_order,
             restores: links.restores,
+            folder_revision: links.folder_revision,
         })
     }
 }
@@ -233,6 +235,7 @@ impl ScopeMove {
 struct SessionLinks {
     records: Vec<LinkRecord>,
     folder: Option<String>,
+    folder_revision: u64,
     parent: Option<FolderId>,
     next_order: u32,
     restores: u64,
@@ -355,6 +358,7 @@ impl SessionLinks {
             (Some(current), Some(name)) => {
                 current.clear();
                 current.push_str(name);
+                self.folder_revision = self.folder_revision.saturating_add(1);
                 Status::FolderRenamed
             }
         };
@@ -3933,6 +3937,8 @@ mod tests {
         assert!(!links.move_selected(&owner, &plan));
         links.step(true);
         assert_eq!(links.rename_folder("Updated"), Status::FolderRenamed);
+        assert!(!links.move_selected(&owner, &plan));
+        assert_eq!(links.rename_folder("Archive"), Status::FolderRenamed);
         assert!(!links.move_selected(&owner, &plan));
         let plan = ScopeMove::capture(&owner, &links).unwrap();
         // Even an Undo that returns the same selected record to the same
