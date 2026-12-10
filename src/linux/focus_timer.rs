@@ -768,11 +768,10 @@ impl FocusPanel {
             .zip(self.preset_visibility(width))
             .chain(std::iter::once((&self.restart, restart)))
             .chain(
-                self.rounds
-                    .iter()
-                    .zip(ROUND_ACTIONS.map(|action| {
-                        round_control_available(width, view.state, round, action)
-                    })),
+                self.rounds.iter().zip(
+                    ROUND_ACTIONS
+                        .map(|action| round_control_available(width, view.state, round, action)),
+                ),
             )
     }
 
@@ -957,6 +956,7 @@ fn round_action(width: i32, state: State, round: Option<Round>) -> Option<RoundA
             Some(Round {
                 phase,
                 ended: Some(_),
+                ..
             }),
         ) => Some(match phase {
             RoundPhase::Focus => RoundAction::Break,

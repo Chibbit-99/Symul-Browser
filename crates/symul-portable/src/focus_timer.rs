@@ -542,9 +542,7 @@ mod tests {
             .unwrap();
         timer.pause(timer.view().receipt, elapsed).unwrap();
         let paused = timer.view().receipt;
-        timer
-            .restart_paused(paused, elapsed)
-            .unwrap();
+        timer.restart_paused(paused, elapsed).unwrap();
         assert_eq!(
             timer.view().state,
             State::Running {
@@ -735,9 +733,7 @@ mod tests {
                 Err(Rejection::DeadlineOverflow)
             );
             assert_eq!(timer.view(), paused);
-            timer
-            .restart_paused(paused.receipt, later)
-            .unwrap();
+            timer.restart_paused(paused.receipt, later).unwrap();
             let restarted = timer.view();
             assert_eq!(
                 restarted.state,
