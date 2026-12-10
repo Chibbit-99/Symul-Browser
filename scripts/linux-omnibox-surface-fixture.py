@@ -162,18 +162,12 @@ class NativeFrame:
 
             background = channels(toolbar)
             ink, observed = channels(foreground), channels(pixel)
-            # Exact per-channel source-over at one common partial alpha.
-            # Cover high-precision and premultiplied 8-bit Skia rounding;
-            # none of these admits an arbitrary RGB distance tolerance.
-            for alpha in range(1, 255):
-                source = tuple(alpha * value for value in ink)
-                dest = tuple((255 - alpha) * value for value in background)
-                nearest = tuple((s + d + 127) // 255 for s, d in zip(source, dest))
-                premul = tuple((s + 127) // 255 + (d + 127) // 255 for s, d in zip(source, dest))
-                fast = tuple((s + 255) // 256 + (d + 255) // 256 for s, d in zip(source, dest))
-                if observed in (nearest, premul, fast):
-                    return True
-            return False
+            # Use the same measured 8-bit source-over quantization as the
+            # edge witness. One common partial alpha must explain all three
+            # channels to within one level, at these two fringe pixels only.
+            return any(all(abs(o - (lo * (255 - a) + hi * a + 127) // 255) <= 1
+                           for o, lo, hi in zip(observed, background, ink))
+                       for a in range(1, 255))
 
         return (is_native_blend(self.pixel(xid, 900, *fringe), native_border)
                 and is_native_blend(self.pixel(xid, 900, 167, 44), native_fill))
