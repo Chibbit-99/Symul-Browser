@@ -61,7 +61,7 @@ enum Mode {
     #[default]
     Chronological,
     Sites,
-    Site(String),
+    Site { host: String, return_page: usize },
 }
 
 impl Mode {
@@ -69,14 +69,7 @@ impl Mode {
         match self {
             Self::Chronological => "By site",
             Self::Sites => "In order",
-            Self::Site(_) => "All sites",
-        }
-    }
-
-    fn toggled(&self) -> Self {
-        match self {
-            Self::Chronological | Self::Site(_) => Self::Sites,
-            Self::Sites => Self::Chronological,
+            Self::Site { .. } => "All sites",
         }
     }
 }
@@ -108,13 +101,56 @@ impl Session {
             FilterEdit::Rejected
         };
         self.query = accepted;
-        self.page = 0;
+        self.reset_filter_page();
         update
+    }
+
+    fn reset_filter_page(&mut self) {
+        self.page = 0;
+        // A changed filter changes the group list as well as this site's rows.
+        if let Mode::Site { return_page, .. } = &mut self.mode {
+            *return_page = 0;
+        }
+    }
+
+    fn choose_site(&mut self, index: usize) -> bool {
+        if !matches!(self.mode, Mode::Sites) || index >= PAGE_ROWS {
+            return false;
+        }
+        let Some(host) = self
+            .snapshot
+            .as_ref()
+            .zip(self.query.as_deref())
+            .and_then(|(snapshot, query)| snapshot.filter(query).ok())
+            .and_then(|matches| {
+                let groups = group_sites(&matches);
+                let slot = self.page.checked_mul(PAGE_ROWS)?.checked_add(index)?;
+                groups.get(slot).map(|group| group.site.to_owned())
+            })
+        else {
+            return false;
+        };
+        self.mode = Mode::Site {
+            host,
+            return_page: self.page,
+        };
+        self.page = 0;
+        true
+    }
+
+    fn toggle_group_mode(&mut self) {
+        let (mode, page) = match &self.mode {
+            Mode::Chronological => (Mode::Sites, 0),
+            Mode::Sites => (Mode::Chronological, 0),
+            Mode::Site { return_page, .. } => (Mode::Sites, *return_page),
+        };
+        self.mode = mode;
+        self.page = page;
     }
 
     fn site_heading(&self) -> Option<&str> {
         match (&self.snapshot, &self.mode) {
-            (Some(_), Mode::Site(site)) => Some(site),
+            (Some(_), Mode::Site { host, .. }) => Some(host),
             _ => None,
         }
     }
@@ -128,7 +164,7 @@ impl Session {
             return false;
         }
         self.query = Some(String::new());
-        self.page = 0;
+        self.reset_filter_page();
         true
     }
 }
@@ -183,8 +219,8 @@ impl Projection {
         let Ok(mut matches) = snapshot.filter(query) else {
             return Self::message("Filter not accepted", true);
         };
-        if let Mode::Site(site) = &session.mode {
-            matches.retain(|row| row.site() == site.as_str());
+        if let Mode::Site { host, .. } = &session.mode {
+            matches.retain(|row| row.site() == host.as_str());
         }
         if matches.is_empty() {
             return if query.trim().is_empty() {
@@ -222,7 +258,7 @@ impl Projection {
         let rows = std::array::from_fn(|index| {
             let row = matches.get(session.page * PAGE_ROWS + index)?;
             Some(match (&session.mode, row.title()) {
-                (Mode::Site(_), title) => title.unwrap_or("Untitled page").to_owned(),
+                (Mode::Site { .. }, title) => title.unwrap_or("Untitled page").to_owned(),
                 (_, Some(title)) => format!("{} · {title}", row.site()),
                 (_, None) => row.site().to_owned(),
             })
@@ -798,30 +834,11 @@ impl Driver {
             let Some(session) = state.as_mut() else {
                 return;
             };
-            if let Command::GroupRow(index) = command {
-                if !matches!(session.mode, Mode::Sites) || index >= PAGE_ROWS {
-                    return;
-                }
-                let Some(site) = session
-                    .snapshot
-                    .as_ref()
-                    .zip(session.query.as_deref())
-                    .and_then(|(snapshot, query)| snapshot.filter(query).ok())
-                    .and_then(|matches| {
-                        let groups = group_sites(&matches);
-                        let slot = session.page.checked_mul(PAGE_ROWS)?.checked_add(index)?;
-                        groups.get(slot).map(|group| group.site.to_owned())
-                    })
-                else {
-                    return;
-                };
-                session.mode = Mode::Site(site);
-            } else if command == Command::GroupMode {
-                session.mode = session.mode.toggled();
-            } else {
-                return;
+            match command {
+                Command::GroupRow(index) if session.choose_site(index) => {}
+                Command::GroupMode => session.toggle_group_mode(),
+                _ => return,
             }
-            session.page = 0;
         }
         if !self.refresh(ui) {
             self.dismiss(false);
@@ -1149,7 +1166,7 @@ mod tests {
         assert_eq!(filtered.groups[0].as_deref(), Some("b.test · 1 page"));
         assert!(filtered.groups[1].is_none());
 
-        state.mode = Mode::Site("b.test".to_owned());
+        assert!(state.choose_site(0));
         let selected = Projection::for_session(&mut state);
         assert_eq!(selected.status, "1 match");
         assert_eq!(state.site_heading(), Some("b.test"));
@@ -1160,10 +1177,52 @@ mod tests {
         assert_eq!(state.site_heading(), Some("b.test"));
         assert!(excluded.can_filter && excluded.rows.iter().all(Option::is_none));
 
-        state.mode = state.mode.toggled().toggled();
+        state.toggle_group_mode();
+        state.toggle_group_mode();
         let restored = Projection::for_session(&mut state);
         assert_eq!(state.site_heading(), None);
         assert_eq!(restored.rows[0].as_deref(), Some("a.test · Alpha"));
+    }
+
+    #[test]
+    fn returning_to_all_sites_restores_the_page_until_the_filter_changes() {
+        let mut scan = Scan::default();
+        let hosts = ["a.test", "b.test", "c.test", "d.test"];
+        for (index, host) in hosts.into_iter().enumerate() {
+            scan.observe(index, 5, false, Visit::new(host, "Earlier"))
+                .unwrap();
+        }
+        scan.observe(4, 5, true, None).unwrap();
+        let mut state = Session {
+            snapshot: Some(scan.finish().unwrap()),
+            query: Some(String::new()),
+            page: 1,
+            mode: Mode::Sites,
+        };
+        assert!(!state.choose_site(1));
+        assert!(state.choose_site(0));
+        assert_eq!(state.site_heading(), Some("a.test"));
+        assert_eq!(state.page, 0);
+        let unchanged = state.edit_filter(Some(String::new()));
+        assert_eq!(unchanged, FilterEdit::Unchanged);
+        state.toggle_group_mode();
+        let restored = Projection::for_session(&mut state);
+        assert_eq!(restored.status, "Sites found: 4 · 2/2");
+
+        assert!(state.choose_site(0));
+        let edited = state.edit_filter(Some("earlier".to_owned()));
+        assert_eq!(edited, FilterEdit::Changed);
+        assert!(state.clear_filter());
+        state.toggle_group_mode();
+        let reset = Projection::for_session(&mut state);
+        assert_eq!(reset.status, "Sites found: 4 · 1/2");
+
+        state.page = 1;
+        assert!(state.choose_site(0));
+        assert_eq!(state.edit_filter(None), FilterEdit::Rejected);
+        assert!(state.clear_filter());
+        state.toggle_group_mode();
+        assert_eq!(state.page, 0);
     }
 
     #[test]
@@ -1242,11 +1301,18 @@ mod tests {
     fn clear_filter_returns_to_first_page_without_changing_site_scope_or_snapshot() {
         let mut state = session(&["Trail One", "Trail Two", "Trail Three", "Trail Four"]);
         state.query = Some("Trail".to_owned());
-        state.mode = Mode::Site("local.test".to_owned());
+        state.mode = Mode::Site {
+            host: "local.test".to_owned(),
+            return_page: 1,
+        };
         state.page = 1;
         assert!(Projection::for_session(&mut state).can_previous);
         assert!(state.clear_filter());
-        assert!(matches!(&state.mode, Mode::Site(site) if site == "local.test"));
+        let Mode::Site { host, return_page } = &state.mode else {
+            panic!("clearing the filter changed the site scope");
+        };
+        assert_eq!(host, "local.test");
+        assert_eq!(*return_page, 0);
         let first = Projection::for_session(&mut state);
         assert_eq!(first.status, "4 earlier pages · 1/2");
         assert_eq!(state.site_heading(), Some("local.test"));
@@ -1264,7 +1330,10 @@ mod tests {
     #[test]
     fn site_heading_and_untitled_fallback_do_not_disclose_rejected_title() {
         let mut state = session(&["A /private?secret=data"]);
-        state.mode = Mode::Site("local.test".to_owned());
+        state.mode = Mode::Site {
+            host: "local.test".to_owned(),
+            return_page: 0,
+        };
         let scoped = Projection::for_session(&mut state);
         assert_eq!(state.site_heading(), Some("local.test"));
         assert_eq!(scoped.rows[0].as_deref(), Some("Untitled page"));

@@ -99,11 +99,13 @@ phase='loopback-start'
 env -u LD_LIBRARY_PATH -u LD_PRELOAD python3 -u - "$scratch" >"$scratch/server.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from threading import Thread
 import sys
 
 folder = Path(sys.argv[1])
-names = ("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Current")
+names = ("Alpha", "Bravo", "Charlie", "Delta", "Echo", "Foxtrot", "Golf", "Current", "Hotel", "India")
 routes = {f"/pager/{i}": (i, name) for i, name in enumerate(names, 1)}
+extra_hosts = {9: "127.0.0.2", 10: "127.0.0.3"}
 
 class Fixture(BaseHTTPRequestHandler):
     def log_message(self, *_args):
@@ -122,8 +124,10 @@ class Fixture(BaseHTTPRequestHandler):
             self.send_error(409)
             return
         number, name = route
-        host = "127.0.0.1" if number % 2 else "localhost"
-        if self.headers.get("Host") != f"{host}:{self.server.server_port}":
+        host = extra_hosts.get(number, "127.0.0.1" if number % 2 else "localhost")
+        bind_host = "127.0.0.1" if host == "localhost" else host
+        if (self.server.server_address[0] != bind_host
+                or self.headers.get("Host") != f"{host}:{self.server.server_port}"):
             self.send_error(409)
             return
         title = f"Trail {name}" if name != "Current" else "Pager Current"
@@ -150,7 +154,11 @@ class Fixture(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http:
+with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as http, \
+     ThreadingHTTPServer(("127.0.0.2", http.server_port), Fixture) as first, \
+     ThreadingHTTPServer(("127.0.0.3", http.server_port), Fixture) as second:
+    for listener in (first, second):
+        Thread(target=listener.serve_forever, daemon=True).start()
     pending = folder / ".port-stage"
     pending.write_text(str(http.server_port), encoding="ascii")
     pending.replace(folder / "port")
@@ -215,11 +223,17 @@ wait_title() {
   return 1
 }
 keys() { owned_focus && timeout 5 xdotool key --clearmodifiers "$@"; }
-phase='eight-loopback-visits'
-names=(Alpha Bravo Charlie Delta Echo Foxtrot Golf Current)
-for i in {1..8}; do
+phase='ten-loopback-visits'
+names=(Alpha Bravo Charlie Delta Echo Foxtrot Golf Current Hotel India)
+# Visit the two explicitly bound extra loopback sites first. The original
+# pair retains its record counts and order, but the group list has two pages.
+for i in 9 10 {1..8}; do
   name="${names[i-1]}"
-  if (( i % 2 )); then host=127.0.0.1; else host=localhost; fi
+  case "$i" in
+    9) host=127.0.0.2 ;;
+    10) host=127.0.0.3 ;;
+    *) if (( i % 2 )); then host=127.0.0.1; else host=localhost; fi ;;
+  esac
   keys ctrl+l
   timeout 5 xdotool type --clearmodifiers "http://$host:$port/pager/$i"
   keys Return
@@ -279,8 +293,11 @@ spec = importlib.util.spec_from_file_location("fixture_pixels", path)
 sample = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sample)
 expected = {
-    "order": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "7 earlier pages 1 3"),
-    "groups": ("127001 4 pages", "localhost 3 pages", "sites found 2"),
+    "order": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "9 earlier pages 1 3"),
+    "groups": ("127001 4 pages", "localhost 3 pages", "127003 1 page", "sites found 4 1 2"),
+    "groups-second": ("127002 1 page", "sites found 4 2 2"),
+    "earliest-site": ("trail hotel", "1 earlier page"),
+    "earliest-site-filter": ("trail hotel", "1 match"),
     "local": ("trail foxtrot", "trail delta", "trail bravo", "3 earlier pages"),
     "bravo": ("trail bravo", "1 match"),
     "numeric": ("trail golf", "trail echo", "trail charlie", "4 earlier pages 1 2"),
@@ -297,6 +314,7 @@ expected_header = {
     "local": "localhost", "bravo": "localhost",
     "numeric": "127001",
     "numeric-last": "127001",
+    "earliest-site": "127002", "earliest-site-filter": "127002",
 }.get(phase, "thistabshistory")
 observed_header = sample.optical_line(header, env).replace(" ", "")
 if observed_header != expected_header:
@@ -351,7 +369,7 @@ click_mode
 wait_view groups
 # The legend is the last row, followed by panel inset. Read the actual
 # second painted group with exact OCR before targeting its bounded row.
-click_owned 90 "$((history_edge - 42))"
+click_owned 90 "$((history_edge - 68))"
 wait_view local
 cmp -s "$scratch/expected" "$scratch/ledger"
 # The focused All sites button is followed by Done, then the same filter.
@@ -369,6 +387,26 @@ keys Tab Tab Next
 wait_view numeric-last
 keys Prior
 wait_view numeric
+click_mode
+wait_view groups
+# Page Down on the exact filter keeps it focused. Open the sole visible
+# site group with a pointer; All sites must return to that exact page.
+keys Tab Tab Next
+wait_view groups-second
+click_owned 90 "$((history_edge - 42))"
+wait_view earliest-site
+click_mode
+wait_view groups-second
+# The mode button is focused; reach the same group via native Tab + Space.
+keys Tab Tab Tab space
+wait_view earliest-site
+keys Tab Tab
+timeout 5 xdotool type --clearmodifiers 'Hotel'
+wait_view earliest-site-filter
+keys ctrl+a BackSpace
+wait_view earliest-site
+# Even after restoring the same final query, a real edit resets the group
+# cursor. Neither the list action nor the edits may fetch a page.
 click_mode
 wait_view groups
 click_mode
@@ -425,3 +463,4 @@ if kill -0 -- "-$browser_group" 2>/dev/null; then fail 'The isolated browser gro
 browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
 echo 'History By site at 320px: exact ordered groups/counts, pointer and keyboard drilldown, existing filter/pager, chronological reset and restored page input without a request.'
+echo 'All sites restored the second group page after drilldown, and a real filter edit reset it even after the original query was restored.'
