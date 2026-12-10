@@ -130,7 +130,8 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
         cross_axis_alignment: AxisAlignment::STRETCH,
         ..BoxLayoutSettings::default()
     }))?;
-    let toolbar = panel_create(None)?;
+    let mut toolbar_delegate = ToolbarSurface::new(tabs.clone());
+    let toolbar = panel_create(Some(&mut toolbar_delegate))?;
     toolbar.set_id(TOOLBAR);
     let mut address_delegate = AddressEditor::new(tabs.clone(), Cell::new(false), Rc::default());
     let address = textfield_create(Some(&mut address_delegate))?;
@@ -172,12 +173,13 @@ pub(super) fn toolbar(window: &Window, tabs: Weak<Tabs>, menu: &LabelButton) -> 
             toolbar.add_child_view(Some(&mut View::from(&button)));
         }
     }
-    let surround = panel_create(None)?;
+    let mut surround_delegate = ToolbarSurface::new(tabs.clone());
+    let surround = panel_create(Some(&mut surround_delegate))?;
     surround.set_id(ADDRESS_SURROUND);
     let surround_layout = surround.set_to_box_layout(Some(&surround_layout(false)))?;
     // The clipped editor slot and eligible star have disjoint hit targets.
     // Only the editor's unused trailing edge can extend inside its own clip.
-    let capsule = panel_create(None)?;
+    let capsule = address_clip::capsule()?;
     capsule.set_id(ADDRESS_CAPSULE);
     let capsule_layout = capsule.set_to_box_layout(Some(&BoxLayoutSettings {
         horizontal: 1,
@@ -260,36 +262,111 @@ fn surround_layout(concept: bool) -> BoxLayoutSettings {
     }
 }
 
-pub(super) fn paint_concept(window: &Window, appearance: Option<ConceptColors>) {
-    let (toolbar, text, border) = appearance.map_or((0, None, 0), |colors| {
-        (colors.toolbar, Some(colors.text), colors.border)
-    });
+pub(super) fn paint_toolbar(window: &Window, colors: ConceptColors, concept: bool) {
+    // The backing surfaces under the native editor follow the actual toolbar.
+    for id in [TOOLBAR, ADDRESS_SURROUND] {
+        if let Some(view) = window.view_for_id(id) {
+            view.set_background_color(toolbar_fill(&view, colors, concept));
+        }
+    }
     for (id, color) in [
-        (TOOLBAR, toolbar),
-        // Keep the inset container on the toolbar surface. The native
-        // editor remains solely responsible for its fill and focus border.
-        (ADDRESS_SURROUND, toolbar),
-        (CONCEPT_TRAILING, toolbar),
-        (CONCEPT_RULE, border),
+        (CONCEPT_TRAILING, if concept { colors.toolbar } else { 0 }),
+        (CONCEPT_RULE, if concept { colors.border } else { 0 }),
     ] {
         if let Some(view) = window.view_for_id(id) {
             view.set_background_color(color);
         }
     }
     for id in [BACK, FORWARD, RELOAD, HOME] {
+        if !concept {
+            if let Some(button) = navigation_button(window, id) {
+                paint_legacy_button(&button, colors, button.has_focus() != 0);
+            }
+            continue;
+        }
         if let Some(button) = navigation_button(window, id + CONCEPT_NAV_OFFSET) {
-            let palette_changed = button.background_color() != toolbar;
-            button.set_background_color(toolbar);
-            if let Some(text) = text {
-                button.set_enabled_text_colors(text);
-                if let Some(glyph) = ToolbarGlyph::for_button(id)
-                    && (palette_changed || button.image(ButtonState::NORMAL).is_none())
-                {
-                    glyph.apply(&button, text);
-                }
+            let palette_changed = button.background_color() != colors.toolbar;
+            button.set_background_color(colors.toolbar);
+            button.set_enabled_text_colors(colors.text);
+            if let Some(glyph) = ToolbarGlyph::for_button(id)
+                && (palette_changed || button.image(ButtonState::NORMAL).is_none())
+            {
+                glyph.apply(&button, colors.text);
             }
         }
     }
+}
+
+fn chrome_color(view: &View, id: sys::cef_color_id_t, fallback: u32) -> u32 {
+    let value = view.theme_color(id as i32);
+    if value >> 24 == 255 && value != 0xffff_0000 {
+        value
+    } else {
+        fallback
+    }
+}
+
+fn legacy_dark(colors: ConceptColors) -> bool {
+    colors.toolbar == 0xff35_363a
+}
+
+fn toolbar_fill(view: &View, colors: ConceptColors, concept: bool) -> u32 {
+    if concept || legacy_dark(colors) {
+        colors.toolbar
+    } else {
+        // Keep the native compact Light surface distinct from the white
+        // suggestion list below it. Wide concept chrome owns both palettes.
+        chrome_color(
+            view,
+            sys::cef_color_id_t::CEF_ColorPrimaryBackground,
+            0xfff6_f5f4,
+        )
+    }
+}
+
+fn paint_legacy_button(button: &LabelButton, colors: ConceptColors, focused: bool) {
+    if !legacy_dark(colors) {
+        use sys::cef_color_id_t as Color;
+        let view = View::from(button);
+        button.set_background_color(toolbar_fill(&view, colors, false));
+        // Explicitly restore the native label colors after a switch from Dark.
+        button.set_enabled_text_colors(chrome_color(
+            &view,
+            Color::CEF_ColorLabelForeground,
+            0xff20_2124,
+        ));
+        button.set_text_color(
+            ButtonState::DISABLED,
+            chrome_color(&view, Color::CEF_ColorLabelForegroundDisabled, 0xff5f_6368),
+        );
+        return;
+    }
+    let (fill, ink) = if focused && button.is_enabled() != 0 {
+        // A visible local keyboard-focus surface supplements, rather than
+        // replaces, the native ring, which can be dark blue on a light host.
+        (colors.accent, colors.badge_text)
+    } else {
+        (colors.toolbar, colors.text)
+    };
+    button.set_background_color(fill);
+    button.set_enabled_text_colors(ink);
+    button.set_text_color(ButtonState::DISABLED, 0xffb1_b5ba);
+}
+
+fn repaint_legacy(view: Option<&mut View>, tabs: &Weak<Tabs>, focused: Option<bool>) {
+    let Some(tabs) = tabs.upgrade() else { return };
+    let Some(button) = view
+        .and_then(|view| view.as_button())
+        .and_then(|button| button.as_label_button())
+    else {
+        return;
+    };
+    let colors = tabs.work_picker_appearance().concept();
+    paint_legacy_button(
+        &button,
+        colors,
+        focused.unwrap_or_else(|| button.has_focus() != 0),
+    );
 }
 
 // Independent simple strokes, drawn into the existing native LabelButtons.
@@ -419,6 +496,26 @@ fn on_stroke((x, y): PointF, ((left, top), (right, bottom)): Stroke) -> bool {
     let progress = (((x - left) * dx + (y - top) * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
     let (rx, ry) = (x - (left + progress * dx), y - (top + progress * dy));
     rx * rx + ry * ry <= 0.82 * 0.82
+}
+
+wrap_panel_delegate! {
+    struct ToolbarSurface {
+        tabs: Weak<Tabs>,
+    }
+
+    impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if let (Some(view), Some(tabs)) = (view, self.tabs.upgrade()) {
+                let colors = tabs.work_picker_appearance().concept();
+                let concept = view
+                    .window()
+                    .is_some_and(|window| concept_titlebar::is_presented(&window));
+                view.set_background_color(toolbar_fill(view, colors, concept));
+            }
+        }
+    }
+
+    impl PanelDelegate {}
 }
 
 wrap_panel_delegate! {
@@ -1256,6 +1353,24 @@ wrap_button_delegate! {
                     .map_or(Density::Wide, Density::for_window)
             };
             Size { width: density.button_width(), height: CONTROL_HEIGHT }
+        }
+
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            if !self.concept {
+                repaint_legacy(view, &self.tabs, None);
+            }
+        }
+
+        fn on_focus(&self, view: Option<&mut View>) {
+            if !self.concept {
+                repaint_legacy(view, &self.tabs, Some(true));
+            }
+        }
+
+        fn on_blur(&self, view: Option<&mut View>) {
+            if !self.concept {
+                repaint_legacy(view, &self.tabs, Some(false));
+            }
         }
     }
     impl ButtonDelegate {

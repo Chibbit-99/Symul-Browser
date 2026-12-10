@@ -16,6 +16,9 @@ use super::{
     tabs::{PinPickerTarget, Tabs},
 };
 
+mod row_shape;
+use row_shape::RowShape;
+
 #[path = "work_tab_picker.rs"]
 mod work_tab_picker;
 pub(super) use work_tab_picker::{
@@ -207,6 +210,7 @@ enum PinState {
 #[derive(Clone)]
 pub(super) struct Picker {
     summary: LabelButton,
+    summary_shape: RowShape,
     concept_summary: LabelButton,
     concept_count: LabelButton,
     work: Rc<WorkPicker>,
@@ -228,6 +232,7 @@ pub(super) struct Picker {
 #[derive(Clone)]
 struct ResultControl {
     button: LabelButton,
+    shape: RowShape,
     target: Rc<RefCell<Option<ResultTarget>>>,
 }
 
@@ -244,6 +249,7 @@ impl Picker {
             Some(&mut summary_delegate),
             Some(&CefString::from("Search tabs")),
         )?;
+        let summary_shape = RowShape::new(&summary)?;
         let mut title_delegate = SummaryButton::new(tabs.clone(), SummaryKind::Title);
         let concept_summary =
             label_button_create(Some(&mut title_delegate), Some(&CefString::from("Start")))?;
@@ -338,9 +344,14 @@ impl Picker {
             let button =
                 label_button_create(Some(&mut result_delegate), Some(&CefString::from("")))?;
             button.set_focusable(1);
-            button.set_visible(0);
-            panel.add_child_view(Some(&mut View::from(&button)));
-            results.push(ResultControl { button, target });
+            let shape = RowShape::new(&button)?;
+            shape.set_visible(false);
+            shape.attach(&panel);
+            results.push(ResultControl {
+                button,
+                shape,
+                target,
+            });
         }
         let mut empty_delegate = EmptyStatus::new();
         let empty = label_button_create(
@@ -355,6 +366,7 @@ impl Picker {
         let work = Rc::new(WorkPicker::new(tabs, &panel, &header, &new_tab));
         Some(Self {
             summary,
+            summary_shape,
             concept_summary,
             concept_count,
             work,
@@ -373,7 +385,7 @@ impl Picker {
     }
 
     pub(super) fn attach(&self, window: &Window, strip: &Panel) {
-        strip.add_child_view(Some(&mut View::from(&self.summary)));
+        self.summary_shape.attach(strip);
         window.add_child_view(Some(&mut View::from(&self.panel)));
         window.set_accelerator(TOGGLE, KEY_A, 1, 1, 0, 1);
     }
@@ -482,14 +494,12 @@ impl Picker {
             {
                 return false;
             }
-            let Some(mut parent) = result.button.parent_view() else {
-                return false;
-            };
             let bounds = result.button.bounds_in_screen();
-            self.panel.is_same(Some(&mut parent)) != 0
+            result.shape.owns(&result.button, &self.panel, window)
                 && (!must_be_highlighted || {
-                    let selected = self.summary.background_color();
-                    selected != 0 && result.button.background_color() == selected
+                    self.summary_shape
+                        .selected_color()
+                        .is_some_and(|selected| result.shape.shows_selected(selected))
                 })
                 && contains_drawn_rect(&panel, &bounds)
                 && contains_drawn_rect(&client, &bounds)
@@ -639,7 +649,9 @@ impl Picker {
             .set_text(Some(&CefString::from(view.caption.as_str())));
         self.summary
             .set_accessible_name(Some(&CefString::from(view.summary_name.as_str())));
-        appearance.apply_tab(&self.summary, view.expanded || view.muted);
+        let summary_highlighted = view.expanded || view.muted;
+        appearance.apply_tab(&self.summary, summary_highlighted);
+        self.summary_shape.sync(summary_highlighted, true);
         self.concept_summary
             .set_text(Some(&CefString::from(view.concept_title.as_str())));
         self.concept_summary
@@ -693,6 +705,7 @@ impl Picker {
             .set_accessible_name(Some(&CefString::from(mode_name)));
         appearance.apply_tab(&self.mode, is_recent);
 
+        let compact = !concept_titlebar::fits(window);
         let recent = self.recent.borrow();
         if let Some(entries) = recent.as_deref() {
             let status = if entries.is_empty() {
@@ -743,8 +756,9 @@ impl Picker {
                 .button
                 .set_accessible_name(Some(&CefString::from(accessible_name.as_str())));
             result.button.set_enabled(i32::from(enabled));
-            result.button.set_visible(i32::from(view.expanded));
             appearance.apply_tab(&result.button, selected);
+            result.shape.sync(selected, compact);
+            result.shape.set_visible(view.expanded);
         }
         appearance.apply_tab(&self.empty, false);
         self.empty.set_visible(i32::from(
@@ -816,7 +830,7 @@ impl ResultControl {
         let _ = self.target.borrow_mut().take();
         self.button.set_text(Some(&CefString::from("")));
         self.button.set_accessible_name(Some(&CefString::from("")));
-        self.button.set_visible(0);
+        self.shape.set_visible(false);
     }
 }
 

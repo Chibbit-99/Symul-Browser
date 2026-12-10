@@ -4053,11 +4053,11 @@ impl Tabs {
     fn update_labels(&self, window: &Window) {
         let width = client_width(window);
         self.strip_width.set(width);
-        let concept = self
+        let normal_chrome = self
             .window_owner
             .get()
-            .is_some_and(|owner| owner.is_normal() && owner.owns(window))
-            && concept_titlebar::fits(window);
+            .is_some_and(|owner| owner.is_normal() && owner.owns(window));
+        let concept = normal_chrome && concept_titlebar::fits(window);
         let colors = self.appearance.get().concept();
         let titlebar = self.concept_titlebar.borrow().clone();
         if let Some(titlebar) = titlebar {
@@ -4080,9 +4080,11 @@ impl Tabs {
                 rail.present(&rows, active, colors);
             }
         }
+        if normal_chrome {
+            navigation::paint_toolbar(window, colors, concept);
+        }
         if concept || self.concept_painted.get() {
             let colors = concept.then_some(colors);
-            navigation::paint_concept(window, colors);
             if let Some(menu) = self.menu() {
                 menu.set_concept(colors);
             }

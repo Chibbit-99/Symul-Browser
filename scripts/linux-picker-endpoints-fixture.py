@@ -17,6 +17,8 @@ H = runpy.run_path(str(HERE / "linux-omnibox-surface-fixture.py"))
 frame_type, wait, xdo = H["NativeFrame"], H["wait"], H["xdo"]
 owned, focused, deliver = H["owned"], H["focused"], H["deliver"]
 GREEN, HIGHLIGHT, FOCUS = 0x17AC79, 0xE7DEF4, 0x0B57D0
+CANVAS = {"light": 0xF3F2F8, "dark": 0x181620}
+FACE = {"light": HIGHLIGHT, "dark": 0x392E50}
 LABELS = {
     "/a": "Amber Signal", "/b": "Boreal", "/c": "Cedar Signal",
     "/d": "Dahlia", "/e": "Elm Signal", "/f": "Fawn",
@@ -106,6 +108,22 @@ def selected_bands(frame, xid, width, height):
     return runs
 
 
+def rounded_plate(frame, xid, x, y, width, height, theme):
+    # Sample native pixels at both top/bottom paired corner cuts and the
+    # unchanged full-width center. Nothing outside the owned client is read.
+    rows = frame.capture(xid, 320, x, y, width, height)
+    outside, fill = CANVAS[theme], FACE[theme]
+    for index, inset in ((0, 4), (1, 2), (2, 1), (3, 0),
+                         (height - 4, 0), (height - 3, 1),
+                         (height - 2, 2), (height - 1, 4)):
+        row = rows[index]
+        if (row[:inset] != [outside] * inset
+                or row[width - inset:] != [outside] * inset
+                or row[inset] != fill or row[width - 1 - inset] != fill):
+            return False
+    return rows[height // 2][-12:] == [fill] * 12
+
+
 def stays(predicate):
     # A negative must still be true after the physical event can repaint.
     deadline = time.monotonic() + 0.30
@@ -116,15 +134,16 @@ def stays(predicate):
         time.sleep(0.06)
 
 
-def exercise(binary, lib, scratch, frame, server, width, check_clip):
+def exercise(binary, lib, scratch, frame, server, width, check_clip,
+             *, theme="light", shape_only=False):
     global PHASE, DETAIL
-    PHASE = f"ordinary owned launch at {width}px"
-    home = scratch / str(width)
+    PHASE = f"ordinary owned launch at {width}px ({theme})"
+    home = scratch / f"{width}-{theme}"
     home.mkdir(mode=0o700)
     env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8",
            "DISPLAY": os.environ["DISPLAY"], "XAUTHORITY": os.environ["XAUTHORITY"],
            "LD_LIBRARY_PATH": str(lib.parent), "LD_PRELOAD": str(lib),
-           "SYMUL_CEF_RESOURCES": str(lib.parent), "SYMUL_CHROME_THEME": "light"}
+           "SYMUL_CEF_RESOURCES": str(lib.parent), "SYMUL_CHROME_THEME": theme}
     for key in ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME",
                 "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
         part = home / key
@@ -170,8 +189,11 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             wait(lambda: frame.bounds(xid) == (new_width, new_height, 24))
 
         resize(width)
-        PHASE = f"six same-window synthetic sources at {width}px"
-        for index, (route, caption) in enumerate(LABELS.items()):
+        routes = list(LABELS.items())
+        if shape_only:
+            routes = routes[:2]
+        PHASE = f"{len(routes)} same-window synthetic sources at {width}px"
+        for index, (route, caption) in enumerate(routes):
             if index:
                 keys("ctrl+t")
                 wait(lambda: title("Start"))
@@ -262,6 +284,33 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             wait(exact)
             traffic()
 
+        def compact_rounded(caption, base, top, count):
+            return exact_edge(caption, lambda y: y == base + 44 + 32 * count) and (
+                rounded_plate(frame, xid, 8, base - 33, 204, 30, theme)
+                and rounded_plate(frame, xid, 8, top, 304, 28, theme)
+            )
+
+        if shape_only:
+            assert width == 320 and theme == "dark"
+            phase("dark compact Search uses the real rounded summary and selected result")
+            base = wait(lambda: exact_edge("Boreal", lambda y: y in (86, 87)))
+            keys("ctrl+shift+a")
+            wait(lambda: compact_rounded("Boreal", base, base + 42 + 32, 2))
+            phase("dark rounded row still retains visible focused Search input")
+            write("Signal")
+            search_text("Boreal", base, "signal")
+            top = base + 42
+            wait(lambda: compact_rounded("Boreal", base, top, 1))
+            phase("a transparent rounded corner retains the complete native pointer hit")
+            deliver(xid, proc.pid, "mousemove", "--window", xid, 9, top + 1)
+            deliver(xid, proc.pid, "click", 1)
+            wait(lambda: exact_edge("Amber Signal", lambda y: y == base))
+            traffic()
+            keys("alt+F4")
+            assert proc.wait(timeout=12) == 0
+            traffic()
+            return
+
         def query(caption, edit_from_middle=False):
             phase("closed live page boundary")
             base = wait(lambda: exact_edge(caption, lambda y: y is not None and
@@ -290,6 +339,10 @@ def exercise(binary, lib, scratch, frame, server, width, check_clip):
             wait(lambda: exact_edge(caption, lambda y: y == base + 44 + 32 * 3))
             phase("first filtered caption and one highlight painted")
             highlighted("Amber Signal", caption, row_top=base + 42)
+            if width == 320:
+                phase("light compact Search keeps visible focus and rounds the summary and result")
+                wait(lambda: compact_rounded(caption, base, base + 42, 3))
+                search_text(caption, base, "signal")
             return base
 
         if width == 320:
@@ -544,6 +597,8 @@ def main(args):
                     try:
                         exercise(browser, lib, scratch, frame, server, 320, False)
                         exercise(browser, lib, scratch, frame, server, 900, True)
+                        exercise(browser, lib, scratch, frame, server, 320, False,
+                                 theme="dark", shape_only=True)
                     finally:
                         server.shutdown()
                         worker.join(timeout=2)
@@ -553,6 +608,8 @@ def main(args):
             H["close_child"](wm)
     print("Native live Search endpoints: 320/900, calibrated held Enter at 320, "
           "caret, inert Page keys at 720x300, independent windows, no extra requests.")
+    print("Native compact picker: light/dark rounded summary and rows, visible Search focus,"
+          " same exact tab after a corner click, no extra requests.")
 
 
 if __name__ == "__main__":
