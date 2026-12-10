@@ -1,0 +1,44 @@
+name: Symul native omnibox backing witness (diagnostic only)
+
+on:
+  pull_request:
+    branches: ['dot/symul-dark-chrome-and-rounded-picker']
+    paths: ['.github/workflows/dot-omnibox-backing-witness.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-omnibox-backing-witness'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 18
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Verify exact checkout and diagnostic-only paths
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = '3d0d35590fbc3bd05547812c8d847d81dac0ad82'
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-omnibox-backing-witness.yml' 'scripts/linux-omnibox-surface-fixture.py')"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build pinned native browser with no product changes
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Check exact native editor backing and compact focus
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          timeout -k 5s 100s xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -dpi 96' \
+            python3 -IB scripts/linux-omnibox-surface-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
