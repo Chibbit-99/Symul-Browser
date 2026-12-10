@@ -419,8 +419,7 @@ impl Driver {
             || source.is_drawn() == 0
             || source.is_enabled() == 0
             || source.id() != action.id()
-            || (action == Action::Reference
-                && !self.registry.borrow().enabled(AddOn::ViewportSize))
+            || (action == Action::Reference && !self.registry.borrow().enabled(AddOn::ViewportSize))
         {
             return false;
         }
