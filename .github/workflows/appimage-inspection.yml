@@ -58,7 +58,7 @@ jobs:
           assert ref["name"] == "cef_binary_158.0.6+g23f1736+chromium-158.0.8127.89_linux64_minimal.tar.bz2"
           assert ref["sha1"] == "ec558d6b418d5e31c8ee630f53c3983128d1cbe0"
           PY
-          for file in archive.json CREDITS.html libcef.so libEGL.so libGLESv2.so \
+          for file in archive.json CREDITS.html libcef.so \
             libvk_swiftshader.so libvulkan.so.1 vk_swiftshader_icd.json \
             v8_context_snapshot.bin chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
             install -m 0644 "$cef/$file" "$bundled/$file"
@@ -68,9 +68,12 @@ jobs:
               install -m 0755 "$cef/$file" "$bundled/$file"
             fi
           done
-          if [[ -f "$cef/libminigbm.so" ]]; then
-            install -m 0644 "$cef/libminigbm.so" "$bundled/libminigbm.so"
-          fi
+          # Graphics helpers vary by CEF distribution; copy only what the pin supplies.
+          for file in libEGL.so libGLESv2.so libminigbm.so; do
+            if [[ -f "$cef/$file" ]]; then
+              install -m 0644 "$cef/$file" "$bundled/$file"
+            fi
+          done
           for locale in "$cef"/locales/*.pak; do install -m 0644 "$locale" "$bundled/locales/"; done
           test -s "$bundled/locales/en-US.pak"
           test -s "$bundled/CREDITS.html"
