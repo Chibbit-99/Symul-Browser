@@ -15,6 +15,8 @@ const STATUS: i32 = 6203;
 const TOGGLE: i32 = 6204;
 const CLOSE: i32 = 6205;
 const READOUT: i32 = 6206;
+const DETAILS: i32 = 6207;
+const REFERENCE: i32 = 6208;
 const MAX_NATIVE_DIMENSION: i32 = 16_384;
 const ROW_HEIGHT: i32 = 28;
 const BEFORE_PANEL_UNAVAILABLE: &str = "Viewport before panel: unavailable";
@@ -33,6 +35,17 @@ impl ViewportSize {
 
     fn label(self) -> String {
         format!("Viewport: {} × {} DIP", self.width, self.height)
+    }
+
+    fn comparison_label(self, reference: Self) -> String {
+        format!(
+            "{} · Reference {} × {} DIP · Change {:+} × {:+} DIP",
+            self.label(),
+            reference.width,
+            reference.height,
+            self.width - reference.width,
+            self.height - reference.height,
+        )
     }
 
     fn before_panel_label(size: Option<Self>) -> String {
@@ -68,6 +81,7 @@ const BUNDLED: [Bundled; 1] = [Bundled {
 #[derive(Default)]
 struct Registry {
     viewport_enabled: bool,
+    reference: Option<ViewportSize>,
 }
 
 impl Registry {
@@ -79,13 +93,30 @@ impl Registry {
 
     fn toggle(&mut self, addon: AddOn) {
         match addon {
-            AddOn::ViewportSize => self.viewport_enabled = !self.viewport_enabled,
+            AddOn::ViewportSize => {
+                self.viewport_enabled = !self.viewport_enabled;
+                if !self.viewport_enabled {
+                    self.reference = None;
+                }
+            }
+        }
+    }
+
+    fn set_reference(&mut self, size: ViewportSize) {
+        if self.enabled(AddOn::ViewportSize) {
+            self.reference = Some(size);
         }
     }
 
     fn readout(&self, size: Option<ViewportSize>) -> Option<String> {
-        self.enabled(AddOn::ViewportSize)
-            .then(|| size.map_or_else(|| "Viewport: unavailable".to_owned(), ViewportSize::label))
+        if !self.enabled(AddOn::ViewportSize) {
+            return None;
+        }
+        Some(match (size, self.reference) {
+            (Some(size), Some(reference)) => size.comparison_label(reference),
+            (Some(size), None) => size.label(),
+            (None, _) => "Viewport: unavailable".to_owned(),
+        })
     }
 }
 
@@ -132,9 +163,20 @@ impl BuiltInExtensions {
             cross_axis_alignment: AxisAlignment::STRETCH,
             ..BoxLayoutSettings::default()
         }))?;
+        let details = panel_create(None)?;
+        details.set_id(DETAILS);
+        let details_layout = details.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let mut detail_view = View::from(&detail);
+        details.add_child_view(Some(&mut detail_view));
+        details_layout.set_flex_for_view(Some(&mut detail_view), 1);
         panel.add_child_view(Some(&mut View::from(&provenance)));
         panel.add_child_view(Some(&mut View::from(&actions)));
-        panel.add_child_view(Some(&mut View::from(&detail)));
+        panel.add_child_view(Some(&mut View::from(&details)));
         panel.add_child_view(Some(&mut View::from(&unsupported)));
         panel.set_visible(0);
 
@@ -207,13 +249,22 @@ impl BuiltInExtensions {
         let Some(generation) = self.driver.generation.get().checked_add(1) else {
             return false;
         };
-        let Some(actions) = registered_child(window, ACTIONS, PANEL) else {
+        let (Some(actions), Some(details)) = (
+            registered_child(window, ACTIONS, PANEL),
+            registered_child(window, DETAILS, PANEL),
+        ) else {
             return false;
         };
+        if window.view_for_id(REFERENCE).is_some() {
+            return false;
+        }
         let Some(toggle) = action_button(&self.driver, generation, Action::Toggle) else {
             return false;
         };
         let Some(close) = action_button(&self.driver, generation, Action::Close) else {
+            return false;
+        };
+        let Some(reference) = action_button(&self.driver, generation, Action::Reference) else {
             return false;
         };
         let Some(title) = display(BUNDLED[0].name, self.driver.appearance) else {
@@ -236,6 +287,7 @@ impl BuiltInExtensions {
             .set_flex_for_view(Some(&mut title_view), 1);
         actions.add_child_view(Some(&mut View::from(&toggle)));
         actions.add_child_view(Some(&mut View::from(&close)));
+        details.add_child_view(Some(&mut View::from(&reference)));
         self.driver.generation.set(generation);
         self.driver.lease.set(Some(generation));
         self.driver.update_toggle(window);
@@ -313,6 +365,7 @@ fn registered_child(window: &Window, id: i32, parent_id: i32) -> Option<Panel> {
 enum Action {
     Toggle,
     Close,
+    Reference,
 }
 
 impl Action {
@@ -320,15 +373,34 @@ impl Action {
         match self {
             Self::Toggle => TOGGLE,
             Self::Close => CLOSE,
+            Self::Reference => REFERENCE,
+        }
+    }
+
+    fn container(self) -> i32 {
+        match self {
+            Self::Toggle | Self::Close => ACTIONS,
+            Self::Reference => DETAILS,
         }
     }
 }
 
 fn action_button(driver: &Rc<Driver>, generation: u64, action: Action) -> Option<LabelButton> {
     let mut delegate = ActionButton::new(Rc::downgrade(driver), generation, action);
-    let label = label_button_create(Some(&mut delegate), Some(&CefString::from("Close")))?;
+    let caption = match action {
+        Action::Reference => "Set reference",
+        Action::Toggle | Action::Close => "Close",
+    };
+    let label = label_button_create(Some(&mut delegate), Some(&CefString::from(caption)))?;
     label.set_id(action.id());
     label.set_focusable(1);
+    if action == Action::Reference {
+        let name = CefString::from("Set the current viewport as the width and height reference");
+        label.set_accessible_name(Some(&name));
+        label.set_tooltip_text(Some(&name));
+        label.set_enabled(0);
+        label.set_visible(0);
+    }
     driver.appearance.apply_tab(&label, false);
     Some(label)
 }
@@ -347,11 +419,12 @@ impl Driver {
             || source.is_drawn() == 0
             || source.is_enabled() == 0
             || source.id() != action.id()
+            || (action == Action::Reference && !self.registry.borrow().enabled(AddOn::ViewportSize))
         {
             return false;
         }
         let (Some(actions), Some(mut parent), Some(mut exact)) = (
-            registered_child(window, ACTIONS, PANEL),
+            registered_child(window, action.container(), PANEL),
             source.parent_view(),
             window.view_for_id(action.id()),
         ) else {
@@ -374,6 +447,15 @@ impl Driver {
         if let Some(actions) = registered_child(window, ACTIONS, PANEL) {
             actions.remove_all_child_views();
         }
+        if let (Some(details), Some(mut reference)) = (
+            registered_child(window, DETAILS, PANEL),
+            window.view_for_id(REFERENCE),
+        ) && reference
+            .parent_view()
+            .is_some_and(|mut parent| details.is_same(Some(&mut parent)) != 0)
+        {
+            details.remove_child_view(Some(&mut reference));
+        }
         window.layout();
         if restore_focus && window.is_active() != 0 {
             (self.restore_focus)(window);
@@ -382,17 +464,34 @@ impl Driver {
     }
 
     fn update_toggle(&self, window: &Window) {
+        let enabled = self.registry.borrow().enabled(BUNDLED[0].id);
         if let Some(toggle) = window
             .view_for_id(TOGGLE)
             .and_then(|v| v.as_button())
             .and_then(|button| button.as_label_button())
         {
-            let enabled = self.registry.borrow().enabled(BUNDLED[0].id);
             let verb = if enabled { "Disable" } else { "Enable" };
             toggle.set_text(Some(&CefString::from(verb)));
             let access = format!("{verb} {}. {}", BUNDLED[0].name, BUNDLED[0].description);
             toggle.set_accessible_name(Some(&CefString::from(access.as_str())));
         }
+        if let Some(reference) = window.view_for_id(REFERENCE) {
+            reference.set_enabled(i32::from(enabled));
+            reference.set_visible(i32::from(enabled));
+        }
+    }
+
+    fn set_reference(&self, window: &Window, source: &View, generation: u64) {
+        let Some(measured) = (self.measure)(window) else {
+            return;
+        };
+        // The owned measurement cannot be used after this exact control or
+        // panel is retired. Updating the label never relayouts the content.
+        if !self.source(window, source, generation, Action::Reference) {
+            return;
+        }
+        self.registry.borrow_mut().set_reference(measured);
+        self.refresh(window);
     }
 
     fn set_viewport_enabled(&self, window: &Window) {
@@ -463,7 +562,8 @@ wrap_button_delegate! {
     }
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 80, height: ROW_HEIGHT }
+            let width = if self.action == Action::Reference { 122 } else { 80 };
+            Size { width, height: ROW_HEIGHT }
         }
     }
     impl ButtonDelegate {
@@ -503,6 +603,9 @@ wrap_task! {
             match self.action {
                 Action::Toggle => driver.set_viewport_enabled(&self.window),
                 Action::Close => { driver.dismiss(&self.window, true); }
+                Action::Reference => {
+                    driver.set_reference(&self.window, &self.source, self.generation);
+                }
             }
         }
     }
@@ -535,6 +638,35 @@ mod tests {
         assert_eq!(other.readout(two), None);
         first.toggle(BUNDLED[0].id);
         assert_eq!(first.readout(two), None);
+    }
+
+    #[test]
+    fn comparison_is_explicit_window_local_and_cleared_by_disabling() {
+        let mut first = Registry::default();
+        let mut other = Registry::default();
+        let reference = ViewportSize::from_native(648, 379).unwrap();
+        let measured = ViewportSize::from_native(528, 443);
+        first.set_reference(reference); // Disabled: cannot install a reference.
+        first.toggle(AddOn::ViewportSize);
+        other.toggle(AddOn::ViewportSize);
+        assert_eq!(first.readout(measured), other.readout(measured));
+        first.set_reference(reference);
+        assert_eq!(
+            first.readout(Some(reference)).as_deref(),
+            Some("Viewport: 648 × 379 DIP · Reference 648 × 379 DIP · Change +0 × +0 DIP"),
+        );
+        assert_eq!(
+            first.readout(measured).as_deref(),
+            Some("Viewport: 528 × 443 DIP · Reference 648 × 379 DIP · Change -120 × +64 DIP"),
+        );
+        let unavailable = first.readout(None);
+        assert_eq!(unavailable.as_deref(), Some("Viewport: unavailable"));
+        let independent = other.readout(measured);
+        assert_eq!(independent.as_deref(), Some("Viewport: 528 × 443 DIP"));
+        first.toggle(AddOn::ViewportSize);
+        assert_eq!(first.readout(measured), None);
+        first.toggle(AddOn::ViewportSize);
+        assert_eq!(first.readout(measured), other.readout(measured));
     }
 
     #[test]
