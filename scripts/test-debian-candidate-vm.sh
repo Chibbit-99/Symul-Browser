@@ -106,6 +106,10 @@ printf 'AppArmor=%s\n' "$(cat /sys/module/apparmor/parameters/enabled)"
 test "$(cat /proc/sys/kernel/unprivileged_userns_clone)" = 1
 printf 'unprivileged-userns=%s\n' "$(cat /proc/sys/kernel/unprivileged_userns_clone)"
 (cd candidate && sha256sum --strict --check SHA256SUMS && cat SHA256SUMS)
+# Debian mounts /tmp on tmpfs. Keep two installed CEF runtimes and their
+# staging copies on the guest disk while testing as the standard account.
+mkdir -m 700 "$HOME/witness/tmp"
+export TMPDIR="$HOME/witness/tmp"
 export SYMUL_X11_NATIVE_CLOSE=1
 printf 'fresh-candidate-start\n'
 xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user-install.py \
