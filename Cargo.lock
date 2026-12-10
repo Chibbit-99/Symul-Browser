@@ -952,6 +952,7 @@ name = "symul"
 version = "0.1.0"
 dependencies = [
  "cef",
+ "rustix",
  "symul-bookmark-store",
  "symul-chrome",
  "symul-layout",

@@ -18,6 +18,7 @@ use super::{
     HostWindow, Tabs,
     bookmark_startup::BookmarkPreview,
     tabs::PageWindowSource,
+    trial::Trial,
     window_lifetime::{BrowserTicket, Shutdown, WindowId, WindowLifetime},
 };
 
@@ -33,6 +34,7 @@ pub(super) struct ProcessLifetime {
     #[cfg(target_os = "linux")]
     pending_primary_bookmark_create: Cell<Option<BookmarkCreateSelection>>,
     pending_error: Cell<Option<&'static str>>,
+    trial: Option<Rc<Trial>>,
     finished: Cell<bool>,
 }
 
@@ -42,6 +44,7 @@ impl ProcessLifetime {
         primary_home: Option<Url>,
         primary_bookmarks: Option<BookmarkPreview>,
         #[cfg(target_os = "linux")] primary_bookmark_create: Option<BookmarkCreateSelection>,
+        trial: Option<Rc<Trial>>,
     ) -> Self {
         Self {
             state: RefCell::default(),
@@ -51,6 +54,7 @@ impl ProcessLifetime {
             #[cfg(target_os = "linux")]
             pending_primary_bookmark_create: Cell::new(primary_bookmark_create),
             pending_error: Cell::default(),
+            trial,
             finished: Cell::default(),
         }
     }
@@ -487,6 +491,18 @@ impl WindowOwner {
         installed
     }
 
+    pub(super) fn report_trial_ready(&self) {
+        if let Some(trial) = &self.process.trial
+            && self.kind == OwnerKind::Primary
+            && self.process.state.borrow().primary_is_ready()
+            && trial.ready().is_err()
+        {
+            self.process.pending_error.set(Some(
+                "Could not confirm the trial profile or report browser readiness",
+            ));
+        }
+    }
+
     pub(super) fn install_failed(&self, message: &'static str) {
         if !self
             .process
@@ -540,6 +556,9 @@ impl WindowOwner {
         #[cfg(test)]
         if accepted {
             super::window_lifetime_fixture::browser_bound(self.id, id);
+        }
+        if accepted {
+            self.report_trial_ready();
         }
         accepted
     }

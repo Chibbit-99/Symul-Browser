@@ -2,6 +2,7 @@
 """Verify a trusted Symul staged archive; optionally run its bundled Linux preview."""
 
 import argparse
+from contextlib import contextmanager
 import gzip
 import hashlib
 import json
@@ -286,7 +287,8 @@ def native_smoke(bundle, work):
         require(status == 0, f"Extracted preview native smoke failed with status {status}.")
 
 
-def run(args):
+@contextmanager
+def verified_archive(args):
     require(UID != 0 and UID == os.geteuid() and os.getgid() == os.getegid(),
             "Verification requires an ordinary user; do not use sudo.")
     require(SHA256.fullmatch(args.sha256) and COMMIT.fullmatch(args.source_commit),
@@ -309,6 +311,11 @@ def run(args):
         require(size > 0 and digest == args.sha256, "Outer archive SHA-256 mismatch.")
         bundle = unpack(snapshot, work, stem, args.source_commit)
         snapshot.unlink()
+        yield bundle, work
+
+
+def run(args):
+    with verified_archive(args) as (bundle, work):
         print(f"Verified archive and all manifest members at source {args.source_commit}.", flush=True)
         if args.native_smoke:
             native_smoke(bundle, work)
