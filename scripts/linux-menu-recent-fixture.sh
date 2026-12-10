@@ -167,25 +167,55 @@ def start(stripe):
     return None
 
 def word_box(rows, left, top, label):
-    width, height, scale = len(rows[0]), len(rows), 4
+    width, height = len(rows[0]), len(rows)
+
+    def recognize(data, psm):
+        response = subprocess.run(["tesseract", "stdin", "stdout", "--psm", str(psm), "tsv"],
+                                  input=data, capture_output=True, timeout=2, check=True)
+        words = [f for line in response.stdout.decode().splitlines()
+                 if len(f := line.split("\t")) == 12 and f[0] == "5"]
+        text = "".join(re.sub(r"[^a-z]", "", f[11].casefold()) for f in words)
+        return text, words
+
+    def complete_box(words, scale):
+        boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
+        lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
+        rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
+        if 2*scale <= lx < rx <= (width-2)*scale and scale <= ty < by <= (height-1)*scale:
+            return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
+
+    scale = 4
     data = b"".join(
         bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
         for row in rows
     )
     data = f"P6\n{width*scale} {height*scale}\n255\n".encode("ascii") + data
-    response = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
-                              input=data, capture_output=True, timeout=2, check=True)
-    words = [f for line in response.stdout.decode().splitlines()
-             if len(f := line.split("\t")) == 12 and f[0] == "5"]
-    text = "".join(re.sub(r"[^a-z]", "", f[11].casefold()) for f in words)
+    text, words = recognize(data, 7)
+    if label == "confirmclear" and text == "contirmclear":
+        # The RGB pass can confuse the native lower-case f with t. Re-read
+        # exactly the same owned crop in monochrome. The typo never passes.
+        alternatives = []
+        for scale, threshold, psm in ((5, 190, 13), (3, 165, 7)):
+            ink = b"".join(
+                bytes(v for p in row for v in ((
+                    0 if (2*((p >> 16)&255) + 5*((p >> 8)&255) + (p&255))//8 < threshold
+                    else 255
+                ),)*scale)*scale
+                for row in rows
+            )
+            pgm = f"P5\n{width*scale} {height*scale}\n255\n".encode("ascii") + ink
+            text, words = recognize(pgm, psm)
+            alternatives.append(text)
+            if text == label and words and complete_box(words, scale) is not None:
+                break
+        else:
+            raise SystemExit(f"expected exact Confirm clear, saw RGB 'contirmclear' and mono {alternatives!r}")
     if text != label or not words:
         raise SystemExit(f"expected synthetic label {label!r}, saw {text!r}")
-    boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
-    lx, ty = min(b[0] for b in boxes), min(b[1] for b in boxes)
-    rx, by = max(b[0]+b[2] for b in boxes), max(b[1]+b[3] for b in boxes)
-    if not (2*scale <= lx < rx <= (width-2)*scale and scale <= ty < by <= (height-1)*scale):
+    box = complete_box(words, scale)
+    if box is None:
         raise SystemExit("expected complete native control text")
-    return left+(lx+rx)//(2*scale), top+(ty+by)//(2*scale)
+    return box
 
 try:
     root, dx, dy = wid(), ii(), ii()
