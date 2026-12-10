@@ -1,0 +1,137 @@
+name: Symul AppImage inspection preview
+
+on:
+  workflow_dispatch:
+    inputs:
+      age_recipient:
+        description: "Public age recipient (age1…); never paste your private key"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  preview:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    env:
+      RUNTIME_SHA256: 617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46
+      CEF_LIB_SHA256: 734487a56fba9e85ab80a83c31afb69b97edece7fe68fbb528a7fe78dc342b16
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the public recipient and prepare the isolated runner
+        env:
+          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+        run: |
+          set -euo pipefail
+          [[ "$AGE_RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]] || { echo 'Enter an age1 public recipient, not an identity.' >&2; exit 1; }
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends age squashfs-tools libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          printf '' | age --encrypt --recipient "$AGE_RECIPIENT" > /dev/null
+          umask 077
+          mkdir "$RUNNER_TEMP/symul-appimage"
+          printf 'CEF_PATH=%s/symul-appimage/cef-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Build the locked Linux desktop
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --release --locked --no-default-features --features desktop --bin symul
+      - name: Assemble and extract the x86-64 AppImage
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/symul-appimage"
+          app="$work/Symul.AppDir"
+          mkdir -p "$app/usr/bin" "$app/usr/share/licenses/symul" "$work/extract"
+          install -m 0755 target/release/symul "$app/usr/bin/symul"
+          install -m 0755 scripts/run-linux-preview.sh "$app/usr/bin/run-linux-preview.sh"
+          install -m 0644 LICENSE "$app/usr/share/licenses/symul/LICENSE"
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --max-time 120 \
+            https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64 \
+            --output "$work/runtime-x86_64"
+          printf '%s  %s\n' "$RUNTIME_SHA256" "$work/runtime-x86_64" | sha256sum --check --strict
+          # Released runtime digest from fedfad5 (upstream run 39320578745).
+          printf '%s\n' 'AppImage Type 2 runtime source: https://github.com/AppImage/type2-runtime/tree/fedfad5' \
+            'Embedded runtime notices: run this image with --appimage-help.' \
+            > "$app/usr/share/licenses/symul/APPIMAGE-RUNTIME-SOURCE.txt"
+          cat > "$app/AppRun" <<'APP_RUN'
+          #!/bin/bash
+          set -euo pipefail
+          dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)"
+          if [[ -z "${SYMUL_INSPECTION_CEF_DIR:-}" ]]; then
+            printf '%s\n' 'Set SYMUL_INSPECTION_CEF_DIR to the absolute path of the trusted pinned CEF runtime directory.' >&2
+            exit 2
+          fi
+          if [[ "$(stat -c %u -- "$dir/usr/bin/symul")" != "$EUID" ]]; then
+            printf '%s\n' 'Extract the AppImage as your own user first: ./Symul-inspection-x86_64.AppImage --appimage-extract' >&2
+            exit 2
+          fi
+          launcher="$dir/usr/bin/run-linux-preview.sh"
+          if [[ "${1:-}" == "--check" ]]; then
+            exec "$launcher" --check "$dir/usr/bin/symul" "$SYMUL_INSPECTION_CEF_DIR"
+          fi
+          exec "$launcher" "$dir/usr/bin/symul" "$SYMUL_INSPECTION_CEF_DIR" "$@"
+          APP_RUN
+          chmod 0755 "$app/AppRun"
+          cat > "$app/symul-inspection.desktop" <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Symul (inspection preview)
+          Exec=AppRun
+          Icon=symul-inspection
+          Categories=Network;WebBrowser;
+          Terminal=true
+          DESKTOP
+          cat > "$app/symul-inspection.svg" <<'ICON'
+          <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128"><rect width="128" height="128" rx="24" fill="#463479"/><path d="M93 32H51a17 17 0 0 0 0 34h26a15 15 0 0 1 0 30H35" fill="none" stroke="#fff" stroke-width="10" stroke-linecap="round"/></svg>
+          ICON
+          ln -s symul-inspection.svg "$app/.DirIcon"
+          mksquashfs "$app" "$work/payload.squashfs" -noappend -all-root -processors 2 -comp gzip -no-progress
+          image="$work/Symul-inspection-x86_64.AppImage"
+          cat "$work/runtime-x86_64" "$work/payload.squashfs" > "$image"
+          chmod 0700 "$image"
+          cd "$work/extract"
+          "$image" --appimage-extract > /dev/null
+          cmp "$app/usr/bin/symul" squashfs-root/usr/bin/symul
+          cmp "$app/AppRun" squashfs-root/AppRun
+          test -x squashfs-root/AppRun
+          test ! -e squashfs-root/usr/lib/libcef.so
+      - name: Check the extracted executable with the pinned CEF runtime
+        run: |
+          set -euo pipefail
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#libraries[@]}" == 1 ]]
+          printf '%s  %s\n' "$CEF_LIB_SHA256" "${libraries[0]}" | sha256sum --check --strict
+          export SYMUL_INSPECTION_CEF_DIR="$(dirname "${libraries[0]}")"
+          app="$RUNNER_TEMP/symul-appimage/extract/squashfs-root"
+          "$app/AppRun" --check
+          xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "${libraries[0]}"
+      - name: Encrypt the inspected image for the supplied recipient
+        env:
+          AGE_RECIPIENT: ${{ inputs.age_recipient }}
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/symul-appimage"
+          image="$work/Symul-inspection-x86_64.AppImage"
+          mkdir "$work/delivery"
+          age --encrypt --recipient "$AGE_RECIPIENT" --output "$work/delivery/Symul-inspection-x86_64.AppImage.age" "$image"
+          {
+            printf '%s\n' 'This Linux x86-64 inspection preview is not a release.' ''
+            printf 'Source: %s\n\n' "$GITHUB_SHA"
+            printf '%s\n' 'Decrypt with your age identity; then make the AppImage executable and extract it as your own user.' \
+              'CEF is not bundled. Use the separately obtained pinned runtime from a trusted Symul checkout.' \
+              'Launch squashfs-root/AppRun with SYMUL_INSPECTION_CEF_DIR set to the absolute runtime directory.' \
+              'No installed or FUSE-mounted execution was verified; never disable the browser sandbox.'
+            printf '\nAppImage SHA-256: %s\n' "$(sha256sum "$image" | cut -d ' ' -f1)"
+          } > "$work/delivery/README.txt"
+      - name: Keep only the encrypted inspection artifact for one day
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-appimage-inspection
+          path: ${{ runner.temp }}/symul-appimage/delivery/
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
