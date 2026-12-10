@@ -13,12 +13,8 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 STOCK = "linux-omnibox-surface-fixture.py"
-# Only the reviewed scoped harness at 3dff3b7 and #305's d51b61c are accepted.
-# Its test page is not shared: #305 deliberately changes page palette behavior.
-HOST_BLOBS = {
-    "f9ded4e5731043ebdbdb443223f8fd0dee8ab4f4",
-    "5f9baee54a38658bf881d7ddae2137ef5497fd40",
-}
+# Pin the reviewed helper from merged #305. Its synthetic page is not shared.
+HOST_BLOBS = {"eb30062f8cec8be59eb9b899144957aa816ccaca"}
 WM_BLOB = "8c015722c4a8f43ece84512565bf9eeb2183bb6a"
 WIDTH, HEIGHT = 1120, 620
 NARROW = 320
