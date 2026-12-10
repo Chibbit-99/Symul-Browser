@@ -28,6 +28,8 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-22.04
+    outputs:
+      approval_sha256: ${{ steps.verify_approval.outputs.sha256 }}
     steps:
       - name: Require an exact main commit and a successful same-repository artifact run
         env:
@@ -52,6 +54,7 @@ jobs:
           github-token: ${{ github.token }}
           run-id: ${{ inputs.artifact_run }}
       - name: Verify the signed approval, installer and exact expiring targets
+        id: verify_approval
         env:
           SYMUL_RELEASE_APPROVER_FINGERPRINT: ${{ vars.SYMUL_RELEASE_APPROVER_FINGERPRINT }}
           SYMUL_RELEASE_APPROVER_KEY: ${{ vars.SYMUL_RELEASE_APPROVER_KEY }}
@@ -59,6 +62,7 @@ jobs:
           bash scripts/verify-installer-release-signatures.sh approved-release
           python3 -BI scripts/verify-approved-installer-release.py --input approved-release \
             --version "$REQUESTED_VERSION" --commit "$REQUESTED_COMMIT" --artifact-run "$ARTIFACT_RUN"
+          echo "sha256=$(sha256sum approved-release/release-approval.json | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
   windows-signatures:
     needs: verify
@@ -72,7 +76,12 @@ jobs:
           run-id: ${{ inputs.artifact_run }}
       - name: Verify the exact signed setup and app-local browser PE files
         shell: pwsh
+        env:
+          APPROVAL_SHA256: ${{ needs.verify.outputs.approval_sha256 }}
         run: |
+          if ((Get-FileHash -LiteralPath 'approved-release/release-approval.json').Hash -ine $env:APPROVAL_SHA256) {
+            throw 'The previously verified approval changed'
+          }
           $manifest = Get-Content approved-release/release-approval.json -Raw | ConvertFrom-Json
           $publisher = $manifest.windows_publisher_sha1
           $sdk = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits/10/bin'
@@ -84,6 +93,12 @@ jobs:
           New-Item -ItemType Directory $out | Out-Null
           $approved = @('SymulBrowser.exe', 'SymulBrowser.dll', 'chrome_elf.dll', 'symul-launcher.exe')
           $bundleName = "symul-${env:REQUESTED_VERSION}-windows-x86_64-$($env:REQUESTED_COMMIT.Substring(0,12)).zip"
+          foreach ($name in @($bundleName, 'Symul-Setup.exe')) {
+            if ((Get-FileHash -LiteralPath (Join-Path 'approved-release' $name)).Hash -ine
+                $manifest.assets.PSObject.Properties[$name].Value) {
+              throw "The previously verified asset changed: $name"
+            }
+          }
           $zip = [IO.Compression.ZipFile]::OpenRead((Join-Path 'approved-release' $bundleName))
           try {
             $runtime = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
@@ -158,9 +173,12 @@ jobs:
       - name: Recheck the approved bytes and stage only under the existing exact tag
         env:
           GH_TOKEN: ${{ github.token }}
+          APPROVAL_SHA256: ${{ needs.verify.outputs.approval_sha256 }}
           SYMUL_RELEASE_APPROVER_FINGERPRINT: ${{ vars.SYMUL_RELEASE_APPROVER_FINGERPRINT }}
           SYMUL_RELEASE_APPROVER_KEY: ${{ vars.SYMUL_RELEASE_APPROVER_KEY }}
         run: |
+          [[ "$APPROVAL_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          echo "$APPROVAL_SHA256  approved-release/release-approval.json" | sha256sum --strict --check
           bash scripts/verify-installer-release-signatures.sh approved-release
           python3 -BI scripts/verify-approved-installer-release.py --input approved-release \
             --version "$REQUESTED_VERSION" --commit "$REQUESTED_COMMIT" --artifact-run "$ARTIFACT_RUN"

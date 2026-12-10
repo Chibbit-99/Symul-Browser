@@ -6,6 +6,7 @@ param(
   [Parameter(Mandatory)][ValidatePattern('^[0-9]+\.[0-9]+\.[0-9]+$')][string] $Version,
   [Parameter(Mandatory)][ValidatePattern('^[0-9A-F]{40}$')][string] $PublisherThumbprint,
   [Parameter(Mandatory)][string] $SignTool,
+  [Parameter(Mandatory)][string] $ManagedArchive,
   [Parameter(Mandatory)][string] $ISCC,
   [Parameter(Mandatory)][string] $Output
 )
@@ -31,6 +32,16 @@ foreach ($file in @('catalog.cat', 'cef_version.json', 'Release/libcef.dll', 'Re
   if (-not (Test-Path -LiteralPath (Join-Path $managed $file) -PathType Leaf)) {
     throw "Missing managed runtime file: $file"
   }
+}
+$verification = Join-Path $PSScriptRoot '../../scripts/test-windows-sandboxed-client.py'
+$tools = Split-Path -Parent (Resolve-Path -LiteralPath $SignTool)
+$priorPath = $env:PATH
+try {
+  $env:PATH = "$tools;$priorPath"
+  python -BI -c "import runpy, sys, tempfile; from pathlib import Path; module = runpy.run_path(sys.argv[1]); t = tempfile.TemporaryDirectory(); module['verify_bundle'](Path(sys.argv[2]), Path(sys.argv[3]), sys.argv[4], Path(t.name))" $verification (Join-Path $Payload 'browser') $ManagedArchive $PublisherThumbprint
+  if ($LASTEXITCODE) { throw 'The pinned Windows bundle failed runtime and signature verification' }
+} finally {
+  $env:PATH = $priorPath
 }
 foreach ($file in @('Symul-LICENSE.txt', 'CEF-LICENSE.txt', 'RUST-DEPENDENCIES.txt')) {
   if (-not (Test-Path -LiteralPath (Join-Path $Payload "notices/$file") -PathType Leaf)) {
