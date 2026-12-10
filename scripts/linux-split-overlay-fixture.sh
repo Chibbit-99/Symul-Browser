@@ -1,8 +1,11 @@
 #!/usr/bin/env bash
 # Detached CEF test binary only, with the pinned resource directory already configured.
 set -euo pipefail
-[[ $# == 2 && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
+[[ ( $# == 2 || ( $# == 3 && "$3" == boundary ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
 fixtures="$(dirname "$0")"
+lane="${3:-}"
+native_args=()
+if [[ "$lane" == boundary ]]; then native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=1); fi
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
@@ -25,12 +28,13 @@ trap cleanup EXIT
 export TMPDIR="$scratch"
 openbox --sm-disable >"$scratch/wm.log" 2>&1 &
 wm_pid=$!
-python3 -u - "$scratch/fixture.port" "$fixtures/linux-split-renderer-trace.js" >"$scratch/fixture.log" 2>&1 <<'PY' &
+python3 -u - "$scratch/fixture.port" "$fixtures/linux-split-renderer-trace.js" "$lane" >"$scratch/fixture.log" 2>&1 <<'PY' &
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import sys
 
 trace = Path(sys.argv[2]).read_text(encoding="ascii")
+boundary = int(sys.argv[3] == "boundary")
 assert "</script" not in trace.lower()
 pages = {
     "/symul-split-fixture-a": ("A", "#1d7358"),
@@ -46,7 +50,7 @@ class Fixture(BaseHTTPRequestHandler):
         data = (
             f'<!doctype html><meta charset="utf-8"><title>Overlay {pane}</title>'
             f'<style>html{{background:{color}}}</style><body>'
-            f'<script data-pane="{pane}">{trace}</script>'
+            f'<script data-pane="{pane}" data-overlay-boundary="{boundary}">{trace}</script>'
         ).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -66,7 +70,7 @@ for _ in {1..80}; do
 done
 port="$(cat "$scratch/fixture.port")"
 [[ "$port" =~ ^[0-9]+$ ]]
-env SYMUL_TEST_SPLIT_OVERLAY_PORT="$port" LD_PRELOAD="$2" "$1" >"$scratch/browser.log" 2>&1 &
+env "${native_args[@]}" SYMUL_TEST_SPLIT_OVERLAY_PORT="$port" LD_PRELOAD="$2" "$1" >"$scratch/browser.log" 2>&1 &
 browser_pid=$!
 window=''
 for _ in {1..100}; do
@@ -108,14 +112,19 @@ paint() {
 }
 
 receipt() {
-  local signature="$1" view="$2" client="$3" x="$4" words role viewport mask bad events frames keys
+  local signature="$1" view="$2" client="$3" x="$4" want="${5:-0}"
+  local words role viewport mask bad events frames keys
   for _ in {1..50}; do
     if words="$(python3 "$fixtures/linux-split-focus-marker.py" "$window" 64 renderer "$client" "$x" 2>"$scratch/marker.log")"; then
       read -r role viewport mask bad events frames keys <<< "$words"
-      if [[ "$role" == "$signature" && "$viewport" == "$view" ]] && (( frames > 0 )); then
-        echo "Overlay renderer receipt role=$role width=$viewport widths-mask=$mask first-unexpected-plus-one=$bad resize-events=$events animation-frames=$frames"
+      if [[ "$role" == "$signature" && "$viewport" == "$view" ]] &&
+         (( frames > 0 && (keys & want) == want )); then
+        echo "Overlay renderer receipt role=$role width=$viewport widths-mask=$mask first-unexpected-plus-one=$bad resize-events=$events animation-frames=$frames keys-mask=$keys"
+        received_mask="$mask"
+        received_resizes="$events"
+        received_keys="$keys"
         (( bad == 0 ))
-        if (( client == 489 )); then
+        if (( client == 489 && role <= 12 )); then
           (( events > 0 ))
           if (( role == 11 )); then (( (mask & 3) == 3 )); else (( (mask & 5) == 5 )); fi
         fi
@@ -150,6 +159,64 @@ paint 489 241 240
 receipt 11 241 489 0
 receipt 12 240 489 249
 ledger
+if [[ "$lane" == boundary ]]; then
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool mousemove --window "$window" 150 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 21 241 489 0
+  (( received_mask == 2 && received_keys == 0 ))
+  xdotool mousemove --window "$window" 400 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 22 240 489 249
+  (( received_mask == 4 && received_keys == 0 ))
+
+  # A is the logical survivor. B was the last renderer to accept a real key.
+  xdotool windowsize "$window" 487 650
+  wait_log 'Overlay owner: committed client 487; A only, B hidden and input disabled.'
+  paint 487 487 0
+  receipt 21 487 487 0
+  (( received_mask == 10 && received_resizes > 0 && received_keys == 0 ))
+  ledger
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool key --clearmodifiers x
+  # Record any A delivery before clicking, but x is not the positive control.
+  receipt 21 487 487 0
+  echo "Overlay A fresh pre-click x observed=$((received_keys & 1)); asynchronous delivery may still follow."
+  xdotool mousemove --window "$window" 400 200 click 1
+  xdotool key --clearmodifiers y
+  receipt 21 487 487 0 2
+  (( received_mask == 10 && (received_keys & 2) == 2 ))
+  echo "Overlay A settled key receipt: fresh-x=$((received_keys & 1)), deliberate-y=1."
+  xdotool key --clearmodifiers w
+  receipt 31 487 487 0
+  (( received_mask == 8 && received_keys == 0 ))
+
+  xdotool windowsize "$window" 488 650
+  wait_log 'Overlay owner: committed client 488, pane widths [240, 240].'
+  paint 488 240 240
+  receipt 31 240 488 0
+  (( received_mask == 12 && received_resizes > 0 && received_keys == 0 ))
+  receipt 22 240 488 248
+  (( received_mask == 4 && received_keys == 0 ))
+  echo 'Overlay B retained neither x nor y while suspended.'
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+
+  xdotool mousemove --window "$window" 150 200 click 1
+  xdotool key --clearmodifiers u
+  receipt 31 240 488 0 4
+  (( received_mask == 12 && received_keys == 4 ))
+  receipt 22 240 488 248
+  (( received_mask == 4 && received_keys == 0 ))
+
+  xdotool mousemove --window "$window" 400 200 click 1
+  xdotool key --clearmodifiers i
+  receipt 22 240 488 248 8
+  (( received_mask == 4 && received_keys == 8 ))
+  receipt 31 240 488 0
+  (( received_mask == 12 && received_keys == 4 ))
+  ledger
+  echo 'Detached overlay boundary: exact phased widths, suspended B took no keys, and each resumed pane accepted only its own deliberate key.'
+fi
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then break; fi

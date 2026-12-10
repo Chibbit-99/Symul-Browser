@@ -1,7 +1,9 @@
 // Synthetic loopback fixture only. All receipt state stays in this renderer.
 (() => {
   "use strict";
-  const role = document.currentScript.dataset.pane === "A" ? 1 : 2;
+  const options = document.currentScript.dataset;
+  const role = options.pane === "A" ? 1 : 2;
+  const boundaryOverlay = options.overlayBoundary === "1";
   const widths = [496, 241, 240, 487, 320];
   let phase = 0, mask = 0, unexpected = 0, resizes = 0, frames = 0, keys = 0;
   const panel = document.createElement("aside");
@@ -21,6 +23,7 @@
     const index = widths.indexOf(width);
     if (index >= 0) mask |= 1 << index;
     const allowed = phase === 1 ? (role === 1 ? [496, 241] : [496, 240])
+      : boundaryOverlay ? (role === 1 ? (phase === 2 ? [241, 487] : [487, 240]) : [240])
       : (role === 1 ? [240, 487, 320] : [240]);
     if (unexpected === 0 && !allowed.includes(width)) unexpected = Math.min(width + 1, 65535);
     [10 * phase + role, width, mask, unexpected, resizes, frames, keys].forEach((value, i) => {
@@ -44,13 +47,18 @@
   window.addEventListener("keydown", event => {
     if (!event.isTrusted || event.repeat || event.ctrlKey || event.shiftKey ||
         event.altKey || event.metaKey) return;
-    if ((event.key === "m" && phase === 0) || (event.key === "v" && phase === 1)) {
+    if ((event.key === "m" && phase === 0) || (event.key === "v" && phase === 1) ||
+        (boundaryOverlay && role === 1 && event.key === "w" && phase === 2)) {
       phase++;
       mask = unexpected = resizes = frames = keys = 0;
     } else if (phase === 2 && event.key === "x") {
       keys |= 1;
     } else if (phase === 2 && event.key === "y") {
       keys |= 2;
+    } else if (boundaryOverlay && phase >= 2 && event.key === "u") {
+      keys |= 4;
+    } else if (boundaryOverlay && phase >= 2 && event.key === "i") {
+      keys |= 8;
     }
     sample();
   });

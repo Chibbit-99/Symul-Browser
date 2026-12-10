@@ -31,6 +31,14 @@ mod fixture {
         pages: [BrowserView; 2],
     }
 
+    type NativeRect = (i32, i32, i32, i32);
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    struct Geometry {
+        overlay: NativeRect,
+        children: [NativeRect; 3],
+    }
+
     #[derive(Default)]
     struct State {
         mounted: RefCell<Option<Mounted>>,
@@ -45,6 +53,9 @@ mod fixture {
         resizing: Cell<bool>,
         client: Cell<i32>,
         crossed: Cell<bool>,
+        boundary: Cell<bool>,
+        committed: Cell<Option<Geometry>>,
+        peer_focusable: Cell<i32>,
     }
 
     fn rect(r: Rect) -> (i32, i32, i32, i32) {
@@ -77,12 +88,15 @@ mod fixture {
                 return None;
             }
             let width = native.client_area_bounds_in_screen().width;
-            // The harness only observes two explicit client sizes; no claim
-            // about production intermediate resize or narrow single mode.
-            if !matches!(width, 1252 | 489) {
+            // The harness intentionally controls the width sequence, not
+            // production handling of every intermediate WM width.
+            let previous = self.client.get();
+            if width == previous {
                 return Some(());
             }
-            if width == self.client.get() {
+            let suspend = self.boundary.get() && (previous, width) == (489, 487);
+            let resume = self.boundary.get() && (previous, width) == (487, 488);
+            if !matches!((previous, width), (0, 1252) | (1252, 489)) && !suspend && !resume {
                 return Some(());
             }
             if self.resizing.replace(true) {
@@ -98,10 +112,9 @@ mod fixture {
                 if !m.owns_views("before projection") {
                     return None;
                 }
-                let old = rect(m.overlay.bounds());
-                let old_pages = m.pages.each_ref().map(|view| rect(view.bounds()));
-                let known_before = self.client.get() == 1252 && width == 489;
-                if known_before
+                let original = m.geometry();
+                let old = original.overlay;
+                if previous != 0
                     && (self.loaded.get() != 3
                         || !m.pages.iter().enumerate().all(|(index, pane)| {
                             pane.browser().is_some_and(|b| {
@@ -109,21 +122,16 @@ mod fixture {
                             })
                         })
                         || self.attached.get() != [1, 1]
-                        || old.0 != RAIL
-                        || old.2 != 1000
-                        || old_pages[0].2 != 496
-                        || old_pages[1].2 != 496)
+                        || self.committed.get() != Some(original))
                 {
-                    self.fail("late host resize already changed the old owned deck");
+                    self.fail("late host resize changed the old owned deck");
                     return None;
                 }
 
                 // Resize only the non-content anchor tree, not the overlay.
                 m.rail.set_visible(i32::from(width == 1252));
                 native.layout();
-                if rect(m.overlay.bounds()) != old
-                    || m.pages.each_ref().map(|view| rect(view.bounds())) != old_pages
-                {
+                if m.geometry() != original {
                     self.fail("inert rail/anchor layout changed overlay or browser bounds");
                     return None;
                 }
@@ -135,13 +143,40 @@ mod fixture {
                     width: anchor.width,
                     height: anchor.height,
                 };
-                let expected = if width == 1252 { (RAIL, 1000) } else { (0, 489) };
+                let expected = if width == 1252 { (RAIL, 1000) } else { (0, width) };
                 if (target.x, target.width) != expected || target.y != TOP || target.height <= 0 {
                     eprintln!("Overlay anchor mismatch: {:?}", rect(target.clone()));
                     return None;
                 }
-                let widths = cut(target.width)?;
+                let peer = &m.pages[1];
+                let widths = if suspend { [target.width, 240] } else { cut(target.width)? };
                 self.widths.set(widths);
+                if suspend {
+                    if peer.is_enabled() == 0 || peer.is_drawn() == 0 {
+                        self.fail("pre-suspend browser was not an interactive visible peer");
+                        return None;
+                    }
+                    self.peer_focusable.set(peer.is_focusable());
+                    peer.set_enabled(0);
+                    peer.set_focusable(0);
+                    peer.set_visible(0);
+                    m.gutter.set_visible(0);
+                    if peer.is_visible() != 0 || peer.is_drawn() != 0
+                        || peer.is_enabled() != 0 || peer.is_focusable() != 0
+                        || m.gutter.is_visible() != 0 || m.gutter.is_drawn() != 0
+                    {
+                        self.fail("suspended peer or gutter remained active before projection");
+                        return None;
+                    }
+                }
+                if resume {
+                    if peer.is_enabled() != 0 || peer.is_focusable() != 0 || peer.is_visible() != 0 {
+                        self.fail("peer was not isolated at restore entry");
+                        return None;
+                    }
+                    m.gutter.set_visible(1);
+                    peer.set_visible(1);
+                }
                 m.overlay.set_bounds(Some(&target));
                 if self.client.get() == 0 && (old.2, old.3) == (target.width, target.height) {
                     // Overlay bounds updates of position alone don't resize or
@@ -162,7 +197,16 @@ mod fixture {
                     (widths[0], 0, GUTTER, target.height),
                     (widths[0] + GUTTER, 0, widths[1], target.height),
                 ];
-                if actual != expected || actual_children != expected_children {
+                let valid_rectangles = if suspend {
+                    actual_children[0] == expected_children[0]
+                        && m.pages[0].is_drawn() != 0
+                        && peer.is_visible() == 0 && peer.is_drawn() == 0 && peer.is_enabled() == 0
+                        && peer.is_focusable() == 0
+                        && m.gutter.is_visible() == 0 && m.gutter.is_drawn() == 0
+                } else {
+                    actual_children == expected_children
+                };
+                if actual != expected || !valid_rectangles {
                     eprintln!(
                         "Overlay projection mismatch: client={width}, initial={},                          old={old:?}, expected={expected:?} actual={actual:?},                          expected_children={expected_children:?}, actual_children={actual_children:?}.",
                         self.client.get() == 0,
@@ -172,14 +216,33 @@ mod fixture {
                 if !m.owns_views("after projection") {
                     return None;
                 }
+                if resume {
+                    if peer.is_enabled() != 0 || peer.is_focusable() != 0 || peer.is_drawn() == 0 {
+                        self.fail("cant restore native peer before exact controlled placement");
+                        return None;
+                    }
+                    peer.set_focusable(self.peer_focusable.get());
+                    peer.set_enabled(1);
+                    if peer.is_enabled() == 0 || m.geometry().children != expected_children
+                        || !m.owns_views("after peer input restore")
+                    {
+                        self.fail("could not restore native peer input at verified bounds");
+                        return None;
+                    }
+                }
                 self.client.set(width);
-                if known_before {
+                self.committed.set(Some(m.geometry()));
+                if previous == 1252 && width == 489 {
                     self.crossed.set(true);
                     eprintln!(
                         "Overlay owner: preserved initial deck and both pane bounds until explicit 489px projection."
                     );
                 }
-                eprintln!("Overlay owner: committed client {width}, pane widths {widths:?}.");
+                if suspend {
+                    eprintln!("Overlay owner: committed client 487; A only, B hidden and input disabled.");
+                } else {
+                    eprintln!("Overlay owner: committed client {width}, pane widths {widths:?}.");
+                }
                 Some(())
             })();
             self.resizing.set(false);
@@ -188,6 +251,17 @@ mod fixture {
     }
 
     impl Mounted {
+        fn geometry(&self) -> Geometry {
+            Geometry {
+                overlay: rect(self.overlay.bounds()),
+                children: [
+                    rect(self.pages[0].bounds()),
+                    rect(self.gutter.bounds()),
+                    rect(self.pages[1].bounds()),
+                ],
+            }
+        }
+
         fn owns_views(&self, stage: &str) -> bool {
             let expected = View::from(&self.window);
             let controller = [
@@ -515,6 +589,12 @@ mod fixture {
             ..Settings::default()
         };
         let state = Rc::new(State::default());
+        let boundary = match env::var_os("SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY") {
+            None => false,
+            Some(choice) if choice == "1" => true,
+            _ => return None,
+        };
+        state.boundary.set(boundary);
         let mut app = OverlayApp::new(Rc::clone(&state), port);
         if initialize(Some(&args), Some(&settings), Some(&mut app), ptr::null_mut()) == 0 {
             return None;
@@ -522,6 +602,7 @@ mod fixture {
         run_message_loop();
         shutdown();
         if state.failed.get() || !state.did_close.get() || !state.crossed.get()
+            || (boundary && state.client.get() != 488)
             || state.loaded.get() != 3 || state.attached.get() != [1, 1]
         {
             return None;

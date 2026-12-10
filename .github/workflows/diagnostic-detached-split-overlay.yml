@@ -17,11 +17,11 @@ jobs:
       - name: Verify checkout scope and existing runtime prerequisites
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = 'f1795071af9e99173e879f2d2c0ad6cdf36d858b'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'scripts/linux-split-geometry-paint.py' 'scripts/linux-split-overlay-fixture.sh' 'src/linux_split_overlay_test.rs')"
-          test "$(git rev-parse HEAD:src/linux_split_overlay_test.rs)" = 'a97b29748a8824a8150ffe207191cb2038da59a1'
-          test "$(git rev-parse HEAD:scripts/linux-split-geometry-paint.py)" = '432ad68ced98043398b275ffd0b053b72765d92e'
-          test "$(git rev-parse HEAD:scripts/linux-split-overlay-fixture.sh)" = '04fffd4cecc29da4eb73dd3d454940e5eb4e5c80'
+          test "$(git rev-parse HEAD^)" = '12366850aec9a853adc15186ddc500bbf7aea2cc'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'scripts/linux-split-overlay-fixture.sh' 'scripts/linux-split-renderer-trace.js' 'src/linux_split_overlay_test.rs')"
+          test "$(git rev-parse HEAD:src/linux_split_overlay_test.rs)" = '5b2bb154132dd4617a6ea94dbc28e6ebd293ad62'
+          test "$(git rev-parse HEAD:scripts/linux-split-overlay-fixture.sh)" = 'ffabac61feeef3b6fdfdd87d83a8d61a55fa2bbd'
+          test "$(git rev-parse HEAD:scripts/linux-split-renderer-trace.js)" = 'bc1d4de73cb9d7a47957ab9082017f8eebf62179'
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
@@ -44,4 +44,4 @@ jobs:
           test -d "$runtime/locales"
           export SYMUL_CEF_RESOURCES="$runtime"
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-overlay-fixture.sh "${testbins[0]}" "${libraries[0]}"
+          xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-overlay-fixture.sh "${testbins[0]}" "${libraries[0]}" boundary
