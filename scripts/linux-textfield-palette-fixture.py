@@ -1,0 +1,485 @@
+#!/usr/bin/env python3
+"""Rootless, opt-in native CEF fixture. No product or system theme changes."""
+
+from collections import Counter
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import hashlib
+import os
+from pathlib import Path
+import re
+import runpy
+import stat
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+
+ROOT = Path(__file__).resolve().parent
+PINS = {
+    "linux-omnibox-surface-fixture.py": "f9ded4e5731043ebdbdb443223f8fd0dee8ab4f4",
+    "linux-offline-x11-ready.py": "8c015722c4a8f43ece84512565bf9eeb2183bb6a",
+}
+WIDTH, HEIGHT = 520, 420
+TEST_BG = 0x161616
+TEST_INK = 0xE8EAED
+TITLE = {"probe": "Symul native palette probe", "peer": "Symul native palette peer"}
+PAGE_BASE = {
+    "probe": "#17ac79",
+    "peer": "#21aacc",
+}
+SAMPLE = re.compile(
+    r"PALETTE_SAMPLE (probe|peer) (\d+) (\d+) (\d+) (empty|draft)"
+    r" (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)"
+    + r" ([0-9a-f]{8})" * 8
+)
+MEDIA = re.compile(r"PALETTE_MEDIA (probe|peer) (light|dark) (on|off) (\d+)")
+WINDOW = re.compile(r"PALETTE_WINDOW (probe|peer) ([1-9a-f][0-9a-f]{0,13})")
+PHASE = "preflight"
+
+
+def require(condition, message):
+    if not condition:
+        raise RuntimeError(message)
+
+
+def helper(name):
+    path = ROOT / name
+    data = path.read_bytes()
+    blob = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+    require(blob == PINS[name], "the exact owned X11 helper does not match its pin")
+    return path
+
+
+def ratio(a, b):
+    def lumi(rgb):
+        normalized = tuple(((rgb >> shift) & 255) / 255 for shift in (16, 8, 0))
+        linear = (n / 12.92 if n <= 0.04045 else ((n + 0.055) / 1.055) ** 2.4
+                  for n in normalized)
+        return sum(w * n for w, n in zip((.2126, .7152, .0722), linear, strict=True))
+
+    lo, hi = sorted((lumi(a), lumi(b)))
+    return (hi + .05) / (lo + .05)
+
+
+def page(side):
+    return f"""<!doctype html><meta charset=utf-8><link rel=icon href="data:,">
+<style>html,body{{background:{PAGE_BASE[side]}}}
+@media(prefers-color-scheme:dark){{html,body{{background:#EF337A}}}}
+@media(forced-colors:active){{html,body{{forced-color-adjust:none;background:#FFC143}}}}
+</style>
+<script>
+const d=matchMedia("(prefers-color-scheme: dark)"), f=matchMedia("(forced-colors: active)");
+let changes=0;
+const report=()=>{{
+  document.title=["Palette","{side}",d.matches?"dark":"light",f.matches?"on":"off",changes].join(":");
+}};
+for(const m of [d,f]) m.addEventListener("change",()=>{{++changes;report();}});
+report();
+</script>""".encode()
+
+
+class Source(BaseHTTPRequestHandler):
+    def do_GET(self):
+        side = self.path.removeprefix("/")
+        server = self.server
+        if (side not in PAGE_BASE or self.path != "/" + side
+                or self.headers.get("Host") != f"127.0.0.1:{server.server_port}"):
+            with server.receipt_lock:
+                server.hits["unexpected"] += 1
+            self.send_error(404)
+            return
+        contents = page(side)
+        with server.receipt_lock:
+            server.hits[side] += 1
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(contents)))
+        self.end_headers()
+        self.wfile.write(contents)
+
+    def log_message(self, *_):
+        pass
+
+
+def color_count(image, rgb):
+    return sum(pixel == rgb for row in image for pixel in row)
+
+
+def current_log(log):
+    require(log.stat().st_size < 400_000, "fixture child exceeded its synthetic receipt bound")
+    lines = log.read_text(errors="replace").splitlines()
+    require(not any(line.startswith("PALETTE_REJECT ") for line in lines),
+            "strongly owned CEF fixture rejected a native receipt")
+    return lines
+
+
+def receipts(log, pattern):
+    return [matched.groups() for line in current_log(log) if (matched := pattern.fullmatch(line))]
+
+
+class Probe:
+    def __init__(self, x, frame, child, log, server):
+        self.x, self.frame, self.child, self.log, self.server = x, frame, child, log, server
+        self.wait, self.xdo = x["wait"], x["xdo"]
+        self.win = {}
+        self.rects = {}
+        self.record = []
+        self.failures = []
+
+    def native_alive(self):
+        require(self.child.poll() is None, "fixture exited before a measured receipt")
+        current_log(self.log)
+
+    def media(self):
+        for side, scheme, forced, count in receipts(self.log, MEDIA):
+            require((scheme, forced, count) == ("light", "off", "0"),
+                    f"{side} host or webpage media changed / was not the expected stock light case")
+        pair = receipts(self.log, MEDIA)
+        require({r[0] for r in pair} == set(PAGE_BASE),
+                "both independent native browsers must observe their synthetic pages")
+        with self.server.receipt_lock:
+            require(self.server.hits == Counter(probe=1, peer=1),
+                    "unexpected traffic or repeated navigation from the color operation")
+        for side, xid in self.win.items():
+            require(self.x["owned"](xid, self.child.pid), "lost exact native window owner")
+            require(self.frame.bounds(xid) == (WIDTH, HEIGHT, 24), "native geometry changed")
+            require(self.frame.pixel(xid, WIDTH, 20, 175) == int(PAGE_BASE[side][1:], 16),
+                    f"{side} actual BrowserView sample changed from its authored light paint")
+
+    def windows(self):
+        def ready():
+            self.native_alive()
+            rows = receipts(self.log, WINDOW)
+            return rows if sorted(side for side, _ in rows) == ["peer", "probe"] else None
+
+        self.win = {side: int(xid, 16) for side, xid in self.wait(ready)}
+        require(len(set(self.win.values())) == 2, "native XIDs are not distinct")
+        for side, xid in self.win.items():
+            require(self.x["owned"](xid, self.child.pid), "wrong native PID")
+            self.wait(lambda: self.xdo("getwindowname", xid) == TITLE[side])
+            self.xdo("windowsize", "--sync", xid, WIDTH, HEIGHT)
+            self.xdo("windowmove", "--sync", xid, 30 if side == "probe" else 650, 80)
+            corners = subprocess.run(
+                ["xwininfo", "-id", str(xid)], check=True, text=True, capture_output=True,
+                timeout=4,
+            ).stdout
+            x = re.search(r"Absolute upper-left X:\s*(-?\d+)", corners)
+            y = re.search(r"Absolute upper-left Y:\s*(-?\d+)", corners)
+            require(x and y, "missing exact native client coordinates")
+            self.rects[side] = int(x[1]), int(y[1])
+        (px, py), (cx, cy) = self.rects["probe"], self.rects["peer"]
+        require(0 <= px < px + WIDTH + 8 < cx < cx + WIDTH <= 1280
+                and all(0 <= y < y + HEIGHT <= 800 for y in (py, cy)),
+                "the two exact owned clients are not visibly disjoint")
+        self.wait(lambda: len({row[0] for row in receipts(self.log, MEDIA)}) == 2)
+        self.wait(lambda: all(self.frame.pixel(self.win[s], WIDTH, 20, 175)
+                              == int(PAGE_BASE[s][1:], 16) for s in PAGE_BASE))
+        self.media()
+
+    def activate(self, side):
+        xid = self.win[side]
+        require(self.x["owned"](xid, self.child.pid), "window activation owner")
+        self.xdo("windowactivate", "--sync", xid)
+        self.wait(lambda: self.x["focused"](xid, self.child.pid))
+
+    def send(self, side, *args):
+        self.x["deliver"](self.win[side], self.child.pid, *args)
+
+    def click(self, side, x, y):
+        self.activate(side)
+        self.send(side, "mousemove", "--window", self.win[side], x, y)
+        self.send(side, "click", "1")
+
+    def sample(self, side, mode, value):
+        previous = max((int(row[1]) for row in receipts(self.log, SAMPLE)), default=0)
+        self.send(side, "key", "F9")
+
+        def next_sample():
+            self.native_alive()
+            fresh = [row for row in receipts(self.log, SAMPLE)
+                     if row[0] == side and int(row[1]) > previous]
+            return fresh[-1] if fresh else None
+
+        row = self.wait(next_sample)
+        require(int(row[2]) == mode and row[4] == value, "wrong native edit value or palette state")
+        a, b, cursor, x, y, w, h = map(int, row[5:12])
+        require(0 <= a <= len("MMMM HHHH") and 0 <= b <= len("MMMM HHHH")
+                and 0 <= cursor <= len("MMMM HHHH")
+                and 8 <= x <= 16 and 8 <= y <= 16 and w <= WIDTH - x and h == 44,
+                "native view bounds and cursor/selection receipt are not credible")
+        argb = tuple(int(item, 16) for item in row[12:])
+        require(len(argb) == 8, "incomplete provider tuple")
+        return {
+            "selection": tuple(sorted((a, b))),
+            "caret": cursor,
+            "bounds": (x, y, w, h),
+            "colors": argb,
+            "theme_ticks": int(row[3]),
+        }
+
+    def raster(self, side, bounds, focused=True):
+        xid = self.win[side]
+        require(self.x["owned"](xid, self.child.pid), "capture lost exact client process")
+        if focused:
+            require(self.x["focused"](xid, self.child.pid), "capture exact field lost active owner")
+        require(self.frame.bounds(xid) == (WIDTH, HEIGHT, 24), "wrong raster depth or extent")
+        x, y, w, h = bounds
+        return self.frame.capture(xid, WIDTH, x, y, w, h)
+
+    def score(self, label, foreground, background, minimum):
+        value = ratio(foreground, background)
+        self.record.append(f"{label}={value:.3f}")
+        if value < minimum:
+            self.failures.append(label)
+
+    def must_paint(self, side, bounds, colors, counts, label):
+        def have():
+            image = self.raster(side, bounds)
+            if all(color_count(image, pv) >= n for pv, n in zip(colors, counts, strict=True)):
+                return image
+            return None
+
+        try:
+            return self.wait(have)
+        except RuntimeError as error:
+            raise RuntimeError(f"owned native raster lacked {label}") from error
+
+    def aim_editor(self, side):
+        # Known fixture grid before first emitted bounds; validate exact
+        # installed editor rect and native field focus before trusting F9.
+        self.click(side, 84, 34)
+
+    def check_peer(self, baseline):
+        self.aim_editor("peer")
+        sample = self.sample("peer", 0, "empty")
+        require(sample["colors"] == baseline["colors"] and sample["bounds"] == baseline["bounds"],
+                "peer provider/field changed after probe-only styling")
+        x, y, w, h = sample["bounds"]
+        fill = sample["colors"][0] & 0xFFFFFF
+        self.must_paint("peer", (x + w - 48, y + 8, 32, h - 16), (fill,), (512,),
+                        "untouched stock peer fill")
+        self.media()
+
+    def caret_column(self, side, bx, ink):
+        x, y, w, h = bx
+        box = (x + 6, y + 7, min(w - 12, 235), h - 14)
+        frames = []
+        for _ in range(15):
+            frames.append(self.raster(side, box))
+            time.sleep(.12)
+        rows, cols = len(frames[0]), len(frames[0][0])
+        persistent = []
+        for cx in range(cols):
+            changed = [
+                cy for cy in range(rows)
+                if len({image[cy][cx] for image in frames}) > 1
+                and any(image[cy][cx] == ink for image in frames)
+            ]
+            if len(changed) >= 11:
+                persistent.append(cx)
+        require(1 <= len(persistent) <= 3 and max(persistent) - min(persistent) <= 2,
+                "no isolated blinking caret column atop static glyphs")
+        return persistent[0]
+
+    def drive(self):
+        self.windows()
+        self.aim_editor("peer")
+        peer = self.sample("peer", 0, "empty")
+        self.aim_editor("probe")
+        stock = self.sample("probe", 0, "empty")
+        require(stock["colors"] == peer["colors"], "initial provider tuples were not equal")
+        fill = stock["colors"][0] & 0xFFFFFF
+        require(min(fill >> 16, (fill >> 8) & 255, fill & 255) >= 224,
+                "initial stock editor was not native light")
+        x, y, w, h = stock["bounds"]
+        inner = (x + 6, y + 7, min(w - 12, 240), h - 14)
+        self.must_paint("probe", inner, (fill,), (3500,), "stock light fill")
+
+        anchor = "PALETTE_ANCHOR probe"
+        before_anchor = current_log(self.log).count(anchor)
+        self.click("probe", 84, 76)
+        self.wait(lambda: current_log(self.log).count(anchor) > before_anchor)
+        self.send("probe", "key", "shift+Tab")
+        require(self.sample("probe", 0, "empty")["caret"] == 0,
+                "native Shift+Tab did not return to the empty editor")
+        self.send("probe", "key", "F8")
+        self.wait(lambda: "PALETTE_SWITCH 1" in current_log(self.log))
+        dark = self.sample("probe", 1, "empty")
+        require(dark["bounds"] == stock["bounds"] and dark["colors"][1:] == stock["colors"][1:],
+                "field scope changed geometry or native provider entries")
+        require(dark["colors"][0] == (0xFF000000 | TEST_BG), "local background override absent")
+        require(all(value >> 24 == 255 for value in dark["colors"]),
+                "translucent provider requires an independent composition receipt")
+        _, _, hint, selected_ink, selected_fill, _, focus, _ = (v & 0xFFFFFF for v in dark["colors"])
+        self.score("empty-placeholder", hint, TEST_BG, 4.5)
+        self.score("normal-ink", TEST_INK, TEST_BG, 4.5)
+        self.score("stock-selected-ink", selected_ink, selected_fill, 4.5)
+        self.score("stock-selected-state", selected_fill, TEST_BG, 3.0)
+        self.score("stock-focus-interior", focus, TEST_BG, 3.0)
+        self.score("stock-focus-exterior", focus, 0x35363A, 3.0)
+        print("NATIVE_PROVIDER_RGBA fill placeholder selected-fg selected-bg focus="
+              + f"{TEST_BG:06x} {hint:06x} {selected_ink:06x} {selected_fill:06x} {focus:06x}",
+              flush=True)
+        print("NATIVE_PROVIDER_CONTRAST " + " ".join(self.record), flush=True)
+        self.must_paint("probe", inner, (TEST_BG, hint), (3200, 4),
+                        "dark fill and stock placeholder")
+        outer = (x, y, w, h)
+        self.must_paint("probe", outer, (focus,), (40,), "stock keyboard focus ink")
+
+        self.click("probe", 20, 175)
+        self.wait(lambda: "PALETTE_BLUR probe" in current_log(self.log))
+        self.must_paint("probe", inner, (TEST_BG, hint), (3200, 4),
+                        "blurred dark placeholder")
+        self.check_peer(peer)
+        self.aim_editor("probe")
+        self.send("probe", "type", "--clearmodifiers", "MMMM HHHH")
+        require(self.sample("probe", 1, "draft")["caret"] == 9, "native End caret mismatch")
+        self.must_paint("probe", inner, (TEST_BG, TEST_INK), (3000, 25),
+                        "dark fill and typed glyphs")
+        end = self.caret_column("probe", dark["bounds"], TEST_INK)
+        self.send("probe", "key", "Home")
+        require(self.sample("probe", 1, "draft")["caret"] == 0, "native Home caret mismatch")
+        start = self.caret_column("probe", dark["bounds"], TEST_INK)
+        require(end > start + 50, "caret pixels did not follow native cursor movement")
+
+        self.send("probe", "key", "ctrl+a")
+        require(self.sample("probe", 1, "draft")["selection"] == (0, 9),
+                "actual native Ctrl+A did not select all")
+        self.must_paint("probe", inner, (TEST_BG, selected_fill, selected_ink), (1500, 180, 20),
+                        "actual selected fill and selected glyphs")
+        self.send("probe", "key", "End", "shift+Left", "shift+Left", "shift+Left", "shift+Left")
+        require(self.sample("probe", 1, "draft")["selection"] == (5, 9),
+                "actual native partial selection range")
+        self.must_paint("probe", inner,
+                        (TEST_BG, TEST_INK, selected_fill, selected_ink), (1700, 10, 60, 8),
+                        "mixed selected and unselected native glyphs")
+        self.send("probe", "key", "ctrl+a", "BackSpace")
+        self.sample("probe", 1, "empty")
+        self.check_peer(peer)
+
+        self.aim_editor("probe")
+        self.send("probe", "key", "F8")
+        self.wait(lambda: "PALETTE_SWITCH 2" in current_log(self.log))
+        restored = self.sample("probe", 2, "empty")
+        require(restored["colors"] == stock["colors"],
+                "per-view return to stock colors did not restore original palette")
+        self.must_paint("probe", inner, (fill, hint), (3200, 4), "return to stock native palette")
+        self.send("probe", "key", "F8")
+        self.wait(lambda: "PALETTE_SWITCH 3" in current_log(self.log))
+        dark_again = self.sample("probe", 3, "empty")
+        require(dark_again["colors"] == dark["colors"], "second local dark activation changed scope")
+        self.must_paint("probe", inner, (TEST_BG, hint), (3200, 4), "second dark placeholder")
+        self.check_peer(peer)
+        self.media()
+
+        for side in ("probe", "peer"):
+            self.activate(side)
+            self.send(side, "key", "alt+F4")
+            self.wait(lambda: f"PALETTE_CLOSED {side}" in current_log(self.log))
+        require(self.child.wait(timeout=8) == 0
+                and "PALETTE_DRAINED" in current_log(self.log),
+                "standalone test normal window/browser drain did not complete")
+        with self.server.receipt_lock:
+            require(self.server.hits == Counter(probe=1, peer=1),
+                    "normal drain should not cause additional traffic")
+        print("NATIVE_PALETTE_CONTRAST " + " ".join(self.record))
+        if self.failures:
+            raise RuntimeError("native contrast gates failed: " + ",".join(self.failures))
+
+
+def main(argv):
+    global PHASE
+    require(len(argv) == 3 and argv[2] in ("address", "search"),
+            "expected dedicated fixture binary, exact libcef.so, and role")
+    require(os.environ.get("GITHUB_ACTIONS") == "true"
+            and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
+            "only the authorized hosted disposable Linux fixture")
+    require(not any(os.environ.get(var) for var in ("GTK_THEME", "GTK2_RC_FILES", "GTK3_RC_FILES")),
+            "refusing a synthetic host theme override")
+    binary, library = (Path(arg).resolve(strict=True) for arg in argv[:2])
+    role = argv[2]
+    require(binary.is_file() and os.access(binary, os.X_OK)
+            and binary.name.startswith("linux_textfield_palette_fixture-")
+            and library.name == "libcef.so" and (library.parent / "resources.pak").is_file(),
+            "not the dedicated compiled fixture and pinned CEF runtime")
+    x = runpy.run_path(str(helper("linux-omnibox-surface-fixture.py")))
+    wm_helper = helper("linux-offline-x11-ready.py")
+    x["assert_private_display"]()
+    if x["xdo"]("getdisplaygeometry") != "1280 800":
+        raise RuntimeError("only the fixture's bounded Xvfb geometry is supported")
+    require(stat.S_IMODE(Path(os.environ["XAUTHORITY"]).resolve().stat().st_mode) & 0o077 == 0,
+            "Xvfb authorization file is not private")
+
+    temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+    with tempfile.TemporaryDirectory(prefix="symul-native-palette-", dir=temp) as tmp:
+        root = Path(tmp)
+        wm_receipt = root / "wm.ready"
+        env = {key: value for key, value in os.environ.items() if key in (
+            "DISPLAY", "XAUTHORITY", "PATH", "GITHUB_ACTIONS", "RUNNER_ENVIRONMENT",
+        )}
+        for child_dir in ("home", "config", "data", "cache", "runtime", "tmp"):
+            (root / child_dir).mkdir(mode=0o700)
+        env.update(
+            LC_ALL="C.UTF-8",
+            HOME=str(root / "home"),
+            TMPDIR=str(root / "tmp"),
+            XDG_CONFIG_HOME=str(root / "config"),
+            XDG_DATA_HOME=str(root / "data"),
+            XDG_CACHE_HOME=str(root / "cache"),
+            XDG_RUNTIME_DIR=str(root / "runtime"),
+        )
+        PHASE = "private Xvfb and Openbox"
+        with (root / "wm.log").open("wb") as wm_log:
+            wm = subprocess.Popen(
+                [sys.executable, "-IB", str(wm_helper), "start", str(wm_receipt), "/usr/bin/openbox"],
+                env=env, stdin=subprocess.DEVNULL, stdout=wm_log, stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            try:
+                x["wait"](lambda: wm.poll() is None and wm_receipt.is_file()
+                          and wm_receipt.stat().st_size > 0)
+                wm_owner = wm_receipt.read_text(encoding="ascii").strip()
+                require(re.fullmatch(r"[1-9]\d{0,9}", wm_owner), "invalid Openbox witness")
+                subprocess.run([sys.executable, "-IB", str(wm_helper), "verify", wm_owner],
+                               env=env, check=True, timeout=4, stdout=subprocess.DEVNULL)
+                PHASE = f"{role} two owned native fields"
+                with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
+                    server.hits = Counter()
+                    server.receipt_lock = threading.Lock()
+                    worker = threading.Thread(target=server.serve_forever, daemon=True)
+                    worker.start()
+                    log = root / "fixture.log"
+                    env.update(
+                        LD_PRELOAD=str(library),
+                        SYMUL_CEF_RESOURCES=str(library.parent),
+                        SYMUL_TEST_PALETTE_PORT=str(server.server_port),
+                        SYMUL_TEST_PALETTE_ROLE=role,
+                    )
+                    with log.open("wb") as output:
+                        child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
+                                                 stdout=output, stderr=subprocess.STDOUT,
+                                                 start_new_session=True)
+                        try:
+                            frame = x["NativeFrame"]()
+                            try:
+                                Probe(x, frame, child, log, server).drive()
+                            finally:
+                                frame.close()
+                        finally:
+                            x["close_child"](child)
+                            server.shutdown()
+                            worker.join(timeout=2)
+            finally:
+                x["close_child"](wm)
+    print(f"Verified {role}: native editing contrast and unchanged peer/page receipts.")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except (AssertionError, KeyError, OSError, RuntimeError, ValueError,
+            subprocess.SubprocessError) as error:
+        sys.exit(f"Native Textfield palette withheld ({PHASE}): {error}")
