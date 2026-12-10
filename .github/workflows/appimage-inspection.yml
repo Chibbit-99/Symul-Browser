@@ -27,7 +27,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends squashfs-tools libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+          sudo apt-get install -y --no-install-recommends squashfs-tools fuse3 libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
           umask 077
           mkdir "$RUNNER_TEMP/symul-appimage"
           printf 'CEF_PATH=%s/symul-appimage/cef-build\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -164,11 +164,13 @@ jobs:
           test -s squashfs-root/usr/lib/symul-cef/LICENSE.txt
           test -z "$(find squashfs-root -name chrome-sandbox -print -quit)"
           test -z "$(find squashfs-root -perm /6000 -print -quit)"
-      - name: Launch the actual standalone image without an external CEF path
+      - name: Launch the AppImage directly and verify its FUSE mount
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/symul-appimage"
-          env -u CEF_PATH -u SYMUL_CEF_RESOURCES -u LD_LIBRARY_PATH -u LD_PRELOAD \
+          if [[ ! -c /dev/fuse ]]; then sudo modprobe fuse; fi
+          [[ -c /dev/fuse && -r /dev/fuse && -w /dev/fuse ]] || { echo "Runner cannot perform the required normal FUSE launch." >&2; exit 1; }
+          env -u APPIMAGE_EXTRACT_AND_RUN -u APPIMAGE_EXTRACT_AND_RUN_NO_CLEANUP -u CEF_PATH -u SYMUL_CEF_RESOURCES -u LD_LIBRARY_PATH -u LD_PRELOAD \
             xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash -eu -o pipefail <<'SMOKE'
           browser= server= wm=
           cleanup() {
@@ -196,7 +198,7 @@ jobs:
           [[ "$port" =~ ^[0-9]+$ ]]
           openbox > native-receipt/window-manager.log 2>&1 &
           wm=$!
-          APPIMAGE_EXTRACT_AND_RUN=1 ./Symul-inspection-x86_64.AppImage \
+          ./Symul-inspection-x86_64.AppImage \
             "--start-url=http://127.0.0.1:$port/standalone.html" > native-receipt/browser.log 2>&1 &
           browser=$!
           window=
@@ -215,14 +217,16 @@ jobs:
           fi
           pid="$(xdotool getwindowpid "$window")"
           [[ "$pid" =~ ^[0-9]+$ ]]
-          grep -F '/usr/lib/symul-cef/libcef.so' "/proc/$pid/maps" > /dev/null
+          executable="$(readlink "/proc/$pid/exe")"
+          [[ "$(findmnt --noheadings --output FSTYPE --target "$executable")" == fuse* ]]
+          grep -E '/\.mount_[^/]+/usr/lib/symul-cef/libcef\.so([[:space:]]|$)' "/proc/$pid/maps" > /dev/null
           grep -F '"GET /standalone.html HTTP/' native-receipt/server.log
           timeout 5 xdotool windowactivate --sync "$window" key alt+F4
           for _ in {1..80}; do
             if ! kill -0 "$browser" 2>/dev/null; then
               wait "$browser"
               browser=
-              echo 'Standalone AppImage ran its bundled CEF, loaded the loopback page, and shut down.'
+              echo 'Direct AppImage launch mounted with FUSE, ran its bundled CEF, loaded the loopback page, and shut down.'
               exit 0
             fi
             sleep 0.25
@@ -255,8 +259,8 @@ jobs:
             printf 'Source: %s\n\n' "$GITHUB_SHA"
             printf '%s\n' 'Linux x86-64, bundled CEF; no separate runtime directory needed.' \
               'Run: chmod +x Symul-inspection-x86_64.AppImage && ./Symul-inspection-x86_64.AppImage' \
-              'If FUSE is unavailable: APPIMAGE_EXTRACT_AND_RUN=1 ./Symul-inspection-x86_64.AppImage' \
-              'CI verified the same AppImage in extract-and-run mode, not FUSE mounting. Run as your normal user.' \
+              'In Dolphin, mark the extracted AppImage executable once, then open it normally.' \
+              'CI verified a normal FUSE-mounted launch. Run as your normal user.' \
               'The host still needs ordinary Linux desktop libraries and an enabled Chromium sandbox.'
             printf '\nAppImage SHA-256: %s\n' "$(sha256sum "$image" | cut -d ' ' -f1)"
           } > "$work/delivery/README.txt"
