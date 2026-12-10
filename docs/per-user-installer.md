@@ -45,6 +45,9 @@ default kernel or AppArmor setup is a platform acceptance blocker. Provision
 browser and test libraries on disposable systems and preserve the default
 security policy. See the [Linux target checklist](linux-target-acceptance.md).
 
+The [clean Debian 13 VM record](debian-13-vm-install-evidence.md) identifies
+the exact test candidate, guest policy and installed-browser observations.
+
 ## Windows and publication
 
 The x64 client and [per-user setup recipe](../packaging/windows/Symul-Setup.iss)
@@ -67,3 +70,8 @@ approved commit. Its verification gates recheck the selected artifact before
 staging under GitHub Releases. Automatic updates remain disabled. Future
 updates must authenticate expiring metadata for the installed channel,
 platform, architecture, version and artifact before any download or trial.
+
+See the [Ubuntu AppArmor proposal](ubuntu-apparmor-proposal.md) for the
+managed Ubuntu compatibility path and the
+[production artifact build and approval runbook](production-installer-artifact.md)
+for the exact producer handoff.
