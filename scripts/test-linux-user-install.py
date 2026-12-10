@@ -164,6 +164,8 @@ def main():
     requests = Queue()
 
     def install(assets, commit, env):
+        subprocess.run(["sha256sum", "--strict", "--check", "SHA256SUMS"],
+                       cwd=assets, check=True)
         sums = dict(line.split("  ", 1)[::-1] for line in (assets / "SHA256SUMS").read_text().splitlines())
         (archive,) = assets.glob("*.tar.gz")
         print(run([str(assets / "install.sh"), "install", "--archive", str(archive),

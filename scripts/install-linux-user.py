@@ -17,6 +17,8 @@ def install_paths():
     require(data.is_absolute(), "Use an absolute XDG data directory.")
     data.mkdir(parents=True, exist_ok=True)
     data = data.resolve(strict=True)
+    require(not any(char.isspace() or char == ":" for char in str(data)),
+            "The CEF loader needs an XDG data path without whitespace or colons.")
     return data / "symul", data / "applications/org.symul.BrowserUser.desktop"
 
 

@@ -167,10 +167,14 @@ fn snapshot(source: &Path, destination: &Path) -> io::Result<()> {
 }
 
 fn create_profile(profiles: &Path, from: Option<&Entry>) -> io::Result<String> {
-    let new = tempfile::Builder::new()
-        .prefix("profile-")
-        .rand_bytes(12)
-        .tempdir_in(profiles)?;
+    let mut builder = tempfile::Builder::new();
+    builder.prefix("profile-").rand_bytes(12);
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(fs::Permissions::from_mode(0o700));
+    }
+    let new = builder.tempdir_in(profiles)?;
     if let Some(entry) = from {
         let source = profiles.join(&entry.profile);
         private_directory(&source)?;
