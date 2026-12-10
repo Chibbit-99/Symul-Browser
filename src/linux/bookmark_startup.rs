@@ -49,12 +49,10 @@ fn project(snapshot: &Snapshot) -> BookmarkPreview {
         }
     }
     let preview = preview.with_launch_folders(records.iter().filter_map(|record| match record {
-        Record::Folder { id, title, .. } => {
-            Some((
-                title.as_str(),
-                children.get(id).map(Vec::as_slice).unwrap_or_default(),
-            ))
-        }
+        Record::Folder { id, title, .. } => Some((
+            title.as_str(),
+            children.get(id).map(Vec::as_slice).unwrap_or_default(),
+        )),
         Record::Link { .. } => None,
     }));
     let mut folders = 0;
