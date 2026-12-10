@@ -92,11 +92,25 @@ def _three_rows(hollow):
     return any({i, i + 1, i + 2} <= hollow for i in hollow)
 
 
+def _soft_tab_corners(ink):
+    points = [(x, y) for y, row in enumerate(ink) for x in row]
+    if not points:
+        return False
+    left, top = min(x for x, _ in points), min(y for _, y in points)
+    right, bottom = max(x for x, _ in points), max(y for _, y in points)
+    mid_x, mid_y = (left + right) // 2, (top + bottom) // 2
+    return (left == 3 and right == 12 and bottom - top == 9
+            and all(x not in ink[y] for x in (left, right) for y in (top, bottom))
+            and mid_x in ink[top] and mid_x in ink[bottom]
+            and left in ink[mid_y] and right in ink[mid_y])
+
+
 def _concept_mark(frame, xid, top, background):
     # Separate the neutral image from the native label area.
     rows = frame.capture(xid, WIDTH, 16, top + 7, 16, 18)
-    # Positive witness: two edges with a hollow center across 3 adjacent rows.
-    return _three_rows(_hollow_rows(_mark_ink(rows, background)))
+    ink = _mark_ink(rows, background)
+    # Require a full-size curved stroke and the original hollow center.
+    return _soft_tab_corners(ink) and _three_rows(_hollow_rows(ink))
 
 
 def _concept_tokens(frame, xid, top, theme):
@@ -138,7 +152,7 @@ def _report_mark(frame, xid, top, background):
     # Alternative origins for diagnosis only; none replace the exact-origin gate.
     nearby = tuple(12 + j for j in range(13) if _three_rows(_hollow_rows(
         _mark_ink([row[j:j + 16] for row in rows], background))))
-    return (len(points), box, len(hollow), nearby)
+    return (len(points), box, len(hollow), _soft_tab_corners(ink), nearby)
 
 
 def _title_class(tokens, wanted):
@@ -175,7 +189,7 @@ def _report_visual_failure(frame, xid, theme, authorized, canvas, selected, rim)
     def title_report(top, wanted):
         return _title_class(_concept_tokens(frame, xid, top, theme), wanted)
 
-    print("Rail visual diagnostics (corner/rim/core counts; mark count, box, hollow rows,"
+    print("Rail visual diagnostics (corner/rim/core counts; mark count, box, hollow rows, rounded,"
           " matching x origins; title class, word count): "
           f"face={_probe(lambda: _report_face(frame, xid, canvas, selected, rim))} "
           f"alpha_mark={_probe(lambda: _report_mark(frame, xid, 91, canvas))} "
@@ -302,7 +316,7 @@ def main(argv):
     except (AssertionError, KeyError, OSError, ValueError, RuntimeError,
             subprocess.SubprocessError) as error:
         sys.exit(f"Could not prove native concept rail ({scope['PHASE']}; {type(error).__name__}).")
-    print("Concept rail: exact outlined selection, real active mark, hover, Close and viewport seam.")
+    print("Concept rail: exact outlined selection, rounded hollow page marks, active contrast, hover, Close and viewport seam.")
 
 
 if __name__ == "__main__":

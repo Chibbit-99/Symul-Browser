@@ -650,9 +650,16 @@ fn contains_footer(outer: &Rect, button: &Rect) -> bool {
 
 fn page_mark_pixel(x: f32, y: f32) -> bool {
     // A small tab glyph, not a favicon, trust badge, or letter from page data.
-    let frame = (3.0..13.0).contains(&x) && (3.0..13.0).contains(&y);
-    let hollow = (4.4..11.6).contains(&x) && (5.3..11.6).contains(&y);
-    frame && !hollow
+    // Keep the same slot, title-bar stroke, and middle hollow, with softened corners.
+    let rounded = |left: f32, top: f32, right: f32, bottom: f32, radius: f32| {
+        if !(left..right).contains(&x) || !(top..bottom).contains(&y) {
+            return false;
+        }
+        let dx = x - x.clamp(left + radius, right - radius);
+        let dy = y - y.clamp(top + radius, bottom - radius);
+        dx * dx + dy * dy <= radius * radius
+    };
+    rounded(3.0, 3.0, 13.0, 13.0, 3.0) && !rounded(4.4, 5.3, 11.6, 11.6, 1.4)
 }
 
 fn page_mark(color: u32, opacity: u8) -> Option<Image> {
@@ -963,11 +970,16 @@ mod tests {
     }
 
     #[test]
-    fn the_local_mark_keeps_an_empty_gutter_and_readable_hollow_center() {
+    fn the_local_mark_softens_all_four_corners_without_moving_or_filling_it() {
+        for (x, y) in [(3.5, 3.5), (12.5, 3.5), (3.5, 12.5), (12.5, 12.5)] {
+            assert!(!page_mark_pixel(x, y));
+        }
         assert!(!page_mark_pixel(2.0, 8.0));
         assert!(!page_mark_pixel(14.0, 8.0));
         assert!(page_mark_pixel(3.5, 8.0));
         assert!(page_mark_pixel(12.5, 8.0));
+        assert!(page_mark_pixel(8.0, 3.5));
+        assert!(page_mark_pixel(8.0, 12.5));
         assert!(!page_mark_pixel(8.0, 8.0));
     }
 
