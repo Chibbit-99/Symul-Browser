@@ -68,6 +68,12 @@ if pid <= 1:
     raise SystemExit("not in the isolated fixture process tree")
 DISPLAY_CHECK
 
+# The two-set fixture completes and tears down its own browser and window
+# manager before the existing one-set acceptance begins on this display.
+phase='two Work sets'
+env -u LD_PRELOAD -u LD_LIBRARY_PATH python3 -IB "$here/linux-work-two-sets-fixture.py" "$binary" "$lib"
+phase='owned fixture startup'
+
 scratch=$(mktemp -d /tmp/symul-work-tab-set-XXXXXXXX)
 browser='' server='' wm='' held_window='' held_return=''
 cleanup() {

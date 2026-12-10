@@ -164,6 +164,236 @@ impl WorkTabs {
     }
 }
 
+/// The two explicit slots in one window, not profile or tab IDs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorkSetSlot {
+    First,
+    Second,
+}
+
+#[derive(Debug)]
+struct NamedWorkSet {
+    members: WorkTabs,
+    name: Option<String>,
+    default_name: &'static str,
+}
+
+impl NamedWorkSet {
+    fn new(owner: NonZeroU64, default_name: &'static str) -> Self {
+        Self {
+            members: WorkTabs::new(owner),
+            name: None,
+            default_name,
+        }
+    }
+
+    fn label(&self) -> &str {
+        self.name.as_deref().unwrap_or(self.default_name)
+    }
+}
+
+/// One action receipt for one rendered collection. Creating or switching
+/// retires every receipt for the old collection, even with the same tabs.
+#[derive(Debug)]
+pub struct WorkSetsView {
+    current: WorkSetSlot,
+    revision: u64,
+    membership: WorkTabsView,
+}
+
+impl WorkSetsView {
+    pub fn rows(&self) -> &[TabId] {
+        self.membership.rows()
+    }
+
+    pub fn active_is_member(&self) -> bool {
+        self.membership.active_is_member()
+    }
+}
+
+#[derive(Debug)]
+pub struct WorkSets {
+    first: NamedWorkSet,
+    second: Option<NamedWorkSet>,
+    current: WorkSetSlot,
+    revision: u64,
+}
+
+impl WorkSets {
+    pub fn new(owner: NonZeroU64) -> Self {
+        Self {
+            first: NamedWorkSet::new(owner, "First set"),
+            second: None,
+            current: WorkSetSlot::First,
+            revision: 0,
+        }
+    }
+
+    pub fn observe(&self, current: LiveTabs<'_>) -> Option<WorkSetsView> {
+        (self.revision != u64::MAX).then_some(())?;
+        Some(WorkSetsView {
+            current: self.current,
+            revision: self.revision,
+            membership: self.selected()?.members.observe(current)?,
+        })
+    }
+
+    pub fn current_name(&self) -> Option<&str> {
+        self.selected()?.name.as_deref()
+    }
+
+    pub fn current_label(&self) -> Option<&str> {
+        self.second.as_ref()?;
+        self.selected().map(NamedWorkSet::label)
+    }
+
+    pub fn other(&self) -> Option<(WorkSetSlot, &str)> {
+        match self.current {
+            WorkSetSlot::First => Some((WorkSetSlot::Second, self.second.as_ref()?.label())),
+            WorkSetSlot::Second => Some((WorkSetSlot::First, self.first.label())),
+        }
+    }
+
+    pub fn create_second(&mut self, shown: &WorkSetsView, current: LiveTabs<'_>) -> bool {
+        if self.second.is_some() || !self.is_current(shown, current) || !self.advance() {
+            return false;
+        }
+        let fallback = if self.first.label().eq_ignore_ascii_case("Second set") {
+            "Other set"
+        } else {
+            "Second set"
+        };
+        self.second = Some(NamedWorkSet::new(current.owner, fallback));
+        true
+    }
+
+    pub fn switch(
+        &mut self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        target: WorkSetSlot,
+    ) -> bool {
+        if self.other().map(|(slot, _)| slot) != Some(target)
+            || !self.is_current(shown, current)
+            || !self.advance()
+        {
+            return false;
+        }
+        self.current = target;
+        true
+    }
+
+    pub fn can_rename(
+        &self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        name: Option<&str>,
+    ) -> bool {
+        if !self.is_current(shown, current) || name.is_some_and(|name| !valid_name(name)) {
+            return false;
+        }
+        self.selected().is_some_and(|set| {
+            let label = name.unwrap_or(set.default_name);
+            self.other()
+                .is_none_or(|(_, other)| !label.eq_ignore_ascii_case(other))
+        })
+    }
+
+    pub fn rename(
+        &mut self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        name: Option<String>,
+    ) -> bool {
+        if !self.can_rename(shown, current, name.as_deref()) {
+            return false;
+        }
+        if self.current_name() == name.as_deref() {
+            return true;
+        }
+        if !self.advance() {
+            return false;
+        }
+        let Some(set) = self.selected_mut() else {
+            return false;
+        };
+        set.name = name;
+        true
+    }
+
+    pub fn set_active_member(
+        &mut self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        member: bool,
+    ) -> bool {
+        self.is_current(shown, current)
+            && self.selected_mut().is_some_and(|set| {
+                set.members
+                    .set_active_member(&shown.membership, current, member)
+            })
+    }
+
+    pub fn chosen_member(
+        &self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        requested: TabId,
+    ) -> Option<TabId> {
+        self.is_current(shown, current).then_some(())?;
+        self.selected()?
+            .members
+            .chosen_member(&shown.membership, current, requested)
+    }
+
+    pub fn forget_closed(&mut self, owner: NonZeroU64, closed: TabId) {
+        self.first.members.forget_closed(owner, closed);
+        if let Some(second) = &mut self.second {
+            second.members.forget_closed(owner, closed);
+        }
+    }
+
+    fn is_current(&self, shown: &WorkSetsView, current: LiveTabs<'_>) -> bool {
+        self.revision != u64::MAX
+            && shown.current == self.current
+            && shown.revision == self.revision
+            && self
+                .selected()
+                .is_some_and(|set| set.members.is_current(&shown.membership, current))
+    }
+
+    fn selected(&self) -> Option<&NamedWorkSet> {
+        match self.current {
+            WorkSetSlot::First => Some(&self.first),
+            WorkSetSlot::Second => self.second.as_ref(),
+        }
+    }
+
+    fn selected_mut(&mut self) -> Option<&mut NamedWorkSet> {
+        match self.current {
+            WorkSetSlot::First => Some(&mut self.first),
+            WorkSetSlot::Second => self.second.as_mut(),
+        }
+    }
+
+    fn advance(&mut self) -> bool {
+        let Some(next) = self.revision.checked_add(1) else {
+            return false;
+        };
+        self.revision = next;
+        next != u64::MAX
+    }
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 20
+        && name.trim() == name
+        && name
+            .bytes()
+            .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, b' ' | b'-'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
