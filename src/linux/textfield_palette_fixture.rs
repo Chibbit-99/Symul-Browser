@@ -535,6 +535,12 @@ wrap_window_delegate! {
             }
         }
 
+        fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+            // cef-rs supplies a false default; CEF then pins the Linux window to its preferred size.
+            i32::from(self.side == Side::Probe
+                && self.state.upgrade().is_some_and(|state| state.html_plan.is_some()))
+        }
+
         fn can_close(&self, _window: Option<&mut Window>) -> i32 {
             i32::from(self.state.upgrade().is_some_and(|state| state.permit_close(self.side)))
         }

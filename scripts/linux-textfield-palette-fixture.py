@@ -346,9 +346,23 @@ class Probe:
     def resize_probe(self, width):
         xid = self.win["probe"]
         self.activate("probe")
-        self.xdo("windowsize", "--sync", xid, width, HEIGHT)
+        try:
+            self.xdo("windowsize", "--sync", xid, width, HEIGHT)
+            self.wait(lambda: self.x["owned"](xid, self.child.pid)
+                      and self.frame.bounds(xid) == (width, HEIGHT, 24))
+        except (RuntimeError, subprocess.SubprocessError) as failed:
+            self.native_alive()
+            require(self.x["owned"](xid, self.child.pid), "lost exact resize window owner")
+            actual = self.frame.bounds(xid)
+            hints = subprocess.run(
+                ["xprop", "-id", str(xid), "WM_NORMAL_HINTS"], check=True, text=True,
+                capture_output=True, timeout=4,
+            ).stdout
+            sizes = re.findall(r"(?im)^\s*program specified (minimum|maximum) size:\s*"
+                               r"(\d{1,4}) by (\d{1,4})\s*$", hints)
+            raise RuntimeError(f"owned client resize failed: requested={width}x{HEIGHT} "
+                               f"actual={actual} wm_size_hints={sizes[:2]}") from failed
         self.sizes["probe"] = (width, HEIGHT)
-        self.wait(lambda: self.frame.bounds(xid) == (width, HEIGHT, 24))
 
     def drive_html(self, mode, role, theme):
         self.page_sample_y = 240

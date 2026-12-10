@@ -16,16 +16,16 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 4
+          fetch-depth: 5
           persist-credentials: false
       - name: Pin the diagnostic checkout, base and only changed paths
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '5830704b5b0092734d9f786229ba8280b8ed7461'
-          test "$(git rev-parse HEAD~3)" = 'b9702b868310f220526255a2069a008f85b911af'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock_html_editor_fixture.rs')"
-          test "$(git diff --name-only HEAD~3 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-editor-pair.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock-html-editor-probe.html' 'src/linux/stock_html_editor_fixture.rs' 'src/linux/textfield_palette_fixture.rs')"
+          test "$(git rev-parse HEAD^)" = '01e9324a292f44fb0eec450685a3cff17f34f9a2'
+          test "$(git rev-parse HEAD~4)" = 'b9702b868310f220526255a2069a008f85b911af'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/textfield_palette_fixture.rs')"
+          test "$(git diff --name-only HEAD~4 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-editor-pair.sh' 'scripts/linux-textfield-palette-fixture.py' 'src/linux/stock-html-editor-probe.html' 'src/linux/stock_html_editor_fixture.rs' 'src/linux/textfield_palette_fixture.rs')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
