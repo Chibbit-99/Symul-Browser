@@ -91,7 +91,11 @@ mod fixture {
             }
             let result = (|| {
                 let host = View::from(native);
-                if !same(&host, &View::from(&m.window)) || !m.owns_views() {
+                if !same(&host, &View::from(&m.window)) {
+                    self.fail("resize belongs to a different top-level window");
+                    return None;
+                }
+                if !m.owns_views("before projection") {
                     return None;
                 }
                 let old = rect(m.overlay.bounds());
@@ -139,14 +143,33 @@ mod fixture {
                 let widths = cut(target.width)?;
                 self.widths.set(widths);
                 m.overlay.set_bounds(Some(&target));
-                if rect(m.overlay.bounds()) != rect(target.clone())
-                    || m.pages[0].bounds().width != widths[0]
-                    || m.pages[1].bounds().width != widths[1]
-                    || m.gutter.bounds().width != GUTTER
-                    || m.pages[0].bounds().x != 0
-                    || m.pages[1].bounds().x != widths[0] + GUTTER
-                    || !m.owns_views()
-                {
+                if self.client.get() == 0 && (old.2, old.3) == (target.width, target.height) {
+                    // Overlay bounds updates of position alone don't resize or
+                    // lay out the pre-sized deck. Its children were added after
+                    // sizing, so flush their pending *initial* Box layout once.
+                    m.deck.layout();
+                    eprintln!("Overlay initial projection: flushed pre-sized deck after positioning.");
+                }
+                let actual = rect(m.overlay.bounds());
+                let expected = rect(target.clone());
+                let actual_children = [
+                    rect(m.pages[0].bounds()),
+                    rect(m.gutter.bounds()),
+                    rect(m.pages[1].bounds()),
+                ];
+                let expected_children = [
+                    (0, 0, widths[0], target.height),
+                    (widths[0], 0, GUTTER, target.height),
+                    (widths[0] + GUTTER, 0, widths[1], target.height),
+                ];
+                if actual != expected || actual_children != expected_children {
+                    eprintln!(
+                        "Overlay projection mismatch: client={width}, initial={},                          old={old:?}, expected={expected:?} actual={actual:?},                          expected_children={expected_children:?}, actual_children={actual_children:?}.",
+                        self.client.get() == 0,
+                    );
+                    return None;
+                }
+                if !m.owns_views("after projection") {
                     return None;
                 }
                 self.client.set(width);
@@ -165,24 +188,39 @@ mod fixture {
     }
 
     impl Mounted {
-        fn owns_views(&self) -> bool {
+        fn owns_views(&self, stage: &str) -> bool {
             let expected = View::from(&self.window);
-            self.overlay.is_valid() != 0
-                && self.overlay.docking_mode() == DockingMode::CUSTOM
-                && self.overlay.window().is_some_and(|w| same(&View::from(&w), &expected))
-                && self.overlay.contents_view().is_some_and(|v| same(&v, &View::from(&self.deck)))
-                && self.deck.child_view_count() == 3
-                && self.pages.iter().enumerate().all(|(index, pane)| {
-                    pane.is_valid() != 0
-                        && pane.is_attached() != 0
-                        && pane.runtime_style() == RuntimeStyle::ALLOY
-                        && pane.window().is_some_and(|w| same(&View::from(&w), &expected))
-                        && pane
-                            .parent_view()
-                            .is_some_and(|v| same(&v, &View::from(&self.deck)))
-                        && self.deck.child_view_at(if index == 0 { 0 } else { 2 })
-                            .is_some_and(|v| same(&v, &View::from(pane)))
-                })
+            let controller = [
+                self.overlay.is_valid() != 0,
+                self.overlay.docking_mode() == DockingMode::CUSTOM,
+                self.overlay.window().is_some_and(|w| same(&View::from(&w), &expected)),
+                self.overlay.contents_view().is_some_and(|v| same(&v, &View::from(&self.deck))),
+                self.deck.child_view_count() == 3,
+            ];
+            if !controller.iter().all(|&ok| ok) {
+                eprintln!(
+                    "Overlay owner check {stage}: valid/custom/host/content/three-child={controller:?}."
+                );
+                return false;
+            }
+            for (index, pane) in self.pages.iter().enumerate() {
+                let checks = [
+                    pane.is_valid() != 0,
+                    pane.is_attached() != 0,
+                    pane.runtime_style() == RuntimeStyle::ALLOY,
+                    pane.window().is_some_and(|w| same(&View::from(&w), &expected)),
+                    pane.parent_view().is_some_and(|v| same(&v, &View::from(&self.deck))),
+                    self.deck.child_view_at(if index == 0 { 0 } else { 2 })
+                        .is_some_and(|v| same(&v, &View::from(pane))),
+                ];
+                if !checks.iter().all(|&ok| ok) {
+                    eprintln!(
+                        "Overlay owner check {stage} pane {index}:                          valid/attached/alloy/host/parent/ordered-child={checks:?}."
+                    );
+                    return false;
+                }
+            }
+            true
         }
     }
 
@@ -354,7 +392,11 @@ mod fixture {
         layout.set_flex_for_view(Some(&mut a), 1);
         layout.set_flex_for_view(Some(&mut b), 1);
         let mount = Mounted { window: window.clone(), overlay, body, rail, anchor, deck, gutter, pages };
-        if !mount.owns_views() || state.attached.get() != [1, 1] {
+        if !mount.owns_views("after first mount") {
+            return None;
+        }
+        if state.attached.get() != [1, 1] {
+            eprintln!("Overlay initial mount: expected one attach per pane, got {:?}.", state.attached.get());
             return None;
         }
         *state.mounted.borrow_mut() = Some(mount.clone());
