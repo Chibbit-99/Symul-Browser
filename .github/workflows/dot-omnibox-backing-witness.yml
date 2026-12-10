@@ -19,14 +19,14 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Verify exact checkout and diagnostic-only paths
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '3d0d35590fbc3bd05547812c8d847d81dac0ad82'
+          test "$(git rev-parse HEAD~2)" = '3d0d35590fbc3bd05547812c8d847d81dac0ad82'
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-omnibox-backing-witness.yml' 'scripts/linux-omnibox-surface-fixture.py')"
+          test "$(git diff --name-only HEAD~2 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-omnibox-backing-witness.yml' 'scripts/linux-omnibox-surface-fixture.py')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build pinned native browser with no product changes
         run: |

@@ -172,10 +172,52 @@ class NativeFrame:
         return all(self.pixel(xid, 900, x, y) == TOOLBAR[theme] for x, y in MATTE_ANCHORS)
 
     def matte_tally(self, xid, theme):
+        toolbar = TOOLBAR[theme]
+        pale, white, stock_border = 0xF6F5F4, 0xFFFFFF, 0xC7C7C7
+        # Only classify blends when the independent in-field evidence still
+        # attests the exact ordinary hosted native fill and idle center stroke.
+        can_classify = (self.pixel(xid, 900, 620, 58) == white
+                        and self.ring(xid) == stock_border)
+
+        def near_source_over(pixel, bottom, top):
+            def channels(color):
+                return tuple((color >> shift) & 0xFF for shift in (16, 8, 0))
+
+            observed, low, high = map(channels, (pixel, bottom, top))
+            return any(all(abs(o - (lo * (255 - a) + hi * a + 127) // 255) <= 1
+                           for o, lo, hi in zip(observed, low, high)) for a in range(1, 255))
+
+        def classify(pixel):
+            for color, name in ((toolbar, "toolbar"), (pale, "pale"), (white, "white")):
+                if pixel == color:
+                    return name
+            if can_classify:
+                if pixel == stock_border:
+                    return "native-border"
+                if near_source_over(pixel, toolbar, stock_border):
+                    return "border-alpha"
+                if near_source_over(pixel, toolbar, white):
+                    return "field-alpha"
+                if near_source_over(pixel, stock_border, white):
+                    return "border-field"
+            return "other"
+
         samples = [self.pixel(xid, 900, x, y) for x, y in MATTE_ANCHORS]
-        return (f"matte_toolbar={samples.count(TOOLBAR[theme])}/6 "
-                f"matte_stock_light={samples.count(0xF6F5F4)}/6 "
-                f"matte_native_white={samples.count(0xFFFFFF)}/6")
+        details = []
+        for number, ((x, y), sample) in enumerate(zip(MATTE_ANCHORS, samples), 1):
+            if sample == toolbar:
+                continue
+            toward_center = 1 if y < 59 else -1
+            points = ((x - 1, y), (x, y - toward_center), (x + 1, y + toward_center))
+            left, outside, inside = (classify(self.pixel(xid, 900, xx, yy)) for xx, yy in points)
+            # Anchor numbers index the fixed tuple above; only known paint
+            # classes are emitted, never a raw color or image.
+            details.append(f"a{number}={classify(sample)}:{left}:{outside}:{inside}")
+        return (f"matte_toolbar={samples.count(toolbar)}/6 "
+                f"matte_stock_light={samples.count(pale)}/6 "
+                f"matte_native_white={samples.count(white)}/6 "
+                f"stock_field_and_border={int(can_classify)} "
+                f"anchor_class_left_outer_inner={','.join(details) or 'none'}")
 
     def compact_home_focus(self, xid, theme, focused):
         expected = COMPACT_DARK_FOCUS if focused and theme == "dark" else COMPACT_TOOLBAR[theme]
