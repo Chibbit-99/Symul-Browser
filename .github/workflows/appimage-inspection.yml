@@ -127,11 +127,10 @@ jobs:
               'No installed or FUSE-mounted execution was verified; never disable the browser sandbox.'
             printf '\nAppImage SHA-256: %s\n' "$(sha256sum "$image" | cut -d ' ' -f1)"
           } > "$work/delivery/README.txt"
-      - name: Keep only the encrypted inspection artifact for one day
+      - name: Upload the encrypted inspection artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: symul-appimage-inspection
           path: ${{ runner.temp }}/symul-appimage/delivery/
           if-no-files-found: error
-          retention-days: 1
           compression-level: 0
