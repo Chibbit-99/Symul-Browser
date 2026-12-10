@@ -165,16 +165,11 @@ impl WorkPicker {
         };
         // Native actions only post work. A previous control is never rebound
         // to a new TabId or presentation, including while a press is held.
-        if self
-            .open
-            .borrow()
-            .as_ref()
-            .is_some_and(|item| {
-                Some(&item.source) != context
-                    || item.commands.iter().any(|row| row.intent.action.is_group())
-                        != self.host.window().as_ref().is_some_and(group_fits)
-            })
-        {
+        if self.open.borrow().as_ref().is_some_and(|item| {
+            Some(&item.source) != context
+                || item.commands.iter().any(|row| row.intent.action.is_group())
+                    != self.host.window().as_ref().is_some_and(group_fits)
+        }) {
             self.retire_presentation();
         }
         let visible = self.open.borrow().as_ref().map(|item| {
@@ -307,11 +302,19 @@ impl WorkPicker {
     fn caption(&self) -> Option<String> {
         let model = self.model.try_borrow().ok()?;
         let model = model.as_ref()?;
-        model.current_label().or_else(|| model.current_name()).map(str::to_owned)
+        model
+            .current_label()
+            .or_else(|| model.current_name())
+            .map(str::to_owned)
     }
 
     fn name(&self) -> Option<String> {
-        self.model.try_borrow().ok()?.as_ref()?.current_name().map(str::to_owned)
+        self.model
+            .try_borrow()
+            .ok()?
+            .as_ref()?
+            .current_name()
+            .map(str::to_owned)
     }
 
     fn can_name(&self, context: &Context, serial: NonZeroU64, name: Option<&str>) -> bool {
@@ -322,9 +325,11 @@ impl WorkPicker {
             let shown = open.as_ref()?;
             let models = self.model.try_borrow().ok()?;
             let model = models.as_ref()?;
-            Some(shown.serial == serial
-                && shown.source == *context
-                && model.can_rename(&shown.snapshot, live, name))
+            Some(
+                shown.serial == serial
+                    && shown.source == *context
+                    && model.can_rename(&shown.snapshot, live, name),
+            )
         };
         can() == Some(true)
     }
