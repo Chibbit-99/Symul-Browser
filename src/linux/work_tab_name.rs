@@ -30,12 +30,18 @@ pub(super) struct NameRow {
     layout: BoxLayout,
     heading: LabelButton,
     name: LabelButton,
+    group: Option<LabelButton>,
     draft: RefCell<Option<Rc<Draft>>>,
     retired: RefCell<Option<Rc<Draft>>>,
 }
 
 impl NameRow {
-    pub(super) fn new(tabs: Weak<Tabs>, serial: NonZeroU64, empty: bool) -> Option<Self> {
+    pub(super) fn new(
+        tabs: Weak<Tabs>,
+        serial: NonZeroU64,
+        empty: bool,
+        group: Option<LabelButton>,
+    ) -> Option<Self> {
         let row = panel_create(None)?;
         let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
@@ -54,6 +60,9 @@ impl NameRow {
         let mut view = View::from(&heading);
         row.add_child_view(Some(&mut view));
         layout.set_flex_for_view(Some(&mut view), 1);
+        if let Some(group) = &group {
+            row.add_child_view(Some(&mut View::from(group)));
+        }
         row.add_child_view(Some(&mut View::from(&name)));
         Some(Self {
             tabs,
@@ -63,6 +72,7 @@ impl NameRow {
             layout,
             heading,
             name,
+            group,
             draft: RefCell::new(None),
             retired: RefCell::new(None),
         })
@@ -70,6 +80,10 @@ impl NameRow {
 
     pub(super) fn attach(&self, panel: &Panel) {
         panel.add_child_view(Some(&mut View::from(&self.row)));
+    }
+
+    pub(super) fn group_parent(&self) -> Panel {
+        self.row.clone()
     }
 
     pub(super) fn sync(
@@ -104,6 +118,12 @@ impl NameRow {
         self.name.set_visible(i32::from(fits && !editing));
         paint_label(appearance, &self.heading);
         appearance.apply_tab(&self.name, false);
+        if let Some(group) = &self.group {
+            let available = !editing && window.is_some_and(group_fits);
+            group.set_enabled(i32::from(available));
+            group.set_visible(i32::from(available));
+            appearance.apply_tab(group, false);
+        }
         let draft = self.draft.borrow().clone();
         if let Some(draft) = draft {
             appearance.apply_tab(&draft.apply, false);
@@ -177,7 +197,14 @@ impl NameRow {
             && child(&View::from(&self.row), &View::from(panel))
     }
 
-    fn begin(&self, tabs: &Tabs, window: &Window, panel: &Panel, name: Option<&str>) -> Option<()> {
+    fn begin(
+        &self,
+        tabs: &Tabs,
+        window: &Window,
+        panel: &Panel,
+        name: Option<&str>,
+        caption: Option<&str>,
+    ) -> Option<()> {
         let id = Rc::new(());
         let mut delegate = Editor::new(self.tabs.clone(), self.serial, id.clone());
         let field = textfield_create(Some(&mut delegate))?;
@@ -229,7 +256,7 @@ impl NameRow {
         self.row.add_child_view(Some(&mut View::from(&draft.apply)));
         self.row
             .add_child_view(Some(&mut View::from(&draft.cancel)));
-        self.sync(Some(window), panel, tabs.work_picker_appearance(), name);
+        self.sync(Some(window), panel, tabs.work_picker_appearance(), caption);
         window.layout();
         Some(())
     }
@@ -469,9 +496,10 @@ wrap_task! {
             let current = || row.exact(&self.window, &panel, &self.source, receipt.id.as_ref(), receipt.action);
             if !current() { return; }
             if receipt.action == Edit::Show {
-                let name = picker.caption.borrow().clone();
+                let name = picker.name();
+                let caption = picker.caption();
                 let Some(changing) = picker.begin_mutation() else { return; };
-                row.begin(&tabs, &self.window, &panel, name.as_deref());
+                row.begin(&tabs, &self.window, &panel, name.as_deref(), caption.as_deref());
                 drop(changing);
                 if !fits(&self.window)
                     || tabs.work_picker_context(&self.window).as_ref() != Some(&receipt.context)
@@ -505,6 +533,10 @@ wrap_task! {
                     if current() { draft.field.request_focus(); }
                     return;
                 };
+                if !picker.can_name(&receipt.context, receipt.serial, name.as_deref()) {
+                    if current() { draft.field.request_focus(); }
+                    return;
+                }
                 Some(name)
             } else {
                 None
@@ -525,14 +557,16 @@ wrap_task! {
                 || name_scope(&picker, receipt.serial, &receipt.context)
                     .is_none_or(|(actual, _)| !Rc::ptr_eq(&actual, &row))
             { return; }
-            if let Some(name) = name {
-                picker.caption.replace(name);
+            if let Some(name) = name
+                && picker.save_name(&receipt.context, receipt.serial, name).is_none()
+            {
+                return;
             }
             row.scrub();
             if name_scope(&picker, receipt.serial, &receipt.context).is_some_and(|(actual, _)| Rc::ptr_eq(&actual, &row))
                 && tabs.work_picker_context(&self.window).as_ref() == Some(&receipt.context)
             {
-                let name = picker.caption.borrow().clone();
+                let name = picker.caption();
                 row.sync(Some(&self.window), &panel, tabs.work_picker_appearance(), name.as_deref());
                 self.window.layout();
             }
