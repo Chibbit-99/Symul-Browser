@@ -45,6 +45,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("binary", "launcher", "runtime", "output"):
         parser.add_argument("--" + name, type=Path, required=True)
+    parser.add_argument("--reviewed-rust-notices", type=Path)
+    parser.add_argument("--debian13", action="store_true")
     parser.add_argument("--commit", required=True)
     parser.add_argument("--version", required=True)
     args = parser.parse_args()
@@ -55,9 +57,13 @@ def main():
     notices.mkdir(mode=0o700)
     shutil.copyfile(source.parent / "LICENSE", notices / "Symul-LICENSE.txt")
     shutil.copyfile(args.runtime / "LICENSE.txt", notices / "CEF-LICENSE.txt")
-    with (notices / "RUST-DEPENDENCIES.txt").open("w") as output:
-        print("Test artifact notice inventory. Release notice review pending.\n", file=output)
-        runtime_notices(output)
+    dependency_notices = notices / "RUST-DEPENDENCIES.txt"
+    if args.reviewed_rust_notices:
+        shutil.copyfile(args.reviewed_rust_notices, dependency_notices)
+    else:
+        with dependency_notices.open("w") as output:
+            print("Test artifact notice inventory. Release notice review pending.\n", file=output)
+            runtime_notices(output)
     cef_paths = packager.REQUIRED | {
         name for name in packager.OPTIONAL if (args.runtime / name).is_file()
     } | {
@@ -83,9 +89,10 @@ def main():
         "--notices", str(notices), "--receipt", str(receipt_path),
     ], check=True)
     shutil.copy2(args.launcher, args.output / "symul-launcher")
-    subprocess.run([
-        sys.executable, "-I", str(source / "build-linux-installer.py"), str(args.output / "install.sh"),
-    ], check=True)
+    bootstrap = [sys.executable, "-I", str(source / "build-linux-installer.py"), str(args.output / "install.sh")]
+    if args.debian13:
+        bootstrap.append("--debian13")
+    subprocess.run(bootstrap, check=True)
     shutil.copytree(notices, args.output / "notices")
     with (args.output / "SHA256SUMS").open("w") as sums:
         for path in sorted(args.output.rglob("*")):

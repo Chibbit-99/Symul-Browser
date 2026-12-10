@@ -142,6 +142,11 @@ def transitions(root, first, candidate, env, navigate):
     assert (newer_profile / marker.name).read_text() == "earlier profile"
     (newer_profile / marker.name).write_text("newer data")
     activated = selection.read_text()
+    shutil.copytree(versions / first, foreign_path, copy_function=os.link)
+    mismatch = subprocess.run(launcher + ["trial", foreign], env=env, text=True, capture_output=True)
+    assert mismatch.returncode != 0 and "wrong readiness report" in mismatch.stderr, mismatch.stderr
+    assert selection.read_text() == activated
+    shutil.rmtree(foreign_path)
     restarted = subprocess.Popen(launcher, env=env, stdout=log, stderr=log)
     try:
         pid, window = wait_for(lambda: browser_window(target, env), "activated browser window")
@@ -160,7 +165,7 @@ def transitions(root, first, candidate, env, navigate):
     assert len({recovered, newer_profile, original_profile}) == 3
     assert (recovered / marker.name).read_text() == "earlier profile"
     assert (newer_profile / marker.name).read_text() == "newer data"
-    print("Real candidate rejected on mismatched identity, interrupted, activated, and explicitly rolled back with both profiles retained.", flush=True)
+    print("Real upgrade activated, a failed subsequent update kept it selected, and explicit rollback preserved both profiles.", flush=True)
 
 
 def main():

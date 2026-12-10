@@ -57,6 +57,10 @@ def install_user(args):
     require((platform.system(), platform.machine()) == ("Linux", "x86_64")
             and UID != 0 and UID == os.geteuid() and os.getgid() == os.getegid(),
             "Install as an ordinary Linux x86-64 user.")
+    if DEBIAN13_ONLY and args.command == "install":
+        distro = platform.freedesktop_os_release()
+        require(distro.get("ID") == "debian" and distro.get("VERSION_ID") == "13",
+                "This installer candidate targets Debian 13 x86-64.")
     root, desktop = install_paths()
     launcher = root / "symul-launcher"
     if args.command == "uninstall":
