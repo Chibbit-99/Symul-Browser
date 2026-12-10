@@ -25,17 +25,18 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Confirm exact product parent, helper blob and two capture-only paths
         run: |
           set -euo pipefail
           base=902b289f2571149ea70017eed9111002bf0a06ed
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git rev-parse HEAD~2)" = "$base"
+          test "$(git rev-parse HEAD^)" = '1385ced3adf7867395e8b7879789c59aca5d470c'
+          test "$(git rev-parse HEAD~3)" = "$base"
           test "$(git diff --name-status --no-renames "$base" HEAD)" = \
             "$(printf 'A\t%s\n' '.github/workflows/symul-p0-native-visual-capture.yml' 'scripts/linux-p0-native-visual-capture.py')"
-          test "$(git rev-parse HEAD:scripts/linux-p0-native-visual-capture.py)" = 'ffa774850743697db35aa3ae807a0492d4c89f55'
+          test "$(git rev-parse HEAD:scripts/linux-p0-native-visual-capture.py)" = 'c175edeee7fad313e7a95b7aebdfd5d4ceb29cb4'
           test -z "$(git status --porcelain=1 --untracked-files=all)"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Install the existing Ubuntu Xvfb and CEF fixture dependencies

@@ -41,8 +41,10 @@ ACCENT = 0x8AB4F8
 MAX_ARTIFACT = 2 * 1024 * 1024
 
 
-def require(condition):
+def require(condition, label=None):
     if not condition:
+        if label is not None:
+            raise VisualGuard(label)
         raise RuntimeError("capture guard failed")
 
 
@@ -52,9 +54,12 @@ class VisualGuard(RuntimeError):
 
 def checked_visual(stage, check):
     try:
-        check()
-    except (RuntimeError, OSError, ValueError, subprocess.SubprocessError):
-        raise VisualGuard(stage) from None
+        return check()
+    except VisualGuard as error:
+        raise VisualGuard(f"{stage}: {error}") from None
+    except (AssertionError, AttributeError, KeyError, RuntimeError, OSError, ValueError,
+            subprocess.SubprocessError) as error:
+        raise VisualGuard(f"{stage} ({type(error).__name__})") from None
 
 
 class DisposableBookmarks:
@@ -316,9 +321,17 @@ def compact_label(source, xid, base, ordinal):
 
 def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
             delivery, wait, xdo, folder, observations):
+    def phase(label, call):
+        result = checked_visual(label, call)
+        # Only static passed predicates. No pixels, XID, PID, environment,
+        # title, fixture path, request target or traceback leaves the capture.
+        print(f"VISUAL_WITNESS passed={label}", file=sys.stderr, flush=True)
+        return result
+
     owner_file = home.parent / "wm.ready"
-    owner = owner_file.read_text(encoding="ascii").strip()
-    require(owner.isdecimal() and 1 < int(owner) < 2**32)
+    owner = checked_visual("private Openbox readiness marker read",
+                           lambda: owner_file.read_text(encoding="ascii").strip())
+    require(owner.isdecimal() and 1 < int(owner) < 2**32, "private Openbox readiness marker format")
 
     def verify_wm():
         subprocess.run(
@@ -332,75 +345,111 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
             return False
         # Validate structure and exact local process; never emit argv/env/profile.
         stat = (p / "stat").read_text().rsplit(")", 1)[1].split()
-        require(p.stat().st_uid == os.geteuid() and int(stat[1]) == os.getpid())
-        require((p / "exe").resolve(strict=True) == binary)
+        require(p.stat().st_uid == os.geteuid() and int(stat[1]) == os.getpid(),
+                "browser process uid and parent")
+        require((p / "exe").resolve(strict=True) == binary, "browser exact binary")
         argv = (os.fsencode(binary), os.fsencode(bookmarks.option))
-        require((p / "cmdline").read_bytes() == b"\0".join(argv) + b"\0")
-        bookmarks.verify()
+        require((p / "cmdline").read_bytes() == b"\0".join(argv) + b"\0",
+                "browser exact launch arguments")
+        checked_visual("unchanged disposable bookmark inventory", bookmarks.verify)
         raw = (p / "environ").read_bytes()
-        require(0 < len(raw) <= 8192 and raw.endswith(b"\0"))
+        require(0 < len(raw) <= 8192 and raw.endswith(b"\0"), "browser environment format")
         actual = dict(entry.split(b"=", 1) for entry in raw[:-1].split(b"\0"))
-        require(actual == {os.fsencode(key): os.fsencode(value) for key, value in env.items()})
-        require(env["SYMUL_CHROME_THEME"] == "dark" and Path(env["LD_PRELOAD"]) == lib)
+        require(actual == {os.fsencode(key): os.fsencode(value) for key, value in env.items()},
+                "browser exact launch environment")
+        require(env["SYMUL_CHROME_THEME"] == "dark" and Path(env["LD_PRELOAD"]) == lib,
+                "browser dark theme and exact CEF library")
         for key in ("HOME", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME",
                     "XDG_STATE_HOME", "XDG_RUNTIME_DIR"):
             folder = Path(env[key])
             require(folder == folder.resolve(strict=True) and folder.parent == home
-                    and folder.stat().st_uid == os.geteuid() and folder.stat().st_mode & 0o077 == 0)
+                    and folder.stat().st_uid == os.geteuid() and folder.stat().st_mode & 0o077 == 0,
+                    "all seven private fixture directories")
         visible = xdo("search", "--all", "--onlyvisible", "--pid", proc.pid, "--name", r"^Symul \|")
         return visible == str(xid)
 
-    verify_wm()
-    require(exact_owner())
-    traffic()
+    phase("private display and Openbox owner", verify_wm)
+    phase("focused unique owned synthetic browser", lambda: require(exact_owner()))
+    phase("exact two-visit ledger before capture", traffic)
     # Observe extents separately from client capture, with the exact same
     # focused PID- and binary-verified XID. Never image the desktop/root.
-    frame_property = subprocess.run(
+    frame_property = phase("owned client decoration property query", lambda: subprocess.run(
         ["/usr/bin/xprop", "-id", str(xid), "_NET_FRAME_EXTENTS"], check=True,
         timeout=4, capture_output=True, text=True,
-    ).stdout.strip()
+    ).stdout.strip())
     extents = re.fullmatch(r"_NET_FRAME_EXTENTS\(CARDINAL\) = (\d+), (\d+), (\d+), (\d+)",
                           frame_property)
-    require(exact_owner())
+    phase("same owned client after decoration query", lambda: require(exact_owner()))
     observations["extents"] = ("Openbox reported external frame extents"
         if extents and any(map(int, extents.groups())) else
         "No positive Openbox frame extent witness; frame presence unclaimed")
-    delivery(xid, proc.pid, "windowsize", xid, WIDTH, HEIGHT)
-    wait(lambda: exact_owner() and frame.bounds(xid) == (WIDTH, HEIGHT, 24))
-    delivery(xid, proc.pid, "mousemove", "--window", xid, 420, 338)
+    phase("wide resize on exact owner",
+          lambda: delivery(xid, proc.pid, "windowsize", xid, WIDTH, HEIGHT))
+    phase("exact owned 1920x1152 24-bit client geometry",
+          lambda: wait(lambda: exact_owner() and frame.bounds(xid) == (WIDTH, HEIGHT, 24)))
+    phase("wide pointer clears toolbar and tab hover",
+          lambda: delivery(xid, proc.pid, "mousemove", "--window", xid, 420, 338))
+
+    last_paint = "no recent verified paint"
 
     def expected_pixels(source):
-        return (source.pixel(xid, WIDTH, 251, 265) == 0x1F1F23
-                and source.pixel(xid, WIDTH, 252, 265) == NEUTRAL
-                and source.pixel(xid, WIDTH, WIDTH - 20, 465) == NEUTRAL
-                and all(source.pixel(xid, WIDTH, x, 48) == 0x35363A
-                        for x in (150, 155, WIDTH - 156, WIDTH - 151)))
+        # Original color/position requirements, with fixed labels only.
+        for label, x, y, want in (
+            ("rail-last-column", 251, 265, 0x1F1F23),
+            ("deck-first-column", 252, 265, NEUTRAL),
+            ("deck-far-column", WIDTH - 20, 465, NEUTRAL),
+            ("toolbar-leading-inset-a", 150, 48, 0x35363A),
+            ("toolbar-leading-inset-b", 155, 48, 0x35363A),
+            ("toolbar-trailing-inset-a", WIDTH - 156, 48, 0x35363A),
+            ("toolbar-trailing-inset-b", WIDTH - 151, 48, 0x35363A),
+        ):
+            if source.pixel(xid, WIDTH, x, y) != want:
+                return label
+        return None
 
     def painted():
-        return (exact_owner() and frame.bounds(xid) == (WIDTH, HEIGHT, 24)
-                and expected_pixels(frame))
+        nonlocal last_paint
+        if not exact_owner():
+            last_paint = "client-owner"
+            return False
+        if frame.bounds(xid) != (WIDTH, HEIGHT, 24):
+            last_paint = "client-geometry"
+            return False
+        last_paint = expected_pixels(frame)
+        return last_paint is None
 
-    wait(painted)
-    verify_wm()
-    traffic()
-    require(painted())
-    raster = native_raster(frame, xid, WIDTH, HEIGHT)
-    require(painted() and expected_pixels(raster))
+    def settled_wide():
+        try:
+            return wait(painted)
+        except VisualGuard:
+            raise
+        except RuntimeError:
+            raise VisualGuard(last_paint or "state changed after positive paint") from None
+
+    phase("wide rail, deck and toolbar paint settled", settled_wide)
+    phase("private display before wide raster", verify_wm)
+    phase("exact request ledger before wide raster", traffic)
+    phase("exact owned and painted client before wide raster", lambda: require(painted(), last_paint))
+    raster = phase("read the wide X11 client raster", lambda: native_raster(frame, xid, WIDTH, HEIGHT))
+    phase("exact owned and painted client after wide raster", lambda: require(painted(), last_paint))
+    miss = expected_pixels(raster)
+    require(miss is None, f"wide raster mismatch: {miss}")
     # Every proof now inspects the same owned pixel buffer that may be written.
     # Ensure a dark editor with visible foreground, not just a dark page.
     fill = raster.pixel(xid, WIDTH, WIDTH // 2, 59)
-    require(all(((fill >> shift) & 255) <= 72 for shift in (16, 8, 0)))
+    phase("wide address field dark fill",
+          lambda: require(all(((fill >> shift) & 255) <= 72 for shift in (16, 8, 0))))
     ink = raster.capture(xid, WIDTH, 172, 50, 205, 20)
-    require(sum(1 for row in ink for pixel in row
-                if all(((pixel >> shift) & 255) >= 170 for shift in (16, 8, 0))) >= 20)
-    checked_visual("toolbar glyphs", lambda: toolbar_actions(raster, xid))
-    checked_visual("rounded title card and count 2", lambda: title_card(raster, xid))
-    checked_visual("Alpha title", lambda: exact_dark_title(raster, xid, 91, ("alpha", "page")))
-    checked_visual("Beta title", lambda: exact_dark_title(raster, xid, 127, ("beta", "page")))
-    require(painted())
-    verify_wm()
-    traffic()
-    stage_png(raster, folder / WIDE_NAME)
+    phase("wide address readable light ink", lambda: require(sum(1 for row in ink for pixel in row
+                if all(((pixel >> shift) & 255) >= 170 for shift in (16, 8, 0))) >= 20))
+    phase("wide native toolbar glyphs", lambda: toolbar_actions(raster, xid))
+    phase("wide rounded title card and count 2", lambda: title_card(raster, xid))
+    phase("wide Alpha title", lambda: exact_dark_title(raster, xid, 91, ("alpha", "page")))
+    phase("wide Beta title", lambda: exact_dark_title(raster, xid, 127, ("beta", "page")))
+    phase("exact owned and painted client before staging wide", lambda: require(painted(), last_paint))
+    phase("private display before staging wide", verify_wm)
+    phase("exact request ledger before staging wide", traffic)
+    phase("stage wide client PNG privately", lambda: stage_png(raster, folder / WIDE_NAME))
 
     def keys(*args):
         delivery(xid, proc.pid, "key", "--clearmodifiers", *args)
@@ -423,7 +472,7 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
         wait(lambda: resized(900, 620) and frame.ring(xid) == idle)
         traffic()
 
-    checked_visual("wide address Ctrl+L focus and Escape", wide_focus)
+    phase("wide address Ctrl+L focus and Escape", wide_focus)
 
     def compact_capture():
         w, h = COMPACT_WIDTH, COMPACT_HEIGHT
@@ -437,12 +486,14 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
             edge = compact_edge(frame, xid, tail=True)
             return edge if edge is not None and predicate(edge) else False
 
-        base = wait(lambda: edge_is(lambda y: 85 <= y <= 88))
-        traffic()
-        verify_wm()
-        idle = native_raster(frame, xid, w, h)
-        require(edge_is(lambda y: y == base) and compact_edge(idle, xid, tail=True) == base)
-        stage_png(idle, folder / COMPACT_NAME)
+        base = phase("compact owned 320x620 client and closed page boundary",
+                     lambda: wait(lambda: edge_is(lambda y: 85 <= y <= 88)))
+        phase("exact request ledger before compact raster", traffic)
+        phase("private display before compact raster", verify_wm)
+        idle = phase("read compact closed X11 client raster", lambda: native_raster(frame, xid, w, h))
+        require(edge_is(lambda y: y == base) and compact_edge(idle, xid, tail=True) == base,
+                "compact closed raster has exact settled page boundary")
+        phase("stage compact closed PNG privately", lambda: stage_png(idle, folder / COMPACT_NAME))
 
         def observed_rows(labels):
             return edge_is(lambda y: y == base + 44 + 32 * len(labels)) and all(
@@ -451,34 +502,37 @@ def capture(frame, proc, xid, binary, lib, home, env, bookmarks, title, traffic,
 
         both = (("alpha", "page"), ("beta", "page"))
         keys("ctrl+shift+a")
-        wait(lambda: observed_rows(both))
-        traffic()
+        phase("compact Search with two exact synthetic title rows", lambda: wait(lambda: observed_rows(both)))
+        phase("exact request ledger with both compact Search rows", traffic)
 
         # A real keyboard edit of the owning Search field must reduce the
         # painted list to Beta, without navigating or fetching. Then clear it
         # and capture both active rows, not a synthetic rendering/mock.
         delivery(xid, proc.pid, "type", "--clearmodifiers", "Beta")
-        wait(lambda: observed_rows((both[1],)))
-        traffic()
+        phase("compact focused Search shows only Beta after typing",
+              lambda: wait(lambda: observed_rows((both[1],))))
+        phase("exact request ledger after compact Search typing", traffic)
         keys("ctrl+a", "BackSpace")
-        wait(lambda: observed_rows(both))
-        verify_wm()
-        search = native_raster(frame, xid, w, h)
+        phase("compact Search restores both rows after clear", lambda: wait(lambda: observed_rows(both)))
+        phase("private display before compact Search raster", verify_wm)
+        search = phase("read compact Search X11 client raster", lambda: native_raster(frame, xid, w, h))
         require(edge_is(lambda y: y == base + 108)
                 and compact_edge(search, xid, tail=True) == base + 108
                 and all(compact_label(search, xid, base, i) == label
-                        for i, label in enumerate(both)))
-        traffic()
-        stage_png(search, folder / SEARCH_NAME)
+                        for i, label in enumerate(both)),
+                "compact Search raster has exact two rows and settled boundary")
+        phase("exact request ledger before staging compact Search", traffic)
+        phase("stage compact Search PNG privately", lambda: stage_png(search, folder / SEARCH_NAME))
         keys("Escape")
-        wait(lambda: edge_is(lambda y: y == base))
-        traffic()
+        phase("compact Search Escape restores original closed boundary",
+              lambda: wait(lambda: edge_is(lambda y: y == base)))
+        phase("exact request ledger after compact Search close", traffic)
         # Preserve the original post-hook two-tab selection and Close tests.
         delivery(xid, proc.pid, "windowsize", xid, 900, 620)
         wait(lambda: resized(900, 620) and frame.chrome(xid, 900, "dark"))
         traffic()
 
-    checked_visual("compact 320px chrome and focused two-tab Search", compact_capture)
+    phase("compact 320px chrome and focused two-tab Search", compact_capture)
 
 
 def extend_stock(stock):
