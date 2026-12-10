@@ -141,6 +141,18 @@ def transitions(root, first, candidate, env, navigate):
     assert newer_profile != original_profile
     assert (newer_profile / marker.name).read_text() == "earlier profile"
     (newer_profile / marker.name).write_text("newer data")
+    activated = selection.read_text()
+    restarted = subprocess.Popen(launcher, env=env, stdout=log, stderr=log)
+    try:
+        pid, window = wait_for(lambda: browser_window(target, env), "activated browser window")
+        navigate(window, "/restart")
+        os.kill(pid, signal.SIGKILL)
+        assert restarted.wait(timeout=30) != 0
+        assert selection.read_text() == activated
+    finally:
+        if restarted.poll() is None:
+            restarted.kill()
+            restarted.wait()
     refused = subprocess.run(launcher + ["rollback"], env=env, text=True, capture_output=True)
     assert refused.returncode != 0 and "--restore-profile-copy" in refused.stderr
     session(["rollback", "--restore-profile-copy"], first)
@@ -176,7 +188,7 @@ def main():
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/initial", "/reopen", "/trial", "/rollback"):
+            if self.path in ("/initial", "/reopen", "/trial", "/restart", "/rollback"):
                 requests.put((self.path, self.headers.get("Cookie")))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
@@ -186,7 +198,7 @@ def main():
                 self.wfile.write(b"<title>Installed Symul loopback fixture</title>"
                                  b"<script>fetch('/rendered' + location.pathname)</script>"
                                  b"<p>Installed Symul</p>")
-            elif self.path in ("/rendered/initial", "/rendered/reopen", "/rendered/trial", "/rendered/rollback"):
+            elif self.path in ("/rendered/initial", "/rendered/reopen", "/rendered/trial", "/rendered/restart", "/rendered/rollback"):
                 requests.put((self.path, self.headers.get("Cookie")))
                 self.send_response(204)
                 self.end_headers()
