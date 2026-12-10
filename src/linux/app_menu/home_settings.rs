@@ -6,10 +6,10 @@ use std::{
 };
 
 use cef::*;
-use symul::launch::{MAX_HOME_ADDRESS_BYTES, home_web_url};
+use symul::launch::{MAX_HOME_ADDRESS_BYTES, home_web_url, start_page};
 
 use super::{BUTTON_HEIGHT, ChromeAppearance, PANEL_ID, Tabs};
-use crate::linux::tabs::ToolbarReceipt;
+use crate::linux::{navigation::ACTIVE_VIEW_ID, tabs::ToolbarReceipt};
 
 const WIDTH: i32 = 120;
 const CLIENT_MIN_WIDTH: i32 = 720;
@@ -178,6 +178,32 @@ impl Driver {
         Some(draft)
     }
 
+    fn saved_address(
+        &self,
+        window: &Window,
+        receipt: (ToolbarReceipt, u64),
+    ) -> Option<Option<url::Url>> {
+        if self.owner(window)? != receipt {
+            return None;
+        }
+        let browser = window
+            .view_for_id(ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        let destination = self
+            .tabs
+            .upgrade()?
+            .owned_home_destination(window, browser.identifier())?;
+        if self.owner(window)? != receipt {
+            return None;
+        }
+        if destination == start_page() {
+            Some(None)
+        } else {
+            home_web_url(&destination).map(Some)
+        }
+    }
+
     fn show(self: &Rc<Self>, window: &Window, source: &Button) {
         let Some(receipt) = self.owner(window) else {
             return;
@@ -207,7 +233,10 @@ impl Driver {
         if self.menu.bounds().height.saturating_add(168) > available {
             return;
         }
-        let Some(draft) = self.build_draft(receipt) else {
+        let Some(saved_address) = self.saved_address(window, receipt) else {
+            return;
+        };
+        let Some(draft) = self.build_draft(receipt, saved_address.as_ref()) else {
             return;
         };
         if self.owner(window) != Some(receipt) || self.draft.borrow().is_some() {
@@ -222,10 +251,22 @@ impl Driver {
             .is_some_and(|open| Rc::ptr_eq(&open, &draft))
         {
             draft.field.request_focus();
+            if saved_address.is_some()
+                && draft.field.has_focus() != 0
+                && self
+                    .current_draft(window)
+                    .is_some_and(|open| Rc::ptr_eq(&open, &draft))
+            {
+                draft.field.select_all(0);
+            }
         }
     }
 
-    fn build_draft(self: &Rc<Self>, receipt: (ToolbarReceipt, u64)) -> Option<Rc<Draft>> {
+    fn build_draft(
+        self: &Rc<Self>,
+        receipt: (ToolbarReceipt, u64),
+        saved_address: Option<&url::Url>,
+    ) -> Option<Rc<Draft>> {
         let panel = panel_create(None)?;
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -240,7 +281,11 @@ impl Driver {
             ..BoxLayoutSettings::default()
         }))?;
         self.appearance.apply_tab_strip(&panel);
-        let status = self.status("Home settings · This window only")?;
+        let status = self.status(if saved_address.is_some() {
+            "Home settings · This window only"
+        } else {
+            "Home settings · Offline Start for this window"
+        })?;
         panel.add_child_view(Some(&mut View::from(&status)));
         let id = Rc::new(());
         let mut editor = Editor::new(Rc::downgrade(self), Rc::clone(&id));
@@ -248,6 +293,9 @@ impl Driver {
         field.set_accessible_name(Some(&CefString::from("Home address for this window only")));
         field.set_placeholder_text(Some(&CefString::from("https://example.com")));
         field.set_focusable(1);
+        if let Some(address) = saved_address {
+            field.set_text(Some(&CefString::from(address.as_str())));
+        }
         panel.add_child_view(Some(&mut View::from(&field)));
 
         let actions = panel_create(None)?;

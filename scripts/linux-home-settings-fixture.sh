@@ -86,7 +86,9 @@ class Fixture(BaseHTTPRequestHandler):
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <style>html{background:#1d7358}</style>
 <script>
+if (location.pathname === "/launch" && location.hash === "#reviewed") document.title += " reviewed";
 if (location.pathname === "/selected" && location.hash === "#exact") document.title += " exact";
+if (location.pathname === "/selected" && location.hash === "#exactly") document.title += " revised";
 document.addEventListener("click", event => {
   if (location.pathname === "/selected" && event.isTrusted && event.shiftKey) {
     location.hash = "navigated";
@@ -178,6 +180,19 @@ open_home "$first" 500 && wait_for 10 title "$first" 'Launch Home' &&
   requests_are $'/source\n/launch' || fail 'Explicit initial Home was not the launch override.'
 baseline=$'/source\n/launch'
 
+phase='reopen the launch-supplied Home and edit its existing value'
+form "$first" && key "$first" End && fill "$first" '#reviewed' &&
+  key "$first" Tab && key "$first" space && wait_for 8 edge "$first" 1000 "$menu_edge" &&
+  key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" &&
+  title "$first" 'Launch Home' && requests_are "$baseline" ||
+  fail 'Editing the prefilled launch URL did not Apply without navigation.'
+key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" "$root/source" &&
+  key "$first" Return && wait_for 8 title "$first" 'Home Source' &&
+  open_home "$first" 500 && wait_for 8 title "$first" 'Launch Home reviewed' ||
+  fail 'Home did not retain the configured launch URL with only the appended fragment.'
+baseline+=$'\n/source\n/launch'
+requests_are "$baseline" || fail 'Applying the launch URL edit caused an unexpected request.'
+
 phase='two ordinary window owners with different defaults'
 key "$first" ctrl+n && wait_for 12 find_title Start ||
   fail 'Could not create a second ordinary owner.'
@@ -193,7 +208,7 @@ front "$first" && form "$first" &&
   wait_for 8 raised "$first" 1000 "$menu_edge" 86 101 && requests_are "$baseline" ||
   fail 'Typing or editor Enter changed Home or dismissed the sheet.'
 key "$first" Tab && key "$first" space && wait_for 8 edge "$first" 1000 "$menu_edge" &&
-  title "$first" 'Launch Home' && requests_are "$baseline" ||
+  title "$first" 'Launch Home reviewed' && requests_are "$baseline" ||
   fail 'Explicit Apply changed the document or network.'
 key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" ||
   fail 'Escape did not restore the real Menu trigger.'
@@ -204,12 +219,18 @@ requests_are "$baseline" && title "$other" 'Home Other' ||
   fail 'The applied Home requested the wrong destination or changed the other owner.'
 
 phase='the other ordinary Home remains independent after Apply'
-front "$other" && open_home "$other" 500 && wait_for 8 title "$other" Start &&
+front "$other" && form "$other" && key "$other" End && fill "$other" '#must-not-append' &&
+  key "$other" Tab && key "$other" space &&
+  wait_for 8 raised "$other" 1000 "$menu_edge" 86 101 &&
+  title "$other" 'Home Other' && requests_are "$baseline" &&
+  key "$other" Escape && wait_for 8 edge "$other" 1000 "$base" ||
+  fail 'An offline Start editor should not inherit a web address or accept only a fragment.'
+open_home "$other" 500 && wait_for 8 title "$other" Start &&
   title "$first" 'Selected Home exact' && requests_are "$baseline" ||
   fail 'Second window inherited the current primary override.'
 
 phase='cancel, invalid Apply, and compact resize retire drafts'
-front "$first" && form "$first" && fill "$first" "$root/not-applied" &&
+front "$first" && form "$first" && key "$first" End && fill "$first" 'unapplied' &&
   key "$first" Tab && key "$first" Tab && key "$first" Tab && key "$first" space &&
   wait_for 8 edge "$first" 1000 "$menu_edge" &&
   key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" ||
@@ -243,12 +264,31 @@ xdo keyup Shift || fail 'Could not release the fixture modifier.'
   wait_for 8 edge "$first" 1000 "$base" && requests_are "$baseline" ||
   fail 'Same-document navigation did not retire the draft without a request.'
 
+phase='reopen and edit the explicitly applied URL without copying the current document'
+form "$first" && key "$first" End && fill "$first" 'ly' &&
+  key "$first" Tab && key "$first" space && wait_for 8 edge "$first" 1000 "$menu_edge" &&
+  key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" &&
+  title "$first" 'Selected Home navigated' && requests_are "$baseline" ||
+  fail 'Editing the existing override unexpectedly navigated or could not Apply.'
+key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" "$root/source" &&
+  key "$first" Return && wait_for 8 title "$first" 'Home Source' &&
+  open_home "$first" 500 && wait_for 8 title "$first" 'Selected Home revised' ||
+  fail 'Home did not preserve the saved path/query/fragment while editing only the fragment.'
+baseline+=$'\n/source\n/selected?fixture=chosen'
+requests_are "$baseline" || fail 'Applying an existing Home edit caused an unexpected request.'
+
 phase='Use Start is explicit and does not navigate'
 form "$first" &&
   key "$first" Tab && key "$first" Tab && key "$first" space &&
   wait_for 8 edge "$first" 1000 "$menu_edge" && key "$first" Escape &&
   wait_for 8 edge "$first" 1000 "$base" && requests_are "$baseline" ||
   fail 'Use Start changed the document or requested a page.'
+form "$first" && key "$first" End && fill "$first" '#must-not-append' &&
+  key "$first" Tab && key "$first" space &&
+  wait_for 8 raised "$first" 1000 "$menu_edge" 86 101 &&
+  title "$first" 'Selected Home revised' && requests_are "$baseline" &&
+  key "$first" Escape && wait_for 8 edge "$first" 1000 "$base" ||
+  fail 'Reopening after Use Start did not show an empty custom-address editor.'
 open_home "$first" 500 && wait_for 8 title "$first" Start && requests_are "$baseline" &&
   title "$other" Start || fail 'Use Start did not restore offline Home in only its owner.'
 
@@ -259,4 +299,4 @@ front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
 wait "$browser"
 browser=''
 requests_are "$baseline"
-printf 'Home settings: two independent ordinary windows, explicit Apply/Cancel/Use Start, wide-to-compact focus, and exact loopback ledger.\n'
+printf 'Home settings: two independent ordinary windows, review and edit, explicit Apply/Cancel/Use Start, wide-to-compact focus, and exact loopback ledger.\n'
