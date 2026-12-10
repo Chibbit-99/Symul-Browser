@@ -16,6 +16,7 @@ import time
 
 GREEN = 0x17AC79
 TOOLBAR = {"light": 0xFFFFFF, "dark": 0x35363A}
+TOOLBAR_FOCUS = {"light": 0x1A73E8, "dark": 0x8AB4F8}
 RAIL = {"light": 0xDEE1E6, "dark": 0x1F1F23}
 FIXTURE_TITLE = "Symul | Omnibox Fixture"
 TIMEOUT = 12
@@ -115,9 +116,13 @@ class NativeFrame:
     def chrome(self, xid, width, theme):
         if self.bounds(xid) != (width, 620, 24):
             return False
-        if width < 720:
-            return self.pixel(xid, width, 12, 265) == GREEN
         color = TOOLBAR[theme]
+        if width < 720:
+            # These pixels are the untouched top inset of the legacy toolbar,
+            # not the native text field, tab row, content, or OS decoration.
+            return (self.pixel(xid, width, 12, 265) == GREEN
+                    and all(self.pixel(xid, width, x, y) == color
+                            for x in (3, width // 2, width - 4) for y in (2, 3, 4)))
         return (
             self.pixel(xid, width, 251, 265) == RAIL[theme]
             and self.pixel(xid, width, 252, 265) == GREEN
@@ -127,6 +132,20 @@ class NativeFrame:
 
     def ring(self, xid):
         return self.pixel(xid, 900, 164, 59)
+
+    def editor_matte(self, xid, theme):
+        # Six measured exterior pixels from the rounded editor's left edge.
+        # The neighboring center stroke is observed independently by ring().
+        anchors = ((164, 42), (165, 42), (166, 43),
+                   (164, 44), (164, 75), (165, 75))
+        return all(self.pixel(xid, 900, x, y) == TOOLBAR[theme] for x, y in anchors)
+
+    def compact_home_focus(self, xid, theme, focused):
+        expected = TOOLBAR_FOCUS[theme] if focused else TOOLBAR[theme]
+        # x=140 begins the fourth 38px legacy button; avoid the glyph and
+        # native ring by taking pixels inside its top left area.
+        return all(self.pixel(xid, 320, x, y) == expected
+                   for x in (145, 146, 147) for y in (12, 13, 14))
 
     def draft(self, xid):
         data = bytearray()
@@ -177,7 +196,8 @@ class Source(BaseHTTPRequestHandler):
         body = (b'<!doctype html><meta charset=utf-8><title>Omnibox Fixture</title>'
                 b'<meta http-equiv="Content-Security-Policy" content="default-src '
                 b"'none'; style-src 'unsafe-inline'; img-src data:\">"
-                b'<link rel="icon" href="data:,"><style>html{background:#17ac79}</style>')
+                b'<link rel="icon" href="data:,"><style>html{background:#17ac79}'
+                b'@media (prefers-color-scheme: dark){html{background:#b62676}}</style>')
         self.send_response(200 if valid else 404)
         self.send_header("Content-Type", "text/html; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
@@ -239,6 +259,12 @@ def exercise(binary, lib, base, frame, server, theme, count):
                 assert server.ledger == ["paint"] * count
 
         wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme))
+        wait(lambda: focused(which, p.pid) and frame.editor_matte(which, theme))
+        # The hosted desktop is light in both cases. Only app chrome changes:
+        # the idle native editor keeps its own fill and the web prefers-light
+        # region is still green (not the prefers-dark magenta).
+        native_fill = frame.pixel(which, 900, 620, 58)
+        assert native_fill == 0xFFFFFF, "native editor no longer has stock light fill"
         idle_ring = frame.ring(which)
         assert idle_ring not in (0, TOOLBAR[theme])
         # Exact stock-light samples are backed by the real archived captures.
@@ -271,6 +297,20 @@ def exercise(binary, lib, base, frame, server, theme, count):
         wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme)
              and frame.ring(which) == idle_ring)
         assert xdo("getwindowname", which) == FIXTURE_TITLE
+        assert frame.editor_matte(which, theme)
+        assert frame.pixel(which, 900, 620, 58) == native_fill
+        traffic()
+
+        deliver(which, p.pid, "windowsize", which, 320, 620)
+        wait(lambda: focused(which, p.pid) and frame.chrome(which, 320, theme)
+             and frame.compact_home_focus(which, theme, False))
+        assert frame.pixel(which, 320, 295, 21) == native_fill
+        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "shift+Tab")
+        wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
+        assert xdo("getwindowname", which) == FIXTURE_TITLE
+        traffic()
+        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
+        wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, False))
         traffic()
         deliver(which, p.pid, "key", "--clearmodifiers", "alt+F4")
         assert p.wait(timeout=TIMEOUT) == 0
@@ -316,7 +356,8 @@ def main(argv):
                 frame.close()
         finally:
             close_child(wm)
-    print("Native omnibox: matched toolbar insets, stock focus ring, retained draft and rail transitions; no extra requests.")
+    print("Native omnibox: continuous rounded backing, themed compact toolbar and keyboard focus, "
+          "stock native editor and site colors, retained draft and unchanged request ledger.")
 
 
 if __name__ == "__main__":
