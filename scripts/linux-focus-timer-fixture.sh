@@ -217,7 +217,7 @@ import sys
 
 surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
-if expected_width not in (320, 431, 432, 559, 560, 631, 632) or not 0 < xid < 2**32:
+if expected_width not in (320, 431, 432, 559, 560, 631, 632, 715, 716) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
 if surface not in ("solid-primary", "offline-start") or (
     surface == "offline-start" and expected_width != 432
@@ -460,7 +460,7 @@ try:
             elif edge != base+102:
                 raise SystemExit(f"stock Menu edge mismatch at exact width {expected_width}: {edge-base}")
             if mode == "entry":
-                if expected_width not in (432, 560, 631, 632):
+                if expected_width not in (432, 560, 631, 632, 715, 716):
                     raise SystemExit("timer entry test requires an eligible exact width")
                 print(*expect_label(298, edge-29, 110, 25, "focustimer"))
             elif mode == "no-entry":
@@ -479,7 +479,7 @@ try:
             else:
                 about_caption(pixels(8, edge-31, 304, 28))
         else:
-            if expected_width not in (432, 559, 560, 631, 632) or edge != base+38:
+            if expected_width not in (432, 559, 560, 631, 632, 715, 716) or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
             if mode in ("ready", "parked-ready"):
@@ -487,10 +487,10 @@ try:
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
             elif mode in ("short", "medium", "long", "focused-start", "focused-done",
-                          "short-focused", "medium-focused"):
-                if expected_width not in (560, 631, 632):
+                          "short-focused", "medium-focused", "rounds-focused"):
+                if expected_width not in (560, 631, 632, 716):
                     raise SystemExit("preset label requires an exact wide test width")
-                has_medium = expected_width == 632
+                has_medium = expected_width in (632, 716)
                 long_left = 550 if has_medium else 480
                 if mode in ("short", "medium", "long"):
                     if mode == "medium" and not has_medium:
@@ -505,8 +505,11 @@ try:
                     if has_medium:
                         slots.append(("15min", 480, 64))
                     slots.append(("50min", long_left, 64))
+                    if expected_width == 716:
+                        slots.append(("rounds", 620, 86))
                     wanted = {"focused-start": "start", "focused-done": "done",
-                              "short-focused": "5min", "medium-focused": "15min"}[mode]
+                              "short-focused": "5min", "medium-focused": "15min",
+                              "rounds-focused": "rounds"}[mode]
                     if not any(name == wanted for name, _, _ in slots):
                         raise SystemExit("requested focus target is not visible at this width")
                     origin, padding = slots[0][1]-4, 4
@@ -527,6 +530,37 @@ try:
                     name, _ = caption(body, left+2, top)
                     if name != wanted:
                         raise SystemExit("native focus ring did not surround the exact caption")
+            elif mode == "rounds-blank":
+                if expected_width != 715:
+                    raise SystemExit("rounds absence requires the exact lower width")
+                expect_label(9, top, 186, 28, "focustimer2500ready")
+                reference = pixels(expected_width-8, top, 4, 28)
+                if any(pixel != ref[0] or len(set(ref)) != 1
+                       for row, ref in zip(pixels(620, top, expected_width-8-620, 28), reference)
+                       for pixel in row):
+                    raise SystemExit("a round action occupied its hidden slot at 715px")
+            elif mode in ("round-end", "round-break-ready", "round-next-ready",
+                          "round-focus-clock", "round-break-clock"):
+                if expected_width != 716:
+                    raise SystemExit("round action requires the exact eligible width")
+                if mode == "round-end":
+                    print(*expect_label(412, top, 82, 28, "endearly"))
+                elif mode in ("round-break-ready", "round-next-ready"):
+                    finished, button = ("focusendedearly", "startbreak") if mode == "round-break-ready" else (
+                        "breakendedearly", "nextfocus")
+                    expect_label(9, top, 186, 28, finished)
+                    print(*expect_label(412, top, 82, 28, button))
+                else:
+                    period = "focus" if mode == "round-focus-clock" else "break"
+                    actual, _ = caption(pixels(9, top, 115, 28), 9, top)
+                    token = re.fullmatch(r"([0-9]{2})([0-9]{2})" + period, actual)
+                    expect_label(132, top, 63, 28, "pause")
+                    if not token:
+                        raise SystemExit(f"expected the actual {period} countdown, saw {actual}")
+                    minutes, seconds = map(int, token.groups())
+                    limit = 1500 if period == "focus" else 300
+                    if not 0 <= seconds <= 59 or not limit - 30 <= 60*minutes + seconds <= limit:
+                        raise SystemExit(f"invalid real {period} clock {minutes:02}:{seconds:02}")
             elif mode in ("restart", "restart-focused"):
                 if expected_width not in (560, 631, 632):
                     raise SystemExit("Restart needs an exact wide paused client")
@@ -1149,6 +1183,43 @@ front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &
   title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
   fail 'Restart transferred or froze state, changed default readiness, or fetched from the fixture.'
 
+phase='rounds appear only at the exact compact fit and start once by held keyboard input'
+xdo windowsize "$primary" 715 620 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 715 "$base" rounds-blank &&
+  xdo windowsize "$primary" 716 620 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" focused-start ||
+  fail 'The compact 715/716px round-control fit or old Ready focus changed.'
+for _ in {1..5}; do key "$primary" Tab || fail 'Lost the exact ordinary timer owner.'; done
+wait_for 8 probe "$primary" 716 "$base" rounds-focused &&
+  hold_return "$primary" && wait_for 8 probe "$primary" 716 "$base" round-focus-clock ||
+  fail 'The positively focused Rounds control did not start exactly one real 25-minute phase.'
+
+phase='early focus end stays behind a separate positively painted break action'
+wait_for 8 hit_label "$primary" 716 round-end && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 hit_label "$primary" 716 round-break-ready ||
+  fail 'Explicit End early did not stop the focus phase and show a distinct break action.'
+sleep 1.2
+wait_for 8 hit_label "$primary" 716 round-break-ready &&
+  point "$primary" "$target_x" "$target_y" && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-break-clock ||
+  fail 'Break started on its own, or its deliberate native control did not start five minutes.'
+
+phase='early break end requires a separate next focus action'
+wait_for 8 hit_label "$primary" 716 round-end && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 hit_label "$primary" 716 round-next-ready &&
+  point "$primary" "$target_x" "$target_y" && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-focus-clock ||
+  fail 'The second deliberate boundary did not expose and start the next focus phase.'
+
+phase='rounds belong to one ordinary window and Stop restores one-shot readiness'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  front "$primary" && open_timer "$primary" 716 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-focus-clock &&
+  wait_for 8 hit_label "$primary" 716 stop && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 probe "$primary" 716 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Rounds transferred owner, restarted on reopen, or changed the ordinary timer/ledger.'
+
 phase='close the two exact ordinary windows normally'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -1158,3 +1229,4 @@ browser=''
 requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
 echo 'Native Focus timer preserved compact behavior and verified all three wide one-shot presets, calibrated held Enter, resize/focus, window isolation, and the unchanged one-request ledger.'
 echo 'Paused wide Restart restored the original short-break period, did not repeat or leak, and preserved the 25-minute default.'
+echo 'Window-local 25/5 rounds: exact compact fit, held-key opt-in, deliberate early boundaries, two native phase switches, separate window, Stop, and unchanged requests; natural expiry is not tested here.'
