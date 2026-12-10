@@ -3302,7 +3302,11 @@ mod tests {
         event.is_system_key = 1;
         assert_eq!(link_url_page_key(&event), None);
         event.is_system_key = 0;
-        for kind in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+        for kind in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
             event.type_ = kind;
             assert_eq!(link_url_page_key(&event), None);
         }
