@@ -12,6 +12,8 @@ pub mod open_review;
 // deliberately does not depend on the Linux-only store adapter.
 const MAX_TITLE_INPUT_BYTES: usize = 16_384;
 const MAX_PREVIEW_TITLES: usize = 32;
+const MAX_PREVIEW_FOLDERS: usize = 8;
+const MAX_FOLDER_CHARS: usize = 24;
 const MAX_TITLE_CHARS: usize = 72;
 const UNTITLED: &str = "Untitled bookmark";
 
@@ -26,6 +28,30 @@ pub struct BookmarkTitleSample {
     titles: Vec<String>,
     total: usize,
     launch_export_size: Option<BookmarkLaunchExportSize>,
+    folders: Vec<BookmarkFolderSample>,
+    total_folders: usize,
+}
+
+/// One folder in launch order. No durable ID, address, or navigation authority
+/// is retained. Use its ordinal, not the possibly duplicate display name.
+pub struct BookmarkFolderSample {
+    name: String,
+    titles: Vec<String>,
+    total: usize,
+}
+
+impl BookmarkFolderSample {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn titles(&self) -> &[String] {
+        &self.titles
+    }
+
+    pub fn total(&self) -> usize {
+        self.total
+    }
 }
 
 /// Numeric-only facts about one already-projected launch snapshot. This does
@@ -44,6 +70,14 @@ impl BookmarkTitleSample {
 
     pub fn total(&self) -> usize {
         self.total
+    }
+
+    pub fn folders(&self) -> &[BookmarkFolderSample] {
+        &self.folders
+    }
+
+    pub fn total_folders(&self) -> usize {
+        self.total_folders
     }
 
     pub fn launch_export_size(&self) -> Option<BookmarkLaunchExportSize> {
@@ -71,7 +105,55 @@ impl BookmarkPreview {
             titles: sample,
             total,
             launch_export_size: None,
+            folders: Vec::new(),
+            total_folders: 0,
         })
+    }
+
+    /// Supply folders from the same launch snapshot and their direct link
+    /// titles only. Invalid projections leave the ordinary title sample intact.
+    pub fn with_launch_folders<'a>(
+        mut self,
+        folders: impl IntoIterator<Item = (&'a str, &'a [&'a str])>,
+    ) -> Self {
+        let Self::Ready(sample) = &mut self else {
+            return self;
+        };
+        sample.folders.clear();
+        sample.total_folders = 0;
+        let mut selected = Vec::with_capacity(MAX_PREVIEW_FOLDERS);
+        let mut total_folders = 0;
+        let mut total_members = 0usize;
+        for (name, titles) in folders {
+            total_folders += 1;
+            total_members = match total_members.checked_add(titles.len()) {
+                Some(total) if total <= sample.total => total,
+                _ => return self,
+            };
+            if total_folders + sample.total > MAX_ENTRIES || name.len() > MAX_TITLE_INPUT_BYTES {
+                return self;
+            }
+            if titles
+                .iter()
+                .any(|title| title.len() > MAX_TITLE_INPUT_BYTES)
+            {
+                return self;
+            }
+            if selected.len() < MAX_PREVIEW_FOLDERS {
+                selected.push(BookmarkFolderSample {
+                    name: display_text(name, MAX_FOLDER_CHARS, "Untitled folder"),
+                    titles: titles
+                        .iter()
+                        .take(MAX_PREVIEW_TITLES)
+                        .map(|title| display_title(title))
+                        .collect(),
+                    total: titles.len(),
+                });
+            }
+        }
+        sample.folders = selected;
+        sample.total_folders = total_folders;
+        self
     }
 
     /// Add counts derived by the host from the same already-selected
@@ -94,6 +176,10 @@ impl BookmarkPreview {
 }
 
 fn display_title(title: &str) -> String {
+    display_text(title, MAX_TITLE_CHARS, UNTITLED)
+}
+
+fn display_text(title: &str, limit: usize, fallback: &str) -> String {
     // This intentionally rejects some ordinary punctuation. Do not display
     // likely URLs, path/query syntax, or directional/hidden control text as
     // names. Arbitrary user-supplied prose can still contain private words.
@@ -102,11 +188,11 @@ fn display_title(title: &str) -> String {
         || title.contains([':', '/', '\\', '@', '?', '#', '='])
         || title.split_whitespace().any(looks_like_site)
     {
-        return UNTITLED.into();
+        return fallback.into();
     }
     let joined = title.split_whitespace().collect::<Vec<_>>().join(" ");
     let mut chars = joined.chars();
-    let mut clipped: String = chars.by_ref().take(MAX_TITLE_CHARS).collect();
+    let mut clipped: String = chars.by_ref().take(limit).collect();
     if chars.next().is_some() {
         clipped.pop();
         clipped.push('…');
@@ -243,6 +329,51 @@ mod tests {
                 .links,
             0
         );
+    }
+
+    #[test]
+    fn folder_ordinals_preserve_duplicate_names_and_empty_members() {
+        let first = ["Alpha"];
+        let second = ["Beta"];
+        let hidden = ["https://private.invalid/description"];
+        let BookmarkPreview::Ready(sample) =
+            BookmarkPreview::from_titles(["Alpha", "Beta", hidden[0], "At root"])
+                .with_launch_folders([
+                    ("Projects", first.as_slice()),
+                    ("Projects", second.as_slice()),
+                    ("Empty", [].as_slice()),
+                    ("https://private.invalid", hidden.as_slice()),
+                ])
+        else {
+            panic!("expected an available preview");
+        };
+        assert_eq!(sample.total_folders(), 4);
+        assert_eq!(sample.folders()[0].name(), sample.folders()[1].name());
+        assert_eq!(sample.folders()[0].titles(), ["Alpha"]);
+        assert_eq!(sample.folders()[1].titles(), ["Beta"]);
+        assert_eq!(sample.folders()[2].total(), 0);
+        assert_eq!(sample.folders()[3].name(), "Untitled folder");
+        assert_eq!(sample.folders()[3].titles(), ["Untitled bookmark"]);
+        assert_eq!(sample.titles()[3], "At root");
+    }
+
+    #[test]
+    fn folder_sampling_counts_all_but_retains_only_a_bounded_prefix() {
+        let blank: &[&str] = &[];
+        let BookmarkPreview::Ready(sample) = BookmarkPreview::from_titles([]).with_launch_folders(
+            std::iter::repeat_n(("Empty", blank), MAX_PREVIEW_FOLDERS + 1),
+        ) else {
+            panic!("expected available folders");
+        };
+        assert_eq!(sample.total_folders(), MAX_PREVIEW_FOLDERS + 1);
+        assert_eq!(sample.folders().len(), MAX_PREVIEW_FOLDERS);
+        let too_many = ["Unexpected"];
+        let BookmarkPreview::Ready(sample) = BookmarkPreview::from_titles([])
+            .with_launch_folders([("Invalid", too_many.as_slice())])
+        else {
+            panic!("expected ordinary preview to remain");
+        };
+        assert!(sample.folders().is_empty());
     }
 
     #[test]
