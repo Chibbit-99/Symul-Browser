@@ -36,6 +36,10 @@ impl ReopenEntry {
         &self.0
     }
 
+    pub(super) fn same(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.0, &other.0)
+    }
+
     pub(super) fn label(&self) -> String {
         let Ok(url) = Url::parse(self.url()) else {
             return String::new();
@@ -164,6 +168,27 @@ impl ClosedPages {
 
     pub(super) fn newest_first(&self) -> Vec<ReopenEntry> {
         self.entries.iter().rev().cloned().collect()
+    }
+
+    /// The ordered native review may not remove any later close or another
+    /// window's identically spelled URL. Pending closes are not reviewed.
+    pub(super) fn matches_review(&self, reviewed: &[ReopenEntry]) -> bool {
+        !reviewed.is_empty()
+            && reviewed.len() == self.entries.len()
+            && self
+                .entries
+                .iter()
+                .rev()
+                .zip(reviewed)
+                .all(|(current, shown)| current.same(shown))
+    }
+
+    pub(super) fn clear_reviewed(&mut self, reviewed: &[ReopenEntry]) -> bool {
+        if !self.matches_review(reviewed) {
+            return false;
+        }
+        self.entries.clear();
+        true
     }
 
     /// A displayed row retains its exact identity even for duplicate URLs.
@@ -334,6 +359,37 @@ mod tests {
         add_closed(&mut second, owner, PAGE);
         assert!(!second.consume_opened(&first.peek().unwrap(), true));
         assert_eq!(second.peek().unwrap().url(), PAGE);
+    }
+
+    #[test]
+    fn clear_review_is_exact_ordered_window_local_and_does_not_drop_pending_closes() {
+        let (owner, other) = owners();
+        let mut stack = ClosedPages::default();
+        let mut foreign = ClosedPages::default();
+        for target in [&mut stack, &mut foreign] {
+            add_closed(target, owner, PAGE);
+            add_closed(target, other, PAGE);
+        }
+        let initial = stack.newest_first();
+        assert!(!stack.clear_reviewed(&foreign.newest_first()));
+        assert!(!stack.clear_reviewed(&[initial[1].clone(), initial[0].clone()]));
+        assert!(!stack.clear_reviewed(&initial[..1]));
+
+        add_closed(&mut stack, owner, PAGE);
+        assert!(!stack.clear_reviewed(&initial));
+        let current = stack.newest_first();
+        assert_eq!(current.len(), 3);
+        assert!(stack.arm(other, PAGE));
+        stack.note_ready(other);
+        stack.disarm(other);
+        stack.mark_detached(other, Some(PAGE));
+        assert!(stack.clear_reviewed(&current));
+        assert!(!stack.clear_reviewed(&current));
+        assert!(!stack.clear_reviewed(&[]));
+        assert!(stack.peek().is_none());
+        stack.confirm_closed(other, true);
+        assert_eq!(stack.newest_first().len(), 1);
+        assert_eq!(foreign.newest_first().len(), 2);
     }
 
     #[test]

@@ -3124,6 +3124,80 @@ impl Tabs {
         }
     }
 
+    pub(super) fn recent_clear_source(&self, window: &Window) -> Option<(ToolbarReceipt, u64)> {
+        if !self.tab_closes.try_borrow().ok()?.is_empty()
+            || self.model.try_borrow().ok()?.switcher_view().is_none()
+            || !self.picker.try_borrow().ok()?.as_ref()?.recent_mode()
+        {
+            return None;
+        }
+        let (receipt, _) = self.toolbar_live(window)?;
+        let generation = self.link_generation.get();
+        (generation != u64::MAX).then_some((receipt, generation))
+    }
+
+    pub(super) fn finish_recent_clear(
+        &self,
+        window: &Window,
+        source: &Button,
+        token: &Rc<()>,
+        expected: (ToolbarReceipt, u64),
+    ) {
+        if self.recent_clear_source(window) != Some(expected) {
+            return;
+        }
+        let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) else {
+            return;
+        };
+        if picker
+            .recent_clear_rows(window, source, token, expected)
+            .is_none()
+        {
+            return;
+        }
+        // A held key must not land on Confirm when the Review button retires.
+        // A focus callback can reenter Views, so validate again before mutation.
+        picker.focus_mode();
+        if self.recent_clear_source(window) != Some(expected) {
+            return;
+        }
+        let Some((confirm, rows)) = picker.recent_clear_rows(window, source, token, expected)
+        else {
+            return;
+        };
+        let replacement = {
+            let mut stack = self.closed_pages.borrow_mut();
+            if confirm {
+                let _ = stack.clear_reviewed(&rows);
+                Some(stack.newest_first())
+            } else if !stack.matches_review(&rows) {
+                Some(stack.newest_first())
+            } else {
+                None
+            }
+        };
+        if let Some(replacement) = replacement {
+            picker.set_recent(Some(replacement));
+        } else {
+            picker.review_recent_clear(expected);
+        }
+        self.render_switcher(window);
+    }
+
+    pub(super) fn revoke_recent_clear_review(&self, window: &Window) {
+        if self.destroyed.get()
+            || !self
+                .window_owner
+                .get()
+                .is_some_and(|owner| owner.is_normal() && owner.owns(window))
+        {
+            return;
+        }
+        if let Some(picker) = self.picker.try_borrow().ok().and_then(|slot| slot.clone()) {
+            picker.revoke_recent_clear(window, self.appearance.get(), self.can_open_tab());
+        }
+    }
+
     pub(super) fn choose_recent_result(self: &Rc<Self>, window: &Window, entry: &ReopenEntry) {
         if self.model.borrow().switcher_view().is_some()
             && self
