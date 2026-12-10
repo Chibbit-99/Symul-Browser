@@ -24,6 +24,7 @@ mod bookmark_listing;
 mod home_settings;
 #[path = "keyboard_help.rs"]
 mod keyboard_help;
+mod page_info;
 use about::AboutDisclosure;
 use bookmark_listing::BookmarkListing;
 
@@ -164,6 +165,7 @@ pub(super) struct AppMenu {
     tab_placement: Rc<RefCell<Option<TabPlacementControl>>>,
     tab_placement_suspended: Rc<Cell<bool>>,
     about: AboutDisclosure,
+    page_info: page_info::Disclosure,
     home_settings: home_settings::HomeSettings,
     keyboard_help: keyboard_help::KeyboardHelp,
     about_toolbar_origin: Rc<Cell<bool>>,
@@ -277,6 +279,7 @@ impl AppMenu {
         tab_suggestions.set_enabled(0);
         tab_suggestions.set_visible(0);
         action_row.add_child_view(Some(&mut View::from(&tab_suggestions)));
+        let page_info = page_info::Disclosure::build(&action_row, tabs.clone())?;
         let appearance_row = panel_create(None)?;
         // 124 + 75 + 72 + two gaps + both insets = 299px.
         // Keep the tile actions on the existing second row.
@@ -389,6 +392,7 @@ impl AppMenu {
         panel.add_child_view(Some(&mut View::from(&action_row)));
         panel.add_child_view(Some(&mut View::from(&appearance_row)));
         about.attach_details(&panel);
+        page_info.attach_details(&panel);
         panel.set_visible(0);
         Some(Self {
             trigger,
@@ -411,6 +415,7 @@ impl AppMenu {
             tab_placement: Rc::new(RefCell::new(None)),
             tab_placement_suspended: Rc::new(Cell::new(false)),
             about,
+            page_info,
             home_settings,
             keyboard_help,
             about_toolbar_origin: Rc::default(),
@@ -502,6 +507,7 @@ impl AppMenu {
         self.keyboard_help.sync(window, &self.panel);
         self.sync_recent(window);
         self.sync_tab_suggestions(window);
+        self.page_info.sync_fit(window);
         self.sync_tab_order(window);
         self.home_settings.sync_trigger(window);
         self.sync_new_tab_page(window);
@@ -516,6 +522,24 @@ impl AppMenu {
         window.layout();
         // Focus the first available command; Tab and Shift+Tab use CEF Views.
         self.items[usize::from(!can_open_tab)].request_focus();
+    }
+
+    pub(super) fn clear_page_info_identity(&self, window: &Window) {
+        if self.page_info.clear_identity() {
+            window.layout();
+        }
+    }
+
+    pub(super) fn sync_page_info_fit(&self, window: &Window) {
+        if self.is_open() {
+            let had_focus = self.page_info.has_focus();
+            if self.page_info.sync_fit(window) {
+                window.layout();
+                if had_focus && !self.page_info.has_focus() && window.is_active() != 0 {
+                    self.items[usize::from(self.items[0].is_enabled() == 0)].request_focus();
+                }
+            }
+        }
     }
 
     pub(super) fn show_about_from_toolbar(&self, window: &Window) -> bool {
@@ -550,6 +574,7 @@ impl AppMenu {
     }
 
     pub(super) fn revoke_settings_controls_for_close(&self, window: &Window) {
+        self.clear_page_info_identity(window);
         // CanClose may be canceled after an asynchronous beforeunload. Drop
         // the new-tab control registration before Home reset scrubs its editor
         // and can reenter Views. Neither stale callback may keep its authority.
@@ -570,6 +595,7 @@ impl AppMenu {
     }
 
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
+        self.page_info.reset();
         self.keyboard_help.hide();
         self.tab_placement_suspended.set(true);
         self.revoke_tab_placement();
@@ -1450,6 +1476,7 @@ impl AppMenu {
             }
         }
         self.about.paint(self.appearance);
+        self.page_info.paint(self.appearance);
         self.keyboard_help.paint(self.appearance, concept);
         #[cfg(target_os = "linux")]
         self.paint_bookmark_create();

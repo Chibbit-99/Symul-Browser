@@ -36,7 +36,7 @@ use super::{
     },
     navigation::{self, ToolbarAction, ToolbarActionBinding, ToolbarActionRoute},
     page_status::{self, PageStatus},
-    site_receipt::{Event as SiteEvent, HostUpdate, Receipt as SiteReceipt},
+    site_receipt::{Event as SiteEvent, HostUpdate, PageIdentity, Receipt as SiteReceipt},
     tab_audio::{self, AudioKey},
     tab_history::{Intent as HistoryIntent, VerifiedOwner},
     tab_switcher::{self, Picker},
@@ -92,6 +92,17 @@ pub(super) struct OpenPageTarget {
     ticket: BrowserTicket,
     document: u64,
     generation: u64,
+}
+
+/// A transient native view, never stored as a browsing record.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct PageInfo {
+    tab: TabId,
+    browser: i32,
+    ticket: BrowserTicket,
+    document: u64,
+    generation: u64,
+    pub(super) identity: PageIdentity,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -963,6 +974,76 @@ impl Tabs {
         if let Some(menu) = self.menu() {
             menu.close(window, false);
         }
+    }
+
+    pub(super) fn clear_page_info_identity(&self, window: &Window) {
+        if self
+            .window_owner
+            .get()
+            .is_some_and(|owner| owner.owns(window))
+            && let Some(menu) = self.menu()
+        {
+            menu.clear_page_info_identity(window);
+        }
+    }
+
+    pub(super) fn page_info(&self, window: &Window) -> Option<PageInfo> {
+        let (owner, browser_id) = self.normal_window_request_source(window)?;
+        if !owner.is_normal()
+            || !owner.owns(window)
+            || !self.tab_closes.try_borrow().ok()?.is_empty()
+        {
+            return None;
+        }
+        let model = self.model.try_borrow().ok()?;
+        let tab = model.view(u32::MAX).active?;
+        drop(model);
+        let generation = self.link_generation.get();
+        if generation == 0 || generation == u64::MAX {
+            return None;
+        }
+        let (view, ticket, receipt) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == tab)?;
+            (live.view.clone(), live.ticket?, live.site_receipt.clone())
+        };
+        let browser = view.browser()?;
+        let mut actual = window
+            .view_for_id(navigation::ACTIVE_VIEW_ID)?
+            .as_browser_view()?
+            .browser()?;
+        if !owner.has_browser(ticket, browser_id)
+            || browser.is_valid() == 0
+            || actual.is_valid() == 0
+            || browser.identifier() != browser_id
+            || browser.is_same(Some(&mut actual)) == 0
+        {
+            return None;
+        }
+        receipt.with_page_identity(&browser, |document, identity| {
+            let still_current = {
+                let views = self.views.try_borrow().ok()?;
+                let live = views.iter().find(|live| live.id == tab)?;
+                live.ticket == Some(ticket) && live.site_receipt.same_bookmark_stamp(&receipt)
+            };
+            if !still_current
+                || self.link_generation.get() != generation
+                || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(tab)
+                || self.normal_window_request_source(window)?.1 != browser_id
+                || !owner.has_browser(ticket, browser_id)
+                || !self.tab_closes.try_borrow().ok()?.is_empty()
+            {
+                return None;
+            }
+            Some(PageInfo {
+                tab,
+                browser: browser_id,
+                ticket,
+                document,
+                generation,
+                identity,
+            })
+        })
     }
 
     pub(super) fn open_about_from_toolbar(self: &Rc<Self>, window: &Window, source: &Button) {
@@ -3881,6 +3962,7 @@ impl Tabs {
             let window = navigation::window_for_browser(Some(browser));
             self.clear_attachment_notice(window.as_ref());
             if let Some(window) = &window {
+                self.clear_page_info_identity(window);
                 self.revoke_open_page_copy(window);
                 if let Some(menu) = self.menu() {
                     menu.discard_home_settings(window);
@@ -4115,6 +4197,7 @@ impl Tabs {
             .map(|tab| (tab.id, tab.view.clone()))
             .collect();
         if self.status_tab.replace(active) != active {
+            self.clear_page_info_identity(window);
             self.dismiss_toolbar_panels(window);
             self.clear_attachment_notice(Some(window));
             self.dismiss_history(false);
@@ -4187,6 +4270,7 @@ impl Tabs {
             }
         }
         if let Some(menu) = self.menu() {
+            menu.sync_page_info_fit(window);
             menu.sync_focus_timer(window);
             // The disposable preview's visible row cap also depends on height.
             menu.sync_bookmark_preview(window);
