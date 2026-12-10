@@ -17,8 +17,8 @@ jobs:
       - name: Verify checkout scope and existing runtime prerequisites
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = "ca641a3f3f475a40a631106d1415480a0357d7ce"
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'Cargo.toml' 'scripts/linux-split-overlay-fixture.sh' 'src/linux_split_overlay_test.rs')"
+          test "$(git rev-parse HEAD^)" = "cc2f7d3ff71a144d3d240d1903c55b13a5aa7571"
+          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/diagnostic-detached-split-overlay.yml'
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
@@ -27,8 +27,12 @@ jobs:
         run: |
           set -euo pipefail
           export CEF_PATH="$RUNNER_TEMP/symul-cef"
-          output="$(cargo +stable test --locked --features desktop --test linux-split-overlay-fixture --no-run --message-format=json)"
-          mapfile -t testbins < <(printf '%s\n' "$output" | jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-split-overlay-fixture" and .executable!=null) | .executable')
+          messages="$RUNNER_TEMP/split-overlay-build.json"
+          if ! cargo +stable test --locked --features desktop --test linux-split-overlay-fixture --no-run --message-format=json >"$messages"; then
+            jq -r 'select(.reason=="compiler-message" and .message.level=="error") | .message.rendered // empty' "$messages" >&2
+            exit 1
+          fi
+          mapfile -t testbins < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-split-overlay-fixture" and .executable!=null) | .executable' "$messages")
           mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
           test "${#testbins[@]}" -eq 1
           test "${#libraries[@]}" -eq 1
