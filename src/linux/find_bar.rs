@@ -1058,7 +1058,10 @@ mod tests {
             | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
         for permitted in [0, Flag::CEF_EVENTFLAG_IS_KEY_PAD.0, locks] {
             assert_eq!(find_enter(raw, permitted, 0), FindEnter::Step(true));
-            assert_eq!(find_enter(raw, permitted | shift, 0), FindEnter::Step(false));
+            assert_eq!(
+                find_enter(raw, permitted | shift, 0),
+                FindEnter::Step(false)
+            );
             assert_eq!(find_enter(raw, permitted | repeat, 0), FindEnter::Consume);
             assert_eq!(
                 find_enter(raw, permitted | shift | repeat, 0),
@@ -1068,8 +1071,14 @@ mod tests {
                 find_enter(KeyEventType::KEYDOWN, permitted | shift, 0),
                 FindEnter::Consume
             );
-            assert_eq!(find_enter(KeyEventType::KEYUP, permitted, 0), FindEnter::Pass);
-            assert_eq!(find_enter(KeyEventType::CHAR, permitted, 0), FindEnter::Pass);
+            assert_eq!(
+                find_enter(KeyEventType::KEYUP, permitted, 0),
+                FindEnter::Pass
+            );
+            assert_eq!(
+                find_enter(KeyEventType::CHAR, permitted, 0),
+                FindEnter::Pass
+            );
         }
         assert_eq!(find_enter(raw, 0, 1), FindEnter::Pass);
         for modifier in [
