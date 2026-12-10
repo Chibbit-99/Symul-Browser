@@ -217,7 +217,7 @@ import sys
 
 surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
-if expected_width not in (320, 431, 432, 560, 631, 632) or not 0 < xid < 2**32:
+if expected_width not in (320, 431, 432, 559, 560, 631, 632) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
 if surface not in ("solid-primary", "offline-start") or (
     surface == "offline-start" and expected_width != 432
@@ -479,7 +479,7 @@ try:
             else:
                 about_caption(pixels(8, edge-31, 304, 28))
         else:
-            if expected_width not in (432, 560, 631, 632) or edge != base+38:
+            if expected_width not in (432, 559, 560, 631, 632) or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
             if mode in ("ready", "parked-ready"):
@@ -527,6 +527,34 @@ try:
                     name, _ = caption(body, left+2, top)
                     if name != wanted:
                         raise SystemExit("native focus ring did not surround the exact caption")
+            elif mode in ("restart", "restart-focused"):
+                if expected_width not in (560, 631, 632):
+                    raise SystemExit("Restart needs an exact wide paused client")
+                expect_label(203, top, 63, 28, "resume")
+                if mode == "restart":
+                    print(*expect_label(412, top, 70, 28, "restart"))
+                else:
+                    if local_pointer() != (48, 420):
+                        raise SystemExit("Restart focus needs a parked pointer in the owned page")
+                    slots = (("pause", 131, 65), ("resume", 202, 65), ("stop", 273, 60),
+                             ("done", 339, 65), ("restart", 410, 74))
+                    origin, padding = slots[0][1]-4, 4
+                    right = slots[-1][1]+slots[-1][2]+padding
+                    frame = pixels(origin, top-1-padding, right-origin, 38)
+                    focused = tuple(
+                        name for name, left, wide in slots
+                        if blue_focus_halo(
+                            [row[left-padding-origin:left+wide+padding-origin] for row in frame],
+                            wide,
+                        )
+                    )
+                    if focused != ("restart",):
+                        raise SystemExit(f"expected exclusive Restart focus; saw {focused}")
+                    name, _ = caption(
+                        [row[412-origin:482-origin] for row in frame[5:33]], 412, top,
+                    )
+                    if name != "restart":
+                        raise SystemExit("Restart focus ring did not surround the same caption")
             elif mode in ("preset-slots-blank", "medium-slot-blank"):
                 if mode == "medium-slot-blank" and expected_width != 631:
                     raise SystemExit("15-minute absence requires a narrower exact preset width")
@@ -1070,6 +1098,57 @@ front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &
   wait_for 8 hit_label "$primary" 632 long && requests_are '/primary' ||
   fail '15-minute state transferred windows, unexpectedly ticked, or replaced 25-minute readiness.'
 
+phase='a paused short break exposes a separate wide Restart action'
+xdo windowsize "$primary" 560 620 && wait_for 8 hit_label "$primary" 560 short &&
+  point "$primary" "$target_x" "$target_y" && park_pointer "$primary" &&
+  wait_for 16 preset_range "$primary" preset-running 291 &&
+  wait_for 8 probe "$primary" 560 "$base" preset-slots-blank &&
+  wait_for 8 hit_label "$primary" 560 pause && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 preset_range "$primary" preset-paused 291 &&
+  wait_for 8 hit_label "$primary" 560 restart && requests_are '/primary' ||
+  fail 'Did not verify an elapsed five-minute countdown and its exact paused Restart control.'
+restart_frozen=$preset_seconds
+
+focus_restart() {
+  # A fresh presentation of a paused timer focuses Stop. Tab through
+  # Done to Restart, then prove the exclusive native paint before input.
+  wait_for 8 hit_label "$1" 560 done && point "$1" "$target_x" "$target_y" &&
+    wait_for 8 closed "$1" 560 && open_timer "$1" 560 && park_pointer "$1" &&
+    key "$1" Tab && key "$1" Tab && wait_for 8 probe "$1" 560 "$base" restart-focused
+}
+focus_restart "$primary" || fail 'Did not see the owned keyboard path to Restart.'
+
+phase='narrowing retires Restart without retargeting held Return'
+xdo windowsize "$primary" 559 620 &&
+  wait_for 8 probe "$primary" 559 "$base" preset-slots-blank &&
+  [[ "$(probe "$primary" 559 "$base" paused)" == "$restart_frozen" ]] &&
+  hold_return "$primary" &&
+  [[ "$(probe "$primary" 559 "$base" paused)" == "$restart_frozen" ]] &&
+  xdo windowsize "$primary" 560 620 && wait_for 8 hit_label "$primary" 560 restart &&
+  focus_restart "$primary" ||
+  fail 'A retired Restart escaped its width or redirected input to another action.'
+
+phase='deliberate Restart restores five minutes and never acts again while running'
+hold_return "$primary" && wait_for 8 preset_range "$primary" preset-running 300 &&
+  (( preset_seconds >= 295 && preset_seconds > restart_frozen )) &&
+  wait_for 8 probe "$primary" 560 "$base" preset-slots-blank ||
+  fail 'Restart did not restore the selected five-minute period exactly once.'
+restarted_clock=$preset_seconds
+hold_return "$primary" &&
+  wait_for 12 preset_range "$primary" preset-running "$((restarted_clock - 1))" &&
+  later_restart_clock=$preset_seconds &&
+  (( later_restart_clock < restarted_clock )) ||
+  fail 'A second held Return reset, stopped or paused the running timer.'
+
+phase='Restart remains local; Stop still returns to the original default'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  front "$primary" && open_timer "$primary" 560 && park_pointer "$primary" &&
+  wait_for 8 preset_range "$primary" preset-running "$later_restart_clock" &&
+  wait_for 8 hit_label "$primary" 560 stop && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 probe "$primary" 560 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Restart transferred or froze state, changed default readiness, or fetched from the fixture.'
+
 phase='close the two exact ordinary windows normally'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -1078,3 +1157,4 @@ wait "$browser"
 browser=''
 requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
 echo 'Native Focus timer preserved compact behavior and verified all three wide one-shot presets, calibrated held Enter, resize/focus, window isolation, and the unchanged one-request ledger.'
+echo 'Paused wide Restart restored the original short-break period, did not repeat or leak, and preserved the 25-minute default.'
