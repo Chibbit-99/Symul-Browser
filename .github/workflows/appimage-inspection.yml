@@ -63,11 +63,11 @@ jobs:
             v8_context_snapshot.bin chrome_100_percent.pak chrome_200_percent.pak resources.pak icudtl.dat; do
             install -m 0644 "$cef/$file" "$bundled/$file"
           done
-          for file in chrome_crashpad_handler chrome-sandbox; do
-            if [[ -f "$cef/$file" ]]; then
-              install -m 0755 "$cef/$file" "$bundled/$file"
-            fi
-          done
+          # A portable AppImage uses Chromium’s user-namespace sandbox.
+          # A non-setuid chrome-sandbox in a FUSE mount can make CEF abort.
+          if [[ -f "$cef/chrome_crashpad_handler" ]]; then
+            install -m 0755 "$cef/chrome_crashpad_handler" "$bundled/chrome_crashpad_handler"
+          fi
           # Graphics helpers vary by CEF distribution; copy only what the pin supplies.
           for file in libEGL.so libGLESv2.so libminigbm.so; do
             if [[ -f "$cef/$file" ]]; then
@@ -132,7 +132,7 @@ jobs:
           for file in libcef.so resources.pak locales/en-US.pak; do
             [[ -r "$cef/$file" ]] || { printf 'Missing bundled CEF file: %s\n' "$file" >&2; exit 2; }
           done
-          unset LD_PRELOAD LD_LIBRARY_PATH
+          unset CHROME_DEVEL_SANDBOX LD_PRELOAD LD_LIBRARY_PATH
           export SYMUL_CEF_RESOURCES="$cef" LD_LIBRARY_PATH="$cef" LD_PRELOAD="$cef/libcef.so"
           exec "$dir/usr/bin/symul" "$@"
           APP_RUN
@@ -162,6 +162,7 @@ jobs:
           printf '%s  %s\n' "$CEF_LIB_SHA256" squashfs-root/usr/lib/symul-cef/libcef.so | sha256sum --check --strict
           test -s squashfs-root/usr/lib/symul-cef/CREDITS.html
           test -s squashfs-root/usr/lib/symul-cef/LICENSE.txt
+          test -z "$(find squashfs-root -name chrome-sandbox -print -quit)"
           test -z "$(find squashfs-root -perm /6000 -print -quit)"
       - name: Launch the actual standalone image without an external CEF path
         run: |
@@ -235,6 +236,11 @@ jobs:
           set -euo pipefail
           app="$RUNNER_TEMP/symul-appimage/extract/squashfs-root"
           cef="$app/usr/lib/symul-cef"
+          # The stock preview launcher expects a non-setuid helper file. This
+          # copy is only in the already extracted CI scratch tree, not the image.
+          mapfile -t source < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#source[@]}" == 1 ]]
+          install -m 0755 "$(dirname "${source[0]}")/chrome-sandbox" "$cef/chrome-sandbox"
           env SYMUL_CEF_RESOURCES="$cef" LD_LIBRARY_PATH="$cef" \
             xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash scripts/linux-smoke.sh "$app/usr/bin/symul" "$cef/libcef.so"
       - name: Prepare the inspected AppImage for download
