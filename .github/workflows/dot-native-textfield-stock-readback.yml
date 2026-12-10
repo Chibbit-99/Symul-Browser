@@ -24,7 +24,7 @@ jobs:
       - name: Verify exact checkout and test-only paths
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = 'dc7de8c543c13d0d6b144e7c345f6af9e5de0e11'
+          test "$(git rev-parse HEAD^)" = '96d7074556937b65305eb295930732f8d37a9eb6'
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
           test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-native-textfield-stock-readback.yml' scripts/linux-textfield-palette-fixture.py src/linux/textfield_palette_fixture.rs)"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"

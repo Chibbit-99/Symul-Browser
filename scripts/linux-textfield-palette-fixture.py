@@ -311,7 +311,7 @@ class Probe:
                 and again["theme_ticks"] == stock["theme_ticks"],
                 "a stock field or native theme changed during readback")
         self.media()
-        self.drain()
+        self.drain("stock-reference-readback")
         require(all(value >= minimum for value, minimum in scores.values()),
                 "stock role readback rejects the proposed adapter palette; nothing was painted dark")
 
@@ -411,19 +411,26 @@ class Probe:
         self.check_peer(peer)
         self.media()
 
-        self.drain()
+        self.drain("palette")
         print("NATIVE_PALETTE_CONTRAST " + " ".join(self.record))
         if self.failures:
             raise RuntimeError("native contrast gates failed: " + ",".join(self.failures))
 
-    def drain(self):
+    def drain(self, mode):
+        require(mode in ("palette", "stock-reference-readback"), "unknown drain contract")
         for side in ("probe", "peer"):
             self.activate(side)
             self.send(side, "key", "alt+F4")
             self.wait(lambda: f"PALETTE_CLOSED {side}" in current_log(self.log))
-        require(self.child.wait(timeout=8) == 0
-                and "PALETTE_DRAINED" in current_log(self.log),
-                "standalone test normal window/browser drain did not complete")
+        status = self.child.wait(timeout=8)
+        lines = current_log(self.log)
+        drained = [line for line in lines if line.startswith("PALETTE_DRAINED")]
+        exact = drained == [f"PALETTE_DRAINED {mode}"]
+        require(status == 0 and exact,
+                f"standalone test normal window/browser drain failed: exit={status}, exact_receipt={exact}")
+        if mode == "stock-reference-readback":
+            require(not any(line.startswith("PALETTE_SWITCH ") for line in lines),
+                    "stock-only run emitted a palette switch")
         with self.server.receipt_lock:
             require(self.server.hits == Counter(probe=1, peer=1),
                     "normal drain should not cause additional traffic")
@@ -498,6 +505,8 @@ def main(argv):
                         SYMUL_TEST_PALETTE_PORT=str(server.server_port),
                         SYMUL_TEST_PALETTE_ROLE=role,
                     )
+                    if readback_only:
+                        env["SYMUL_TEST_PALETTE_MODE"] = "stock-reference-readback"
                     with log.open("wb") as output:
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
                                                  stdout=output, stderr=subprocess.STDOUT,

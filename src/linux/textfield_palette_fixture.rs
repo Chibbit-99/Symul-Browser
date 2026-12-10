@@ -83,6 +83,7 @@ struct Mount {
 struct State {
     port: u16,
     hint: &'static str,
+    stock_readback: bool,
     mounts: RefCell<Vec<Mount>>,
     mode: Cell<u8>,
     theme_calls: Cell<u32>,
@@ -400,6 +401,10 @@ wrap_textfield_delegate! {
                 return 0;
             }
             if key == 119 {
+                if state.stock_readback {
+                    state.reject("stock readback received a forbidden palette toggle");
+                    return 1;
+                }
                 if self.side == Side::Probe && !self.toggle_down.replace(true) {
                     let mode = state.mode.get() + 1;
                     if mode > 3 {
@@ -665,6 +670,11 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         "search" => "Search titles or sites",
         _ => return None,
     };
+    let stock_readback = match env::var("SYMUL_TEST_PALETTE_MODE") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(mode) if mode == "stock-reference-readback" => true,
+        _ => return None,
+    };
     let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
         .canonicalize()
         .ok()?;
@@ -687,6 +697,7 @@ fn run_primary(main: &MainArgs) -> Option<()> {
     let state = Rc::new(State {
         port,
         hint,
+        stock_readback,
         mounts: RefCell::new(Vec::new()),
         mode: Cell::new(0),
         theme_calls: Cell::new(0),
@@ -699,13 +710,18 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         return None;
     }
     run_message_loop();
+    let (expected_mode, receipt) = if stock_readback {
+        (0, "stock-reference-readback")
+    } else {
+        (3, "palette")
+    };
     let complete = !state.failed.get()
         && state.mounts.borrow().is_empty()
         && state.closed.get() == 2
-        && state.mode.get() == 3;
+        && state.mode.get() == expected_mode;
     shutdown();
     if complete {
-        println!("PALETTE_DRAINED");
+        println!("PALETTE_DRAINED {receipt}");
         Some(())
     } else {
         None
