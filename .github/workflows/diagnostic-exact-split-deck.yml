@@ -1,0 +1,43 @@
+name: One-time single-writer split deck experiment (not for merge)
+on:
+  push:
+    branches: [dot/diagnostic-exact-split-deck]
+    paths: [".github/workflows/diagnostic-exact-split-deck.yml"]
+permissions:
+  contents: read
+jobs:
+  experiment:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up existing Foundation test dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Compare stock fixture and opt-in exact deck geometry
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CEF_PATH="$RUNNER_TEMP/symul-cef"
+          compiled="$(cargo +stable test --locked --features desktop --test linux-split-geometry-fixture --no-run --message-format=json)"
+          native="$(printf '%s\n' "$compiled" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-split-geometry-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
+          mapfile -t libs < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ "${#libs[@]}" -eq 1 ]]
+          lib="$(realpath -e -- "${libs[0]}")"
+          sha256sum -- "$lib"
+          shopt -u lastpipe
+          result=0
+          for lane in legacy exact-deck; do
+            args=()
+            if [[ "$lane" == exact-deck ]]; then args=(exact-deck); fi
+            status=0
+            printf 'SPLIT_DECK diagnostic lane=%s\n' "$lane"
+            xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-geometry-fixture.sh "$native" "$lib" "${args[@]}" || status=$?
+            printf 'SPLIT_DECK diagnostic lane=%s exit=%s\n' "$lane" "$status"
+            (( status == 0 )) || result=1
+          done
+          exit "$result"

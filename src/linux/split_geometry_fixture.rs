@@ -11,8 +11,8 @@ use symul_chrome::TabId;
 use symul_layout::split_pair::{MIN_PANE_WIDTH, SPLIT_GUTTER, SplitPair, SplitProjection};
 
 use super::{
-    content_deck, navigation::ACTIVE_VIEW_ID, split_focus_fixture, split_pointer_fixture,
-    tabs::Tabs,
+    content_deck, navigation::ACTIVE_VIEW_ID, split_deck_constraints, split_focus_fixture,
+    split_pointer_fixture, tabs::Tabs,
 };
 
 const PORT_ENV: &str = "SYMUL_TEST_SPLIT_LOOPBACK_PORT";
@@ -74,6 +74,7 @@ struct Primary {
     port: u16,
     pointer: bool,
     pointer_recovery: bool,
+    constraints: bool,
     attached: bool,
     closed: bool,
     verdict: Verdict,
@@ -170,10 +171,16 @@ pub(super) fn prepare_primary() -> io::Result<bool> {
             Some(value) if value == "recover-bounds" => (true, true),
             _ => return Err(input_error()),
         };
+        let constraints = match env::var_os("SYMUL_TEST_SPLIT_DECK_CONSTRAINTS") {
+            None => false,
+            Some(value) if value == "1" && !pointer => true,
+            _ => return Err(input_error()),
+        };
         phase.set(Phase::Primary(Primary {
             port,
             pointer,
             pointer_recovery,
+            constraints,
             attached: false,
             closed: false,
             verdict: Verdict::Ready,
@@ -189,11 +196,18 @@ fn input_error() -> io::Error {
     )
 }
 
-/// The nonempty equal preferred size avoids CEF's fallback to previous size.
-pub(super) fn page_preferred_size() -> Option<Size> {
+fn constraints_enabled() -> bool {
+    PHASE.with(|phase| matches!(phase.get(), Phase::Primary(p) if p.constraints))
+}
+
+pub(super) fn page_preferred_size(view: Option<&View>) -> Option<Size> {
     if !PHASE.with(|phase| matches!(phase.get(), Phase::Primary(_))) {
         return None;
     }
+    if constraints_enabled() {
+        return split_deck_constraints::preferred(view?);
+    }
+    // Keep the existing equal-preferred sizing for the legacy helper only.
     Some(Size {
         width: i32::try_from(MIN_PANE_WIDTH).ok()?,
         height: 1,
@@ -250,11 +264,12 @@ pub(super) fn note_window_destroyed() {
     if currently_on(ThreadId::UI) != 0 {
         TRACK_PARENTS.with(|track| track.set(false));
         PROGRESS.with(|state| *state.borrow_mut() = None);
+        let constraints_retired = !constraints_enabled() || split_deck_constraints::retire();
         let focused = (if pointer_mode() {
             split_pointer_fixture::retire()
         } else {
             split_focus_fixture::retire()
-        }) && PARENT_NOTIFICATIONS.with(Cell::get) == 0;
+        }) && constraints_retired && PARENT_NOTIFICATIONS.with(Cell::get) == 0;
         PHASE.with(|state| {
             if let Phase::Primary(mut phase) = state.get()
                 && phase.attached
@@ -405,6 +420,9 @@ fn initial_progress(members: &DeckMembers, ids: [(TabId, i32); 2]) -> Option<Pro
         return None;
     }
     layout.set_flex_for_view(Some(&mut view), 0);
+    if constraints_enabled() {
+        split_deck_constraints::install(deck, first, &gutter, second, [ids[0].1, ids[1].1])?;
+    }
     Some(Progress {
         pair,
         identities: ids,
@@ -468,7 +486,38 @@ fn apply_projection(state: &Progress, members: &DeckMembers, gate: Gate) -> Opti
             leading.set_visible(1);
             gutter.set_visible(1);
             trailing.set_visible(1);
-            deck.layout();
+            if constraints_enabled() {
+                if state.next == 0 {
+                    deck.layout();
+                    let preferences = [
+                        leading.preferred_size().width,
+                        trailing.preferred_size().width,
+                    ];
+                    let widths = [
+                        leading.bounds().width,
+                        gutter.bounds().width,
+                        trailing.bounds().width,
+                    ];
+                    eprintln!("Split constraint calibration: preferences={preferences:?} Box rect widths={widths:?}");
+                    if preferences != [1000, 748] || widths != [622, 8, 370] {
+                        return None;
+                    }
+                    split_deck_constraints::use_exact();
+                }
+                // Force observable same-size native child layout notifications.
+                // Change no geometry directly; the stock BoxLayout sets every bound.
+                split_deck_constraints::start_witness();
+                leading.invalidate_layout();
+                trailing.invalidate_layout();
+                deck.invalidate_layout();
+                deck.layout();
+                if !split_deck_constraints::has_two_exact_samples() {
+                    eprintln!("Split constraint experiment: missing or wrong owned layout notifications.");
+                    return None;
+                }
+            } else {
+                deck.layout();
+            }
             let (a, gap_rect, b) = (leading.bounds(), gutter.bounds(), trailing.bounds());
             eprintln!(
                 "Split fixture: paired native rects A={:?} gap={:?} B={:?}, drawn={}/{}/{}.",

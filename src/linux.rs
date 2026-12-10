@@ -52,6 +52,8 @@ mod site_receipt;
 #[cfg(test)]
 mod split_focus_fixture;
 #[cfg(test)]
+mod split_deck_constraints;
+#[cfg(test)]
 pub(super) mod split_geometry_fixture;
 #[cfg(test)]
 mod split_pointer_fixture;
@@ -337,14 +339,17 @@ wrap_browser_view_delegate! {
     }
 
     impl ViewDelegate {
-        fn on_layout_changed(&self, view: Option<&mut View>, _new_bounds: Option<&Rect>) {
+        fn on_layout_changed(&self, view: Option<&mut View>, new_bounds: Option<&Rect>) {
+            if let (Some(view), Some(bounds)) = (view.as_deref(), new_bounds) {
+                split_deck_constraints::observed(view, bounds);
+            }
             if let (Some(tabs), Some(view)) = (self.tabs.upgrade(), view) {
                 tabs.toolbar_content_layout(view);
             }
         }
 
-        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            split_geometry_fixture::page_preferred_size().unwrap_or_default()
+        fn preferred_size(&self, view: Option<&mut View>) -> Size {
+            split_geometry_fixture::page_preferred_size(view.as_deref()).unwrap_or_default()
         }
 
         fn on_parent_view_changed(&self, _view: Option<&mut View>, _added: i32, _parent: Option<&mut View>) {

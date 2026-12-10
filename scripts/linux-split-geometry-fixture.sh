@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Isolated test binary with fixed synthetic views; no product split mode.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && "$3" == pointer ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
+[[ ( $# == 2 || ( $# == 3 && ( "$3" == pointer || "$3" == exact-deck ) ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "$DISPLAY" ]]
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
@@ -70,6 +70,7 @@ port="$(cat "$scratch/fixture.port")"
 mode_env=()
 case "${3:-}" in
   pointer) mode_env=(SYMUL_TEST_SPLIT_POINTER=1) ;;
+  exact-deck) mode_env=(SYMUL_TEST_SPLIT_DECK_CONSTRAINTS=1) ;;
   "") ;;
   *) exit 2 ;;
 esac
@@ -239,4 +240,10 @@ wait "$browser_pid"
 browser_pid=''
 [[ "$(grep -xcF 'Symul native split geometry verified after normal close.' "$scratch/browser.log")" == 1 ]]
 count_fixture_requests
-echo 'Dedicated Ubuntu CEF split geometry verified widths, no remounts or extra requests, and normal exit.'
+if [[ "${3:-}" == exact-deck ]]; then
+  grep -Fx 'Split constraint calibration: preferences=[1000, 748] Box rect widths=[622, 8, 370]' "$scratch/browser.log"
+  grep -E '^Split constraint experiment: wrong paired layouts=false, both visible below gate=[0-9]+; diagnostic only, no atomic runtime suspension claim\.$' "$scratch/browser.log"
+  echo 'Single-writer diagnostic completed; not product split or resize ownership acceptance.'
+else
+  echo 'Dedicated Ubuntu CEF split geometry verified widths, no remounts or extra requests, and normal exit.'
+fi
