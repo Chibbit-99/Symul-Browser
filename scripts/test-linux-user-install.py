@@ -80,7 +80,7 @@ def browser_window(exe, env):
     return None
 
 
-def transitions(root, first, candidate, env):
+def transitions(root, first, candidate, env, navigate):
     launcher = [str(root / "symul-launcher"), "--installed"]
     selection = root / "installed-selection"
     before = selection.read_text()
@@ -95,7 +95,8 @@ def transitions(root, first, candidate, env):
             _, window = wait_for(lambda: browser_window(root / "versions" / build / "symul", env),
                                  "trial or recovery window")
             wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
-            run(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers", "ctrl+shift+w"], env)
+            navigate(window, "/" + command[0])
+            run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
             assert proc.wait(timeout=30) == 0, f"{command} failed"
         finally:
             if proc.poll() is None:
@@ -175,7 +176,7 @@ def main():
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
-            if self.path in ("/initial", "/reopen"):
+            if self.path in ("/initial", "/reopen", "/trial", "/rollback"):
                 requests.put((self.path, self.headers.get("Cookie")))
                 self.send_response(200)
                 self.send_header("Content-Type", "text/html")
@@ -185,7 +186,7 @@ def main():
                 self.wfile.write(b"<title>Installed Symul loopback fixture</title>"
                                  b"<script>fetch('/rendered' + location.pathname)</script>"
                                  b"<p>Installed Symul</p>")
-            elif self.path in ("/rendered/initial", "/rendered/reopen"):
+            elif self.path in ("/rendered/initial", "/rendered/reopen", "/rendered/trial", "/rendered/rollback"):
                 requests.put((self.path, self.headers.get("Cookie")))
                 self.send_response(204)
                 self.end_headers()
@@ -207,6 +208,16 @@ def main():
         desktop = base / "data/applications" / (BROWSER_CLASS + ".desktop")
         root = base / "data/symul"
         app = root / "versions" / args.commit / "symul"
+        def navigate(window, path):
+            run(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers", "ctrl+l"], env)
+            run(["xdotool", "type", f"http://127.0.0.1:{server.server_port}{path}"], env)
+            run(["xdotool", "key", "Return"], env)
+            actual, cookie = requests.get(timeout=25)
+            assert actual == path
+            rendered, _ = requests.get(timeout=20)
+            assert rendered == "/rendered" + path, rendered
+            return cookie
+
         try:
             for path in ("/initial", "/reopen"):
                 with (base / "desktop.log").open("a") as log:
@@ -220,15 +231,9 @@ def main():
                 assert int(process_field(pid, "Uid").split()[0]) == os.getuid()
                 actual_class = run(["xprop", "-id", window, "WM_CLASS"], env)
                 assert BROWSER_CLASS in actual_class, actual_class
-                run(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers", "ctrl+l"], env)
-                run(["xdotool", "type", f"http://127.0.0.1:{server.server_port}{path}"], env)
-                run(["xdotool", "key", "Return"], env)
-                actual, cookie = requests.get(timeout=25)
-                assert actual == path
+                cookie = navigate(window, path)
                 if path == "/reopen":
                     assert cookie == "symul_installed=retained", cookie
-                rendered, _ = requests.get(timeout=20)
-                assert rendered == "/rendered" + path, rendered
                 filters = int(process_field(pid, "Seccomp_filters"))
 
                 def restricted_descendant():
@@ -248,7 +253,7 @@ def main():
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
             if args.candidate_assets:
                 install(args.candidate_assets.resolve(), args.candidate_commit, env)
-                transitions(root, args.commit, args.candidate_commit, env)
+                transitions(root, args.commit, args.candidate_commit, env, navigate)
             print(run([installer, "uninstall"], env))
             assert not app.exists() and not desktop.exists()
             assert any((root / "profiles").glob("profile-*/Default"))
