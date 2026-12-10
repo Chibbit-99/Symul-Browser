@@ -40,6 +40,13 @@ def stat(pid):
     return (fields[0], int(fields[1]), int(fields[2]), int(fields[3]), int(fields[19]))
 
 
+def owned_comm(pid):
+    data = small_file(PROC / str(pid) / "stat", 8192)
+    first, end = data.find(b" ("), data.rfind(b") ")
+    verify(first >= 1 and end > first and int(data[:first]) == pid, "bad-owned-comm-record")
+    return data[first + 2:end]
+
+
 def census():
     out = {}
     with os.scandir(PROC) as entries:
@@ -157,7 +164,15 @@ class Census:
 
     def kind(self, pid):
         raw = small_file(PROC / str(pid) / "cmdline", 32768)
-        return classify(raw, self.binary, pid == self.root)
+        shape, role = classify(raw, self.binary, pid == self.root)
+        if owned_comm(pid) == b"SymulPssRender":
+            if pid != self.root and role in ("zygote", "renderer"):
+                return f"{shape}-comm-mark", "renderer"
+            return "unexpected-renderer-comm", None
+        if role == "renderer":
+            return "renderer-title-without-comm", None
+        # Don't infer a role or drop an owned member from its inherited title.
+        return shape, "zygote-title" if role == "zygote" else role
 
     def require_executable(self, pid, role):
         try:
@@ -195,7 +210,13 @@ class Census:
                     verify(identity(stat(pid)) == members[pid], "member-changed-before-smaps")
                     try:
                         raw = small_file(PROC / str(pid) / "smaps_rollup", 16384)
-                    except (PermissionError, FileNotFoundError, ProcessLookupError, OSError):
+                    except PermissionError:
+                        verify(identity(stat(pid)) == members[pid] and self.kind(pid) == commands[pid],
+                               "member-changed-during-smaps-denial")
+                        raise Unavailable(f"smaps-permission-denied-{roles[pid]}") from None
+                    except (FileNotFoundError, ProcessLookupError):
+                        raise Unavailable("smaps-member-disappeared") from None
+                    except OSError:
                         raise Unavailable(f"smaps-unreadable-{roles[pid]}") from None
                     matched = re.findall(rb"(?m)^Pss:\s+([0-9]+) kB\s*$", raw)
                     verify(len(matched) == 1 and int(matched[0]) > 0, "invalid-owned-pss-record")

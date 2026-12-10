@@ -694,6 +694,8 @@ def main(argv):
                     if html_mode:
                         env["SYMUL_TEST_PALETTE_MODE"] = argv[3][2:]
                         env["SYMUL_TEST_HTML_THEME"] = argv[4]
+                    if pss_census is not None:
+                        env["SYMUL_TEST_PSS_ROLE_WITNESS"] = "1"
                     with log.open("wb") as output:
                         measure = pss_census(binary) if pss_census else None
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,

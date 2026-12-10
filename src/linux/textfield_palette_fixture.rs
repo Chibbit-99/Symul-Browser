@@ -677,11 +677,60 @@ wrap_resource_request_handler! {
     }
 }
 
+wrap_app! {
+    struct PssRoleApp {}
+    impl App {
+        fn render_process_handler(&self) -> Option<RenderProcessHandler> {
+            Some(PssRendererRole::new())
+        }
+    }
+}
+
+wrap_render_process_handler! {
+    struct PssRendererRole {}
+    impl RenderProcessHandler {
+        fn on_web_kit_initialized(&self) {
+            if currently_on(ThreadId::RENDERER) != 0 {
+                mark_pss_renderer_group_leader();
+            }
+        }
+    }
+}
+
+fn mark_pss_renderer_group_leader() {
+    use std::ffi::{c_int, c_ulong};
+
+    unsafe extern "C" {
+        fn getpid() -> c_int;
+        fn gettid() -> c_int;
+        fn prctl(option: c_int, ...) -> c_int;
+    }
+
+    const PR_SET_NAME: c_int = 15;
+    // SAFETY: The fixed NUL-terminated name is shorter than Linux's 16-byte
+    // buffer. PR_SET_NAME only changes this task's comm; no flags or access
+    // controls change. A missing marker makes the measurement unavailable.
+    unsafe {
+        if gettid() == getpid() {
+            let _ = prctl(
+                PR_SET_NAME,
+                c"SymulPssRender".as_ptr(),
+                0 as c_ulong,
+                0 as c_ulong,
+                0 as c_ulong,
+            );
+        }
+    }
+}
+
 pub(crate) fn run() -> u8 {
     let _ = api_hash(sys::CEF_API_VERSION_LAST, 0);
     let args = args::Args::new();
     let main = args.as_main_args();
-    match execute_process(Some(main), None, ptr::null_mut()) {
+    let mut role_witness = (env::var_os("SYMUL_TEST_PSS_ROLE_WITNESS").as_deref()
+        == Some(std::ffi::OsStr::new("1")))
+    .then(PssRoleApp::new);
+    match execute_process(Some(main), role_witness.as_mut(), ptr::null_mut()) {
         code if code >= 0 => return u8::try_from(code).unwrap_or(1),
         -1 => {}
         _ => return 1,
