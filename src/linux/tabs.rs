@@ -1263,6 +1263,20 @@ impl Tabs {
         }
     }
 
+    pub(super) fn revoke_shelf_scope_move(&self, window: &Window) {
+        if self.destroyed.get()
+            || !self
+                .window_owner
+                .get()
+                .is_some_and(|owner| owner.is_normal() && owner.owns(window))
+        {
+            return;
+        }
+        if let Some(shelf) = self.shelf() {
+            shelf.revoke_scope_move(window);
+        }
+    }
+
     fn can_open_tab(&self) -> bool {
         !self.destroyed.get()
             && self.views.borrow().len() < MAX_TABS

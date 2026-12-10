@@ -71,6 +71,9 @@ const MOVE_LATER: i32 = 230;
 const CHOICE_HEADER: i32 = 231;
 const STATUS_TEXT: i32 = 232;
 const UNDO_REMOVE: i32 = 233;
+const MOVE_SCOPE: i32 = 234;
+const MOVE_SCOPE_MIN_WIDTH: i32 = 456;
+const MOVE_SCOPE_WIDTH: i32 = 128;
 const MOVE_WIDTH: i32 = 27;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
@@ -148,6 +151,7 @@ impl Status {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
 struct LinkRecord {
     id: BookmarkId,
     order: u32,
@@ -191,12 +195,47 @@ impl NameEdit {
     }
 }
 
+#[derive(Clone, Eq, PartialEq)]
+struct ScopeMove {
+    source: Scope,
+    destination: Option<FolderId>,
+    destination_name: String,
+    selected: BookmarkId,
+    records: Vec<LinkRecord>,
+    next_order: u32,
+    restores: u64,
+}
+
+impl ScopeMove {
+    fn capture(owner: &WindowKey, links: &SessionLinks) -> Option<Self> {
+        let folder = links.folder.as_ref()?;
+        let destination = match links.parent {
+            None => Some(SESSION_FOLDER),
+            Some(SESSION_FOLDER) => None,
+            Some(_) => return None,
+        };
+        links.next_order.checked_add(1)?;
+        (links.restores != u64::MAX).then_some(())?;
+        let selected = links.scoped().get(links.selected)?.id;
+        Some(Self {
+            source: Scope::new(owner, links.parent),
+            destination,
+            destination_name: destination.map_or_else(|| "Unfiled".to_owned(), |_| folder.clone()),
+            selected,
+            records: links.records.clone(),
+            next_order: links.next_order,
+            restores: links.restores,
+        })
+    }
+}
+
 #[derive(Default)]
 struct SessionLinks {
     records: Vec<LinkRecord>,
     folder: Option<String>,
     parent: Option<FolderId>,
     next_order: u32,
+    restores: u64,
     selected: usize,
     status: Status,
 }
@@ -408,6 +447,55 @@ impl SessionLinks {
         Some(removed)
     }
 
+    fn move_selected(&mut self, owner: &WindowKey, plan: &ScopeMove) -> bool {
+        if ScopeMove::capture(owner, self).as_ref() != Some(plan) || self.parent == plan.destination
+        {
+            return false;
+        }
+        let Some(order) = self.next_order.checked_add(1) else {
+            return false;
+        };
+        let Some(index) = self.records.iter().position(|row| row.id == plan.selected) else {
+            return false;
+        };
+        let mut entries: Vec<_> = self
+            .records
+            .iter()
+            .enumerate()
+            .map(|(i, row)| Entry {
+                id: EntryId::Bookmark(row.id),
+                parent: if i == index { plan.destination } else { row.parent },
+                order: if i == index { order } else { row.order },
+            })
+            .collect();
+        entries.push(Entry {
+            id: EntryId::Folder(SESSION_FOLDER),
+            parent: None,
+            order: 0,
+        });
+        let Ok(tree) = BookmarkTree::project(&entries) else {
+            return false;
+        };
+        let Some(children) = tree.children(plan.destination) else {
+            return false;
+        };
+        let Some(selected) = children
+            .filter(|row| matches!(row.id, EntryId::Bookmark(_)))
+            .position(|row| row.id == EntryId::Bookmark(plan.selected))
+        else {
+            return false;
+        };
+        // All checks precede the single existing-record update. No new ID or
+        // URL is issued and sibling order keys are left exactly as they were.
+        self.records[index].parent = plan.destination;
+        self.records[index].order = order;
+        self.next_order = order;
+        self.parent = plan.destination;
+        self.selected = selected;
+        self.status = Status::LinkMoved;
+        true
+    }
+
     fn can_restore(&self, record: &LinkRecord) -> bool {
         self.status == Status::Removed
             && record.parent == self.parent
@@ -430,6 +518,7 @@ impl SessionLinks {
             .filter(|row| row.order < record.order)
             .count();
         self.records.push(record);
+        self.restores = self.restores.saturating_add(1);
         self.selected = selected;
         self.status = Status::Restored;
         true
@@ -823,6 +912,7 @@ struct Driver {
     name_edit: RefCell<Option<NameEdit>>,
     name_revision: Cell<u64>,
     pending_name: PendingChoice,
+    scope_move: ScopeMoveUi,
     review_visible: Cell<bool>,
     review_busy: Cell<bool>,
     review_epoch: Cell<u64>,
@@ -838,6 +928,23 @@ impl Drop for Driver {
     fn drop(&mut self) {
         retire_undo_owner(self.undo_owner.take());
     }
+}
+
+#[derive(Default)]
+struct ScopeMoveUi {
+    mount: RefCell<Option<ScopeMoveMount>>,
+    retired: RefCell<Option<LabelButton>>,
+    size: Cell<Option<(i32, i32)>>,
+    epoch: Cell<u64>,
+    syncing: Cell<bool>,
+}
+
+struct ScopeMoveMount {
+    plan: Rc<ScopeMove>,
+    review: bool,
+    control: LabelButton,
+    page: View,
+    browser: i32,
 }
 
 #[derive(Clone, Copy)]
@@ -910,6 +1017,7 @@ impl LinkShelf {
             name_edit: RefCell::new(None),
             name_revision: Cell::new(0),
             pending_name: PendingChoice::default(),
+            scope_move: ScopeMoveUi::default(),
             review_visible: Cell::new(false),
             review_busy: Cell::new(false),
             review_epoch: Cell::new(0),
@@ -920,7 +1028,8 @@ impl LinkShelf {
             capture_site: Box::new(capture_site),
             restore_menu_focus: Box::new(restore_menu_focus),
         });
-        let panel = panel_create(None)?;
+        let mut layout_delegate = ScopeMoveLayout::new(driver.weak_self.clone());
+        let panel = panel_create(Some(&mut layout_delegate))?;
         panel.set_id(PANEL);
         panel.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 0,
@@ -1196,9 +1305,26 @@ impl LinkShelf {
         }
     }
 
+    pub(super) fn revoke_scope_move(&self, window: &Window) {
+        if self.is_open()
+            && attached_to(&View::from(&self.panel), window)
+            && self.driver.scope_move.mount.borrow().is_some()
+        {
+            retire_scope_move(&self.driver);
+            refresh_scope_move(window, &self.driver, None);
+        }
+    }
+
     pub(super) fn close(&self, window: &Window, restore_focus: bool) -> bool {
         // The shell passes restore_focus=true for its Escape accelerator;
         // programmatic dismissals must still hide and discard in one call.
+        if restore_focus && self.is_open() && in_scope_move_review(&self.driver) {
+            self.revoke_scope_move(window);
+            if let Some(input) = field(window) {
+                input.request_focus();
+            }
+            return true;
+        }
         if restore_focus && self.is_open() && self.driver.name_edit.borrow().is_some() {
             finish_name_edit(window, &self.driver, Status::Ready);
             return true;
@@ -1311,6 +1437,8 @@ fn clear_review(window: &Window, driver: &Driver) {
 }
 
 fn hide(window: &Window, driver: &Driver, restore_focus: bool) -> bool {
+    retire_scope_move(driver);
+    remove_retired_scope_move(window, driver);
     discard_undo(window, driver);
     retire_open(window, driver);
     window.remove_accelerator(CLOSE_SHELF);
@@ -1340,6 +1468,10 @@ fn set_enabled(window: &Window, id: i32, enabled: bool) {
 }
 
 fn render(window: &Window, driver: &Driver) {
+    // Every existing shelf mutation that reprojects selection revokes the
+    // old receipt, even if a later Undo recreates the same row values.
+    retire_scope_move(driver);
+    remove_retired_scope_move(window, driver);
     if driver.choice.borrow().is_some() {
         render_choice(window, driver);
         return;
@@ -1449,6 +1581,7 @@ fn render(window: &Window, driver: &Driver) {
             control.set_enabled(i32::from(enabled));
         }
     }
+    refresh_scope_move(window, driver, None);
 }
 
 fn choice_panel(window: &Window) -> Option<Panel> {
@@ -2231,6 +2364,279 @@ fn open_is_current(
         return false;
     }
     owns_open_mount(driver, target) && selected_open(driver).as_ref() == Some(target.as_ref())
+}
+
+fn in_scope_move_review(driver: &Driver) -> bool {
+    driver
+        .scope_move
+        .mount
+        .borrow()
+        .as_ref()
+        .is_some_and(|mount| mount.review)
+}
+
+fn retire_scope_move(driver: &Driver) {
+    let state = &driver.scope_move;
+    state.epoch.set(state.epoch.get().saturating_add(1));
+    let old = state.mount.borrow_mut().take();
+    if let Some(old) = old {
+        state.retired.replace(Some(old.control));
+    }
+}
+
+fn remove_retired_scope_move(window: &Window, driver: &Driver) {
+    let retired = driver.scope_move.retired.borrow_mut().take();
+    let Some(retired) = retired else { return };
+    retired.set_enabled(0);
+    retired.set_visible(0);
+    if let Some(actions) = window
+        .view_for_id(LINK_ACTIONS)
+        .and_then(|view| view.as_panel())
+        && attached_to(&View::from(&retired), window)
+    {
+        actions.remove_child_view(Some(&mut View::from(&retired)));
+    }
+}
+
+fn scope_move_size(window: &Window) -> (i32, i32) {
+    let bounds = window.client_area_bounds_in_screen();
+    (bounds.width, bounds.height)
+}
+
+fn refresh_scope_move(window: &Window, driver: &Driver, review: Option<ScopeMove>) {
+    let state = &driver.scope_move;
+    if state.syncing.replace(true) {
+        return;
+    }
+    remove_retired_scope_move(window, driver);
+    let size = scope_move_size(window);
+    state.size.set(Some(size));
+    let mounted = mount_scope_move(window, driver, review.as_ref(), size);
+    let status = if mounted && let Some(plan) = review.as_ref() {
+        format!("Move to {}", plan.destination_name)
+    } else {
+        driver.links.borrow().status.label().to_owned()
+    };
+    if visible_panel(window).is_some() && links_mode(driver) {
+        set_label(window, STATUS_TEXT, &status);
+    }
+    if mounted && window.is_valid() != 0 && window.is_closed() == 0 {
+        window.layout();
+    }
+    state.syncing.set(false);
+}
+
+fn mount_scope_move(
+    window: &Window,
+    driver: &Driver,
+    review: Option<&ScopeMove>,
+    size: (i32, i32),
+) -> bool {
+    let try_mount = || -> Option<()> {
+        let state = &driver.scope_move;
+        let epoch = state.epoch.get();
+        if size.0 < MOVE_SCOPE_MIN_WIDTH
+            || epoch == u64::MAX
+            || state.mount.borrow().is_some()
+            || !links_mode(driver)
+            || window.is_closed() != 0
+        {
+            return None;
+        }
+        visible_panel(window)?;
+        let plan = {
+            let links = driver.links.try_borrow().ok()?;
+            ScopeMove::capture(&driver.window_key, &links)?
+        };
+        if review.is_some_and(|old| *old != plan) {
+            return None;
+        }
+        let (page, browser) = current_choice_page(window)?;
+        let actions = window.view_for_id(LINK_ACTIONS)?.as_panel()?;
+        let plan = Rc::new(plan);
+        let mut delegate = ScopeMoveButton::new(driver.weak_self.clone(), Rc::clone(&plan));
+        let caption = CefString::from(if review.is_some() {
+            "Apply move"
+        } else {
+            "Move link"
+        });
+        let control = label_button_create(Some(&mut delegate), Some(&caption))?;
+        control.set_id(MOVE_SCOPE);
+        control.set_accessible_name(Some(&caption));
+        control.set_tooltip_text(Some(&CefString::from(
+            format!("Move the selected session link to {}", plan.destination_name).as_str(),
+        )));
+        control.set_focusable(1);
+        driver.appearance.apply_tab(&control, false);
+        if state.epoch.get() != epoch || scope_move_size(window) != size || !links_mode(driver) {
+            return None;
+        }
+        state.mount.replace(Some(ScopeMoveMount {
+            plan,
+            review: review.is_some(),
+            control: control.clone(),
+            page,
+            browser,
+        }));
+        actions.add_child_view(Some(&mut View::from(&control)));
+        (state.epoch.get() == epoch).then_some(())
+    };
+    try_mount().is_some()
+}
+
+fn exact_scope_move(
+    window: &Window,
+    driver: &Driver,
+    source: &View,
+    plan: &Rc<ScopeMove>,
+) -> Option<bool> {
+    if currently_on(ThreadId::UI) == 0
+        || !links_mode(driver)
+        || window.is_active() == 0
+        || window.is_closed() != 0
+        || source.id() != MOVE_SCOPE
+        || !name_source(window, source, LINK_ACTIONS, false)
+        || !contains(&window.client_area_bounds_in_screen(), &source.bounds_in_screen())
+    {
+        return None;
+    }
+    let size = scope_move_size(window);
+    if size.0 < MOVE_SCOPE_MIN_WIDTH || driver.scope_move.size.get() != Some(size) {
+        return None;
+    }
+    let (review, control, page, browser) = {
+        let mounted = driver.scope_move.mount.try_borrow().ok()?;
+        let mounted = mounted.as_ref()?;
+        Rc::ptr_eq(plan, &mounted.plan).then_some(())?;
+        (
+            mounted.review,
+            mounted.control.clone(),
+            mounted.page.clone(),
+            mounted.browser,
+        )
+    };
+    let (actual, actual_browser) = current_choice_page(window)?;
+    if browser != actual_browser
+        || actual.is_same(Some(&mut page.clone())) == 0
+        || control.is_same(Some(&mut source.clone())) == 0
+    {
+        return None;
+    }
+    let links = driver.links.try_borrow().ok()?;
+    let current = ScopeMove::capture(&driver.window_key, &links)?;
+    (current == **plan).then_some(review)
+}
+
+wrap_panel_delegate! {
+    struct ScopeMoveLayout {
+        driver: Weak<Driver>,
+    }
+
+    impl ViewDelegate {
+        fn on_layout_changed(&self, view: Option<&mut View>, _bounds: Option<&Rect>) {
+            let (Some(driver), Some(view)) = (self.driver.upgrade(), view) else { return };
+            let Some(window) = view.window() else { return };
+            if view.is_drawn() == 0 || view.id() != PANEL {
+                return;
+            }
+            let size = scope_move_size(&window);
+            if driver.scope_move.size.replace(Some(size)) == Some(size) {
+                return;
+            }
+            // Don't detach child views from the CEF layout callback itself.
+            retire_scope_move(&driver);
+            let mut task = ResizeScopeMove::new(
+                Rc::downgrade(&driver), window, driver.scope_move.epoch.get(),
+            );
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+
+    impl PanelDelegate {}
+}
+
+wrap_task! {
+    struct ResizeScopeMove {
+        driver: Weak<Driver>,
+        window: Window,
+        epoch: u64,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(driver) = self.driver.upgrade() else { return };
+            if driver.scope_move.epoch.get() == self.epoch && visible_panel(&self.window).is_some() {
+                refresh_scope_move(&self.window, &driver, None);
+                self.window.layout();
+            }
+        }
+    }
+}
+
+wrap_button_delegate! {
+    struct ScopeMoveButton {
+        driver: Weak<Driver>,
+        plan: Rc<ScopeMove>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: MOVE_SCOPE_WIDTH, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(driver), Some(button)) = (self.driver.upgrade(), button) else { return };
+            let Some(window) = button.window() else { return };
+            let source = View::from(&*button);
+            if exact_scope_move(&window, &driver, &source, &self.plan).is_none() {
+                return;
+            }
+            let mut task = CommitScopeMove::new(
+                Rc::downgrade(&driver), window, source, Rc::clone(&self.plan),
+            );
+            let _ = post_task(ThreadId::UI, Some(&mut task));
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitScopeMove {
+        driver: Weak<Driver>,
+        window: Window,
+        source: View,
+        plan: Rc<ScopeMove>,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            let Some(driver) = self.driver.upgrade() else { return };
+            if exact_scope_move(&self.window, &driver, &self.source, &self.plan).is_none() {
+                return;
+            }
+            // The draft's existing key guard rejects repeat; do not focus
+            // Confirm, Open, a pager, or a control that changes folder.
+            if let Some(field) = field(&self.window) {
+                field.request_focus();
+            }
+            let Some(review) = exact_scope_move(&self.window, &driver, &self.source, &self.plan)
+            else { return };
+            if review {
+                let changed = driver
+                    .links
+                    .borrow_mut()
+                    .move_selected(&driver.window_key, &self.plan);
+                if changed {
+                    render(&self.window, &driver);
+                }
+            } else {
+                retire_scope_move(&driver);
+                refresh_scope_move(&self.window, &driver, Some((*self.plan).clone()));
+            }
+            self.window.layout();
+        }
+    }
 }
 
 fn name_form(window: &Window) -> Option<Panel> {
@@ -3471,6 +3877,85 @@ mod tests {
         assert!(pending.offer(&replacement));
         assert!(!pending.consume(&first));
         assert!(pending.consume(&replacement));
+    }
+
+    #[test]
+    fn scope_move_preserves_identity_content_and_every_other_order_key() {
+        let owner = WindowKey::new();
+        let other = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.add("https://one.test/one"), Status::Added);
+        assert_eq!(links.add("https://two.test/two"), Status::Added);
+        assert!(ScopeMove::capture(&owner, &links).is_none());
+        assert_eq!(links.create_folder("Archive"), Status::FolderCreated);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.add("https://folder.test/reference"), Status::Added);
+        assert_eq!(links.add("https://move.test/exact?keep=part#exact"), Status::Added);
+        let moved_id = links.scoped()[links.selected].id;
+        links
+            .records
+            .iter_mut()
+            .find(|row| row.id == moved_id)
+            .unwrap()
+            .name = Some("Label".into());
+        let original = links
+            .records
+            .iter()
+            .find(|row| row.id == moved_id)
+            .unwrap()
+            .clone();
+        let untouched: Vec<_> = links
+            .records
+            .iter()
+            .filter(|row| row.id != moved_id)
+            .cloned()
+            .collect();
+        let plan = ScopeMove::capture(&owner, &links).unwrap();
+        let mut no_change = plan.clone();
+        no_change.destination = links.parent;
+        assert!(!links.move_selected(&owner, &no_change));
+        assert!(!links.move_selected(&other, &plan));
+        links.step(false);
+        assert!(!links.move_selected(&owner, &plan));
+        links.step(true);
+        assert_eq!(links.rename_folder("Updated"), Status::FolderRenamed);
+        assert!(!links.move_selected(&owner, &plan));
+        let plan = ScopeMove::capture(&owner, &links).unwrap();
+        // Even an Undo that returns the same selected record to the same
+        // parent and order retires its old move receipt.
+        let removed = links.remove().unwrap();
+        assert!(links.restore_removed(removed));
+        assert!(!links.move_selected(&owner, &plan));
+
+        let plan = ScopeMove::capture(&owner, &links).unwrap();
+        links.records[0].order = 2;
+        links.records[1].order = 1;
+        assert!(!links.move_selected(&owner, &plan));
+        links.records[0].order = 1;
+        links.records[1].order = 2;
+        let plan = ScopeMove::capture(&owner, &links).unwrap();
+        assert!(links.move_selected(&owner, &plan));
+        assert_eq!(links.parent, None);
+        assert_eq!(links.selected, 2);
+        let selected = links.scoped()[links.selected].clone();
+        assert_eq!(selected.id, original.id);
+        assert_eq!(selected.address, original.address);
+        assert_eq!(selected.name, original.name);
+        assert!(
+            links
+                .records
+                .iter()
+                .filter(|row| row.id != moved_id)
+                .eq(untouched.iter())
+        );
+        assert!(!links.move_selected(&owner, &plan));
+        let back = ScopeMove::capture(&owner, &links).unwrap();
+        assert!(links.move_selected(&owner, &back));
+        assert_eq!(links.parent, Some(SESSION_FOLDER));
+        assert_eq!(links.scoped()[links.selected].id, moved_id);
+
+        links.next_order = u32::MAX;
+        assert!(ScopeMove::capture(&owner, &links).is_none());
     }
 
     #[test]

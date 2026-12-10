@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Native Session Links folder rename on a private Xvfb display.
+# Native Session Links folder rename and link move on a private Xvfb display.
 set -euo pipefail
 
 fail() { printf '%s\n' "$*" >&2; exit 1; }
@@ -13,7 +13,7 @@ deck_helper="$script_dir/linux-deck-paint.py"
 preview="$script_dir/run-linux-preview.sh"
 [[ -r "$wm_helper" && -r "$deck_helper" && -x "$preview" ]] ||
   fail 'The product fixture needs the existing private Xvfb, paint, and preview helpers.'
-for tool in python3 xdotool timeout openbox; do
+for tool in python3 xdotool timeout openbox tesseract; do
   command -v "$tool" >/dev/null || fail "Missing fixture dependency: $tool."
 done
 openbox_bin=$(type -P openbox)
@@ -49,6 +49,7 @@ cleanup() {
   if (( status != 0 )); then
     printf 'Folder rename fixture stopped: stage=%s\n' "$phase" >&2
     [[ ! -r "$scratch/requests" ]] || cat "$scratch/requests" >&2
+    [[ ! -r "$scratch/move-paint.log" ]] || cat "$scratch/move-paint.log" >&2
   fi
   rm -rf -- "$scratch"
   exit "$status"
@@ -129,7 +130,8 @@ import sys
 from threading import Lock
 
 directory = Path(sys.argv[1])
-pages = {"/source": "Source", "/saved": "Saved", "/second": "Second"}
+pages = {"/source": "Source", "/saved": "Saved", "/second": "Second",
+         "/move-target?proof=exact": "Moved Wrong Fragment"}
 lock = Lock()
 seen = []
 
@@ -159,6 +161,11 @@ class Fixture(BaseHTTPRequestHandler):
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <style>html{background:#1d7358}</style>
 <title>Rename fixture TITLE</title>
+<script>
+if (location.pathname === "/move-target" && location.hash === "#chosen") {
+  document.title = "Rename fixture Moved Exact";
+}
+</script>
 """.replace("TITLE", role)
         content = html.encode("ascii")
         self.send_response(200)
@@ -363,12 +370,185 @@ foreground "$first" && open_links "$first" "$origin" &&
   wait_until 8 same_paint "$first" "$origin" 2 "$new_label" &&
   requests_are $'source\nsaved\nsecond' || fail 'The first window did not keep its renamed caption.'
 
+baseline=$'source\nsaved\nsecond'
+phase='prepare exact named link and an existing destination sibling using 320px controls'
+slot "$first" 44 "$origin" 3 && wait_until 8 edge "$first" "$((origin+146))" &&
+  fill "$first" "http://127.0.0.1:$port/peer-unused" && slot "$first" 280 "$origin" 1 &&
+  slot "$first" 132 "$origin" 4 && fill "$first" 'Inbox note' && slot "$first" 207 "$origin" 1 &&
+  slot "$first" 208 "$origin" 0 && wait_until 8 edge "$first" "$((origin+118))" &&
+  slot "$first" 140 "$origin" 3 && wait_until 8 edge "$first" "$((origin+146))" &&
+  slot "$first" 132 "$origin" 4 && fill "$first" 'Reference' && slot "$first" 207 "$origin" 1 &&
+  fill "$first" "http://127.0.0.1:$port/move-target?proof=exact#chosen" && slot "$first" 280 "$origin" 1 &&
+  slot "$first" 132 "$origin" 4 && fill "$first" 'Transfer note' && slot "$first" 207 "$origin" 1 &&
+  requests_are "$baseline" || fail 'Could not prepare the exact compact link records.'
+
+wide_probe() {
+  local wid=$1 width=$2 mode=$3
+  shift 3
+  is_focused "$wid" && timeout -k 1s 6s python3 - "$script_dir" "$wid" "$width" "$origin" "$mode" "$@" \
+    2>"$scratch/move-paint.log" <<'WIDE'
+import ctypes as c
+from pathlib import Path
+import re
+import runpy
+import subprocess
+import sys
+
+here = Path(sys.argv[1])
+win, width, base = map(int, sys.argv[2:5])
+assert width in (455, 456) and base in (86, 87)
+mode = sys.argv[5]
+h = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))
+edge = runpy.run_path(str(here / "linux-deck-paint.py"))["viewport_top"]
+frame = h["NativeFrame"]()
+
+def words(rect):
+    x, y, w, height = rect
+    rows = frame.capture(win, width, x, y, w, height)
+    scale = 4
+    rgb = b"".join(
+        bytes(v for p in row for v in (((p >> 16)&255, (p >> 8)&255, p&255)*scale))*scale
+        for row in rows
+    )
+    out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
+                         input=f"P6\n{w*scale} {height*scale}\n255\n".encode("ascii")+rgb,
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, check=True, timeout=2)
+    parsed = [parts for line in out.stdout.decode().splitlines()
+              if len(parts := line.split("\t")) == 12 and parts[0] == "5" and parts[11].strip()]
+    observed = re.sub("[^a-z0-9]", "", "".join(part[11] for part in parsed).casefold())
+    boxes = [tuple(int(part[i]) for i in range(6, 10)) for part in parsed]
+    if not boxes:
+        return observed, None
+    l, t = min(v[0] for v in boxes), min(v[1] for v in boxes)
+    r, b = max(u+v for u, _, v, _ in boxes), max(v+h for _, v, _, h in boxes)
+    if not (0 < l < r < w*scale and 0 < t < b < height*scale):
+        return observed, None
+    return observed, (x+(l+r)//(2*scale), y+(t+b)//(2*scale))
+
+try:
+    assert frame.bounds(win) == (width, 620, 24), "wrong owned move fixture geometry"
+    green = 0x1d7358
+    assert edge(frame.capture(win, width, 4, 0, 8, 270),
+                frame.capture(win, width, width-12, 0, 8, 270), green) == base+146
+    for x in (4, width//2-4, width-12):
+        assert all(value == green for row in frame.capture(win, width, x, 608, 8, 8) for value in row)
+    if mode == "pointer":
+        ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+        pointer = frame.x.XQueryPointer
+        pointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid), *([c.POINTER(i)]*4), c.POINTER(u)]
+        pointer.restype = i
+        root, child, rx, ry, x, y, mask = wid(), wid(), i(), i(), i(), i(), u()
+        assert pointer(frame.display, win, *(c.byref(v) for v in (root, child, rx, ry, x, y, mask)))
+        assert (x.value, y.value, mask.value) == tuple(map(int, sys.argv[6:]))
+    elif mode == "cutoff":
+        assert width == 455
+        paint = frame.capture(win, width, 325, base+120, 109, 20)
+        assert len({v for row in paint for v in row}) == 1, "Move action is still painted at 455px"
+    else:
+        expected = sys.argv[6]
+        y = base+6
+        if mode == "action":
+            rect = (318, y+4*28, 126, 23)
+        elif mode == "status":
+            rect = (8, y+2*28, 250, 23)
+        elif mode == "heading":
+            rect = (8, y, 200, 23)
+        elif mode == "entry":
+            rect = (64, y+3*28, width-128, 23)
+        else:
+            raise SystemExit("unknown move witness")
+        actual, point = words(rect)
+        if actual != expected or point is None:
+            raise SystemExit(f"expected complete {mode} {expected!r}, saw {actual!r}")
+        if mode == "action":
+            print(*point)
+finally:
+    frame.close()
+WIDE
+}
+move_hit() {
+  local result
+  result=$(wide_probe "$first" 456 action "$1") &&
+    [[ "$result" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r move_x move_y <<<"$result"
+}
+wide_click() {
+  is_focused "$first" && xdo mousemove --window "$first" "$1" "$2" &&
+    is_focused "$first" && xdo click 1
+}
+review_move() {
+  wait_until 8 move_hit movelink && wide_click "$move_x" "$move_y" &&
+    wait_until 8 move_hit applymove && wait_until 8 wide_probe "$first" 456 status movetounfiled &&
+    wait_until 8 wide_probe "$first" 456 heading folderedlinks && requests_are "$baseline"
+}
+hold_move() {
+  held_x=$move_x held_y=$move_y
+  is_focused "$first" && xdo mousemove --window "$first" "$held_x" "$held_y" &&
+    wide_probe "$first" 456 pointer "$held_x" "$held_y" 0 && xdo mousedown 1 &&
+    wide_probe "$first" 456 pointer "$held_x" "$held_y" 256
+}
+release_move() {
+  is_focused "$first" && xdo mouseup 1 &&
+    wide_probe "$first" 456 pointer "$held_x" "$held_y" 0
+}
+phase='real wide review and Escape leave existing folder membership and no network'
+xdo windowsize "$first" 456 620 && review_move && press "$first" Escape &&
+  wait_until 8 move_hit movelink && wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  requests_are "$baseline" || fail 'Escape did not retire just the move review.'
+
+phase='held Apply is stale below 456px, after return, and after release'
+review_move && hold_move && xdo windowsize "$first" 455 620 &&
+  wait_until 8 wide_probe "$first" 455 cutoff &&
+  wide_probe "$first" 455 pointer "$held_x" "$held_y" 256 &&
+  xdo windowsize "$first" 456 620 && wait_until 8 move_hit movelink &&
+  wide_probe "$first" 456 pointer "$held_x" "$held_y" 256 && release_move &&
+  wait_until 8 move_hit movelink && wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  requests_are "$baseline" || fail 'The stale resize gesture moved a link or left the control armed.'
+
+phase='deactivation through the other owned window retires held Apply without mutation'
+review_move && hold_move && foreground "$second" && ! is_focused "$first" &&
+  visible_owned "$second" 'Rename fixture Second' &&
+  wait_until 8 edge "$second" "$((independent_origin+146))" &&
+  foreground "$first" && wait_until 8 move_hit movelink &&
+  wide_probe "$first" 456 pointer "$held_x" "$held_y" 256 && release_move &&
+  wait_until 8 move_hit movelink && wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  requests_are "$baseline" || fail 'The stale cross-window gesture moved or discarded a record.'
+
+phase='fresh Apply transfers the same named record after the previous destination sibling'
+review_move && wide_click "$move_x" "$move_y" &&
+  wait_until 8 wide_probe "$first" 456 heading sessionlinks &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" &&
+  wide_click 31 "$((origin+17+3*28))" &&
+  wait_until 8 wide_probe "$first" 456 entry 12inboxnote127001 &&
+  wide_click 428 "$((origin+17+3*28))" &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'Move changed the exact record, sibling order or network.'
+
+phase='the source folder retained only its untouched existing link'
+wide_click 344 "$((origin+17))" && wide_click 140 "$((origin+17+3*28))" &&
+  wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
+  wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  wide_click 344 "$((origin+17))" && wide_click 44 "$((origin+17+3*28))" &&
+  wait_until 8 wide_probe "$first" 456 entry 12inboxnote127001 &&
+  wide_click 428 "$((origin+17+3*28))" &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'The source retained a duplicate or lost the original sibling.'
+
+phase='only the original explicit Open fetches the exact moved query and fragment'
+wide_click 65 "$((origin+17+4*28))" &&
+  wait_until 8 visible_owned "$first" 'Rename fixture Moved Exact' &&
+  visible_owned "$second" 'Rename fixture Second' ||
+  fail 'The moved record no longer opened its exact URL.'
+baseline+=$'\nmove-target?proof=exact'
+requests_are "$baseline" || fail 'The stock Open route did not make exactly one target GET.'
+
 phase='normal close both windows'
 missing() { ! exists "$1"; }
 stopped() { ! kill -0 "$browser_pid" 2>/dev/null; }
 foreground "$second" && press "$second" alt+F4 && wait_until 8 missing "$second" &&
   owned_visible_count 1 && foreground "$first" && press "$first" alt+F4 &&
   wait_until 12 stopped && wait "$browser_pid" && missing "$first" &&
-  requests_are $'source\nsaved\nsecond' || fail 'The owned windows did not close normally.'
+  requests_are "$baseline" || fail 'The owned windows did not close normally.'
 browser_pid=''
-echo 'Native folder rename at 320 pixels preserved the exact saved link and stayed window-local.'
+echo 'Native folder rename at 320px and Session Link move at 456px preserved exact URLs and owner scope.'
