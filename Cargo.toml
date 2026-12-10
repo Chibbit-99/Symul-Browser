@@ -70,3 +70,10 @@ path = "src/linux_context_cancel_test.rs"
 harness = false
 test = false
 required-features = ["desktop"]
+
+[[test]]
+name = "linux-textfield-palette-fixture"
+path = "src/linux_textfield_palette_test.rs"
+harness = false
+test = false
+required-features = ["desktop"]
