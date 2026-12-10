@@ -1,0 +1,96 @@
+diff --git a/scripts/linux-session-folder-rename-fixture.sh b/scripts/linux-session-folder-rename-fixture.sh
+index c5a26f221e2c2ef9f07a5f8d02f368b39ab95a05..e9625102bbd5f1cca60dc48e8a5cc26998b81f47
+--- a/scripts/linux-session-folder-rename-fixture.sh
++++ b/scripts/linux-session-folder-rename-fixture.sh
+@@ -40,9 +40,60 @@
+   wait "$pid" 2>/dev/null || true
+ }
+ 
++close_probe_report() {
++  case "$phase" in
++    'normal close secondary:'*|'normal close primary:'*|'normal close process:'*) ;;
++    *) return 0 ;;
++  esac
++  printf 'CLOSE_AB failure phase=%s wait=%s\n' "$phase" "${close_wait_status:-not-waited}" >&2
++  # Read only bounded output from this synthetic child, report fixed classes
++  # and optional source basenames, never raw browser stderr, URLs, paths or text.
++  python3 - "$scratch/browser.log" >&2 <<'PY_CLOSE_AB'
++import re
++import sys
++
++try:
++    with open(sys.argv[1], "rb") as log:
++        log.seek(0, 2)
++        log.seek(max(0, log.tell() - 65536))
++        lines = log.read(65536).decode("utf-8", "replace").splitlines()[-80:]
++except OSError:
++    print("CLOSE_AB synthetic-stderr=unavailable")
++    raise SystemExit
++
++fatal = re.compile(r"\b(?:FATAL|CHECK)[: ]|\bCheck failed:", re.I)
++source = re.compile(r"\b([A-Za-z0-9_]{1,64}\.(?:cc|h|rs)):(\d{1,6})\b")
++heap = re.compile(
++    r"corrupted (?:double-linked list|size)|double free|invalid (?:pointer|size)|"
++    r"(?:malloc|free|realloc)\(\):", re.I
++)
++classes = []
++for line in lines:
++    if heap.search(line):
++        kind = "glibc-heap-diagnostic"
++    elif fatal.search(line):
++        kind = "native-fatal-or-check"
++    elif "panicked at" in line:
++        kind = "rust-panic"
++    elif "Aborted (core dumped)" in line:
++        kind = "abort-message"
++    else:
++        continue
++    loc = source.search(line)
++    tag = f"{kind} source={loc[1]}:{loc[2]}" if loc else kind
++    if tag not in classes:
++        classes.append(tag)
++for tag in classes[-6:]:
++    print(f"CLOSE_AB synthetic-stderr={tag}")
++if not classes:
++    print("CLOSE_AB synthetic-stderr=no-allowlisted-diagnostic")
++PY_CLOSE_AB
++}
++
+ cleanup() {
+   local status=$?
+   trap - EXIT
++  if (( status != 0 )); then close_probe_report || true; fi
+   stop_child "$browser_pid"
+   stop_child "$fixture_pid"
+   stop_child "$wm_pid"
+@@ -631,12 +682,26 @@
+ baseline+=$'\nmove-target?proof=exact'
+ requests_are "$baseline" || fail 'The stock Open route did not make exactly one target GET.'
+ 
+-phase='normal close both windows'
+ missing() { ! exists "$1"; }
+ stopped() { ! kill -0 "$browser_pid" 2>/dev/null; }
++phase='normal close secondary: exact owner, then one visible survivor'
+ foreground "$second" && press "$second" alt+F4 && wait_until 8 missing "$second" &&
+-  owned_visible_count 1 && foreground "$first" && press "$first" alt+F4 &&
+-  wait_until 12 stopped && wait "$browser_pid" && missing "$first" &&
+-  requests_are "$baseline" || fail 'The owned windows did not close normally.'
++  owned_visible_count 1 || fail 'The owned windows did not close normally.'
++printf 'CLOSE_AB second XID gone; one owned window remains\n'
++
++phase='normal close primary: exact owner and close delivered'
++foreground "$first" && press "$first" alt+F4 || fail 'The owned windows did not close normally.'
++printf 'CLOSE_AB primary close delivered to the owned XID\n'
++
++phase='normal close process: stopped, zero wait status, final XID gone, exact ledger'
++wait_until 12 stopped || fail 'The owned windows did not close normally.'
++if wait "$browser_pid"; then
++  close_wait_status=0
++else
++  close_wait_status=$?
++  fail 'The owned windows did not close normally.'
++fi
++missing "$first" && requests_are "$baseline" || fail 'The owned windows did not close normally.'
++printf 'CLOSE_AB process wait=0; primary XID gone; exact final ledger\n'
+ browser_pid=''
+ echo 'Native folder rename at 320px and Session Link move at 456px preserved exact URLs and owner scope.'

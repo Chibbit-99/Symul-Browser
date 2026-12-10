@@ -1,0 +1,78 @@
+name: One-time folder close comparison (not for merge)
+on:
+  push:
+    branches: [dot/diagnostic-folder-close-ab]
+    paths: [".github/workflows/diagnostic-folder-close-ab.yml"]
+permissions:
+  contents: read
+jobs:
+  comparison:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          path: diagnostic
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: a067ed60ed2d83c69c7f15d9082de414c610cdae
+          path: stock
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+          ref: b5d1e3892ba48dabbb9505856ba4b4ad98ea2b95
+          path: candidate
+      - name: Install the existing Foundation runtime prerequisites
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build and compare one exact stock and candidate window close
+        shell: bash
+        run: |
+          set -euo pipefail
+          export CEF_PATH="$RUNNER_TEMP/symul-cef"
+          delta="$GITHUB_WORKSPACE/diagnostic/.github/diagnostics/folder-close-ab.patch"
+          fixture=scripts/linux-session-folder-rename-fixture.sh
+          before=c5a26f221e2c2ef9f07a5f8d02f368b39ab95a05
+          after=e9625102bbd5f1cca60dc48e8a5cc26998b81f47
+          [[ "$(git -C stock rev-parse HEAD)" == "a067ed60ed2d83c69c7f15d9082de414c610cdae" ]]
+          [[ "$(git -C candidate rev-parse HEAD)" == "b5d1e3892ba48dabbb9505856ba4b4ad98ea2b95" ]]
+          [[ "$(git -C stock apply --numstat -- "$delta")" == $'69\t4\tscripts/linux-session-folder-rename-fixture.sh' ]]
+          cmp stock/Cargo.lock candidate/Cargo.lock
+          cargo +stable --version
+          rustc +stable --version
+          for lane in stock candidate; do
+            (
+              cd "$lane"
+              [[ "$(git hash-object -- "$fixture")" == "$before" ]]
+              git apply --check -- "$delta"
+              git apply -- "$delta"
+              [[ "$(git hash-object -- "$fixture")" == "$after" ]]
+              cargo +stable build --locked --bin symul --features desktop
+            )
+          done
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          [[ ${#libraries[@]} -eq 1 ]]
+          lib="$(realpath -e -- "${libraries[0]}")"
+          runtime="$(dirname -- "$lib")"
+          test -r "$runtime/resources.pak" && test -d "$runtime/locales"
+          read -r hash _ < <(sha256sum -- "$lib")
+          printf 'CLOSE_AB matched CEF SHA256=%s\n' "$hash"
+          result=0
+          for lane in stock candidate; do
+            read -r current _ < <(sha256sum -- "$lib")
+            [[ "$current" == "$hash" ]]
+            status=0
+            printf 'CLOSE_AB lane=%s\n' "$lane"
+            (
+              cd "$lane" &&
+              bash scripts/run-linux-preview.sh --check "$PWD/target/debug/symul" "$runtime" &&
+              xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp -dpi 96' bash "$PWD/$fixture" "$PWD/target/debug/symul" "$lib"
+            ) || status=$?
+            printf 'CLOSE_AB lane=%s fixture_exit=%s\n' "$lane" "$status"
+            (( status == 0 )) || result=1
+          done
+          exit "$result"
