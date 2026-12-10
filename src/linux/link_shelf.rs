@@ -464,7 +464,11 @@ impl SessionLinks {
             .enumerate()
             .map(|(i, row)| Entry {
                 id: EntryId::Bookmark(row.id),
-                parent: if i == index { plan.destination } else { row.parent },
+                parent: if i == index {
+                    plan.destination
+                } else {
+                    row.parent
+                },
                 order: if i == index { order } else { row.order },
             })
             .collect();
@@ -2464,7 +2468,11 @@ fn mount_scope_move(
         control.set_id(MOVE_SCOPE);
         control.set_accessible_name(Some(&caption));
         control.set_tooltip_text(Some(&CefString::from(
-            format!("Move the selected session link to {}", plan.destination_name).as_str(),
+            format!(
+                "Move the selected session link to {}",
+                plan.destination_name
+            )
+            .as_str(),
         )));
         control.set_focusable(1);
         driver.appearance.apply_tab(&control, false);
@@ -2496,7 +2504,10 @@ fn exact_scope_move(
         || window.is_closed() != 0
         || source.id() != MOVE_SCOPE
         || !name_source(window, source, LINK_ACTIONS, false)
-        || !contains(&window.client_area_bounds_in_screen(), &source.bounds_in_screen())
+        || !contains(
+            &window.client_area_bounds_in_screen(),
+            &source.bounds_in_screen(),
+        )
     {
         return None;
     }
@@ -3890,7 +3901,10 @@ mod tests {
         assert_eq!(links.create_folder("Archive"), Status::FolderCreated);
         assert!(links.choose_scope(true));
         assert_eq!(links.add("https://folder.test/reference"), Status::Added);
-        assert_eq!(links.add("https://move.test/exact?keep=part#exact"), Status::Added);
+        assert_eq!(
+            links.add("https://move.test/exact?keep=part#exact"),
+            Status::Added
+        );
         let moved_id = links.scoped()[links.selected].id;
         links
             .records
