@@ -245,9 +245,14 @@ class Probe:
         if value < minimum:
             self.failures.append(label)
 
-    def must_paint(self, side, bounds, colors, counts, label):
+    def must_paint(self, side, bounds, colors, counts, label, *, report_colors=False):
+        last = None
+
         def have():
+            nonlocal last
             image = self.raster(side, bounds)
+            if report_colors:
+                last = image
             if all(color_count(image, pv) >= n for pv, n in zip(colors, counts, strict=True)):
                 return image
             return None
@@ -255,7 +260,14 @@ class Probe:
         try:
             return self.wait(have)
         except RuntimeError as error:
-            raise RuntimeError(f"owned native raster lacked {label}") from error
+            detail = ""
+            if last is not None:
+                measured = Counter(pixel for row in last for pixel in row)
+                expected = " ".join(f"{pv:06x}:{measured[pv]}/{n}"
+                                    for pv, n in zip(colors, counts, strict=True))
+                leading = " ".join(f"{pv:06x}:{n}" for pv, n in measured.most_common(4))
+                detail = f"; last owned crop {bounds}, expected RGB observed/min {expected}, leading {leading}"
+            raise RuntimeError(f"owned native raster lacked {label}{detail}") from error
 
     def aim_editor(self, side):
         # Known fixture grid before first emitted bounds; validate exact
@@ -349,7 +361,7 @@ class Probe:
         if mode == "stock-html-control":
             x, y, w, h = self.control_row()
             self.must_paint("probe", (x+15, y+6, 230, h-12), (0x35363A,), (9000,),
-                            "inert matched-area control row")
+                            "inert matched-area control row", report_colors=True)
             self.resize_probe(440)
             sx, sy, sw, sh = self.control_row()
             require((sx, sy, sw, sh) == (x, y, w-80, h), "control did not resize consistently")

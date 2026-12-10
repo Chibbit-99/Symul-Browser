@@ -10,6 +10,7 @@ use url::form_urlencoded::byte_serialize;
 
 const ROW_ID: i32 = 8995;
 const ROW_HEIGHT: i32 = 60;
+const CONTROL_FILL: u32 = 0xff35363a;
 
 #[derive(Clone, Copy)]
 pub(super) struct Plan {
@@ -101,7 +102,7 @@ pub(super) fn spacer(state: &Rc<State>) -> Option<View> {
     let mut delegate = Spacer::new(Rc::downgrade(state));
     let panel = panel_create(Some(&mut delegate))?;
     panel.set_id(ROW_ID);
-    panel.set_background_color(0xff35363a);
+    panel.set_background_color(CONTROL_FILL);
     Some(View::from(&panel))
 }
 
@@ -192,6 +193,17 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
 wrap_panel_delegate! {
     struct Spacer { state: Weak<State> }
     impl ViewDelegate {
+        fn on_theme_changed(&self, view: Option<&mut View>) {
+            // CEF clears the pre-attachment background on this very View.
+            // Restore only the synthetic control, never the window/provider.
+            if self.state.upgrade().is_some_and(|state| state.html_plan.is_some_and(|plan| plan.control))
+                && let Some(panel) = view.and_then(|view| view.as_panel())
+                && panel.id() == ROW_ID
+            {
+                panel.set_background_color(CONTROL_FILL);
+            }
+        }
+
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
             Size { width: 400, height: ROW_HEIGHT }
         }
