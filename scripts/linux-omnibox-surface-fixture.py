@@ -136,11 +136,47 @@ class NativeFrame:
         return self.pixel(xid, 900, 164, 59)
 
     def editor_matte(self, xid, theme):
-        # Six measured exterior pixels from the rounded editor's left edge.
-        # The neighboring center stroke is observed independently by ring().
+        # Keep exact exterior anchors. On dark chrome, (166, 43) instead
+        # lies on the native antialiased stroke; prove the local geometry
+        # from the two exterior neighbors and the inward fill blend.
         anchors = ((164, 42), (165, 42), (166, 43),
                    (164, 44), (164, 75), (165, 75))
-        return all(self.pixel(xid, 900, x, y) == TOOLBAR[theme] for x, y in anchors)
+        toolbar = TOOLBAR[theme]
+        if theme == "light":
+            return all(self.pixel(xid, 900, x, y) == toolbar for x, y in anchors)
+
+        fringe = (166, 43)
+        exterior = tuple(point for point in anchors if point != fringe) + ((165, 43), (166, 42))
+        if any(self.pixel(xid, 900, x, y) != toolbar for x, y in exterior):
+            return False
+        native_border, native_fill = 0xC7C7C7, 0xFFFFFF
+        if self.ring(xid) != native_border or self.pixel(xid, 900, 620, 58) != native_fill:
+            return False
+
+        def is_native_blend(pixel, foreground):
+            if pixel in {toolbar, foreground, 0xF6F5F4, native_fill}:
+                return False
+
+            def channels(color):
+                return tuple((color >> shift) & 0xFF for shift in (16, 8, 0))
+
+            background = channels(toolbar)
+            ink, observed = channels(foreground), channels(pixel)
+            # Exact per-channel source-over at one common partial alpha.
+            # Cover high-precision and premultiplied 8-bit Skia rounding;
+            # none of these admits an arbitrary RGB distance tolerance.
+            for alpha in range(1, 255):
+                source = tuple(alpha * value for value in ink)
+                dest = tuple((255 - alpha) * value for value in background)
+                nearest = tuple((s + d + 127) // 255 for s, d in zip(source, dest))
+                premul = tuple((s + 127) // 255 + (d + 127) // 255 for s, d in zip(source, dest))
+                fast = tuple((s + 255) // 256 + (d + 255) // 256 for s, d in zip(source, dest))
+                if observed in (nearest, premul, fast):
+                    return True
+            return False
+
+        return (is_native_blend(self.pixel(xid, 900, *fringe), native_border)
+                and is_native_blend(self.pixel(xid, 900, 167, 44), native_fill))
 
     def compact_home_focus(self, xid, theme, focused):
         expected = COMPACT_DARK_FOCUS if focused and theme == "dark" else COMPACT_TOOLBAR[theme]

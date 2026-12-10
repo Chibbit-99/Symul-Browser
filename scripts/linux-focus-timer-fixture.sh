@@ -147,8 +147,9 @@ class Fixture(BaseHTTPRequestHandler):
 <body tabindex="0">
 <script>
 document.addEventListener("keydown", event => {
-  if (event.isTrusted && !event.ctrlKey && !event.altKey && event.key === "v")
-    document.title = "Primary Focus";
+  if (!event.isTrusted || event.ctrlKey || event.altKey) return;
+  if (event.key === "v") document.title = "Primary Focus";
+  if (event.key === "Enter" && event.repeat) document.title = "Primary Repeat";
 });
 </script>
 """.replace("ROLE", routes[route]).encode("ascii")
@@ -216,7 +217,7 @@ import sys
 
 surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
-if expected_width not in (320, 431, 432, 560) or not 0 < xid < 2**32:
+if expected_width not in (320, 431, 432, 560, 631, 632) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
 if surface not in ("solid-primary", "offline-start") or (
     surface == "offline-start" and expected_width != 432
@@ -459,7 +460,7 @@ try:
             elif edge != base+102:
                 raise SystemExit(f"stock Menu edge mismatch at exact width {expected_width}: {edge-base}")
             if mode == "entry":
-                if expected_width not in (432, 560):
+                if expected_width not in (432, 560, 631, 632):
                     raise SystemExit("timer entry test requires an eligible exact width")
                 print(*expect_label(298, edge-29, 110, 25, "focustimer"))
             elif mode == "no-entry":
@@ -478,26 +479,36 @@ try:
             else:
                 about_caption(pixels(8, edge-31, 304, 28))
         else:
-            if expected_width not in (432, 560) or edge != base+38:
+            if expected_width not in (432, 560, 631, 632) or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
             if mode in ("ready", "parked-ready"):
                 if mode == "parked-ready" and local_pointer() != (48, 420):
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
-            elif mode in ("short", "long", "focused-start", "focused-done", "short-focused"):
-                if expected_width != 560:
-                    raise SystemExit("preset label requires the exact wide test width")
-                if mode in ("short", "long"):
-                    left, label = (410, "5min") if mode == "short" else (480, "50min")
+            elif mode in ("short", "medium", "long", "focused-start", "focused-done",
+                          "short-focused", "medium-focused"):
+                if expected_width not in (560, 631, 632):
+                    raise SystemExit("preset label requires an exact wide test width")
+                has_medium = expected_width == 632
+                long_left = 550 if has_medium else 480
+                if mode in ("short", "medium", "long"):
+                    if mode == "medium" and not has_medium:
+                        raise SystemExit("15-minute label requires all preset slots")
+                    left, label = {"short": (410, "5min"), "medium": (480, "15min"),
+                                   "long": (long_left, "50min")}[mode]
                     print(*expect_label(left+2, top, 60, 28, label))
                 else:
                     if local_pointer() != (48, 420):
                         raise SystemExit("focus witness requires a parked pointer in the owned page")
-                    slots = (("start", 202, 65), ("done", 339, 65),
-                             ("5min", 410, 64), ("50min", 480, 64))
+                    slots = [("start", 202, 65), ("done", 339, 65), ("5min", 410, 64)]
+                    if has_medium:
+                        slots.append(("15min", 480, 64))
+                    slots.append(("50min", long_left, 64))
                     wanted = {"focused-start": "start", "focused-done": "done",
-                              "short-focused": "5min"}[mode]
+                              "short-focused": "5min", "medium-focused": "15min"}[mode]
+                    if not any(name == wanted for name, _, _ in slots):
+                        raise SystemExit("requested focus target is not visible at this width")
                     origin, padding = slots[0][1]-4, 4
                     right = slots[-1][1] + slots[-1][2] + padding
                     frame = pixels(origin, top-1-padding, right-origin, 30+2*padding)
@@ -516,12 +527,13 @@ try:
                     name, _ = caption(body, left+2, top)
                     if name != wanted:
                         raise SystemExit("native focus ring did not surround the exact caption")
-            elif mode == "preset-slots-blank":
-                if expected_width not in (432, 560):
-                    raise SystemExit("preset absence requires an exact timer width")
+            elif mode in ("preset-slots-blank", "medium-slot-blank"):
+                if mode == "medium-slot-blank" and expected_width != 631:
+                    raise SystemExit("15-minute absence requires a narrower exact preset width")
+                empty_from = 550 if mode == "medium-slot-blank" else 410
                 reference = pixels(expected_width-8, top, 4, 28)
                 if any(pixel != ref[0] or len(set(ref)) != 1
-                       for row, ref in zip(pixels(410, top, expected_width-418, 28), reference)
+                       for row, ref in zip(pixels(empty_from, top, expected_width-8-empty_from, 28), reference)
                        for pixel in row):
                     raise SystemExit("unexpected chrome in the hidden preset slots")
             elif mode in ("running", "paused", "preset-running", "preset-paused"):
@@ -820,6 +832,15 @@ paused_at() {
 }
 paused_is() { [[ "$(probe "$1" 432 "$base" paused)" == "$2" ]]; }
 repeat_return() { at "$1" && xdo key --clearmodifiers --repeat 4 --delay 55 Return && at "$1"; }
+hold_return() {
+  at "$1" || return 1
+  if ! xdo keydown Return; then
+    xdo keyup Return || true
+    return 1
+  fi
+  sleep 1.15
+  xdo keyup Return && at "$1"
+}
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
 
@@ -842,8 +863,10 @@ phase='same-process secondary opens offline and is independently ready'
 xdo windowsize "$primary" 432 620 && wait_for 8 closed "$primary" 432 &&
   point "$primary" 234 "$((measured+92))" &&
   key "$primary" v && wait_for 8 title "$primary" 'Primary Focus' &&
+  hold_return "$primary" && wait_for 8 title "$primary" 'Primary Repeat' &&
+  key "$primary" v && wait_for 8 title "$primary" 'Primary Focus' &&
   key "$primary" ctrl+n && wait_for 8 find_title Start ||
-  fail 'Could not open the existing normal secondary from the live source.'
+  fail 'No trusted autorepeat witness or no normal secondary from the live source.'
 secondary=$found
 [[ "$primary" != "$secondary" ]] && front "$secondary" &&
   xdo windowsize "$secondary" 432 620 && open_timer "$secondary" &&
@@ -999,6 +1022,54 @@ wait_for 8 hit_label "$primary" 560 long &&
   requests_are '/primary' ||
   fail 'Long preset was not an owned 50-minute countdown or did not reset to Ready.'
 
+phase='15-minute preset only appears at its exact three-button threshold'
+xdo windowsize "$primary" 631 620 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 631 "$base" ready &&
+  wait_for 8 hit_label "$primary" 631 short && wait_for 8 hit_label "$primary" 631 long &&
+  wait_for 8 probe "$primary" 631 "$base" medium-slot-blank &&
+  xdo windowsize "$primary" 632 620 && park_pointer "$primary" &&
+  wait_for 8 hit_label "$primary" 632 short && wait_for 8 hit_label "$primary" 632 medium &&
+  wait_for 8 hit_label "$primary" 632 long ||
+  fail 'Expected 5/50 at 631px and exact 5/15/50 at 632px.'
+
+focus_medium() {
+  wait_for 5 probe "$1" 632 "$base" focused-start &&
+    key "$1" Tab && wait_for 5 probe "$1" 632 "$base" focused-done &&
+    key "$1" Tab && wait_for 5 probe "$1" 632 "$base" short-focused &&
+    key "$1" Tab && wait_for 5 probe "$1" 632 "$base" medium-focused
+}
+focus_medium "$primary" || fail 'Did not see the owned keyboard path to 15 min.'
+phase='shrinking with 15 min focused must not reroute an already targeted Return'
+xdo windowsize "$primary" 631 620 && wait_for 8 probe "$primary" 631 "$base" ready &&
+  wait_for 8 probe "$primary" 631 "$base" medium-slot-blank &&
+  hold_return "$primary" && wait_for 8 probe "$primary" 631 "$base" ready &&
+  key "$primary" Tab && xdo windowsize "$primary" 632 620 && park_pointer "$primary" &&
+  focus_medium "$primary" ||
+  fail 'Retiring only 15 min activated another command or stranded keyboard focus.'
+
+medium_clock() {
+  local value
+  value=$(probe "$1" 632 "$base" "$2") &&
+    [[ "$value" =~ ^[0-9]{3}$ ]] && (( value <= 900 && value > 870 )) || return 1
+  observed_medium=$value
+}
+phase='holding Return on 15 min starts exactly one owned countdown'
+hold_return "$primary" && wait_for 8 medium_clock "$primary" running &&
+  wait_for 8 probe "$primary" 632 "$base" preset-slots-blank &&
+  wait_for 8 hit_label "$primary" 632 pause && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 medium_clock "$primary" paused ||
+  fail 'The deliberate 15-minute action did not start and pause a real 900-second countdown.'
+medium_frozen=$observed_medium
+phase='15-minute state stays in the original window and Stop preserves default readiness'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  front "$primary" && open_timer "$primary" 632 && park_pointer "$primary" &&
+  wait_for 8 medium_clock "$primary" paused && [[ "$observed_medium" == "$medium_frozen" ]] &&
+  wait_for 8 hit_label "$primary" 632 stop && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 probe "$primary" 632 "$base" ready &&
+  wait_for 8 hit_label "$primary" 632 short && wait_for 8 hit_label "$primary" 632 medium &&
+  wait_for 8 hit_label "$primary" 632 long && requests_are '/primary' ||
+  fail '15-minute state transferred windows, unexpectedly ticked, or replaced 25-minute readiness.'
+
 phase='close the two exact ordinary windows normally'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -1006,4 +1077,4 @@ front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
 wait "$browser"
 browser=''
 requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
-echo 'Native Focus timer preserved compact behavior and verified both wide one-shot presets, resize/focus, window isolation, and the unchanged one-request ledger.'
+echo 'Native Focus timer preserved compact behavior and verified all three wide one-shot presets, calibrated held Enter, resize/focus, window isolation, and the unchanged one-request ledger.'
