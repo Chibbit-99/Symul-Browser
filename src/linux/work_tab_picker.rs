@@ -51,11 +51,16 @@ enum Action {
     Select(TabId),
     CreateSecond,
     Switch(WorkSetSlot),
+    ReviewMerge,
+    ConfirmMerge,
 }
 
 impl Action {
     fn is_group(self) -> bool {
-        matches!(self, Self::CreateSecond | Self::Switch(_))
+        matches!(
+            self,
+            Self::CreateSecond | Self::Switch(_) | Self::ReviewMerge | Self::ConfirmMerge
+        )
     }
 }
 
@@ -387,12 +392,13 @@ impl WorkPicker {
         context: &Context,
         labels: &[(TabId, String)],
         appearance: ChromeAppearance,
+        review_merge: bool,
     ) -> Option<()> {
         let _changing = self.begin_mutation()?;
         let serial = self.next()?;
         let ids = context.ids();
         let live = context.live(serial, &ids)?;
-        let (snapshot, action) = {
+        let (snapshot, action, can_merge) = {
             let mut shared = self.model.borrow_mut();
             let model = shared.get_or_insert_with(|| {
                 self.owner.set(Some(context.owner));
@@ -404,10 +410,29 @@ impl WorkPicker {
                     |(slot, name)| (Action::Switch(slot), format!("Switch to {name}")),
                 )
             });
-            (model.observe(live)?, action)
+            let snapshot = model.observe(live)?;
+            let can_merge = action.is_some() && model.can_merge_second(&snapshot, live);
+            (snapshot, action, can_merge)
         };
+        if review_merge && !can_merge {
+            return None;
+        }
         let group = if let Some((action, label)) = action {
             Some(self.command(serial, action, &label, 218)?)
+        } else {
+            None
+        };
+        let merge = if can_merge {
+            let (action, label) = if review_merge {
+                (Action::ConfirmMerge, "Keep tabs open and merge")
+            } else {
+                (Action::ReviewMerge, "Merge into first")
+            };
+            let control = self.command(serial, action, label, 192)?;
+            control.button.set_tooltip_text(Some(&CefString::from(
+                "Keep tabs open; remove the second Work set grouping and name",
+            )));
+            Some(control)
         } else {
             None
         };
@@ -430,6 +455,8 @@ impl WorkPicker {
             serial,
             snapshot.rows().is_empty(),
             group.as_ref().map(|action| action.button.clone()),
+            merge.as_ref().map(|action| action.button.clone()),
+            review_merge,
         )?);
         let caption = self.caption();
         name.sync(Some(window), &panel, appearance, caption.as_deref());
@@ -461,9 +488,7 @@ impl WorkPicker {
             appearance.apply_tab(&control.button, false);
             panel.add_child_view(Some(&mut View::from(&control.button)));
         }
-        if let Some(group) = group {
-            commands.push(group);
-        }
+        commands.extend(group.into_iter().chain(merge));
         let previous = self.retired_panel.borrow_mut().take();
         if let Some(previous) = previous {
             self.host
@@ -600,7 +625,10 @@ impl WorkPicker {
             return Outcome::NoChange;
         }
         if intent.action == Action::Open {
-            return if self.mount(window, current, labels, appearance).is_some() {
+            return if self
+                .mount(window, current, labels, appearance, false)
+                .is_some()
+            {
                 Outcome::Refresh {
                     focus_stock_search: false,
                 }
@@ -625,6 +653,8 @@ impl WorkPicker {
                 match intent.action {
                     Action::CreateSecond => model.create_second(&shown.snapshot, live),
                     Action::Switch(target) => model.switch(&shown.snapshot, live, target),
+                    Action::ReviewMerge => model.can_merge_second(&shown.snapshot, live),
+                    Action::ConfirmMerge => model.merge_second(&shown.snapshot, live),
                     _ => false,
                 }
             };
@@ -634,7 +664,15 @@ impl WorkPicker {
             if let Some(_changing) = self.begin_mutation() {
                 self.retire_presentation();
             }
-            let mounted = self.mount(window, current, labels, appearance).is_some();
+            let mounted = self
+                .mount(
+                    window,
+                    current,
+                    labels,
+                    appearance,
+                    intent.action == Action::ReviewMerge,
+                )
+                .is_some();
             return Outcome::Refresh {
                 focus_stock_search: !mounted,
             };
@@ -653,7 +691,11 @@ impl WorkPicker {
                 return Outcome::NoChange;
             };
             match intent.action {
-                Action::Open | Action::CreateSecond | Action::Switch(_) => Outcome::NoChange,
+                Action::Open
+                | Action::CreateSecond
+                | Action::Switch(_)
+                | Action::ReviewMerge
+                | Action::ConfirmMerge => Outcome::NoChange,
                 Action::Back => Outcome::Refresh {
                     focus_stock_search: true,
                 },
