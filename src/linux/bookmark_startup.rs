@@ -3,7 +3,7 @@
 pub(super) use symul::bookmark_preview::BookmarkPreview;
 
 #[cfg(target_os = "linux")]
-use std::path::Path;
+use std::{collections::BTreeMap, path::Path};
 #[cfg(target_os = "linux")]
 use symul::{
     bookmark_export::{ExportEntry, export_bookmarks},
@@ -37,6 +37,26 @@ fn project(snapshot: &Snapshot) -> BookmarkPreview {
     if records.is_empty() {
         return preview;
     }
+    let mut children: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
+    for record in records {
+        if let Record::Link {
+            parent: Some(parent),
+            title,
+            ..
+        } = record
+        {
+            children.entry(*parent).or_default().push(title.as_str());
+        }
+    }
+    let preview = preview.with_launch_folders(records.iter().filter_map(|record| match record {
+        Record::Folder { id, title, .. } => {
+            Some((
+                title.as_str(),
+                children.get(id).map(Vec::as_slice).unwrap_or_default(),
+            ))
+        }
+        Record::Link { .. } => None,
+    }));
     let mut folders = 0;
     let entries: Vec<_> = records
         .iter()
@@ -126,6 +146,10 @@ mod tests {
             panic!("the synthetic bookmark store was not available");
         };
         assert_eq!(sample.total(), 40);
+        assert_eq!(sample.total_folders(), 1);
+        assert_eq!(sample.folders()[0].name(), "Folder must not appear");
+        assert_eq!(sample.folders()[0].total(), 40);
+        assert_eq!(sample.folders()[0].titles(), sample.titles());
         let export_size = sample.launch_export_size().unwrap();
         assert_eq!(export_size.folders, 1);
         assert_eq!(export_size.links, 40);
