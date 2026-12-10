@@ -302,10 +302,8 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             use(win, "click", "1")
 
         def keyboard_info(win, title, base, menu):
-            # A real stock focus ring has complete blue top and side runs
-            # inside the exact 112px About slot; do not press Return blindly.
-            peak_top = peak_side = 0
-            top_hits = side_hits = 0
+            # Require native focus paint inside the exact Page info slot.
+            # Menu opening has already recognized its caption separately.
             diagnostics = []
 
             def new_is_focused():
@@ -342,15 +340,18 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 if edge(win, title) == menu:
                     stage(f"{attempt}: capture the owned native Menu rows")
                     paint = frame.capture(win, width, 0, base, width, menu-base)
-                    rows = [row[123:242] for row in paint[:35]]
-                    top = max(r.count(BLUE) for r in rows[:6])
-                    side = max(sum(rows[y][x] == BLUE for y in range(8, 26))
-                               for x in (*range(2, 8), *range(109, 117)))
-                    peak_top, peak_side = max(top, peak_top), max(side, peak_side)
-                    top_hits += top >= 88
-                    side_hits += side >= 12
-                    if top >= 88 and side >= 12 and edge(win, title) == menu:
-                        stage(f"{attempt}: exact stock ring; sending physical Return")
+                    # Native job 149426499863 measured the 112px blue run
+                    # at y83 and y118, then its 106px rounded bottom at y119.
+                    # Both edges and guards reject the adjacent focus stop and
+                    # any blue fill spanning more than the exact control.
+                    rails = ((0, 126, 238), (35, 126, 238), (36, 129, 235))
+                    counts = tuple(paint[y][left:right].count(BLUE) for y, left, right in rails)
+                    bounded = all(paint[y][left-1] != BLUE and paint[y][right] != BLUE
+                                  for y, left, right in rails)
+                    audio = all(px == BLUE for px in paint[0][244:308])
+                    if (counts == (112, 112, 106) and bounded and not audio
+                            and edge(win, title) == menu):
+                        stage(f"{attempt}: exact Page info focus paint; sending physical Return")
                         keys(win, "Return")
                         stage(f"{attempt}: physical Return issued from exact stock ring")
                         return
@@ -373,17 +374,16 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                     spans = sorted(bands.items(), key=lambda item: item[0][0]-item[0][1])[:12]
                     shapes = " ".join(f"{x0}..{x1}@{min(ys)}..{max(ys)}#{rgb:06x}"
                                       for (x0, x1, rgb), ys in spans)
-                    diagnostics.append(f"{attempt}: exact slot top={top} side={side}; "
+                    diagnostics.append(f"{attempt}: Page info rails={counts}/(112, 112, 106); "
+                                       f"bounded={bounded}; adjacent audio={audio}; "
                                        f"menu blue runs {shapes or 'none'}")
                 else:
                     diagnostics.append(f"{attempt}: exact owned Menu edge or title lost after input")
                     break
             for row in diagnostics:
                 print(row, file=sys.stderr)
-            stage(f"no exact ring after bounded reverse samples from proven New; "
-                  f"blue top max {peak_top}/88 "
-                  f"({top_hits} meeting threshold), side max {peak_side}/12 "
-                  f"({side_hits} meeting threshold); no Return sent")
+            stage("no exact Page info focus after bounded reverse samples from proven New; "
+                  "no Return sent")
             raise AssertionError("the exact info button never received stock focus")
 
         def info(win, title, menu, port=None):
