@@ -421,9 +421,24 @@ class Probe:
                 "AX query did not have the exact foreground native owner")
         command = ["/usr/bin/python3", "-IB", str(ROOT / "linux-stock-html-ime-atspi.py"),
                    str(self.child.pid), role, str(int(focused)), value]
-        result = subprocess.run(command, capture_output=True, text=True, timeout=12, check=False)
-        require(result.returncode == 0 and result.stdout.splitlines() == ["PALETTE_ATSPI_EDITABLE"],
-                "exact AT-SPI role/name/state/value witness unavailable")
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    text=True, timeout=12, check=False)
+        except subprocess.TimeoutExpired:
+            raise RuntimeError("exact AT-SPI witness transport timed out") from None
+        if result.returncode != 0 or result.stdout.splitlines() != ["PALETTE_ATSPI_EDITABLE"]:
+            stages = {"arguments", "private-bus", "exact-owner", "gi-import", "atspi-init",
+                      "registry-desktop", "registry-apps", "owned-app", "owned-app-unique",
+                      "document-role", "document-name", "editor-role", "editor-name",
+                      "editor-unique", "editable-states", "focus", "text-interface",
+                      "value-length", "value", "owner-end", "tree-bound"}
+            failure = result.stdout.splitlines()
+            phase = (failure[0].removeprefix("PALETTE_ATSPI_WITHHELD ")
+                     if len(failure) == 1 and failure[0].startswith("PALETTE_ATSPI_WITHHELD ")
+                     else "unclassified")
+            if phase not in stages:
+                phase = "unclassified"
+            raise RuntimeError(f"exact AT-SPI witness withheld at {phase} (status {result.returncode})")
         self.native_alive()
         require(self.x["focused"](self.win["probe"], self.child.pid),
                 "AX query lost its exact foreground native owner")
@@ -455,6 +470,10 @@ class Probe:
 
         self.send("probe", "key", "ctrl+a", "BackSpace")
         observe(lambda row: row == ("field", 0, 0, 0, 0, 0, 0, "none", "none", "empty"))
+        bridge = "mapped" if re.search(rb"(?m) /usr/lib/(?:[a-z0-9_+-]+/)?libatk-bridge-2\.0\.so"
+                                       rb"[.0-9]*$", mappings) else "not-observed"
+        print(f"PALETTE_IME_PREAX {role} owned windows, GTK IBus module and focused empty editor;"
+              f" GTK accessibility bridge={bridge}", flush=True)
         self.atspi_ime_witness(role, True, "empty")
         self.send("probe", "key", "Tab")
         self.html_witness(role, "dark", ("anchor", "empty", 0, 0))
@@ -830,8 +849,12 @@ def main(argv):
                     if pss_census is not None:
                         env["SYMUL_TEST_PSS_ROLE_WITNESS"] = "1"
                     if ime:
-                        for key in ("DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "GTK_IM_MODULE", "XMODIFIERS"):
+                        for key in ("DBUS_SESSION_BUS_ADDRESS", "IBUS_ADDRESS", "GTK_IM_MODULE", "XMODIFIERS",
+                                    "AT_SPI_BUS_ADDRESS"):
                             env[key] = os.environ[key]
+                        # Exact pinned Chromium's Linux ATK gate is separate
+                        # from CEF's per-WebContents native AX mode.
+                        env["ACCESSIBILITY_ENABLED"] = "1"
                         env["SYMUL_TEST_HTML_IME"] = "1"
                         socket = Path(env["TMPDIR"]) / "org.chromium.Chromium.XXXXXX" / "SingletonSocket"
                         socket_bytes = len(os.fsencode(socket))

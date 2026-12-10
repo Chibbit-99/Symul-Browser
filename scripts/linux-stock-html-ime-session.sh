@@ -78,9 +78,32 @@ wait_socket "$XDG_RUNTIME_DIR/ibus.sock" "$ime"
 exec_private /usr/bin/timeout 8s /usr/bin/ibus engine xkb:us::eng
 [[ "$(exec_private /usr/bin/timeout 8s /usr/bin/ibus engine)" == xkb:us::eng ]]
 stage=private-atspi-service
-exec_private /usr/bin/timeout 8s /usr/bin/gdbus call --session --dest org.a11y.Bus \
-    --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress | grep -q 'unix:'
-printf 'PALETTE_IME_SETUP private X11, IBus xkb:us::eng and AT-SPI ready\n'
+[[ "$display" =~ ^:[0-9]{1,5}(\.[0-9]{1,2})?$ ]]
+atspi_socket="$XDG_RUNTIME_DIR/at-spi/bus_${display#:}"
+bus_reply="$(exec_private /usr/bin/timeout 8s /usr/bin/gdbus call --session --dest org.a11y.Bus \
+    --object-path /org/a11y/bus --method org.a11y.Bus.GetAddress)"
+bus_format="^\\('unix:path=([^,']+)(,guid=[a-f0-9]{32})?',\\)$"
+[[ "$bus_reply" =~ $bus_format && "${BASH_REMATCH[1]}" == "$atspi_socket" &&
+    -S "$atspi_socket" && ! -L "$atspi_socket" &&
+    $(stat -c '%u' -- "$atspi_socket") == "$(id -u)" &&
+    ! -L "${atspi_socket%/*}" && $(stat -c '%u:%a' -- "${atspi_socket%/*}") == "$(id -u):700" ]]
+private_env+=("AT_SPI_BUS_ADDRESS=unix:path=$atspi_socket")
+registry_reply="$(exec_private /usr/bin/timeout 8s /usr/bin/gdbus call --address "unix:path=$atspi_socket" \
+    --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.StartServiceByName org.a11y.atspi.Registry 0)"
+[[ "$registry_reply" == '(uint32 1,)' || "$registry_reply" == '(uint32 2,)' ]]
+[[ "$(exec_private /usr/bin/timeout 8s /usr/bin/gdbus call --address "unix:path=$atspi_socket" \
+    --dest org.freedesktop.DBus --object-path /org/freedesktop/DBus \
+    --method org.freedesktop.DBus.NameHasOwner org.a11y.atspi.Registry)" == '(true,)' ]]
+bus_default="$(exec_private /usr/bin/timeout 8s /usr/bin/gdbus call --session --dest org.a11y.Bus \
+    --object-path /org/a11y/bus --method org.freedesktop.DBus.Properties.Get org.a11y.Status IsEnabled)"
+case "$bus_default" in
+    '(<true>,)') default_state=enabled ;;
+    '(<false>,)') default_state=disabled ;;
+    *) exit 1 ;;
+esac
+printf 'PALETTE_IME_SETUP private X11, IBus xkb:us::eng and owned AT-SPI registry ready; desktop default=%s\n' \
+    "$default_state"
 stage=owned-native-fixture
 exec_private /usr/bin/timeout -k 8s 100s /usr/bin/python3 -IB "$driver" \
     "$binary" "$cef" "$3" --stock-html-editor dark
