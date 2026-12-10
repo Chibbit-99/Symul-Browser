@@ -106,7 +106,7 @@ printf 'AppArmor=%s\n' "$(cat /sys/module/apparmor/parameters/enabled)"
 test "$(cat /proc/sys/kernel/unprivileged_userns_clone)" = 1
 printf 'unprivileged-userns=%s\n' "$(cat /proc/sys/kernel/unprivileged_userns_clone)"
 (cd candidate && sha256sum --strict --check SHA256SUMS && cat SHA256SUMS)
-xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user-install.py \
+SYMUL_X11_NATIVE_CLOSE=1 xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user-install.py \
   --assets baseline --commit "$2" --candidate-assets candidate --candidate-commit "$1"
 GUEST
 } 2>&1 | tee "$candidate/debian13-vm.log"

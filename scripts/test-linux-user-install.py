@@ -2,6 +2,7 @@
 """Exercise a fresh per-user install and two normal native desktop launches."""
 
 import argparse
+import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -80,6 +81,47 @@ def browser_window(exe, env):
     return None
 
 
+def close_window(window, env):
+    if env.get("SYMUL_X11_NATIVE_CLOSE") != "1":
+        run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
+        return
+
+    # On an Xvfb display there is no window manager. Send its normal
+    # ICCCM request directly and let CEF handle the resulting shutdown.
+    protocols = run(["xprop", "-id", window, "WM_PROTOCOLS"], env)
+    assert "WM_DELETE_WINDOW" in protocols, protocols
+
+    class ClientMessage(c.Structure):
+        _fields_ = [
+            ("type", c.c_int), ("serial", c.c_ulong), ("send_event", c.c_int),
+            ("display", c.c_void_p), ("window", c.c_ulong), ("message_type", c.c_ulong),
+            ("format", c.c_int), ("data", c.c_long * 5),
+        ]
+
+    class Event(c.Union):
+        _fields_ = [("client", ClientMessage), ("padding", c.c_long * 24)]
+
+    x11 = c.CDLL("libX11.so.6")
+    x11.XOpenDisplay.argtypes = [c.c_char_p]
+    x11.XOpenDisplay.restype = c.c_void_p
+    x11.XInternAtom.argtypes = [c.c_void_p, c.c_char_p, c.c_int]
+    x11.XInternAtom.restype = c.c_ulong
+    x11.XSendEvent.argtypes = [c.c_void_p, c.c_ulong, c.c_int, c.c_long, c.POINTER(Event)]
+    x11.XCloseDisplay.argtypes = [c.c_void_p]
+    display = x11.XOpenDisplay(env["DISPLAY"].encode())
+    assert display, "Could not connect to the test X11 display"
+    try:
+        xid = int(window)
+        message = Event()
+        message.client = ClientMessage(
+            33, 0, 1, display, xid, x11.XInternAtom(display, b"WM_PROTOCOLS", 0), 32,
+            (c.c_long * 5)(x11.XInternAtom(display, b"WM_DELETE_WINDOW", 0), 0, 0, 0, 0),
+        )
+        assert x11.XSendEvent(display, xid, 0, 0, c.byref(message)), "Window close request was not sent"
+    finally:
+        x11.XCloseDisplay(display)
+
+
 def transitions(root, first, candidate, env, navigate):
     launcher = [str(root / "symul-launcher"), "--installed"]
     selection = root / "installed-selection"
@@ -96,7 +138,7 @@ def transitions(root, first, candidate, env, navigate):
                                  "trial or recovery window")
             wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
             navigate(window, "/" + command[0])
-            run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
+            close_window(window, env)
             assert proc.wait(timeout=30) == 0, f"{command} failed"
         finally:
             if proc.poll() is None:
@@ -265,7 +307,7 @@ def main():
                     return None
 
                 wait_for(restricted_descendant, "restricted CEF descendant")
-                run(["xdotool", "key", "--clearmodifiers", "ctrl+shift+w"], env)
+                close_window(window, env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
             if args.candidate_assets:
