@@ -163,7 +163,9 @@ impl State {
             return None;
         }
         let mounts = self.mounts.borrow();
-        let mount = mounts.iter().find(|m| m.side == side && !m.window_destroyed)?;
+        let mount = mounts
+            .iter()
+            .find(|m| m.side == side && !m.window_destroyed)?;
         let owned_field = window.view_for_id(side.id())?.as_textfield()?;
         if field.is_same(Some(&mut View::from(&mount.field))) == 0
             || field.is_same(Some(&mut View::from(&owned_field))) == 0
@@ -218,7 +220,11 @@ impl State {
         print!(
             "PALETTE_SAMPLE {} {seq} {} {} {value} {} {} {} {} {} {} {} {fill:08x}",
             side.key(),
-            if side == Side::Probe { self.mode.get() } else { 0 },
+            if side == Side::Probe {
+                self.mode.get()
+            } else {
+                0
+            },
             self.theme_calls.get(),
             range.from,
             range.to,
@@ -237,14 +243,13 @@ impl State {
 
     fn page(&self, side: Side, browser: &mut Browser, title: Option<&CefString>) -> Option<()> {
         let frame = browser.main_frame()?;
-        if frame.is_main() == 0 || CefString::from(&frame.url()).to_string() != side.url(self.port) {
+        if frame.is_main() == 0 || CefString::from(&frame.url()).to_string() != side.url(self.port)
+        {
             return None;
         }
         let title = title?.to_string();
         let mut parts = title.split(':');
-        if parts.next()? != "Palette"
-            || parts.next()? != side.key()
-        {
+        if parts.next()? != "Palette" || parts.next()? != side.key() {
             return None;
         }
         let scheme = parts.next()?;
@@ -262,7 +267,8 @@ impl State {
         let id = browser.identifier();
         let mut live = mount.view.browser()?;
         let mapped = browser_view_get_for_browser(Some(&mut *browser))?;
-        if id <= 0 || browser.is_same(Some(&mut live)) == 0
+        if id <= 0
+            || browser.is_same(Some(&mut live)) == 0
             || mapped.is_same(Some(&mut View::from(&mount.view))) == 0
             || mount.browser_id.is_some_and(|prior| prior != id)
         {
@@ -653,12 +659,17 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         "search" => "Search titles or sites",
         _ => return None,
     };
-    let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?).canonicalize().ok()?;
+    let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
+        .canonicalize()
+        .ok()?;
     let locales = runtime.join("locales");
     if !runtime.join("resources.pak").is_file() || !locales.is_dir() {
         return None;
     }
-    let scratch = tempfile::Builder::new().prefix("symul-palette-profile-").tempdir().ok()?;
+    let scratch = tempfile::Builder::new()
+        .prefix("symul-palette-profile-")
+        .tempdir()
+        .ok()?;
     let settings = Settings {
         no_sandbox: 0,
         command_line_args_disabled: 1,
