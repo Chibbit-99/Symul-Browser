@@ -1,0 +1,83 @@
+name: Symul P0 native visual review (capture only)
+
+on:
+  push:
+    branches: ['dot/symul-p0-visual-902b289']
+    paths:
+      - '.github/workflows/symul-p0-native-visual-capture.yml'
+      - 'scripts/linux-p0-native-visual-capture.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-p0-visual-902b289
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.event_name == 'push' && github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/dot/symul-p0-visual-902b289'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm exact product parent, helper blob and two capture-only paths
+        run: |
+          set -euo pipefail
+          base=902b289f2571149ea70017eed9111002bf0a06ed
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-list --parents -n1 HEAD)" = "$GITHUB_SHA $base"
+          test "$(git diff --name-status --no-renames "$base" HEAD)" = \
+            "$(printf 'A\t%s\n' '.github/workflows/symul-p0-native-visual-capture.yml' 'scripts/linux-p0-native-visual-capture.py')"
+          test "$(git rev-parse HEAD:scripts/linux-p0-native-visual-capture.py)" = 'ffa774850743697db35aa3ae807a0492d4c89f55'
+          test -z "$(git status --porcelain=1 --untracked-files=all)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the existing Ubuntu Xvfb and CEF fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the pinned production browser with native CEF
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture only the verified wide and compact native client
+        run: |
+          set -euo pipefail
+          umask 077
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          output="$RUNNER_TEMP/symul-p0-native-visual"
+          mkdir -m 700 -- "$output"
+          timeout -k 10s 240s xvfb-run -a -s "-screen 0 2048x1280x24 -nolisten tcp -dpi 96" \
+            python3 -IB 'scripts/linux-p0-native-visual-capture.py' \
+            "$(realpath -e target/debug/symul)" "$(realpath -e "${libraries[0]}")" "$(realpath -e "$output")"
+          test "$(find "$output" -mindepth 1 -maxdepth 1 | wc -l)" -eq 3
+          for capture in symul-wide-dark-1920x1152 symul-compact-dark-320x620 symul-compact-search-dark-320x620; do
+            test -f "$output/$capture.png" && test ! -L "$output/$capture.png"
+          done
+          sha256sum "$output/"*.png | sed 's!  .*/!  !'
+      - name: Record the scope for a visual comparison
+        run: |
+          {
+            echo '### Symul native Linux preview: 1920×1152 wide and 320×620 compact'
+            echo 'Exact product parent: 902b289f2571149ea70017eed9111002bf0a06ed. Ubuntu 22.04, CEF pinned by its Cargo.lock, Xvfb at 96 DPI.'
+            echo 'Same native dark application client, with two loopback tabs and disposable data. One wide, one compact closed, and one compact Search PNG.'
+            echo 'Compare the chrome only against the [user’s rendered concept reference](https://github.com/Chibbit-99/Symul-Browser/blob/2c2318b3750b1f160afae8e6bab505ceeb11efcc/docs/ui-concept-rendered.png). The webpage and loopback port are synthetic.'
+            echo 'Client-only X11 raster: Openbox decorations are outside the images. Do not infer absent OS controls or Windows, Wayland, and accessibility parity.'
+            echo 'The purple action is About Symul, not a user profile selector. This is visual evidence, not a distributable build.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only the three verified synthetic client images
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-p0-native-visual-902b289
+          path: |
+            ${{ runner.temp }}/symul-p0-native-visual/symul-wide-dark-1920x1152.png
+            ${{ runner.temp }}/symul-p0-native-visual/symul-compact-dark-320x620.png
+            ${{ runner.temp }}/symul-p0-native-visual/symul-compact-search-dark-320x620.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
