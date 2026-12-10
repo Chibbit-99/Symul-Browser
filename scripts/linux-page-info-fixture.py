@@ -307,9 +307,36 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             peak_top = peak_side = 0
             top_hits = side_hits = 0
             diagnostics = []
-            for index in range(16):
-                attempt = f"keyboard focus sample {index+1}/16"
-                if focused(win, proc.pid) and exact_title(win, title):
+
+            def new_is_focused():
+                if edge(win, title) != menu:
+                    stage("exact owned Menu edge or title lost before proving New focus")
+                    return False
+                # The preceding native run measured exact blue spans x11..74
+                # across New's top, and x8/x77 down both sides. This unique
+                # 70px slot begins the second visual row of the stock Menu.
+                paint = frame.capture(win, width, 8, base+31, 70, 30)
+                top = any(all(px == BLUE for px in row[3:67]) for row in paint[:6])
+                left, right = (sum(row[x] == BLUE for row in paint[8:26])
+                               for x in (0, 69))
+                stage(f"New focus start at x8..77, y{base+31}..{base+60}: "
+                      f"exact top={top}, exact sides={left}/{right}")
+                return top and left >= 16 and right >= 16
+
+            wait(new_is_focused)
+            traffic()
+            # Menu intentionally focuses New, after the five controls on the
+            # window row. Traversal must start there, not at an arbitrary Tab stop.
+            steps = 5
+            for index in range(steps):
+                attempt = f"reverse keyboard focus sample {index+1}/{steps}"
+                if edge(win, title) != menu:
+                    diagnostics.append(f"{attempt}: exact owned Menu edge or title lost")
+                    break
+                stage(f"{attempt}: sending physical Shift+Tab from the owned Menu")
+                keys(win, "shift+Tab")
+                traffic()
+                if edge(win, title) == menu:
                     stage(f"{attempt}: capture the owned native Menu rows")
                     paint = frame.capture(win, width, 0, base, width, menu-base)
                     rows = [row[123:242] for row in paint[:35]]
@@ -345,14 +372,13 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                                       for (x0, x1, rgb), ys in spans)
                     diagnostics.append(f"{attempt}: exact slot top={top} side={side}; "
                                        f"menu blue runs {shapes or 'none'}")
-                    stage(f"{attempt}: no full slot ring; sending physical Tab")
                 else:
-                    diagnostics.append(f"{attempt}: foreground/focus or exact title lost")
-                    stage(f"{attempt}: foreground/focus or exact title lost before physical Tab")
-                keys(win, "Tab")
+                    diagnostics.append(f"{attempt}: exact owned Menu edge or title lost after input")
+                    break
             for row in diagnostics:
                 print(row, file=sys.stderr)
-            stage(f"no exact ring after 16 stock samples; blue top max {peak_top}/88 "
+            stage(f"no exact ring after bounded reverse samples from proven New; "
+                  f"blue top max {peak_top}/88 "
                   f"({top_hits} meeting threshold), side max {peak_side}/12 "
                   f"({side_hits} meeting threshold); no Return sent")
             raise AssertionError("the exact info button never received stock focus")
