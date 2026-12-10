@@ -93,8 +93,8 @@ impl RowShape {
         let (
             Some(mut button_parent),
             Some(mut slot_parent),
-            Some(mut button_window),
-            Some(mut slot_window),
+            Some(button_window),
+            Some(slot_window),
         ) = (
             button.parent_view(),
             self.slot.parent_view(),
@@ -107,8 +107,8 @@ impl RowShape {
         self.paint.button.is_same(Some(&mut View::from(button))) != 0
             && self.slot.is_same(Some(&mut button_parent)) != 0
             && panel.is_same(Some(&mut slot_parent)) != 0
-            && window.is_same(Some(&mut button_window)) != 0
-            && window.is_same(Some(&mut slot_window)) != 0
+            && window.is_same(Some(&mut View::from(&button_window))) != 0
+            && window.is_same(Some(&mut View::from(&slot_window))) != 0
             && same_rect(&self.slot.bounds_in_screen(), &button.bounds_in_screen())
     }
 
