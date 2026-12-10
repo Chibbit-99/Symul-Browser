@@ -1,6 +1,6 @@
 use std::{
     env, fs,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Child, Command, Output, Stdio},
     thread,
     time::{Duration, Instant},
@@ -216,5 +216,5 @@ fn desktop_entry_opens_the_fixed_launcher() {
     fixture.configure(&mut gio);
     assert_success(gio.arg("launch").arg(entry).output().unwrap(), &opened("A"));
     let profile = fixture.wait_for_profile("A");
-    assert!(!Path::new(&profile).exists());
+    assert!(!profile.exists());
 }

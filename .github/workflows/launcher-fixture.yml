@@ -93,17 +93,16 @@ jobs:
             New-Item -ItemType Directory $results | Out-Null
             & icacls.exe $results /grant "${username}:(OI)(CI)M"
             if ($LASTEXITCODE) { throw 'Could not set the results ACL' }
-            $script = Join-Path $stage 'test.ps1'
-            @'
-            $ErrorActionPreference = 'Stop'
-            Set-Location $PSScriptRoot
-            $env:SYMUL_TEST_BIN_DIR = $PSScriptRoot
-            $enableLUA = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
-            "Account $env:USERNAME, EnableLUA=$enableLUA" | Set-Content 'results\account'
-            & "$PSScriptRoot\fixture-tests.exe" --nocapture *> 'results\tests'
-            Set-Content 'results\exit' $LASTEXITCODE
-          '@ | ForEach-Object { $_ -replace '(?m)^  ', '' } | Set-Content -LiteralPath $script
-            $arguments = "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File `"$script`""
+            $script = @'
+          $ErrorActionPreference = 'Stop'
+          $env:SYMUL_TEST_BIN_DIR = (Get-Location).Path
+          $enableLUA = (Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System').EnableLUA
+          "Account $env:USERNAME, EnableLUA=$enableLUA" | Set-Content 'results\account'
+          & ".\fixture-tests.exe" --nocapture *> 'results\tests'
+          Set-Content 'results\exit' $LASTEXITCODE
+          '@
+            $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+            $arguments = "-NoProfile -NonInteractive -EncodedCommand $encoded"
             $process = Start-Process "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -Credential $credential -LoadUserProfile -WorkingDirectory $stage -ArgumentList $arguments -PassThru
             if (-not $process.WaitForExit(90000)) { $process.Kill(); throw 'Fixture run timed out' }
             Get-Content "$results\account"

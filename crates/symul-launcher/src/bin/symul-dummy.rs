@@ -1,8 +1,7 @@
 //! Local dummy payload. Its controls are only for the integration tests.
 
 use std::{
-    env, fs,
-    io::{self, Read},
+    env, fs, io,
     path::PathBuf,
     process::{self, Command, Stdio},
     thread,
@@ -53,8 +52,7 @@ fn main() -> io::Result<()> {
         }
     }
     let _connection = platform::send(if mode == "wrong" { b"WRONG\n" } else { READY })?;
-    let mut ignored = [0];
-    io::stdin().read(&mut ignored)?;
+    io::copy(&mut io::stdin(), &mut io::sink())?;
     println!("opened {version} as an ordinary user");
     Ok(())
 }
