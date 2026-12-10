@@ -13,14 +13,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-          fetch-depth: 3
+          fetch-depth: 2
       - name: Verify checkout scope and existing runtime prerequisites
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = "b4c71f68ace1061a926d3db066c30103f1968bfd"
-          test "$(git rev-parse HEAD^^)" = "342c982815c50246c1f1bf718070642b061f2f82"
-          test "$(git diff --name-only HEAD^ HEAD)" = '.github/workflows/diagnostic-detached-split-overlay.yml'
-          test "$(git diff --name-only HEAD^^ HEAD^)" = 'src/linux_split_overlay_test.rs'
+          test "$(git rev-parse HEAD^)" = 'f1795071af9e99173e879f2d2c0ad6cdf36d858b'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'scripts/linux-split-geometry-paint.py' 'scripts/linux-split-overlay-fixture.sh' 'src/linux_split_overlay_test.rs')"
+          test "$(git rev-parse HEAD:src/linux_split_overlay_test.rs)" = 'a97b29748a8824a8150ffe207191cb2038da59a1'
+          test "$(git rev-parse HEAD:scripts/linux-split-geometry-paint.py)" = '432ad68ced98043398b275ffd0b053b72765d92e'
+          test "$(git rev-parse HEAD:scripts/linux-split-overlay-fixture.sh)" = '04fffd4cecc29da4eb73dd3d454940e5eb4e5c80'
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb

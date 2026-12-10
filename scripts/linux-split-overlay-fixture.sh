@@ -96,6 +96,14 @@ paint() {
     kill -0 "$browser_pid"
     sleep 0.15
   done
+  printf 'Owned overlay paint checkpoint failed before input: deck=%s left=%s right=%s\n' "$1" "$2" "$3" >&2
+  if [[ "$(xdotool getwindowpid "$window")" == "$browser_pid" ]]; then
+    {
+      printf 'active-window=%s tracked-window=%s\n' "$(xdotool getactivewindow)" "$window"
+      xwininfo -id "$window" -stats -tree
+    } >"$scratch/window-geometry.log" 2>&1 || true
+    cat "$scratch/window-geometry.log" >&2
+  fi
   return 1
 }
 

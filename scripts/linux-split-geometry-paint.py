@@ -83,7 +83,11 @@ def main():
             raise SystemExit("could not measure split fixture geometry")
         wide, tall = width.value, height.value
         if wide not in (*WIDE_CLIENTS, 489, 488, 487, 320) or not 480 <= tall <= 740 or depth.value != 24:
-            raise SystemExit("unexpected split fixture geometry")
+            raise SystemExit(
+                f"unexpected split fixture geometry: owned XID={xid:#x}, "
+                f"XGetGeometry width={wide}, height={tall}, depth={depth.value}, "
+                f"border={border.value}, root={root.value:#x}"
+            )
         deck_left = RAIL if wide in WIDE_CLIENTS else 0
         deck_width = wide - deck_left
         rail_columns = 4 if deck_left else 0

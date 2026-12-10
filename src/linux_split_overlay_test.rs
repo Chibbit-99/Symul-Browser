@@ -414,6 +414,10 @@ mod fixture {
         impl WindowDelegate {
             fn window_runtime_style(&self) -> RuntimeStyle { RuntimeStyle::ALLOY }
 
+            fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
+                1
+            }
+
             fn initial_bounds(&self, _window: Option<&mut Window>) -> Rect {
                 Rect { x: 0, y: 0, width: 1252, height: 650 }
             }
