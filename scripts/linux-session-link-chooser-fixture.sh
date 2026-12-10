@@ -378,15 +378,16 @@ out = subprocess.run(["tesseract", "stdin", "stdout", "--psm", "7", "tsv"],
 words = [f for line in out.stdout.decode().splitlines()
          if len(f := line.split("\t")) == 12 and f[0] == "5"]
 caption = re.sub(r"[^0-9a-z]", "", "".join(f[11] for f in words).casefold())
-if mode == "route":
+boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
+if mode in ("route", "route-inset"):
     # OCR can split the two strokes of the small 'tt' in http. Accept
     # only that substitution, not any extra suffix after the exact path.
     caption = re.sub(r"^([1-6])h(?:it|ti)p", r"\1http", caption)
-if mode not in ("all", "route", "label", "status-focus") or caption != wanted:
+if mode not in ("all", "route", "route-inset", "label", "status-focus") or caption != wanted:
     if mode == "status-focus":
         raise SystemExit(f"focus: Undo inset caption not exact (words={len(words)})")
-    raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}")
-boxes = [tuple(int(f[i]) for i in (6, 7, 8, 9)) for f in words]
+    detail = f"; word bounds={boxes!r}; crop={width*zoom}x{height*zoom}" if mode == "route-inset" else ""
+    raise SystemExit(f"wanted {wanted!r}, received {caption[:70]!r}{detail}")
 if not boxes or not all(0 <= u < u+w <= width*zoom and 0 <= v < v+h <= height*zoom
                         for u,v,w,h in boxes):
     if mode == "status-focus":
@@ -397,6 +398,9 @@ r, b = max(x[0]+x[2] for x in boxes), max(x[1]+x[3] for x in boxes)
 if mode == "label" and not (2*zoom <= l < r <= (width-2)*zoom
                             and zoom <= t < b <= (height-1)*zoom):
     raise SystemExit("chooser header control touches crop edge")
+if mode == "route-inset" and not (zoom <= l < r <= (width-1)*zoom
+                                  and zoom <= t < b <= (height-1)*zoom):
+    raise SystemExit(f"minimum chooser caption touches crop edge ({l},{t},{r},{b})")
 if focus_frame is not None:
     if not (2*zoom <= l < r <= (width-2)*zoom and zoom <= t < b <= (height-1)*zoom):
         raise SystemExit(f"focus: Undo inset caption touches guard (bounds={l},{t},{r},{b})")
@@ -503,8 +507,8 @@ read_selection() {
 }
 same_selection() { [[ $(selection_paint "$1" "$2") == "$3" ]]; }
 shown_row() {
-  local ordinal=$3 path=$4
-  seen "$1" 8 "$(($2 + 6 + 28 * ordinal))" 304 "${ordinal}http127001${port}${path}" route
+  local ordinal=$3 path=$4 mode=${5:-route}
+  seen "$1" 8 "$(($2 + 6 + 28 * ordinal))" 304 "${ordinal}http127001${port}${path}" "$mode"
 }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
 browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
@@ -667,31 +671,35 @@ slot "$other" 208 "$second_base" 0 && wait_for 8 edge "$other" "$((second_base +
   wait_for 8 edge "$other" "$((second_base + 118))" && slot "$other" 138 "$second_base" 3 &&
   wait_for 8 edge "$other" "$((second_base + 146))" ||
   fail 'Could not open the independent minimum-geometry folder.'
-for suffix in a b c d e f; do
+# Two distinct glyphs per edge-pair path: a five-digit port and two
+# ASCII path glyphs fit the product's 25-character URL caption.
+minimum_paths=(a b c d ma ko)
+for suffix in "${minimum_paths[@]}"; do
   add "$other" "$second_base" "$root/$suffix" || fail 'Could not seed six independent links.'
 done
 at "$other" && xdo windowsize "$other" 320 300 && wait_for 8 client_height "$other" 300 &&
-  open_choice "$other" "$second_base" && choice_header "$other" "$second_base" &&
+  chooser "$other" "$second_base" 6 &&
   wait_for 8 seen "$other" 156 292 8 '' canvas ||
   fail 'The minimum chooser did not retain its complete header or remaining native page strip.'
 ordinal=0
-for suffix in a b c d e f; do
+for suffix in "${minimum_paths[@]}"; do
   ordinal=$((ordinal + 1))
-  wait_for 8 shown_row "$other" "$second_base" "$ordinal" "$suffix" ||
-    fail 'A record was obscured at the exact minimum size.'
+  wait_for 8 shown_row "$other" "$second_base" "$ordinal" "$suffix" route-inset ||
+    fail "Could not verify the complete painted row $ordinal at 320x300."
 done
 wait_for 8 order_arrow "$other" "$second_base" earlier &&
   point "$other" "$found_x" "$found_y" &&
   wait_for 8 seen "$other" 8 "$((second_base + 62))" 304 linkorderupdated all &&
-  open_choice "$other" "$second_base" && choice_header "$other" "$second_base" &&
-  wait_for 8 shown_row "$other" "$second_base" 5 f &&
-  wait_for 8 shown_row "$other" "$second_base" 6 e &&
+  chooser "$other" "$second_base" 6 &&
+  wait_for 8 shown_row "$other" "$second_base" 5 ko route-inset &&
+  wait_for 8 shown_row "$other" "$second_base" 6 ma route-inset &&
+  wait_for 8 seen "$other" 156 292 8 '' canvas &&
   client_height "$other" 300 && requests_are "$baseline" ||
   fail 'The minimum chooser did not move its exact fifth/sixth neighbors without a fetch.'
 phase='resized keyboard Move later: before Return'
 xdo windowsize "$other" 320 620 && wait_for 8 client_height "$other" 620 &&
   wait_for 8 choose_edge "$other" "$second_base" 6 && choice_header "$other" "$second_base" &&
-  wait_for 8 shown_row "$other" "$second_base" 5 f ||
+  wait_for 8 shown_row "$other" "$second_base" 5 ko ||
   fail 'The exact resized chooser and its fifth row did not paint.'
 seek_order_focus "$other" "$second_base" later ||
   fail 'Could not prove keyboard focus on resized Move later; no Return was attempted.'
@@ -700,8 +708,8 @@ key "$other" Return ||
   fail 'Could not deliver Return to the resized owned window after the focus check.'
 wait_for 8 edge "$other" "$((second_base + 146))" &&
   chooser "$other" "$second_base" 6 &&
-  wait_for 8 shown_row "$other" "$second_base" 5 e &&
-  wait_for 8 shown_row "$other" "$second_base" 6 f &&
+  wait_for 8 shown_row "$other" "$second_base" 5 ma &&
+  wait_for 8 shown_row "$other" "$second_base" 6 ko &&
   key "$other" Escape && wait_for 8 edge "$other" "$((second_base + 146))" &&
   title "$other" 'Choice Second' && requests_are "$baseline" ||
   fail 'The resized chooser did not reverse through the positively focused native action.'
