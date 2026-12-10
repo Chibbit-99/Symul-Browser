@@ -22,8 +22,13 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 124' TERM INT
 scope=dual
-if [[ $# == 4 && "$4" == --composition-only ]]; then
-    scope=composition-only
+commit_key=Return
+if [[ $# == 4 ]]; then
+    case "$4" in
+        --composition-only) scope=composition-only ;;
+        --composition-only-space) scope=composition-only; commit_key=space ;;
+        *) exit 1 ;;
+    esac
     set -- "$1" "$2" "$3"
 fi
 [[ $# == 3 && $(id -u) != 0 && ${GITHUB_ACTIONS:-} == true &&
@@ -59,6 +64,7 @@ private_env=(
     XDG_RUNTIME_DIR="$XDG_RUNTIME_DIR" TMPDIR="$TMPDIR"
     DBUS_SESSION_BUS_ADDRESS="$DBUS_SESSION_BUS_ADDRESS" IBUS_ADDRESS="$IBUS_ADDRESS"
     GTK_IM_MODULE=ibus XMODIFIERS=@im=ibus SYMUL_FIXTURE_IME=1 SYMUL_FIXTURE_IME_SCOPE="$scope"
+    SYMUL_FIXTURE_IME_COMMIT_KEY="$commit_key"
 )
 exec_private() { /usr/bin/env -i "${private_env[@]}" "$@"; }
 wait_socket() {
@@ -110,7 +116,7 @@ esac
 printf 'PALETTE_IME_SETUP private X11, IBus xkb:us::eng and owned AT-SPI registry ready; desktop default=%s\n' \
     "$default_state"
 stage=owned-native-fixture
-printf 'PALETTE_IME_SETUP proof scope=%s\n' "$scope"
+printf 'PALETTE_IME_SETUP proof scope=%s native-commit-key=%s\n' "$scope" "$commit_key"
 exec_private /usr/bin/timeout -k 8s 100s /usr/bin/python3 -IB "$driver" \
     "$binary" "$cef" "$3" --stock-html-editor dark
 [[ "$(exec_private /usr/bin/timeout 8s /usr/bin/ibus engine)" == xkb:us::eng ]]

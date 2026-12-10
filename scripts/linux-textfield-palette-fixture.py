@@ -160,6 +160,26 @@ def ime_exit_evidence(log, status):
             f" native-categories={','.join(sorted(categories)) or 'none'}")
 
 
+def ime_witness_outcome(current, before):
+    # All strings originate in the exact Rust/JS synthetic categorical
+    # receipt validated by IME. Never print the actual text or event payload.
+    if current is None:
+        return "no-owned-receipt"
+    focus, starts, updates, ends, inputs, active, actions, preedit, result, value = current
+    focus = focus if focus in {"field", "anchor", "other", "inactive"} else "unknown"
+    preedit_class = {"hex-a": "expected-first", "hex-i": "expected-second",
+                     "empty": "empty", "none": "not-observed"}.get(preedit, "unexpected")
+    end_class = {"kana-a": "expected", "empty": "empty",
+                 "none": "not-observed"}.get(result, "unexpected")
+    value_class = {"kana-a": "expected", "empty": "empty", "hex-a": "first-preedit",
+                   "hex-i": "second-preedit"}.get(value, "unexpected")
+    changed = "uncompared" if before is None else ("no" if before == current else "yes")
+    return (f"focus={focus} starts={starts} updates={updates} ends={ends}"
+            f" composing-inputs={inputs} composing={active} unconsumed-actions={actions}"
+            f" preedit-class={preedit_class} end-class={end_class} value-class={value_class}"
+            f" changed-from-prior={changed}")
+
+
 class Probe:
     def __init__(self, x, frame, child, log, server):
         self.x, self.frame, self.child, self.log, self.server = x, frame, child, log, server
@@ -450,7 +470,7 @@ class Probe:
         require(self.x["focused"](self.win["probe"], self.child.pid),
                 "AX query lost its exact foreground native owner")
 
-    def ime(self, role, x, y, scope):
+    def ime(self, role, x, y, scope, commit_key):
         def step(name):
             global PHASE
             PHASE = f"{role} native IME {name} ({scope})"
@@ -469,8 +489,11 @@ class Probe:
             rb"(?m) /usr/lib/(?:[a-z0-9_+-]+/)?gtk-3\.0/[0-9.]+/immodules/im-ibus\.so$", mappings),
                 "owned CEF process did not map the installed Gtk IBus input module")
 
-        def observe(predicate):
+        def observe(predicate, action="initial", before=None):
+            last = None
+
             def witness():
+                nonlocal last
                 self.native_alive()
                 require(self.x["focused"](self.win["probe"], self.child.pid),
                         "native composition lost the exact foreground window")
@@ -481,9 +504,16 @@ class Probe:
                 require((source, theme) == (role, "dark"), "wrong isolated IME fixture identity")
                 starts, updates, ends, inputs, active, keys = map(int, fields[:6])
                 preedit, result, value = fields[6:]
-                data = (focus, starts, updates, ends, inputs, active, keys, preedit, result, value)
-                return data if predicate(data) else None
-            return self.wait(witness)
+                last = (focus, starts, updates, ends, inputs, active, keys, preedit, result, value)
+                require(keys == 0, "a non-composing Enter or Escape reached the focused editor")
+                return last if predicate(last) else None
+            try:
+                return self.wait(witness)
+            except RuntimeError:
+                print(f"PALETTE_IME_WITHHELD role={role} scope={scope} action={action}"
+                      f" native-commit-key={commit_key} {ime_witness_outcome(last, before)}",
+                      flush=True)
+                raise
 
         self.send("probe", "key", "ctrl+a", "BackSpace")
         observe(lambda row: row == ("field", 0, 0, 0, 0, 0, 0, "none", "none", "empty"))
@@ -508,36 +538,44 @@ class Probe:
         step("first-preedit")
         self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "2")
         pre = observe(lambda row: row[0] == "field" and row[1] == 1 and row[2] >= 2
-                      and row[3] == 0 and row[4] > 0 and row[5:9] == (1, 0, "hex-a", "none"))
+                      and row[3] == 0 and row[4] > 0 and row[5:9] == (1, 0, "hex-a", "none"),
+                      action="first-preedit")
         self.must_paint("probe", (x+22, y+15, 190, 25), (0x161616, 0xE3E3E3), (2900, 10),
                         "native IME preedit ink and dark field")
         step("commit")
-        self.send("probe", "key", "Return")
-        observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
-                and row[4] >= pre[4] and row[5:7] == (0, 0) and row[8:] == ("kana-a", "kana-a"))
+        self.send("probe", "key", commit_key)
+        commit = observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
+                         and row[4] >= pre[4] and row[5:7] == (0, 0)
+                         and row[8:] == ("kana-a", "kana-a"),
+                         action="commit", before=pre)
+        print(f"PALETTE_IME_COMMIT_VERIFIED role={role} scope={scope} key={commit_key}"
+              " (native composition end and value match; cancel still pending)", flush=True)
         accessibility(True, "kana-a")
         step("clear-committed-value")
         self.send("probe", "key", "ctrl+a", "BackSpace")
-        observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
-                and row[5:7] == (0, 0) and row[9] == "empty")
+        cleared = observe(lambda row: row[0] == "field" and row[1] == 1 and row[3] == 1
+                          and row[5:7] == (0, 0) and row[9] == "empty",
+                          action="clear-committed-value", before=commit)
         step("second-preedit")
         self.send("probe", "key", "ctrl+shift+u", "3", "0", "4", "4")
-        observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 1
-                and row[4] > pre[4] and row[5:8] == (1, 0, "hex-i"))
+        second = observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 1
+                         and row[4] > pre[4] and row[5:8] == (1, 0, "hex-i"),
+                         action="second-preedit", before=cleared)
         step("cancel")
         self.send("probe", "key", "Escape")
         observe(lambda row: row[0] == "field" and row[1] == 2 and row[3] == 2
-                and row[5:7] == (0, 0) and row[8:] == ("empty", "empty"))
+                and row[5:7] == (0, 0) and row[8:] == ("empty", "empty"),
+                action="cancel", before=second)
         accessibility(True, "empty")
         self.media()
         if scope == "dual":
             print(f"PALETTE_IME_NATIVE_AND_ATSPI {role} ibus-gtk-x11 hex-preedit commit cancel keyboard-focus",
                   flush=True)
         else:
-            print(f"PALETTE_IME_NATIVE_ONLY {role} ibus-gtk-x11 hex-preedit commit cancel;"
-                  " AT-SPI not tested; not a shipping gate", flush=True)
+            print(f"PALETTE_IME_NATIVE_ONLY {role} ibus-gtk-x11 hex-preedit commit cancel"
+                  f" key={commit_key}; AT-SPI not tested; not a shipping gate", flush=True)
 
-    def drive_html(self, mode, role, theme, measure, ime_scope=None):
+    def drive_html(self, mode, role, theme, measure, ime_scope=None, ime_commit_key=None):
         self.page_sample_y = 240
         self.windows()
         self.aim_editor("peer")
@@ -616,7 +654,7 @@ class Probe:
         if ime_scope:
             self.click("probe", sx+48, sy+26)
             self.html_witness(role, theme, ("field", "replacement", 1, 1))
-            self.ime(role, sx, sy, ime_scope)
+            self.ime(role, sx, sy, ime_scope, ime_commit_key)
             self.check_peer(peer)
         self.media()
         pss = self.idle_pss(measure, True)
@@ -803,11 +841,13 @@ def main(argv):
     pss = os.environ.get("SYMUL_FIXTURE_PSS")
     ime = os.environ.get("SYMUL_FIXTURE_IME")
     ime_scope = os.environ.get("SYMUL_FIXTURE_IME_SCOPE")
-    require((ime is None and ime_scope is None)
+    ime_commit_key = os.environ.get("SYMUL_FIXTURE_IME_COMMIT_KEY")
+    require((ime is None and ime_scope is None and ime_commit_key is None)
             or (ime == "1" and html_mode and not pss
                 and argv[3:] == ["--stock-html-editor", "dark"]
-                and ime_scope in {"dual", "composition-only"}),
-            "native IME requires its explicit private editor scope")
+                and (ime_scope, ime_commit_key) in {
+                    ("dual", "Return"), ("composition-only", "Return"), ("composition-only", "space")}),
+            "native IME requires its explicit private editor scope and commit key")
     require(pss is None or (pss == "1" and html_mode and argv[4] == "dark"),
             "PSS is allowed only for the fixture's paired dark comparison")
     pss_census = (runpy.run_path(str(ROOT / "linux-stock-html-pss-census.py"))["Census"]
@@ -904,7 +944,8 @@ def main(argv):
                             try:
                                 probe = Probe(x, frame, child, log, server)
                                 if html_mode:
-                                    probe.drive_html(argv[3][2:], role, argv[4], measure, ime_scope=ime_scope)
+                                    probe.drive_html(argv[3][2:], role, argv[4], measure, ime_scope=ime_scope,
+                                                      ime_commit_key=ime_commit_key)
                                 else:
                                     probe.drive(readback_only)
                             finally:

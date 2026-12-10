@@ -22,8 +22,10 @@ jobs:
         shell: bash
         run: |
           test "$(git rev-parse HEAD)" = "$EXACT_HEAD"
-          test "$(git rev-parse HEAD^)" = '1d478359899ce60817e79e846e32fcdf6fed3708'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-atspi.py' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py')"
+          test "$(git rev-parse HEAD^)" = '8a0085476c2304aa3b9e2450f7c906bbee53f30f'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-stock-html-editor-diagnostic.yml' 'scripts/linux-stock-html-ime-session.sh' 'scripts/linux-textfield-palette-fixture.py')"
+          test "$(git rev-parse HEAD:scripts/linux-stock-html-ime-session.sh)" = 'ab7c3eaa429a14151f74eb16c642968ed610bd8e'
+          test "$(git rev-parse HEAD:scripts/linux-textfield-palette-fixture.py)" = '4531ff48d1b4794bba19f43138e8620bdd75bc75'
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the standalone fixture against the existing locked SDK
         shell: bash
@@ -43,15 +45,58 @@ jobs:
           mapfile -t executables < <(jq -r 'select(.reason=="compiler-artifact" and .target.name=="linux-textfield-palette-fixture" and .executable!=null) | .executable' "$RUNNER_TEMP/html-editor-build.json")
           test "${#libraries[@]}" -eq 1
           test "${#executables[@]}" -eq 1
+          umask 077
+          private="$(mktemp -d "${RUNNER_TEMP%/}/symul-ime-receipts.XXXXXXXX")"
+          trap 'rm -rf -- "$private"' EXIT
           result=0
+          run_arm() {
+            local scope="$1" role="$2" key="$3" gate="$4" status=0 log expected
+            local -a args=()
+            case "$scope:$role:$key:$gate" in
+              dual:address:Return:strict|dual:search:Return:strict)
+                expected="PALETTE_IME_NATIVE_AND_ATSPI $role ibus-gtk-x11 hex-preedit commit cancel keyboard-focus"
+                ;;
+              composition-only:address:Return:strict|composition-only:search:Return:strict)
+                args=(--composition-only)
+                expected="PALETTE_IME_NATIVE_ONLY $role ibus-gtk-x11 hex-preedit commit cancel key=Return; AT-SPI not tested; not a shipping gate"
+                ;;
+              composition-only:address:space:comparison)
+                args=(--composition-only-space)
+                expected="PALETTE_IME_NATIVE_ONLY address ibus-gtk-x11 hex-preedit commit cancel key=space; AT-SPI not tested; not a shipping gate"
+                ;;
+              *) return 2 ;;
+            esac
+            log="$private/$scope-$role-$key"
+            xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash scripts/linux-stock-html-ime-session.sh "${executables[0]}" "${libraries[0]}" "$role" "${args[@]}" >"$log" 2>&1 || status=$?
+            if (( $(wc -c < "$log") > 32768 )); then
+              printf 'DARK_EDITOR_IME receipt-bound-exceeded\n'
+              status=1
+            else
+              # Release only exact synthetic categories; do not expose arbitrary native stderr.
+              grep -E -e "^PALETTE_IME_STEP $role $scope (owned-gtk-module|focused-empty|tab-away|shift-tab-return|first-preedit|commit|clear-committed-value|second-preedit|cancel)$" \
+                -e "^PALETTE_IME_WITHHELD role=$role scope=$scope action=(initial|first-preedit|commit|clear-committed-value|second-preedit|cancel) native-commit-key=$key (no-owned-receipt|focus=(field|anchor|other|inactive|unknown) starts=[0-9]{1,3} updates=[0-9]{1,3} ends=[0-9]{1,3} composing-inputs=[0-9]{1,3} composing=[01] unconsumed-actions=[0-9]{1,3} preedit-class=(expected-first|expected-second|empty|not-observed|unexpected) end-class=(expected|empty|not-observed|unexpected) value-class=(expected|empty|first-preedit|second-preedit|unexpected) changed-from-prior=(uncompared|no|yes))$" \
+                -e "^PALETTE_IME_COMMIT_VERIFIED role=$role scope=$scope key=$key \(native composition end and value match; cancel still pending\)$" \
+                -e '^PALETTE_ATSPI_OWNED_ROLES application=[0-9]{1,3} frame=[0-9]{1,3} window=[0-9]{1,3} internal_frame=[0-9]{1,3} panel=[0-9]{1,3} filler=[0-9]{1,3} embedded=[0-9]{1,3} document_frame=[0-9]{1,3} document_web=[0-9]{1,3} entry=[0-9]{1,3} text=[0-9]{1,3} other=[0-9]{1,3}$' \
+                -e "^PALETTE_HTML_PROBE_VERIFIED $role dark ([-0-9]{1,4} ){3}[-0-9]{1,4}$" "$log" | sed -n '1,24p' || true
+              if (( status == 0 )); then
+                if [[ "$(grep -Fxc -- "$expected" "$log")" == 1 ]] &&
+                  [[ "$(grep -Ec -- "^PALETTE_HTML_PROBE_VERIFIED $role dark ([-0-9]{1,4} ){3}[-0-9]{1,4}$" "$log")" == 1 ]]; then
+                  printf '%s\n' "$expected"
+                else
+                  status=1
+                fi
+              fi
+            fi
+            printf 'DARK_EDITOR_IME scope=%s role=%s native-commit-key=%s gate=%s exit=%s\n' \
+              "$scope" "$role" "$key" "$gate" "$status"
+            if [[ "$gate" == strict ]] && (( status != 0 )); then result=1; fi
+          }
           for scope in dual composition-only; do
-            args=()
-            if [[ "$scope" == composition-only ]]; then args=(--composition-only); fi
             for role in address search; do
-              status=0
-              xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp -dpi 96' bash scripts/linux-stock-html-ime-session.sh "${executables[0]}" "${libraries[0]}" "$role" "${args[@]}" || status=$?
-              printf 'DARK_EDITOR_IME scope=%s role=%s exit=%s\n' "$scope" "$role" "$status"
-              (( status == 0 )) || result=1
+              run_arm "$scope" "$role" Return strict
             done
           done
+          # Existing Address Return is the control; add Space only for Address.
+          # This diagnostic comparison cannot satisfy either strict gate.
+          run_arm composition-only address space comparison
           exit "$result"
