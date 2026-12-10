@@ -1,4 +1,4 @@
-name: Symul redirected Reload no-click control (diagnostic only)
+name: Symul redirected 503 deliberate Reload (diagnostic only)
 
 on:
   pull_request:
@@ -19,15 +19,15 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           ref: ${{ github.event.pull_request.head.sha }}
-          fetch-depth: 2
+          fetch-depth: 3
           persist-credentials: false
       - name: Attest exact parent and test-only source
         run: |
           set -euo pipefail
-          test "$(git rev-parse HEAD^)" = '902b289f2571149ea70017eed9111002bf0a06ed'
+          test "$(git rev-parse HEAD~2)" = '902b289f2571149ea70017eed9111002bf0a06ed'
           test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
-          test "$(git rev-parse HEAD:scripts/linux-redirect-recovery-fixture.py)" = 'a4cd78814501326588bfd1cf902c960148f90f28'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/dot-reload-no-click-control.yml' 'scripts/linux-redirect-recovery-fixture.py')"
+          test "$(git rev-parse HEAD:scripts/linux-redirect-recovery-fixture.py)" = 'f68c509162d8c99742dbc7fb07b5172ca2761fcb'
+          test "$(git diff --name-only HEAD~2 HEAD)" = "$(printf '%s\n' '.github/workflows/dot-reload-no-click-control.yml' 'scripts/linux-redirect-recovery-fixture.py')"
           printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
       - name: Build the pinned real Linux browser
         run: |

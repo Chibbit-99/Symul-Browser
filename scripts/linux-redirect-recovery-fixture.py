@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Native redirected-failure recovery with an independently live sibling tab."""
+"""Native deliberate Reload after a redirected, empty HTTP 503 response."""
 
 from collections import Counter
 import ctypes as c
@@ -21,8 +21,6 @@ wait, xdo, owned, focused, deliver = (X[name] for name in (
 FINAL = "/final?retry=exact"
 ORIGIN_KEYS = ("/source", "/sibling", "/redirect?case=background")
 WIDTH, HEIGHT = 900, 620
-# Cover both the initial one-second Chromium error reload and the five-second
-# retry if the first attempt was already refused before this listener opened.
 NO_CLICK_SECONDS = 6.5
 PHASE = "authenticate display"
 
@@ -36,12 +34,30 @@ class Handler(BaseHTTPRequestHandler):
         paths = (FINAL,) if target.destination else ORIGIN_KEYS
         valid = (self.path in paths and
                  self.headers.get_all("Host") == [f"127.0.0.1:{target.server_port}"])
+        status = None
         with target.lock:
             target.hits[self.path if valid else "!unexpected"] += 1
+            now = time.monotonic_ns()
             if target.first_request_ns is None:
-                target.first_request_ns = time.monotonic_ns()
+                target.first_request_ns = now
+            if target.destination and valid:
+                status = 200 if target.success_ready else 503
+                target.statuses[status] += 1
+                if status == 200 and target.first_success_ns is None:
+                    target.first_success_ns = now
         if not valid:
             self.send_error(404)
+            return
+        if status == 503:
+            # The pinned Chromium HTTP-error throttle commits its own error
+            # page for an empty Chrome-localized 503. That error is distinct
+            # from an automatically reloadable TCP connection refusal.
+            self.send_response(503)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", "0")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            target.error_sent.set()
             return
         if self.path == ORIGIN_KEYS[2]:
             target.pending.set()
@@ -81,8 +97,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def bound_server(destination):
-    # A bound TCP port that has not yet called listen is an actual refusal;
-    # we retain ownership of that exact port until the deliberate retry.
+    # Assign the two exact owned loopback ports before either URL is exposed.
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler, bind_and_activate=False)
     try:
         server.server_bind()
@@ -92,6 +107,10 @@ def bound_server(destination):
     server.destination = destination
     server.hits = Counter()
     server.first_request_ns = None
+    server.first_success_ns = None
+    server.statuses = Counter()
+    server.success_ready = False
+    server.error_sent = threading.Event()
     server.lock = threading.Lock()
     return server
 
@@ -108,6 +127,11 @@ def served(server):
         return server.hits.copy()
 
 
+def destination_receipt(server):
+    with server.lock:
+        return server.hits.copy(), server.statuses.copy()
+
+
 def error_deck(frame, window):
     rows = frame.capture(window, WIDTH, 265, 96, 600, 475)
     gray = bytes((2 * ((p >> 16) & 255) + 5 * ((p >> 8) & 255) + (p & 255)) // 8
@@ -117,7 +141,7 @@ def error_deck(frame, window):
         input=b"P5\n600 475\n255\n" + gray, capture_output=True, check=True, timeout=4,
         env={**os.environ, "OMP_THREAD_LIMIT": "1"},
     ).stdout.decode("utf-8")
-    return "errconnectionrefused" in re.sub("[^a-z]", "", result.lower())
+    return bool(re.search(r"\bhttp\s+error\s+503\b", result.lower()))
 
 
 def pointer_receipt(frame, window, pid, point, was_held, phase):
@@ -180,11 +204,14 @@ def exercise(binary, library, workspace, frame, origin, target):
         p.mkdir(mode=0o700)
         env[key] = str(p)
     base = f"http://127.0.0.1:{origin.server_port}"
-    child = subprocess.Popen([binary, f"--start-url={base}{ORIGIN_KEYS[0]}"], env=env,
-                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+    child = None
     target_thread = None
     try:
+        PHASE = "start the destination listener before launching the browser"
+        target_thread = start(target)
+        child = subprocess.Popen([binary, f"--start-url={base}{ORIGIN_KEYS[0]}"], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
         PHASE = "locate exact normal browser"
         def find():
             try:
@@ -232,7 +259,8 @@ def exercise(binary, library, workspace, frame, origin, target):
 
         safe_prefix = Counter(ORIGIN_KEYS[:2])
         full_origin = Counter(ORIGIN_KEYS)
-        full_target = Counter((FINAL,))
+        failed_target = (Counter({FINAL: 1}), Counter({503: 1}))
+        full_target = (Counter({FINAL: 2}), Counter({503: 1, 200: 1}))
         assert origin.server_port != target.server_port
 
         PHASE = "mount sibling, save live DOM witness, and select first tab"
@@ -256,22 +284,27 @@ def exercise(binary, library, workspace, frame, origin, target):
         key("ctrl+2")
         wait(lambda: title("Retry Sibling Live 1"))
         assert native("neutral") and served(origin) == full_origin
+        PHASE = "one empty 503 at the already-listening final path while sibling stays active"
         origin.release.set()
-        assert origin.redirected.wait(8)
+        assert origin.redirected.wait(8), "origin did not release the 302"
+        assert target.error_sent.wait(8), "destination did not send the initial empty 503"
+        assert destination_receipt(target) == failed_target, "wrong initial destination ledger"
+        assert title("Retry Sibling Live 1")
         mouse(550, 450, "click")
         key("F2")
         wait(lambda: title("Retry Sibling Live 2"))
-        assert native("neutral") and not served(target)
+        assert native("neutral") and served(origin) == full_origin
+        assert destination_receipt(target) == failed_target, "extra request while sibling active"
 
-        PHASE = "identify failed redirected tab, not sibling or original document"
+        PHASE = "identify browser-rendered HTTP ERROR 503 in the exact redirected tab"
         key("ctrl+1")
         wait(lambda: focused(window, child.pid) and not title("Retry Source") and
              native("load-button") == reload_paint and error_deck(frame, window))
         assert not title("Retry Sibling Live 2")
-        # The previously background attempt was not a certifiable foreground failure.
-        assert native("neutral") and served(origin) == full_origin and not served(target)
+        assert native("neutral") and served(origin) == full_origin
+        assert destination_receipt(target) == failed_target, "extra request on revealing the error"
 
-        PHASE = "set up the no-click control on the exact owned error window"
+        PHASE = "prove the ready endpoint does not recover on its own"
         point = (96, 59)
         started = time.monotonic_ns()
         milestones = {"start": started}
@@ -284,56 +317,62 @@ def exercise(binary, library, workspace, frame, origin, target):
                 origin_hits = sorted(origin.hits.items())
             with target.lock:
                 target_hits = sorted(target.hits.items())
-                arrival = target.first_request_ns
+                statuses = sorted(target.statuses.items())
+                failure_arrival = target.first_request_ns
+                success_arrival = target.first_success_ns
             timeline = dict(milestones)
-            if arrival is not None:
-                timeline["first destination GET"] = arrival
+            if failure_arrival is not None:
+                timeline["initial destination GET"] = failure_arrival
+            if success_arrival is not None:
+                timeline["first successful destination GET"] = success_arrival
             elapsed = {key: (value - started) // 1_000_000 for key, value in timeline.items()}
-            return f"origin={origin_hits}; destination={target_hits}; elapsed_ms={elapsed}"
+            return (f"origin={origin_hits}; destination={target_hits}; statuses={statuses}; "
+                    f"elapsed_ms={elapsed}")
 
         try:
             mouse(*point)
-            pointer_receipt(frame, window, child.pid, point, False, "before listening")
-            # No click or key is sent after pointing at Reload until this
-            # control ends. The final server is already listening when the
-            # press eventually happens, so bind/listen is no longer coupled
-            # to Button1 press or release.
-            PHASE = "no-click control: destination listening before any Reload input"
-            stamp("listener activation requested")
-            target_thread = start(target)
-            stamp("listener active")
-            deadline = time.monotonic() + NO_CLICK_SECONDS
+            pointer_receipt(frame, window, child.pid, point, False, "before enabling success")
+            with target.lock:
+                assert target.hits == failed_target[0] and target.statuses == failed_target[1]
+                target.success_ready = True
+                stamp("success ready on existing listener")
+            # Observe a canary window even after the endpoint has recovered.
+            # It covers the usual 1s/5s Chrome error retry intervals; it is not
+            # an application-readiness wait, and any extra request fails.
+            quiet_until = time.monotonic() + NO_CLICK_SECONDS
             while True:
                 pointer_receipt(frame, window, child.pid, point, False, "no-click sample")
-                assert not served(target), "destination received a GET without a Reload press"
-                assert served(origin) == full_origin, "origin received an extra GET without a Reload press"
-                remaining = deadline - time.monotonic()
+                assert destination_receipt(target) == failed_target, "extra destination GET without input"
+                assert served(origin) == full_origin, "extra origin GET without input"
+                remaining = quiet_until - time.monotonic()
                 if remaining <= 0:
                     break
                 time.sleep(min(0.20, remaining))
             assert native("load-button") == reload_paint and error_deck(frame, window), (
-                "failed page or Reload control changed without a Reload press")
+                "the Reload control or browser-rendered 503 changed without input")
             pointer_receipt(frame, window, child.pid, point, False, "end of no-click control")
-            assert not served(target), "destination received a GET without a Reload press"
-            assert served(origin) == full_origin, "origin received an extra GET without a Reload press"
+            assert destination_receipt(target) == failed_target, "extra destination GET without input"
+            assert served(origin) == full_origin, "extra origin GET without input"
             stamp("no-click control finished")
 
-            PHASE = "press one real Reload on the owned native toolbar"
+            PHASE = "press one real Reload on the exact owned native toolbar"
             stamp("press invoked")
             deliver(window, child.pid, "mousedown", 1)
             pointer_receipt(frame, window, child.pid, point, True, "press observed")
             stamp("press observed")
 
-            PHASE = "destination listening while physical Reload Button1 remains held"
+            PHASE = "observe the already-ready endpoint while physical Reload Button1 remains held"
             for index in range(5):
                 pointer_receipt(frame, window, child.pid, point, True, f"hold sample {index + 1}")
-                assert not served(target), "destination received a GET while Button1 was held"
+                assert destination_receipt(target) == failed_target, (
+                    "destination received an extra GET while Button1 was held")
                 assert served(origin) == full_origin, "origin received an extra GET during hold"
                 time.sleep(0.12)
 
             PHASE = "release that same physical Reload button once"
             pointer_receipt(frame, window, child.pid, point, True, "before release")
-            assert not served(target), "destination received a GET before Button1 release"
+            assert destination_receipt(target) == failed_target, (
+                "destination received an extra GET before Button1 release")
             assert served(origin) == full_origin, "origin ledger changed before Button1 release"
             stamp("release invoked")
             deliver(window, child.pid, "mouseup", 1)
@@ -344,9 +383,10 @@ def exercise(binary, library, workspace, frame, origin, target):
             wait(lambda: title("Retry Final Exact") and native("neutral"))
             stamp("recovered paint")
             assert served(origin) == full_origin, "manual Reload revisited the redirect origin"
-            assert served(target) == full_target, "manual Reload did not make exactly one final GET"
+            assert destination_receipt(target) == full_target, (
+                "manual Reload did not make exactly one additional, successful final GET")
             with target.lock:
-                arrival = target.first_request_ns
+                arrival = target.first_success_ns
             assert arrival is not None, "missing timestamp for the sole final GET"
             assert arrival >= milestones["release invoked"], "final GET preceded release request"
         except (AssertionError, OSError, RuntimeError, subprocess.SubprocessError) as err:
@@ -358,7 +398,8 @@ def exercise(binary, library, workspace, frame, origin, target):
         mouse(550, 450, "click")
         key("F2")
         wait(lambda: title("Retry Sibling Live 3"))
-        assert native("neutral") and served(origin) == full_origin and served(target) == full_target
+        assert native("neutral") and served(origin) == full_origin
+        assert destination_receipt(target) == full_target
         key("ctrl+1")
         wait(lambda: title("Retry Final Exact"))
         key("ctrl+w")
@@ -366,10 +407,11 @@ def exercise(binary, library, workspace, frame, origin, target):
         assert native("neutral")
         key("alt+F4")
         assert child.wait(timeout=10) == 0
-        assert served(origin) == full_origin and served(target) == full_target
+        assert served(origin) == full_origin and destination_receipt(target) == full_target
     finally:
         origin.release.set()
-        X["close_child"](child)
+        if child is not None:
+            X["close_child"](child)
         if target_thread is not None:
             target.shutdown()
             target_thread.join(timeout=2)
@@ -408,7 +450,8 @@ def main(argv):
                 frame.close()
         finally:
             X["close_child"](wm)
-    print("Native redirected background failure stayed isolated; exact final Reload, live sibling, and normal close verified.")
+    print("Native redirected HTTP 503 stayed isolated; no passive or held retry, one exact final Reload, "
+          "live sibling, and normal close verified.")
 
 
 if __name__ == "__main__":
