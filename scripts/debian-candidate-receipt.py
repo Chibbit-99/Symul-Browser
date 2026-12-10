@@ -92,11 +92,20 @@ def validate_log(log, build, assets):
          and "Linux " in log and "x86_64" in log
          and "vm-image-sha512=" + VM_IMAGE in log and "guest-ordinary-account=1000" in log,
          "Missing clean Debian VM, architecture, AppArmor or standard-account evidence")
-    need(all(line in log for line in PASS_LINES), "Installed-browser acceptance failed")
+    _, fresh_marker, after_fresh_start = log.partition("\nfresh-candidate-start\n")
+    fresh, fresh_pass, after_fresh = after_fresh_start.partition("\nfresh-candidate-pass\n")
+    _, upgrade_marker, after_upgrade_start = after_fresh.partition("upgrade-start\n")
+    upgrade, upgrade_pass, trailing = after_upgrade_start.partition("\nupgrade-pass\n")
+    need(all((fresh_marker, fresh_pass, upgrade_marker, upgrade_pass)) and not trailing.strip(),
+         "Missing independent fresh installation or upgrade witness")
+    need(f"Installed {build['commit']} " in fresh
+         and all(PASS_LINES[index] in fresh for index in (0, 1, 3)),
+         "Fresh candidate did not pass installed-browser acceptance")
+    need(f"Installed {build['baseline']} " in upgrade and f"Installed {build['commit']} " in upgrade
+         and all(line in upgrade for line in PASS_LINES),
+         "Installed upgrade did not exercise both exact builds")
     for name, digest in assets.items():
         need(f"{digest}  {name}\n" in log, f"Guest did not witness the exact {name} SHA-256")
-    need(f"Installed {build['baseline']} " in log and f"Installed {build['commit']} " in log,
-         "Installed upgrade did not exercise both exact builds")
 
 
 def record(root):

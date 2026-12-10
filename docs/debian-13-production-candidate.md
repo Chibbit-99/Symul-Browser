@@ -26,9 +26,11 @@ The historical browser baseline is
 use the same launcher bytes. A clean QEMU guest boots the pinned Debian
 13 image and makes a fresh ordinary account with no supplementary groups.
 Only guest dependency provisioning uses the separate administrator.
-The test records AppArmor and user namespace state, then checks the
-installed desktop entry, local JavaScript execution, seccomp restrictions,
-cookie persistence, successful upgrade, rejected and interrupted trials,
+The test records AppArmor and user namespace state and performs a fresh
+installation of the exact candidate in one disposable profile. It checks
+the desktop entry, JavaScript execution, seccomp restrictions, cookie
+persistence, and uninstall. In another disposable profile it installs the
+baseline and tests successful upgrade, rejected and interrupted trials,
 retention after an activated browser crashes, explicit rollback into a
 profile copy, and profile-preserving uninstall. [Build script][build] · [VM script][vm]
 
