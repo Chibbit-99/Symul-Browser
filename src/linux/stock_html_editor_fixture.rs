@@ -29,7 +29,9 @@ impl Plan {
             .replace("__ROLE__", self.role)
             .replace("__THEME__", self.theme)
             .replace("__LABEL__", label);
-        let encoded = byte_serialize(html.as_bytes()).collect::<String>().replace('+', "%20");
+        let encoded = byte_serialize(html.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20");
         format!("data:text/html;charset=utf-8,{encoded}")
     }
 }
@@ -56,7 +58,9 @@ impl Bound {
         let mut context =
             request_context_create_context(Some(&RequestContextSettings::default()), None)?;
         if context.is_global() != 0
-            || !CefString::from(&context.cache_path()).to_string().is_empty()
+            || !CefString::from(&context.cache_path())
+                .to_string()
+                .is_empty()
             || !nonsharing(&context, &request_context_get_global_context()?)
         {
             return None;
@@ -109,9 +113,13 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     let mut parts = title.split(':');
     let [kind, role, theme, focus, draft, a, b, colors, css_width] =
         std::array::from_fn(|_| parts.next().unwrap_or(""));
-    if kind != "SymulHtmlProbe" || parts.next().is_some()
+    if kind != "SymulHtmlProbe"
+        || parts.next().is_some()
         || !matches!(focus, "field" | "anchor" | "other" | "inactive")
-        || !matches!(draft, "empty" | "ascii" | "replacement" | "unicode" | "other")
+        || !matches!(
+            draft,
+            "empty" | "ascii" | "replacement" | "unicode" | "other"
+        )
         || !matches!(colors, "normal" | "forced")
         || a.parse::<u8>().ok().filter(|v| *v <= 32)?.to_string() != a
         || b.parse::<u8>().ok().filter(|v| *v <= 32)?.to_string() != b
@@ -120,7 +128,9 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     }
     let css_width = css_width.parse::<i32>().ok()?;
     let mounts = state.mounts.borrow();
-    let mount = mounts.iter().find(|m| m.side == Side::Probe && !m.window_destroyed)?;
+    let mount = mounts
+        .iter()
+        .find(|m| m.side == Side::Probe && !m.window_destroyed)?;
     let aux = mount.alternate.as_ref()?;
     if aux.closed.get() || (role, theme) != (aux.plan.role, aux.plan.theme) {
         return None;
@@ -137,14 +147,23 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
         || registered.is_same(Some(&mut View::from(&aux.view))) == 0
         || mount.view.is_same(Some(&mut View::from(&aux.view))) != 0
         || aux.view.is_attached() == 0
-        || frame.is_main() == 0 || frame.is_valid() == 0 || frame_id.is_empty()
+        || frame.is_main() == 0
+        || frame.is_valid() == 0
+        || frame_id.is_empty()
         || CefString::from(&frame.url()).to_string() != aux.url
         || actual.is_global() != 0
         || actual.is_same(Some(&mut aux.context.clone())) == 0
         || !nonsharing(&actual, &normal)
         || !CefString::from(&actual.cache_path()).to_string().is_empty()
-        || aux.browser.get().is_some_and(|id| id != browser.identifier())
-        || aux.frame.borrow().as_ref().is_some_and(|id| id != &frame_id)
+        || aux
+            .browser
+            .get()
+            .is_some_and(|id| id != browser.identifier())
+        || aux
+            .frame
+            .borrow()
+            .as_ref()
+            .is_some_and(|id| id != &frame_id)
     {
         return None;
     }
@@ -152,8 +171,10 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     let row = aux.view.bounds_in_screen();
     let x = row.x - client.x;
     let y = row.y - client.y;
-    if (x, row.height) != (12, ROW_HEIGHT) || !(64..180).contains(&y)
-        || row.width != client.width - 24 || y + row.height >= client.height
+    if (x, row.height) != (12, ROW_HEIGHT)
+        || !(64..180).contains(&y)
+        || row.width != client.width - 24
+        || y + row.height >= client.height
         || css_width != row.width
     {
         // Ignore legitimate early title/layout races, never report their input state.
@@ -161,7 +182,10 @@ fn observe(state: &State, browser: &mut Browser, title: &CefString) -> Option<()
     }
     aux.browser.set(Some(browser.identifier()));
     *aux.frame.borrow_mut() = Some(frame_id);
-    println!("PALETTE_HTML {role} {theme} {focus} {draft} {a} {b} {colors} {x} {y} {} {}", row.width, row.height);
+    println!(
+        "PALETTE_HTML {role} {theme} {focus} {draft} {a} {b} {colors} {x} {y} {} {}",
+        row.width, row.height
+    );
     Some(())
 }
 

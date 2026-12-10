@@ -707,8 +707,20 @@ fn run_primary(main: &MainArgs) -> Option<()> {
                 _ => return None,
             };
             let control = mode == "stock-html-control";
-            let receipt = if control { "stock-html-control" } else { "stock-html-editor" };
-            (true, Some(html::Plan { role, theme, control }), receipt)
+            let receipt = if control {
+                "stock-html-control"
+            } else {
+                "stock-html-editor"
+            };
+            (
+                true,
+                Some(html::Plan {
+                    role,
+                    theme,
+                    control,
+                }),
+                receipt,
+            )
         }
         _ => return None,
     };
