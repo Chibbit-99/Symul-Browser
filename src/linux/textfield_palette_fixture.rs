@@ -24,6 +24,13 @@ const COLORS: [Color; 7] = [
     Color::CEF_ColorFocusableBorderFocused,
     Color::CEF_ColorTextfieldBackground,
 ];
+// Read-only reference roles for a possible instance-local CEF adapter.
+const REFERENCE_ROLES: [Color; 4] = [
+    Color::CEF_ColorRefNeutral0,
+    Color::CEF_ColorRefNeutral80,
+    Color::CEF_ColorRefNeutral90,
+    Color::CEF_ColorRefPrimary80,
+];
 const MODS: u32 = Flags::CEF_EVENTFLAG_SHIFT_DOWN.0
     | Flags::CEF_EVENTFLAG_CONTROL_DOWN.0
     | Flags::CEF_EVENTFLAG_ALT_DOWN.0
@@ -76,6 +83,7 @@ struct Mount {
 struct State {
     port: u16,
     hint: &'static str,
+    stock_readback: bool,
     mounts: RefCell<Vec<Mount>>,
     mode: Cell<u8>,
     theme_calls: Cell<u32>,
@@ -234,7 +242,7 @@ impl State {
             rect.width,
             rect.height,
         );
-        for id in COLORS {
+        for id in COLORS.into_iter().chain(REFERENCE_ROLES) {
             print!(" {:08x}", read(field, id));
         }
         println!();
@@ -393,6 +401,10 @@ wrap_textfield_delegate! {
                 return 0;
             }
             if key == 119 {
+                if state.stock_readback {
+                    state.reject("stock readback received a forbidden palette toggle");
+                    return 1;
+                }
                 if self.side == Side::Probe && !self.toggle_down.replace(true) {
                     let mode = state.mode.get() + 1;
                     if mode > 3 {
@@ -658,6 +670,11 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         "search" => "Search titles or sites",
         _ => return None,
     };
+    let stock_readback = match env::var("SYMUL_TEST_PALETTE_MODE") {
+        Err(env::VarError::NotPresent) => false,
+        Ok(mode) if mode == "stock-reference-readback" => true,
+        _ => return None,
+    };
     let runtime = PathBuf::from(env::var_os("SYMUL_CEF_RESOURCES")?)
         .canonicalize()
         .ok()?;
@@ -680,6 +697,7 @@ fn run_primary(main: &MainArgs) -> Option<()> {
     let state = Rc::new(State {
         port,
         hint,
+        stock_readback,
         mounts: RefCell::new(Vec::new()),
         mode: Cell::new(0),
         theme_calls: Cell::new(0),
@@ -692,13 +710,18 @@ fn run_primary(main: &MainArgs) -> Option<()> {
         return None;
     }
     run_message_loop();
+    let (expected_mode, receipt) = if stock_readback {
+        (0, "stock-reference-readback")
+    } else {
+        (3, "palette")
+    };
     let complete = !state.failed.get()
         && state.mounts.borrow().is_empty()
         && state.closed.get() == 2
-        && state.mode.get() == 3;
+        && state.mode.get() == expected_mode;
     shutdown();
     if complete {
-        println!("PALETTE_DRAINED");
+        println!("PALETTE_DRAINED {receipt}");
         Some(())
     } else {
         None

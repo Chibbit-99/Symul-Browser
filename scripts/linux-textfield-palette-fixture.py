@@ -32,7 +32,7 @@ PAGE_BASE = {
 SAMPLE = re.compile(
     r"PALETTE_SAMPLE (probe|peer) (\d+) (\d+) (\d+) (empty|draft)"
     r" (\d+) (\d+) (\d+) (\d+) (\d+) (\d+) (\d+)"
-    + r" ([0-9a-f]{8})" * 8
+    + r" ([0-9a-f]{8})" * 12
 )
 MEDIA = re.compile(r"PALETTE_MEDIA (probe|peer) (light|dark) (on|off) (\d+)")
 WINDOW = re.compile(r"PALETTE_WINDOW (probe|peer) ([1-9a-f][0-9a-f]{0,13})")
@@ -211,12 +211,13 @@ class Probe:
                 and 8 <= x <= 16 and 8 <= y <= 16 and w <= WIDTH - x and h == 44,
                 "native view bounds and cursor/selection receipt are not credible")
         argb = tuple(int(item, 16) for item in row[12:])
-        require(len(argb) == 8, "incomplete provider tuple")
+        require(len(argb) == 12, "incomplete provider tuple")
         return {
             "selection": tuple(sorted((a, b))),
             "caret": cursor,
             "bounds": (x, y, w, h),
-            "colors": argb,
+            "colors": argb[:8],
+            "reference_roles": argb[8:],
             "theme_ticks": int(row[3]),
         }
 
@@ -284,19 +285,54 @@ class Probe:
                 "no isolated blinking caret column atop static glyphs")
         return persistent[0]
 
-    def drive(self):
+    def verify_stock_reference_roles(self, stock, peer):
+        refs = stock["reference_roles"]
+        require(refs == peer["reference_roles"]
+                and all(v >> 24 == 255 and v != 0xffff00ff for v in refs),
+                "reference roles were not opaque resolved entries on both stock windows")
+        neutral0, neutral80, neutral90, primary80 = (v & 0xFFFFFF for v in refs)
+        scores = {
+            "text-on-fill": (ratio(neutral90, TEST_BG), 4.5),
+            "placeholder-on-fill": (ratio(neutral80, TEST_BG), 4.5),
+            "selected-ink-on-selection": (ratio(neutral0, primary80), 4.5),
+            "selection-and-focus-on-fill": (ratio(primary80, TEST_BG), 3.0),
+            "focus-on-planned-surround": (ratio(primary80, 0x35363A), 3.0),
+        }
+        print("NATIVE_STOCK_READBACK neutral0 neutral80 neutral90 primary80="
+              + " ".join(f"{v:06x}" for v in (neutral0, neutral80, neutral90, primary80))
+              + " planned-surround=35363a "
+              + " ".join(f"{name}={value:.3f}" for name, (value, _) in scores.items()),
+              flush=True)
+        self.check_peer(peer)
+        self.aim_editor("probe")
+        again = self.sample("probe", 0, "empty")
+        require(again["colors"] == stock["colors"] and again["reference_roles"] == refs
+                and again["bounds"] == stock["bounds"]
+                and again["theme_ticks"] == stock["theme_ticks"],
+                "a stock field or native theme changed during readback")
+        self.media()
+        self.drain("stock-reference-readback")
+        require(all(value >= minimum for value, minimum in scores.values()),
+                "stock role readback rejects the proposed adapter palette; nothing was painted dark")
+
+    def drive(self, readback_only=False):
         self.windows()
         self.aim_editor("peer")
         peer = self.sample("peer", 0, "empty")
         self.aim_editor("probe")
         stock = self.sample("probe", 0, "empty")
         require(stock["colors"] == peer["colors"], "initial provider tuples were not equal")
+        require(stock["reference_roles"] == peer["reference_roles"],
+                "reference role readback differs between the two initial windows")
         fill = stock["colors"][0] & 0xFFFFFF
         require(min(fill >> 16, (fill >> 8) & 255, fill & 255) >= 224,
                 "initial stock editor was not native light")
         x, y, w, h = stock["bounds"]
         inner = (x + 6, y + 7, min(w - 12, 240), h - 14)
         self.must_paint("probe", inner, (fill,), (3500,), "stock light fill")
+        if readback_only:
+            self.verify_stock_reference_roles(stock, peer)
+            return
 
         anchor = "PALETTE_ANCHOR probe"
         before_anchor = current_log(self.log).count(anchor)
@@ -375,25 +411,36 @@ class Probe:
         self.check_peer(peer)
         self.media()
 
-        for side in ("probe", "peer"):
-            self.activate(side)
-            self.send(side, "key", "alt+F4")
-            self.wait(lambda: f"PALETTE_CLOSED {side}" in current_log(self.log))
-        require(self.child.wait(timeout=8) == 0
-                and "PALETTE_DRAINED" in current_log(self.log),
-                "standalone test normal window/browser drain did not complete")
-        with self.server.receipt_lock:
-            require(self.server.hits == Counter(probe=1, peer=1),
-                    "normal drain should not cause additional traffic")
+        self.drain("palette")
         print("NATIVE_PALETTE_CONTRAST " + " ".join(self.record))
         if self.failures:
             raise RuntimeError("native contrast gates failed: " + ",".join(self.failures))
 
+    def drain(self, mode):
+        require(mode in ("palette", "stock-reference-readback"), "unknown drain contract")
+        for side in ("probe", "peer"):
+            self.activate(side)
+            self.send(side, "key", "alt+F4")
+            self.wait(lambda: f"PALETTE_CLOSED {side}" in current_log(self.log))
+        status = self.child.wait(timeout=8)
+        lines = current_log(self.log)
+        drained = [line for line in lines if line.startswith("PALETTE_DRAINED")]
+        exact = drained == [f"PALETTE_DRAINED {mode}"]
+        require(status == 0 and exact,
+                f"standalone test normal window/browser drain failed: exit={status}, exact_receipt={exact}")
+        if mode == "stock-reference-readback":
+            require(not any(line.startswith("PALETTE_SWITCH ") for line in lines),
+                    "stock-only run emitted a palette switch")
+        with self.server.receipt_lock:
+            require(self.server.hits == Counter(probe=1, peer=1),
+                    "normal drain should not cause additional traffic")
+
 
 def main(argv):
     global PHASE
-    require(len(argv) == 3 and argv[2] in ("address", "search"),
-            "expected dedicated fixture binary, exact libcef.so, and role")
+    readback_only = len(argv) == 4 and argv[3] == "--stock-reference-readback"
+    require((len(argv) == 3 or readback_only) and argv[2] in ("address", "search"),
+            "expected dedicated fixture binary, exact libcef.so, role, and optional stock readback")
     require(os.environ.get("GITHUB_ACTIONS") == "true"
             and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted",
             "only the authorized hosted disposable Linux fixture")
@@ -458,6 +505,8 @@ def main(argv):
                         SYMUL_TEST_PALETTE_PORT=str(server.server_port),
                         SYMUL_TEST_PALETTE_ROLE=role,
                     )
+                    if readback_only:
+                        env["SYMUL_TEST_PALETTE_MODE"] = "stock-reference-readback"
                     with log.open("wb") as output:
                         child = subprocess.Popen([str(binary)], env=env, stdin=subprocess.DEVNULL,
                                                  stdout=output, stderr=subprocess.STDOUT,
@@ -465,7 +514,7 @@ def main(argv):
                         try:
                             frame = x["NativeFrame"]()
                             try:
-                                Probe(x, frame, child, log, server).drive()
+                                Probe(x, frame, child, log, server).drive(readback_only)
                             finally:
                                 frame.close()
                         finally:
@@ -474,7 +523,10 @@ def main(argv):
                             worker.join(timeout=2)
             finally:
                 x["close_child"](wm)
-    print(f"Verified {role}: native editing contrast and unchanged peer/page receipts.")
+    if readback_only:
+        print(f"Verified {role}: immutable stock role readback only; no dark editor was painted.")
+    else:
+        print(f"Verified {role}: native editing contrast and unchanged peer/page receipts.")
 
 
 if __name__ == "__main__":
