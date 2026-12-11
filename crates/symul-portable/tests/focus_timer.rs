@@ -226,7 +226,9 @@ fn custom_start_restart_and_reset_keep_exact_owner_receipts_and_default() {
             remaining_seconds: 2091,
         },
     );
-    timer.restart_paused(timer.view().receipt, seconds(11)).unwrap();
+    timer
+        .restart_paused(timer.view().receipt, seconds(11))
+        .unwrap();
     assert_seconds(&timer, 2100);
     timer.stop(timer.view().receipt, seconds(12)).unwrap();
     assert_eq!(timer.view().state, State::Ready);

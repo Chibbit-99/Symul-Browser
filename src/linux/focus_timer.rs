@@ -768,7 +768,10 @@ impl FocusPanel {
             self.appearance.apply_tab(control, false);
         }
         let custom_buttons = self.custom.view.borrow().as_ref().map(|view| {
-            view.buttons.iter().map(|(_, button)| button.clone()).collect::<Vec<_>>()
+            view.buttons
+                .iter()
+                .map(|(_, button)| button.clone())
+                .collect::<Vec<_>>()
         });
         if let Some(buttons) = custom_buttons {
             for button in buttons {
@@ -852,7 +855,8 @@ impl FocusPanel {
             .parent_view()
             .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
         {
-            self.panel.remove_child_view(Some(&mut View::from(&view.row)));
+            self.panel
+                .remove_child_view(Some(&mut View::from(&view.row)));
         }
         true
     }
@@ -1012,7 +1016,13 @@ impl FocusPanel {
         Some((button.clone(), current.minutes))
     }
 
-    fn commit_custom(&self, tabs: &Tabs, window: &Window, stamp: CustomStamp, action: CustomAction) {
+    fn commit_custom(
+        &self,
+        tabs: &Tabs,
+        window: &Window,
+        stamp: CustomStamp,
+        action: CustomAction,
+    ) {
         let Some((button, minutes)) = self.custom_control(tabs, window, stamp, action) else {
             return;
         };
@@ -1108,13 +1118,9 @@ impl FocusPanel {
             .iter()
             .zip(self.preset_visibility(width))
             .chain(std::iter::once((&self.restart, restart)))
-            .chain(
-                self.rounds.iter().zip(
-                    ROUND_ACTIONS.map(|action| {
-                        !drafting && round_control_available(width, view.state, round, action)
-                    }),
-                ),
-            )
+            .chain(self.rounds.iter().zip(ROUND_ACTIONS.map(|action| {
+                !drafting && round_control_available(width, view.state, round, action)
+            })))
     }
 
     fn sync_optional_controls(&self, window: &Window) -> bool {
