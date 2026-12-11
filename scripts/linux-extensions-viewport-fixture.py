@@ -109,7 +109,12 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
 
     def traffic():
         with server.guard:
-            assert server.ledger == expected
+            if server.ledger != expected:
+                # This listener records only the two fixed fixture route names
+                # or "unrecognized", never received URLs, headers, or text.
+                print(f"Synthetic viewport ledger: expected {expected}, "
+                      f"observed {server.ledger[:8]}", file=sys.stderr)
+                raise AssertionError("native viewport request ledger differs")
 
     def title(xid, wanted):
         return H["owned"](xid, proc.pid) and xdo("getwindowname", xid) == f"Symul | {wanted}"
@@ -236,12 +241,52 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
              and recognized(xid, w, w-130, 146, 122, 28, "setreference"))
         point(xid, caption, w-69, 160)
 
+    def closed_geometry(xid, caption, w, h, *, wide_edge=None):
+        observations = []
+
+        def sample():
+            if not (focused(xid, proc.pid) and title(xid, caption)):
+                observed = ("owned focus/title not ready",)
+            else:
+                size = frame.bounds(xid)
+                if size != (w, h, 24):
+                    observed = ("window bounds", size)
+                else:
+                    top = edge(xid, caption, w, h)
+                    if top is None:
+                        observed = ("right content edge not painted",)
+                    elif wide_edge is None:
+                        # Right-edge paint can be ready while the old left rail
+                        # is still present. Wait for both original compact
+                        # assertions together, not just for the X window resize.
+                        left = frame.capture(xid, w, 8, top+12, 8, 1)[0]
+                        bottom = frame.pixel(xid, w, w-28, h-2)
+                        if (all(p == GREEN for p in left) and bottom == GREEN
+                                and edge(xid, caption, w, h) == top):
+                            return top
+                        observed = ("compact paint", top, left.count(GREEN), f"{bottom:06x}")
+                    else:
+                        seam = frame.capture(xid, w, 248, top+34, 8, 1)[0]
+                        bottom = frame.pixel(xid, w, w//2, h-2)
+                        if (top == wide_edge and all(p != GREEN for p in seam[:4])
+                                and all(p == GREEN for p in seam[4:]) and bottom == GREEN
+                                and edge(xid, caption, w, h) == top):
+                            return top
+                        observed = ("wide paint", top, seam[:4].count(GREEN),
+                                    seam[4:].count(GREEN), f"{bottom:06x}")
+            if observed not in observations and len(observations) < 8:
+                observations.append(observed)
+            return None
+
+        try:
+            return wait(sample)
+        except RuntimeError:
+            print(f"Synthetic viewport closed geometry: expected {w}x{h}x24 "
+                  f"wide_edge={wide_edge}, observations={observations}", file=sys.stderr)
+            raise
+
     def compact_geometry(xid, caption, w, h):
-        top = wait(lambda: edge(xid, caption, w, h))
-        # In compact mode the real page extends to the unrailed left edge.
-        assert all(pixel == GREEN for pixel in frame.capture(xid, w, 8, top+12, 8, 1)[0])
-        assert frame.pixel(xid, w, w-28, h-2) == GREEN
-        return top
+        return closed_geometry(xid, caption, w, h)
 
     def readout(xid, caption, w, h, without_readout, *, reference=None):
         top = wait(lambda: (e := edge(xid, caption, w, h)) is not None
@@ -275,20 +320,28 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
 
     try:
         PHASE = "owned-first-page-and-draft"
-        CHECKPOINT = "phase-entry"
+        CHECKPOINT = "find-owned-start-window"
         first = wait(start)
         front(first, "Start")
+        CHECKPOINT = "initial-wide-x-geometry"
         resize(first, 900, 620)
+        CHECKPOINT = "first-document-and-request-ledger"
         go(first, "/first")
+        CHECKPOINT = "compact-x-geometry"
         resize(first, 700, 560)
+        CHECKPOINT = "compact-owned-full-width-paint"
         compact_baseline = compact_geometry(first, "Viewport First", 700, 560)
+        CHECKPOINT = "restore-wide-x-geometry"
         resize(first, 900, 620)
-        baseline = wait(lambda: edge(first, "Viewport First", 900, 620))
-        assert baseline == 83
+        CHECKPOINT = "restored-wide-edge-seam-and-bottom-paint"
+        baseline = closed_geometry(first, "Viewport First", 900, 620, wide_edge=83)
+        CHECKPOINT = "owned-web-draft-pointer-and-key-delivery"
         point(first, "Viewport First", 314, baseline+42)
         deliver(first, proc.pid, "type", "--clearmodifiers", "draft-stays")
+        CHECKPOINT = "trusted-input-draft-title"
         caption = "Viewport First Draft"
         wait(lambda: title(first, caption))
+        traffic()
 
         PHASE = "toolbar-enable-and-native-geometry"
         CHECKPOINT = "phase-entry"
@@ -354,7 +407,7 @@ def exercise(binary, lib, scratch, frame, server, toolbar_right, toolbar_y):
         resize(first, 700, 560)
         assert compact_geometry(first, caption, 700, 560) == compact_baseline
         resize(first, 780, 560)
-        wait(lambda: edge(first, caption, 780, 560) == baseline)
+        closed_geometry(first, caption, 780, 560, wide_edge=baseline)
         point(first, caption, 460, baseline+125)
         key(first, "k")
         wait(lambda: title(first, "Viewport First Retained"))
