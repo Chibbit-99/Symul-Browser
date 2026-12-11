@@ -138,7 +138,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 import struct
 import sys
-from threading import Lock
+from threading import Lock, Thread
 import zlib
 
 directory = Path(sys.argv[1])
@@ -189,13 +189,36 @@ class Fixture(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        stock = self.server.stock_control
         role = pages.get(self.path)
         host = f"127.0.0.1:{self.server.server_port}"
-        if self.headers.get_all("Host") != [host] or (not role and self.path not in images):
-            record("unexpected")
+        owned_host = self.headers.get_all("Host") == [host]
+        source = self.headers.get_all("Referer")
+        referer = ("same-png" if source == [f"http://{host}{STANDALONE}"] else
+                   "image-owner" if source == [f"http://{host}/image-owner"] else
+                   "absent" if source is None else "other")
+        destination = self.headers.get_all("Sec-Fetch-Dest")
+        dest = ("image" if destination == ["image"] else
+                "document" if destination == ["document"] else
+                "absent" if destination is None else "other")
+        if owned_host and self.path == "/favicon.ico":
+            if referer in ("same-png", "absent") and dest in ("image", "absent"):
+                # This request still has to occur once in the exact top-level
+                # PNG phase and match the independently typed control shape.
+                origin = "stock" if stock else "menu"
+                record(f"{origin}-favicon GET /favicon.ico referer={referer} dest={dest}")
+                self.send_error(409)
+                return
+        known = self.path == STANDALONE if stock else (role or self.path in images)
+        if not owned_host or not known:
+            # Fixed categories only; no raw request path, Host or Referer.
+            path = ("favicon-exact" if self.path == "/favicon.ico" else
+                    "favicon-with-query" if self.path.startswith("/favicon.ico?") else "other")
+            record(f"unexpected GET path={path} host={'exact' if owned_host else 'wrong'} "
+                   f"referer={referer} dest={dest}")
             self.send_error(409)
             return
-        record(self.path[1:])
+        record(("stock-png " if stock else "") + self.path[1:])
         if self.path in images:
             self.reply("image/png", images[self.path])
             return
@@ -264,7 +287,12 @@ inline.src = "data:image/png;base64,INLINE";
         self.wfile.write(content)
 
 
-with ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server:
+with (ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as server,
+      ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as stock_control):
+    server.stock_control = False
+    stock_control.stock_control = True
+    Thread(target=stock_control.serve_forever, daemon=True).start()
+    (directory / "stock-port").write_text(str(stock_control.server_port), encoding="ascii")
     (directory / "port").write_text(str(server.server_port), encoding="ascii")
     server.serve_forever()
 PY
@@ -275,6 +303,9 @@ wait_until 8 test -s "$scratch/port" || fail 'The synthetic loopback listener di
 port="$(cat -- "$scratch/port")"
 [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 )) ||
   fail 'The synthetic loopback port is invalid.'
+stock_port="$(cat -- "$scratch/stock-port")"
+[[ "$stock_port" =~ ^[1-9][0-9]{0,4}$ && "$stock_port" != "$port" ]] && (( stock_port <= 65535 )) ||
+  fail 'The independently bound synthetic stock-control port is invalid.'
 
 phase='open exact ordinary CEF source'
 env -u LD_LIBRARY_PATH -u LD_PRELOAD "$preview" --check "$browser_bin" "$runtime" >/dev/null ||
@@ -581,7 +612,7 @@ wait_until 25 find_image_owner && foreground "$window" && owned_visible_count 1 
 
 phase='exact owned native image popup validation'
 timeout -k 2s 72s python3 -IB -u - "$script_dir" "$browser_pid" "$window" "$scratch/requests" \
-  2>"$scratch/image-paint.log" <<'IMAGE'
+  "$stock_port" "$scratch/image-requests-verified" 2>"$scratch/image-paint.log" <<'IMAGE'
 import ctypes as c
 import re
 import runpy
@@ -591,6 +622,7 @@ import time
 from pathlib import Path
 
 scripts, pid, win, ledger = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4])
+stock_port, verified_ledger = int(sys.argv[5]), Path(sys.argv[6])
 helpers = runpy.run_path(str(scripts / "linux-omnibox-surface-fixture.py"))
 helpers["assert_private_display"]()
 frame = helpers["NativeFrame"]()
@@ -662,6 +694,34 @@ def traffic():
     observed = ledger.read_text("ascii").splitlines()
     assert observed == expected, f"unexpected exact fixture ledger: {observed!r}"
     return True
+
+
+def wait_favicon(origin, image):
+    # The favicon must be the only following request, on the exact origin
+    # and after the exact PNG navigation. Never normalize unknown requests.
+    expected.append(image)
+    shape = re.compile(
+        rf"{origin}-favicon (GET /favicon[.]ico referer=(?:same-png|absent) dest=(?:image|absent))"
+    )
+
+    def received():
+        observed = ledger.read_text("ascii").splitlines()
+        if observed == expected[:-1] or observed == expected:
+            return None
+        if len(observed) == len(expected) + 1 and observed[:-1] == expected:
+            match = shape.fullmatch(observed[-1])
+            if match:
+                return match
+        raise AssertionError(f"{origin} navigation made an unexpected exact request: {observed!r}")
+
+    try:
+        match = until(f"{origin} navigation did not request its one exact favicon", received)
+    except AssertionError as error:
+        observed = ledger.read_text("ascii").splitlines()
+        raise AssertionError(f"{error}; exact fixture ledger: {observed!r}") from error
+    expected.append(match[0])
+    assert traffic()
+    return match[1]
 
 
 def children(parent):
@@ -841,6 +901,25 @@ try:
     assert 70 <= base <= 96, f"unexpected classic chrome edge: {base}"
     single, linked, inline, blank = (112, base+155), (272, base+155), (427, base+155), (170, base+290)
 
+    print("Native image context: independently calibrate a stock typed PNG on a fresh origin.")
+    xdo("key", "--clearmodifiers", "ctrl+t")
+    until("stock PNG control did not open an exact new Start tab",
+          lambda: focused(win, pid) and title("Start"))
+    assert traffic()
+    xdo("key", "--clearmodifiers", "ctrl+l", "ctrl+a")
+    xdo("type", "--clearmodifiers", f"http://127.0.0.1:{stock_port}/proof-native.png?mode=%2B")
+    assert host_is_active() and title("Start") and traffic()
+    xdo("key", "--clearmodifiers", "Return")
+    stock_favicon = wait_favicon("stock", "stock-png proof-native.png?mode=%2B")
+    until("the independent stock top-level PNG did not paint its exact raster",
+          lambda: not title("Start") and image_painted(base))
+    print(f"Native image context: independent stock receipt: {stock_favicon}")
+    assert traffic()
+    xdo("key", "--clearmodifiers", "ctrl+w")
+    until("closing the stock PNG control did not restore the exact HTML image owner",
+          lambda: focused(win, pid) and title(source_title))
+    assert frame.pixel(win, 600, *single) == 0xE54153 and traffic()
+
     print("Native image context: verify the real standalone label and dismiss without a request.")
     dismiss(menu(single, 0xE54153, "open image in a new tab"))
 
@@ -861,7 +940,11 @@ try:
 
     print("Native image context: exact popup selection opens the full standalone PNG once.")
     select(menu(single, 0xE54153, "open image in a new tab"))
-    expected.append("proof-native.png?mode=%2B")
+    menu_favicon = wait_favicon("menu", "proof-native.png?mode=%2B")
+    assert menu_favicon == stock_favicon, (
+        f"menu favicon was not the independently measured stock shape: "
+        f"{menu_favicon!r} != {stock_favicon!r}"
+    )
     until("the expected standalone raster never painted after the exact second image GET",
           lambda: not title(source_title) and image_painted(base))
     assert traffic()
@@ -879,7 +962,9 @@ try:
               lambda: focused(win, pid) and title(source_title))
         assert traffic()
     dismiss(menu(single, 0xE54153, "back"))
-    print("Native standalone images: exact one-open receipt; linked, inline, blank, cap and Escape verified.")
+    # Carry only the verified complete ledger into the normal-close gate.
+    verified_ledger.write_text("\n".join(expected) + "\n", encoding="ascii")
+    print("Native standalone images: one open plus same stock favicon; linked, inline, blank, cap and Escape verified.")
 finally:
     frame.close()
 IMAGE
@@ -892,5 +977,6 @@ browser_pid=''
 ! exists "$window" || fail 'The image host still exists after normal shutdown.'
 stop_child "$fixture_pid"
 fixture_pid=''
-requests_are $'source\nnew\nplain\nimage-owner\nproof-native.png?mode=%2B\nlinked-evidence.png?source=1\nlink-proof?mode=linked\nproof-native.png?mode=%2B' ||
+[[ -s "$scratch/image-requests-verified" ]] &&
+  cmp -s -- "$scratch/image-requests-verified" "$scratch/requests" ||
   fail 'Unexpected request by image-fixture shutdown.'
