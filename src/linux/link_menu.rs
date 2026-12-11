@@ -12,6 +12,7 @@ use url::Url;
 use super::{navigation, tabs::Tabs};
 
 const OPEN_LINK: i32 = 26_501; // Reserved CEF client menu ID range.
+const OPEN_IMAGE: i32 = 26_502;
 const MAX_LINK_BYTES: usize = 4096;
 const MAX_SOURCE_BYTES: usize = 8192;
 
@@ -24,10 +25,33 @@ struct Source {
     document: String,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TargetKind {
+    Link,
+    Image,
+}
+
+impl TargetKind {
+    fn id(self) -> i32 {
+        match self {
+            Self::Link => OPEN_LINK,
+            Self::Image => OPEN_IMAGE,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Link => "Open link in a new tab",
+            Self::Image => "Open image in a new tab",
+        }
+    }
+}
+
 #[derive(Eq, PartialEq)]
 struct Intent {
     source: Source,
-    link: String,
+    kind: TargetKind,
+    address: String,
 }
 
 #[derive(Default)]
@@ -126,6 +150,32 @@ fn live_source(tab: TabId, browser: &Browser, generation: u64) -> Option<Source>
     })
 }
 
+fn normal_image_owner(tabs: &Tabs, browser: &Browser) -> bool {
+    let Some((window, id)) = tabs.normal_window_source() else {
+        return false;
+    };
+    let Some(actual) = navigation::window_for_browser(Some(&mut browser.clone())) else {
+        return false;
+    };
+    id == browser.identifier() && actual.is_same(Some(&mut View::from(&window))) != 0
+}
+
+fn context_target<'a>(
+    link: &'a str,
+    image: &'a str,
+    has_image: bool,
+) -> Option<(TargetKind, &'a str)> {
+    if !link.is_empty() {
+        // Keep the old link command first and never fall back to the image of
+        // an anchor whose target failed validation.
+        return valid_link(link).map(|address| (TargetKind::Link, address));
+    }
+    if has_image {
+        return valid_link(image).map(|address| (TargetKind::Image, address));
+    }
+    None
+}
+
 fn proposed(
     tabs: &Tabs,
     tab: TabId,
@@ -149,9 +199,32 @@ fn proposed(
         return None;
     }
     let link = CefString::from(&params.link_url()).to_string();
+    let mut image = String::new();
+    if link.is_empty()
+        && params.media_type() == ContextMenuMediaType::IMAGE
+        && params.has_image_contents() != 0
+    {
+        // Pinned CEF GetTypeFlags derives LINK from the filtered URL.
+        // Borrow only UTF-16 length metadata to veto a suppressed anchor;
+        // never copy, decode, log or navigate the unfiltered target.
+        let unfiltered = params.unfiltered_link_url();
+        let metadata: Option<&cef::sys::_cef_string_utf16_t> = (&unfiltered).into();
+        if metadata.is_some_and(|value| value.length != 0) {
+            return None;
+        }
+        image = CefString::from(&params.source_url()).to_string();
+    }
+    let (kind, address) = context_target(&link, &image, !image.is_empty())?;
+    if kind == TargetKind::Image
+        && (callback_browser.is_same(Some(&mut browser.clone())) == 0
+            || !normal_image_owner(tabs, &browser))
+    {
+        return None;
+    }
     Some(Intent {
         source: actual,
-        link: valid_link(&link)?.to_owned(),
+        kind,
+        address: address.to_owned(),
     })
 }
 
@@ -176,8 +249,8 @@ wrap_context_menu_handler! {
                 && let Some(offer) = proposed(&tabs, self.tab, browser, frame, params)
                 && model.insert_item_at(
                     0,
-                    OPEN_LINK,
-                    Some(&CefString::from("Open link in a new tab")),
+                    offer.kind.id(),
+                    Some(&CefString::from(offer.kind.label())),
                 ) != 0
             {
                 self.offer.borrow_mut().0 = Some(offer);
@@ -192,12 +265,13 @@ wrap_context_menu_handler! {
             command_id: i32,
             _event_flags: EventFlags,
         ) -> i32 {
-            if command_id != OPEN_LINK {
+            if !matches!(command_id, OPEN_LINK | OPEN_IMAGE) {
                 return 0;
             }
             let current = match (self.tabs.upgrade(), browser, frame, params) {
                 (Some(tabs), Some(browser), Some(frame), Some(params)) => {
                     proposed(&tabs, self.tab, browser, frame, params)
+                        .filter(|intent| intent.kind.id() == command_id)
                 }
                 _ => None,
             };
@@ -244,8 +318,11 @@ wrap_task! {
             if live_source(tab, &browser, generation).as_ref() != Some(&self.intent.source) {
                 return;
             }
+            if self.intent.kind == TargetKind::Image && !normal_image_owner(&tabs, &browser) {
+                return;
+            }
             if let Some(window) = navigation::window_for_browser(Some(&mut browser)) {
-                tabs.open_link_menu_target(&window, &self.intent.link);
+                tabs.open_link_menu_target(&window, &self.intent.address);
             }
         }
     }
@@ -265,7 +342,8 @@ mod tests {
                 frame: "fixture-frame".into(),
                 document: "http://localhost/source".into(),
             },
-            link: "http://localhost/target".into(),
+            kind: TargetKind::Link,
+            address: "http://localhost/target".into(),
         }
     }
 
@@ -299,6 +377,31 @@ mod tests {
     }
 
     #[test]
+    fn loaded_standalone_image_has_a_distinct_exact_action() {
+        let image = "http://127.0.0.1:4000/test.png?native=%2B";
+        let link = "http://127.0.0.1:4000/link";
+        assert_eq!(
+            context_target("", image, true),
+            Some((TargetKind::Image, image))
+        );
+        assert_eq!(
+            context_target(link, image, true),
+            Some((TargetKind::Link, link))
+        );
+        assert_eq!(context_target("", image, false), None);
+        assert_eq!(context_target("javascript:void(0)", image, true), None);
+        for forbidden in [
+            "",
+            "data:image/png;base64,a",
+            "blob:https://example.test/a",
+            "https://name:secret@example.test/a.png",
+            "file:///tmp/a.png",
+        ] {
+            assert_eq!(context_target("", forbidden, true), None);
+        }
+    }
+
+    #[test]
     fn only_native_selection_of_the_coherent_offer_can_take_it_once() {
         let mut chrome = Chrome::default();
         let tab = chrome.open_tab("source").unwrap();
@@ -316,7 +419,7 @@ mod tests {
     #[test]
     fn modified_target_document_generation_or_browser_revokes_the_offer() {
         let tab = Chrome::default().open_tab("source").unwrap();
-        for scenario in 0..6 {
+        for scenario in 0..7 {
             let mut offer = Offer(Some(intent(tab)));
             let mut competing = intent(tab);
             let current = match scenario {
@@ -333,11 +436,15 @@ mod tests {
                     Some(competing)
                 }
                 3 => {
-                    competing.link.push_str("/new");
+                    competing.address.push_str("/new");
                     Some(competing)
                 }
                 4 => {
                     competing.source.frame.push_str("-new");
+                    Some(competing)
+                }
+                5 => {
+                    competing.kind = TargetKind::Image;
                     Some(competing)
                 }
                 _ => None,

@@ -13,7 +13,7 @@ deck_helper="$script_dir/linux-deck-paint.py"
 preview="$script_dir/run-linux-preview.sh"
 [[ -r "$wm_helper" && -r "$deck_helper" && -x "$preview" ]] ||
   fail 'The product fixture needs the existing private Xvfb, paint, and preview helpers.'
-for tool in python3 xdotool timeout openbox; do
+for tool in python3 xdotool timeout openbox tesseract; do
   command -v "$tool" >/dev/null || fail "Missing fixture dependency: $tool."
 done
 openbox_bin=$(type -P openbox)
@@ -54,6 +54,7 @@ cleanup() {
     if [[ -r "$scratch/keys.log" ]]; then
       grep -E '^(XI2_(READY|CALIBRATED|SHIFTED_RETURN|ALT_RETURN_REPEAT|RETURN_UNMARKED|REPEAT_SHIFTED|REPEAT_WRONG_MODS|REPEAT_MASTER_RESTAMP|REPEAT_OTHER_SOURCE|REPEAT_OTHER_DEVICE)|CORE_REPEAT:(ON|OFF|UNKNOWN):(ON|OFF|UNKNOWN))$' "$scratch/keys.log" >&2 || true
     fi
+    if [[ -s "$scratch/image-paint.log" ]]; then tail -n 8 "$scratch/image-paint.log" >&2; fi
     if [[ -r "$scratch/keys.err" ]]; then
       grep -E '^(DISPLAY_OPEN_FAILED|XI_EXTENSION_UNAVAILABLE|XI2_UNAVAILABLE|XI2_SELECTION_FAILED|XI2_FOCUS_CHANGED|FIXTURE_KEYMAP_UNAVAILABLE|XI2_COOKIE_UNAVAILABLE|XI2_UNEXPECTED_TARGET)$' "$scratch/keys.err" >&2 || true
     fi
@@ -132,20 +133,50 @@ wait_until 27 verify_window_manager ||
 
 
 python3 -u - "$scratch" >"$scratch/fixture.log" 2>&1 <<'PY' &
+import base64
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+import struct
 import sys
 from threading import Lock
+import zlib
 
 directory = Path(sys.argv[1])
-pages = {"/source": "Source", "/new": "Destination", "/plain": "Plain Enter"}
+pages = {
+    "/source": "Source", "/new": "Destination", "/plain": "Plain Enter",
+    "/image-owner": "Image Owner preparing", "/link-proof?mode=linked": "Linked Image Target",
+}
+STANDALONE = "/proof-native.png?mode=%2B"
+LINKED = "/linked-evidence.png?source=1"
+COLORS = ((0xE54153, 0xFCB42B), (0x47A2F0, 0x6DCA71))
+
+
+def png(colors):
+    def chunk(kind, data):
+        crc = zlib.crc32(kind + data)
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+    width, height = 120, 80
+    rows = b"".join(
+        b"\0" + b"".join(p.to_bytes(3, "big") * (width // 2) for p in colors[y // (height // 2)])
+        for y in range(height)
+    )
+    return (b"\x89PNG\r\n\x1a\n"
+            + chunk(b"IHDR", struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(rows)) + chunk(b"IEND", b""))
+
+
+images = {
+    STANDALONE: png(COLORS),
+    LINKED: png(((0x37CBD2, 0x37CBD2), (0x37CBD2, 0x37CBD2))),
+}
+data_image = base64.b64encode(png(((0xB357D7, 0xB357D7), (0xB357D7, 0xB357D7)))).decode()
 lock = Lock()
 seen = []
 
 
 def record(tag):
     with lock:
-        if len(seen) >= 5:
+        if len(seen) >= 14:
             return
         seen.append(tag)
         staged = directory / "requests.next"
@@ -159,11 +190,15 @@ class Fixture(BaseHTTPRequestHandler):
 
     def do_GET(self):
         role = pages.get(self.path)
-        if not role or self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+        host = f"127.0.0.1:{self.server.server_port}"
+        if self.headers.get_all("Host") != [host] or (not role and self.path not in images):
             record("unexpected")
             self.send_error(409)
             return
         record(self.path[1:])
+        if self.path in images:
+            self.reply("image/png", images[self.path])
+            return
         html = """<!doctype html><meta charset=utf-8>
 <link rel=icon href="data:image/svg+xml,%3Csvg%20xmlns=%22http://www.w3.org/2000/svg%22%20width=%221%22%20height=%221%22/%3E">
 <style>html{background:#1d7358;color:white}
@@ -191,9 +226,38 @@ editor.addEventListener("keydown", event => {
 });
 </script>
 """
-        content = html.encode("ascii")
+        if role == "Image Owner preparing":
+            # Admit the second image after the first has loaded, for one
+            # ordered initial request ledger rather than a scheduler race.
+            html += """
+<style>
+img {position:fixed;top:136px;width:120px;height:80px}
+#single {left:84px} #linked {left:242px} #data {left:400px}
+</style>
+<img id="single" alt="synthetic ordinary image">
+<a href="/link-proof?mode=linked"><img id="linked" alt="synthetic linked image"></a>
+<img id="data" alt="synthetic inline image">
+<script>
+const single = document.getElementById("single"), linked = document.getElementById("linked");
+const inline = document.getElementById("data");
+let network = false, local = false;
+function ready() {
+  if (network && local) document.title = "Address fixture Image Owner";
+}
+linked.onload = () => { network = true; ready(); };
+single.onload = () => { linked.src = "LINKED"; };
+inline.onload = () => { local = true; ready(); };
+single.src = "SINGLE";
+inline.src = "data:image/png;base64,INLINE";
+</script>
+""".replace("LINKED", LINKED).replace("SINGLE", STANDALONE).replace("INLINE", data_image)
+        elif role == "Linked Image Target":
+            html += '<script>if (window.opener) document.title = "Unexpected opener";</script>'
+        self.reply("text/html; charset=utf-8", html.encode("ascii"))
+
+    def reply(self, mime, content):
         self.send_response(200)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Type", mime)
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(content)))
         self.end_headers()
@@ -503,7 +567,330 @@ wait_until 12 browser_stopped && wait "$browser_pid" ||
 browser_pid=''
 xdo getdisplaygeometry >/dev/null || fail 'Xvfb disappeared before close verification.'
 ! exists "$window" || fail 'The original host still exists after normal shutdown.'
+requests_are $'source\nnew\nplain' || fail 'Unexpected request by address-fixture shutdown.'
+echo 'Native address Alt+Enter, exact repeat rejection, source retention, cap and plain Enter verified.'
+
+phase='fresh ordinary image owner and exact ordered resource requests'
+env -u LD_LIBRARY_PATH -u LD_PRELOAD SYMUL_CHROME_THEME=light "$preview" "$browser_bin" "$runtime" \
+  "--start-url=http://127.0.0.1:$port/image-owner" >"$scratch/browser.log" 2>&1 &
+browser_pid=$!
+find_image_owner() { window=$(discover 'Address fixture Image Owner'); }
+wait_until 25 find_image_owner && foreground "$window" && owned_visible_count 1 &&
+  xdo windowsize "$window" 600 620 ||
+  fail 'Could not prepare the exact owned ordinary image viewport.'
+
+phase='exact owned native image popup validation'
+timeout -k 2s 72s python3 -IB -u - "$script_dir" "$browser_pid" "$window" "$scratch/requests" \
+  2>"$scratch/image-paint.log" <<'IMAGE'
+import ctypes as c
+import re
+import runpy
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+scripts, pid, win, ledger = Path(sys.argv[1]), int(sys.argv[2]), int(sys.argv[3]), Path(sys.argv[4])
+helpers = runpy.run_path(str(scripts / "linux-omnibox-surface-fixture.py"))
+helpers["assert_private_display"]()
+frame = helpers["NativeFrame"]()
+xdo, owned, focused = helpers["xdo"], helpers["owned"], helpers["focused"]
+x = frame.x
+ptr, wid, integer, unsigned, long = c.c_void_p, c.c_ulong, c.c_int, c.c_uint, c.c_long
+
+
+class Attributes(c.Structure):
+    _fields_ = [
+        *((field, integer) for field in ("x", "y", "width", "height", "border_width", "depth")),
+        ("visual", ptr), ("root", wid),
+        *((field, integer) for field in ("kind", "bit_gravity", "win_gravity", "backing_store")),
+        ("backing_planes", wid), ("backing_pixel", wid), ("save_under", integer),
+        ("colormap", wid), ("map_installed", integer), ("map_state", integer),
+        ("all_events", long), ("your_events", long), ("do_not_propagate", long),
+        ("override", integer), ("screen", ptr),
+    ]
+
+
+for name, args, result in (
+    ("XDefaultRootWindow", [ptr], wid),
+    ("XGetWindowAttributes", [ptr, wid, c.POINTER(Attributes)], integer),
+    ("XQueryTree", [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                    c.POINTER(c.POINTER(wid)), c.POINTER(unsigned)], integer),
+    ("XTranslateCoordinates", [ptr, wid, wid, integer, integer,
+                               c.POINTER(integer), c.POINTER(integer), c.POINTER(wid)], integer),
+    ("XQueryPointer", [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                       *([c.POINTER(integer)] * 4), c.POINTER(unsigned)], integer),
+    ("XFree", [ptr], integer),
+):
+    fn = getattr(x, name)
+    fn.argtypes, fn.restype = args, result
+
+# Windows can disappear between a bounded tree read and XGetWindowAttributes.
+# Ignore only Xlib's default printer here; every required call checks status.
+ErrorHandler = c.CFUNCTYPE(integer, ptr, ptr)
+error = ErrorHandler(lambda *_: 0)
+x.XSetErrorHandler.argtypes = [ErrorHandler]
+x.XSetErrorHandler.restype = ptr
+x.XSetErrorHandler(error)
+root = x.XDefaultRootWindow(frame.display)
+expected = [
+    "source", "new", "plain", "image-owner", "proof-native.png?mode=%2B",
+    "linked-evidence.png?source=1",
+]
+source_title = "Address fixture Image Owner"
+
+
+def until(description, predicate):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        value = predicate()
+        if value:
+            return value
+        time.sleep(0.12)
+    raise AssertionError(description)
+
+
+def host_is_active():
+    return owned(win, pid) and xdo("getactivewindow") == str(win)
+
+
+def title(label):
+    return host_is_active() and xdo("getwindowname", win) == f"Symul | {label}"
+
+
+def traffic():
+    observed = ledger.read_text("ascii").splitlines()
+    assert observed == expected, f"unexpected exact fixture ledger: {observed!r}"
+    return True
+
+
+def children(parent):
+    returned_root, owner = wid(), wid()
+    items, length = c.POINTER(wid)(), unsigned()
+    if not x.XQueryTree(frame.display, parent, c.byref(returned_root), c.byref(owner),
+                        c.byref(items), c.byref(length)):
+        return []
+    try:
+        assert length.value <= 128, "not a bounded private X11 tree"
+        return list(items[:length.value]) if items else []
+    finally:
+        if items:
+            x.XFree(items)
+
+
+def screen_position(window, a=0, b=0):
+    rx, ry, child = integer(), integer(), wid()
+    if not x.XTranslateCoordinates(frame.display, window, root, a, b,
+                                   c.byref(rx), c.byref(ry), c.byref(child)):
+        return None
+    return rx.value, ry.value
+
+
+def pointer(window):
+    rr, child = wid(), wid()
+    rx, ry, px, py, mask = integer(), integer(), integer(), integer(), unsigned()
+    assert x.XQueryPointer(frame.display, window, *(c.byref(a)
+                           for a in (rr, child, rx, ry, px, py, mask)))
+    return child.value, rx.value, ry.value, mask.value
+
+
+def mapped_popups():
+    result = {}
+    # Aura's owned native menu can be a root child rather than a child of
+    # the client. This authenticated private display has one browser+WM.
+    for xid in set(children(root) + children(win)) - {win}:
+        attr = Attributes()
+        if not x.XGetWindowAttributes(frame.display, xid, c.byref(attr)):
+            continue
+        # The source host is exactly 24-bit; Aura may use the private
+        # display's optional 32-bit visual for a translucent popup border.
+        if attr.map_state != 2 or not attr.override or attr.depth not in (24, 32):
+            continue
+        if not 40 <= attr.width <= 420 or not 24 <= attr.height <= 420:
+            continue
+        position = screen_position(xid)
+        if position:
+            result[xid] = (*position, attr.width, attr.height)
+    return result
+
+
+def native_line(xid, width, height, expected_caption):
+    # One complete first-row label, not an arbitrary lower matching line.
+    # Independently recapture bounded top crops; every accepted OCR box
+    # must lie strictly within the real native popup pixels.
+    for top, rows, scale in ((1, 27, 3), (5, 27, 4), (9, 27, 3)):
+        if top + rows >= height:
+            continue
+        left, span = 5, width - 10
+        pixels = frame.capture(xid, width, left, top, span, rows)
+        raw = bytearray()
+        for row in pixels:
+            scan = bytes(v for p in row
+                         for v in (((p >> 16) & 255, (p >> 8) & 255, p & 255) * scale))
+            raw.extend(scan * scale)
+        out = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "tsv"],
+            input=f"P6\n{span*scale} {rows*scale}\n255\n".encode() + raw,
+            capture_output=True, check=True, timeout=2,
+        )
+        words = [a for line in out.stdout.decode().splitlines()
+                 if len(a := line.split("\t")) == 12 and a[0] == "5" and a[11].strip()]
+        found = " ".join(re.findall("[a-z0-9]+", " ".join(a[11] for a in words).lower()))
+        boxes = [tuple(int(a[k]) for k in range(6, 10)) for a in words]
+        if found == expected_caption and boxes and all(
+            0 < a < a+w < span*scale and 0 < b < b+h < rows*scale
+            for a, b, w, h in boxes
+        ):
+            a, b, w, h = boxes[0]
+            return left + (a+w//2)//scale, top + (b+h//2)//scale
+    print(f"popup={xid} bounds={width}x{height} expected first row={expected_caption!r}; "
+          f"last observed={locals().get('found', '<none>')!r}", file=sys.stderr)
+    return None
+
+
+def menu(point, painted, label):
+    assert focused(win, pid) and title(source_title) and traffic()
+    px, py = point
+    assert all(p == painted for row in frame.capture(win, 600, px-3, py-3, 6, 6)
+               for p in row), "the right-click surface is not the exact synthetic source"
+    xdo("mousemove", "--window", win, px, py)
+    anchor = screen_position(win, px, py)
+    assert anchor and pointer(root)[1:] == (*anchor, 0)
+    previous = set(mapped_popups())
+    xdo("click", 3)
+
+    def witnessed():
+        if not title(source_title):
+            return None
+        suitable = [
+            (xid, rect) for xid, rect in mapped_popups().items()
+            if xid not in previous and min(abs(rect[0]-anchor[0]), abs(rect[0]+rect[2]-anchor[0])) <= 32
+            and abs(rect[1]-anchor[1]) <= 32
+        ]
+        if len(suitable) != 1:
+            return None
+        xid, rect = suitable[0]
+        target = native_line(xid, rect[2], rect[3], label)
+        return (xid, rect, target) if target else None
+
+    receipt = until(f"owned native popup lacks complete first row {label!r}", witnessed)
+    assert traffic()
+    return receipt
+
+
+def dismiss(receipt):
+    assert host_is_active()
+    xdo("key", "--clearmodifiers", "Escape")
+    until("native popup did not close without navigating",
+          lambda: focused(win, pid) and title(source_title) and receipt[0] not in mapped_popups())
+    assert traffic()
+
+
+def select(receipt):
+    xid, rect, target = receipt
+    assert host_is_active() and mapped_popups().get(xid) == rect and traffic()
+    point = rect[0]+target[0], rect[1]+target[1]
+    xdo("mousemove", *point)
+    assert host_is_active() and mapped_popups().get(xid) == rect
+    hit = root
+    chain = []
+    for _ in range(6):
+        hit, sx, sy, mask = pointer(hit)
+        assert (sx, sy, mask) == (*point, 0)
+        if hit == 0:
+            break
+        chain.append(hit)
+    assert xid in chain, "pointer did not land on the exact menu window"
+    xdo("click", 1)
+
+
+def image_painted(base):
+    if not focused(win, pid):
+        return False
+    rows = frame.capture(win, 600, 0, base, 600, 620-base)
+    colors = ((0xE54153, 0xFCB42B), (0x47A2F0, 0x6DCA71))
+    hits = []
+    for y in range(0, len(rows)-79):
+        # Pin an entire exact four-color raster, not the tab title or one
+        # sampled pixel. A scaled, wrong or partial image cannot satisfy it.
+        for left in range(0, len(rows[y])-119):
+            if rows[y][left] != colors[0][0]:
+                continue
+            top = [colors[0][0]]*60 + [colors[0][1]]*60
+            bottom = [colors[1][0]]*60 + [colors[1][1]]*60
+            if (rows[y][left:left+120] == top and rows[y+79][left:left+120] == bottom
+                    and all(rows[y+i][left:left+120] == (top if i < 40 else bottom)
+                            for i in range(80))):
+                hits.append((left, y))
+    # On the original HTML the identical 120x80 PNG is at x=84
+    # alongside a cyan and a purple image. Do not count that paint.
+    return (len(hits) == 1 and hits[0][0] != 84
+            and rows[155][272] != 0x37CBD2 and rows[155][427] != 0xB357D7)
+
+
+try:
+    assert focused(win, pid) and title(source_title) and traffic()
+    deck = runpy.run_path(str(scripts / "linux-deck-paint.py"))["viewport_top"]
+    def page_base():
+        if frame.bounds(win) != (600, 620, 24):
+            return None
+        return deck(frame.capture(win, 600, 4, 0, 8, 190),
+                    frame.capture(win, 600, 588, 0, 8, 190), 0x1D7358)
+
+    base = until("missing exact loaded 600px synthetic image deck", page_base)
+    assert 70 <= base <= 96, f"unexpected classic chrome edge: {base}"
+    single, linked, inline, blank = (112, base+155), (272, base+155), (427, base+155), (170, base+290)
+
+    print("Native image context: verify the real standalone label and dismiss without a request.")
+    dismiss(menu(single, 0xE54153, "open image in a new tab"))
+
+    print("Native image context: inline-only and blank surfaces keep the first stock command.")
+    dismiss(menu(inline, 0xB357D7, "back"))
+    dismiss(menu(blank, 0x1D7358, "back"))
+
+    print("Native image context: select the unchanged link menu on an actual linked PNG.")
+    select(menu(linked, 0x37CBD2, "open link in a new tab"))
+    until("stock linked image did not open its anchor in a new tab without an opener",
+          lambda: focused(win, pid) and title("Address fixture Linked Image Target"))
+    expected.append("link-proof?mode=linked")
+    assert traffic()
+    xdo("key", "--clearmodifiers", "ctrl+w")
+    until("closing the stock new tab did not restore the exact mounted source",
+          lambda: focused(win, pid) and title(source_title))
+    assert traffic()
+
+    print("Native image context: exact popup selection opens the full standalone PNG once.")
+    select(menu(single, 0xE54153, "open image in a new tab"))
+    expected.append("proof-native.png?mode=%2B")
+    until("the expected standalone raster never painted after the exact second image GET",
+          lambda: not title(source_title) and image_painted(base))
+    assert traffic()
+    xdo("key", "--clearmodifiers", "ctrl+shift+Tab")
+    until("the original image owner did not survive as a separate live tab",
+          lambda: focused(win, pid) and title(source_title))
+    assert frame.pixel(win, 600, *single) == 0xE54153 and traffic()
+
+    print("Native image context: six-tab cap retains the standalone source and hides the action.")
+    for _ in range(4):
+        xdo("key", "--clearmodifiers", "ctrl+t")
+        until("could not prove the next new blank tab", lambda: focused(win, pid) and title("Start"))
+        xdo("key", "--clearmodifiers", "ctrl+1")
+        until("could not restore the exact source after a blank tab",
+              lambda: focused(win, pid) and title(source_title))
+        assert traffic()
+    dismiss(menu(single, 0xE54153, "back"))
+    print("Native standalone images: exact one-open receipt; linked, inline, blank, cap and Escape verified.")
+finally:
+    frame.close()
+IMAGE
+
+phase='image fixture normal close and exact final request ledger'
+foreground "$window" && xdo key --clearmodifiers alt+F4 &&
+  wait_until 12 browser_stopped && wait "$browser_pid" ||
+  fail 'The image fixture did not close normally.'
+browser_pid=''
+! exists "$window" || fail 'The image host still exists after normal shutdown.'
 stop_child "$fixture_pid"
 fixture_pid=''
-requests_are $'source\nnew\nplain' || fail 'Unexpected request by shutdown.'
-echo 'Native address Alt+Enter, exact repeat rejection, source retention, cap and plain Enter verified.'
+requests_are $'source\nnew\nplain\nimage-owner\nproof-native.png?mode=%2B\nlinked-evidence.png?source=1\nlink-proof?mode=linked\nproof-native.png?mode=%2B' ||
+  fail 'Unexpected request by image-fixture shutdown.'
