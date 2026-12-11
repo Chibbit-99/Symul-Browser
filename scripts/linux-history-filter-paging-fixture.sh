@@ -259,14 +259,16 @@ view() {
   # mutually verified green page edges. Reuse its exact normalization, add
   # fixture-specific expected rows and crop the status before Prev/Next.
   python3 - "$here/linux-history-text.py" "$here/linux-omnibox-surface-fixture.py" \
-    "$window" "$phase" "$width" "$order_caption" <<'PY'
+    "$window" "$phase" "$width" "$order_caption" "$closed" <<'PY'
 import importlib.util
 import os
+import re
 import runpy
+import subprocess
 import sys
 
-path, native, xid, phase, width, order_caption = sys.argv[1:]
-xid, width = int(xid), int(width)
+path, native, xid, phase, width, order_caption, closed = sys.argv[1:]
+xid, width, closed = int(xid), int(width), int(closed)
 assert width in (320, 425, 456)
 spec = importlib.util.spec_from_file_location("fixture_pixels", path)
 sample = importlib.util.module_from_spec(spec)
@@ -301,16 +303,45 @@ if order_caption:
     frame = runpy.run_path(native)["NativeFrame"]()
     try:
         assert frame.bounds(xid) == (456, 590, 24)
-        # After the filter come three 26px visit rows and the pager. A
-        # 100px control follows the stretch editor at the panel's right inset.
-        x, y = width-108, edge-24-26*len(expected)
-        raw = frame.capture(xid, width, x, y+2, 100, 20)
-        padded = [row + [row[-1]] * (width-16-100) for row in raw]
-        observed = sample.optical_line(padded, env)
+        # The stock editor determines filter-row height and stretches
+        # the button. Bound the entire row between the fixed 24px header
+        # plus 2px gap and the gap above the four already witnessed rows.
+        # Do not sample only the bottom 24px of this stock editor.
+        x, y = width-108, closed+26
+        bottom = edge-26*len(expected)
+        height = bottom-y
+        assert 85 <= closed <= 88 and 24 <= height <= 44, (closed, edge, y, bottom)
+        raw = frame.capture(xid, width, x, y, 100, height)
+        grays = [[(77*(p >> 16) + 150*((p >> 8)&255) + 29*(p&255)) >> 8
+                  for p in row] for row in raw]
+        # Exclude CEF's saturated blue focus paint. The complete dark
+        # caption must lie strictly inside its own slot before OCR.
+        ink = [(col, row) for row, span in enumerate(raw) for col, p in enumerate(span)
+               if max(p >> 16, (p >> 8)&255, p&255) < 160]
+        assert len(ink) >= 12, ("missing dark order caption", x, y, height)
+        left, top = min(a for a, _ in ink), min(b for _, b in ink)
+        right, last = max(a for a, _ in ink), max(b for _, b in ink)
+        assert 1 < left < right < 98 and 1 < top < last < height-2, (
+            "order caption clipped", x, y, height, (left, top, right, last))
+        scale, pad = 4, 16
+        span = (right-left+1)*scale+2*pad
+        border = b"\xff"*pad
+        raster = [b"\xff"*span]*pad
+        for row in grays[top:last+1]:
+            values = b"".join(bytes([p])*scale for p in row[left:right+1])
+            raster.extend([border + values + border]*scale)
+        raster.extend([b"\xff"*span]*pad)
+        pgm = f"P5\n{span} {len(raster)}\n255\n".encode("ascii") + b"".join(raster)
+        out = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+            input=pgm, capture_output=True, check=True, timeout=2, env=env,
+        )
+        observed = " ".join(re.findall(r"[a-z0-9]+", out.stdout.decode("utf-8").casefold()))
         if observed != order_caption:
-            raise SystemExit(f"Owned order control at ({x},{y}): "
+            raise SystemExit(f"Owned complete order slot ({x},{y}) 100x{height}, "
+                             f"ink=({left},{top},{right},{last}), edge={edge}, "
                              f"expected {order_caption!r}, observed {observed[:80]!r}.")
-        print(x+50, y+12)
+        print(x+(left+right)//2, y+(top+last)//2)
     finally:
         frame.close()
 PY
