@@ -35,7 +35,7 @@ def known_info_caption(items):
     }.get(tuple(items), f"unclassified-{min(len(items), 9)}-tokens")
 
 
-def calibrated_caption(crop):
+def calibrated_text_tokens(crop):
     # Same bounded grayscale, fourfold scale, white border and OCR mode used
     # by the existing native About version regression. Diagnostic only.
     gray = [[(77*(p >> 16) + 150*((p >> 8) & 255) + 29*(p & 255)) >> 8 for p in row]
@@ -43,7 +43,7 @@ def calibrated_caption(crop):
     values = sorted(value for row in gray for value in row)
     low, high = values[len(values) // 200], values[len(values) * 3 // 4]
     if high - low < 32:
-        return "unreadable-contrast"
+        return None
     scale, pad = 4, 16
     width = len(gray[0]) * scale + 2 * pad
     rows = [b"\xff" * width] * pad
@@ -57,7 +57,30 @@ def calibrated_caption(crop):
                            "--dpi", "300"], input=header+b"".join(rows),
                           capture_output=True, check=True, timeout=4,
                           env={**os.environ, "OMP_THREAD_LIMIT": "1"})
-    return known_info_caption(re.findall(r"[a-z0-9]+", done.stdout.decode("utf-8").lower()))
+    return re.findall(r"[a-z0-9]+", done.stdout.decode("utf-8").lower())
+
+
+def calibrated_caption(crop):
+    tokens = calibrated_text_tokens(crop)
+    return "unreadable-contrast" if tokens is None else known_info_caption(tokens)
+
+
+def authority_caption_shape(tokens, expected_port, sibling_port):
+    """Classify only synthetic witnesses; never show actual caption content."""
+    if tokens is None:
+        return "unreadable-contrast"
+    prefix = ["http", "address", "127", "0", "0", "1"]
+    if tokens == prefix + [str(expected_port)]:
+        return "exact-expected-fixture-port"
+    if tokens == prefix + [str(sibling_port)]:
+        return "exact-other-window-fixture-port"
+    if len(tokens) == 7 and tokens[:6] == prefix:
+        if re.fullmatch(r"[0-9]{1,5}", tokens[6]):
+            return "different-numeric-port"
+        return "malformed-port-token"
+    if tokens[:2] == prefix[:2]:
+        return f"http-caption-different-shape/{min(len(tokens), 10)} tokens"
+    return f"no-http-caption/{min(len(tokens), 10)} tokens" if tokens else "no-recognized-tokens"
 
 
 def slot_ink(crop):
@@ -412,7 +435,12 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
 
         def info(win, title, menu, port=None):
             height = 32 + (28 if port is not None else 0)
+            failures = []
+            last_owned_crop = None
+            sibling_port = boreal.server_port if port == amber.server_port else amber.server_port
+
             def exact():
+                nonlocal last_owned_crop
                 y = edge(win, title)
                 if y != menu + height:
                     if y is not None:
@@ -432,9 +460,31 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 if port is None:
                     return True
                 stage("exact disclosed app version; exact known HTTP authority caption not witnessed")
-                return words(win, 8, menu+29, 304, 28) == [
-                    "http", "address", "127", "0", "0", "1", str(port)]
-            wait(exact)
+                # Capture only the normal 304x28 caption area from the exact
+                # owned, focused, titled window proven by edge() above.
+                crop = frame.capture(win, width, 8, menu+29, 304, 28)
+                observed = P["text_tokens"](crop, 7, "[a-z0-9]+")
+                if observed == ["http", "address", "127", "0", "0", "1", str(port)]:
+                    return True
+                last_owned_crop = crop
+                failures.append(authority_caption_shape(observed, port, sibling_port))
+                del failures[:-6]
+                return False
+
+            try:
+                wait(exact)
+            except RuntimeError:
+                if last_owned_crop is not None:
+                    # Independent preprocessing examines the exact same
+                    # pixels once. It cannot turn a failure into a pass.
+                    try:
+                        alternate = authority_caption_shape(
+                            calibrated_text_tokens(last_owned_crop), port, sibling_port)
+                    except (subprocess.SubprocessError, UnicodeError, ValueError):
+                        alternate = "calibrated-probe-unavailable"
+                    stage(f"{DETAIL}; original authority OCR shapes: {', '.join(failures)}; "
+                          f"calibrated same-frame OCR: {alternate}")
+                raise
             traffic()
 
         main = wait(start)
