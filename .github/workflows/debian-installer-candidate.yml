@@ -168,8 +168,10 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Test the Linux release assembler without GitHub
-        run: python3 -BI scripts/test-linux-universal-candidate.py
+      - name: Test the Linux release assembler and launcher without GitHub
+        run: |
+          python3 -BI scripts/test-linux-universal-candidate.py
+          python3 -BI scripts/test-linux-universal-launcher.py
       - name: Install packaging dependencies on the disposable runner
         run: |
           sudo apt-get update

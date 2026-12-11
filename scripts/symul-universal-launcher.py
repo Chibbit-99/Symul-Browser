@@ -227,10 +227,13 @@ def ubuntu_payload(release, manifest, target, directory):
          and isinstance(a.get("stock_policy"), dict) and a["stock_policy"].get("ubuntu") == distro,
          "The Ubuntu native acceptance descriptor does not bind this package.")
     meta = a.get("candidate_package")
+    channel = "~test" if manifest["prerelease"] else ""
+    upstream = re.escape(manifest["version"] + channel)
+    expected_version = rf"{upstream}-[1-9][0-9]*~ubuntu{re.escape(distro)}"
     need(isinstance(meta, dict) and set(meta) == {"Package", "Version", "Architecture"}
          and meta == {"Package": DEB_NAME, "Version": p.get("dpkg_version"), "Architecture": "amd64"}
          and isinstance(meta["Version"], str) and len(meta["Version"]) <= 90
-         and re.fullmatch(rf"{re.escape(m['version'])}-[1-9][0-9]*~ubuntu{re.escape(distro)}", meta["Version"])
+         and re.fullmatch(expected_version, meta["Version"])
          and a.get("shared_ordinary_profile") is True and a.get("cookie_reopen") is True,
          "Unexpected Ubuntu candidate metadata or native profile witness.")
     package = fetch(release, manifest, path, directory)
