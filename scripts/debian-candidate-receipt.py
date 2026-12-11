@@ -6,7 +6,9 @@ import hashlib
 import json
 from pathlib import Path
 import re
+import stat
 import time
+import zipfile
 
 PLATFORM = "debian-13"
 ARCH = "x86_64"
@@ -60,6 +62,27 @@ def asset_names(build):
     return {"install.sh", "symul-launcher", archive(build)} | NOTICES
 
 
+def candidate_names(build):
+    return asset_names(build) | {"build.json", "debian13-vm.json", "debian13-vm.log", "SHA256SUMS"}
+
+
+def unpack_artifact(root, archive_path, digest, commit, version):
+    need(digest.startswith("sha256:") and HEX.fullmatch(digest[7:]), "Invalid Actions artifact digest")
+    need(digest == "sha256:" + sha(archive_path), "Actions artifact SHA-256 does not match")
+    expected = candidate_names({"commit": commit, "version": version})
+    with zipfile.ZipFile(archive_path) as artifact:
+        names = artifact.namelist()
+        need(len(names) == len(set(names)) and set(names) - {"notices/"} == expected,
+             "Unexpected Actions artifact archive contents")
+        for member in artifact.infolist():
+            mode = stat.S_IFMT(member.external_attr >> 16)
+            file_type = stat.S_IFDIR if member.is_dir() else stat.S_IFREG
+            need(member.orig_filename == member.filename and mode in (0, file_type),
+                 f"Invalid Actions artifact member: {member.filename}")
+        root.mkdir(parents=True)
+        artifact.extractall(root)
+
+
 def expected_assets(root, build):
     return {name: sha(root / name) for name in sorted(asset_names(build))}
 
@@ -82,8 +105,8 @@ def validate_build(build):
     need(type(build["built_at"]) is int and type(build["expires_at"]) is int
          and build["built_at"] <= now < build["expires_at"] <= build["built_at"] + 7 * 86400,
          "Expired or invalid candidate lifetime")
-    need(build["mode"] in {"rehearsal", "protected"} and type(build["producer_run"]) is str
-         and (build["mode"] != "protected" or re.fullmatch(r"[1-9][0-9]{0,19}", build["producer_run"])),
+    need(build["mode"] in {"rehearsal", "manual"} and type(build["producer_run"]) is str
+         and (build["mode"] != "manual" or re.fullmatch(r"[1-9][0-9]{0,19}", build["producer_run"])),
          "Invalid producer identity")
 
 
@@ -125,20 +148,26 @@ def record(root):
     (root / "SHA256SUMS").write_text(sums(inventory), encoding="ascii")
 
 
-def check(root):
+def check(root, approved_commit="", approved_run="", approved_version=""):
     build = read_json(root / "build.json")
     validate_build(build)
-    names = asset_names(build) | {"build.json", "debian13-vm.json", "debian13-vm.log"}
-    for name in names | {"SHA256SUMS"}:
+    if approved_commit or approved_run or approved_version:
+        need(COMMIT.fullmatch(approved_commit) and re.fullmatch(r"[1-9][0-9]{0,19}", approved_run)
+             and VERSION.fullmatch(approved_version), "Supply the approved commit, run ID and version")
+        need(build["mode"] == "manual", "Draft staging requires a manually built candidate")
+        need(build["commit"] == approved_commit, "Candidate does not match the approved main commit")
+        need(build["producer_run"] == approved_run, "Candidate does not match the approved Actions run")
+        need(build["version"] == approved_version, "Candidate does not match the approved version")
+    names = candidate_names(build)
+    for name in names:
         path = root / name
         need(path.is_file() and not path.is_symlink() and path.stat().st_size > 0,
              f"Missing or invalid candidate member: {name}")
         need(all(not (root / ancestor).is_symlink() for ancestor in path.relative_to(root).parents
                  if ancestor != Path(".")), f"Redirected candidate member: {name}")
     observed = {path.relative_to(root).as_posix() for path in root.rglob("*") if not path.is_dir()}
-    signatures = {"install.sh.asc", "SHA256SUMS.asc"}
-    need(observed - signatures == names | {"SHA256SUMS"}, "Unexpected candidate directory contents")
-    inventory = {name: sha(root / name) for name in names}
+    need(observed == names, "Unexpected candidate directory contents")
+    inventory = {name: sha(root / name) for name in names - {"SHA256SUMS"}}
     need((root / "SHA256SUMS").read_bytes() == sums(inventory).encode("ascii"),
          "Candidate SHA-256 manifest does not match")
     assets = {name: inventory[name] for name in asset_names(build)}
@@ -157,6 +186,9 @@ def main():
     parser.add_argument("--work", type=Path, required=True)
     for arg in ("commit", "version", "baseline", "mode", "producer-run"):
         parser.add_argument("--" + arg, default="")
+    parser.add_argument("--require-approved", action="store_true")
+    parser.add_argument("--artifact-zip", type=Path)
+    parser.add_argument("--artifact-digest", default="")
     args = parser.parse_args()
     root = args.work / "candidate/assets"
     if args.operation == "build":
@@ -172,7 +204,14 @@ def main():
     elif args.operation == "record":
         record(root)
     else:
-        print(json.dumps(check(root), sort_keys=True))
+        if args.require_approved and not all((args.commit, args.producer_run, args.version)):
+            parser.error("--require-approved needs --commit, --producer-run and --version")
+        if args.artifact_zip or args.artifact_digest:
+            if not (args.require_approved and args.artifact_zip and args.artifact_digest
+                    and COMMIT.fullmatch(args.commit) and VERSION.fullmatch(args.version)):
+                parser.error("Archive verification needs an artifact path and digest and the approved inputs")
+            unpack_artifact(root, args.artifact_zip, args.artifact_digest, args.commit, args.version)
+        print(json.dumps(check(root, args.commit, args.producer_run, args.version), sort_keys=True))
 
 
 if __name__ == "__main__":
