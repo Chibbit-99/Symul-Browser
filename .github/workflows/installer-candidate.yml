@@ -33,6 +33,12 @@ on:
       - 'src/linux/**'
       - 'Cargo.*'
   workflow_dispatch:
+    inputs:
+      export_ubuntu_26_inspection:
+        description: Export the verified Ubuntu 26.04 x64 managed .deb for manual inspection
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: read
@@ -162,6 +168,113 @@ jobs:
           path: ${{ env.MANAGED_DIR }}/acceptance.json
           if-no-files-found: error
           retention-days: 5
+
+      - name: Stage only the exact accepted Ubuntu 26.04 inspection package
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          inputs.export_ubuntu_26_inspection == true &&
+          github.repository == 'Chibbit-99/Symul-Browser' &&
+          github.ref == 'refs/heads/main' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          matrix.runner == 'ubuntu-26.04'
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -BI - <<'PY'
+          import hashlib, json, os, re, shutil, stat
+          from pathlib import Path
+
+          def need(value, message):
+              if not value:
+                  raise SystemExit(message)
+
+          def regular(path):
+              return stat.S_ISREG(path.lstat().st_mode)
+
+          def digest(path):
+              with path.open("rb") as source:
+                  return hashlib.file_digest(source, "sha256").hexdigest()
+
+          def load(path):
+              need(regular(path) and 0 < path.stat().st_size <= 128 * 1024,
+                   f"Missing or oversized inspection evidence: {path.name}")
+              return json.loads(path.read_bytes())
+
+          commit = os.environ["GITHUB_SHA"]
+          expected_sha = os.environ["MANAGED_DEB_SHA256"]
+          need(re.fullmatch("[a-f0-9]{40}", commit) and re.fullmatch("[a-f0-9]{64}", expected_sha),
+               "Missing exact tested commit/package pin.")
+          source = Path(os.environ["MANAGED_DIR"])
+          deb = source / "symul-ubuntu-managed.deb"
+          accepted = source / "acceptance.json"
+          receipt = source / "symul-ubuntu-managed.receipt.json"
+          native, producer = load(accepted), load(receipt)
+          need(regular(deb) and digest(deb) == expected_sha
+               and producer.get("schema") == 1 and producer.get("status") == "candidate-unverified-install"
+               and producer.get("source_commit") == commit and producer.get("package_sha256") == expected_sha
+               and producer.get("package_size") == deb.stat().st_size
+               and producer.get("desktop_id") == "org.symul.ManagedBrowser.desktop"
+               and producer.get("apparmor_label") == f"symul-managed-{commit}"
+               and (producer.get("package"), producer.get("ubuntu"), producer.get("architecture"))
+                   == ("symul-ubuntu-managed", "26.04", "amd64"),
+               "Inspection package does not match the exact tested Ubuntu 26.04 candidate.")
+          need(native.get("schema") == "symul-ubuntu-managed/1" and native.get("commit") == commit
+               and native.get("candidate_sha256") == expected_sha
+               and native.get("candidate_receipt_sha256") == digest(receipt)
+               and native.get("clean_ubuntu_server_vm", {}).get("distro") == "26.04"
+               and native.get("shared_ordinary_profile") is True and native.get("cookie_reopen") is True
+               and native.get("package_removed_profile_preserved") is True
+               and native.get("graphical_install_authentication_tested") is False,
+               "Inspection package has no exact full Ubuntu 26.04 VM witness.")
+          lifecycle = native.get("package_lifecycle", {})
+          need(all(lifecycle.get(key) is True for key in (
+              "unpacked_cohort_root_only", "live_removal_refused_same_browser_responsive",
+              "same_boot_policy_retained", "same_boot_reinstall_refused",
+              "reboot_managed_policy_absent_stock_policy_preserved",
+          )), "Inspection package has incomplete lifecycle evidence.")
+          launches = native.get("launches", [])
+          need(len(launches) == 2 and all(
+              launch.get("launch") == phase and launch.get("real_js") is True
+              and launch.get("shutdown") is True
+              and launch.get("actual_desktop_entry") == producer.get("desktop_id")
+              and launch.get("live_removal_refused_same_browser_responsive") is (phase == "reopen")
+              and launch.get("witness", {}).get("profile") == producer.get("apparmor_label")
+              and launch.get("witness", {}).get("renderer_role_proof") ==
+                  {"scope": "owned-loopback-dedicated-worker", "stages": [0, 1, 3, 0]}
+              for phase, launch in zip(("first", "reopen"), launches)
+          ), "Inspection package has incomplete ordinary-user renderer evidence.")
+
+          output = Path(os.environ["RUNNER_TEMP"]) / "symul-ubuntu-26-inspection"
+          output.mkdir(mode=0o700)
+          for path in (deb, accepted):
+              shutil.copyfile(path, output / path.name)
+          need(digest(output / deb.name) == expected_sha,
+               "Inspection DEB changed during staging.")
+          (output / "SHA256SUMS").write_text(
+              f"{expected_sha}  {deb.name}\n"
+              f"{digest(output / accepted.name)}  {accepted.name}\n",
+              encoding="ascii",
+          )
+          PY
+      - name: Upload the verified Ubuntu 26.04 inspection package (not a release)
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          inputs.export_ubuntu_26_inspection == true &&
+          github.repository == 'Chibbit-99/Symul-Browser' &&
+          github.ref == 'refs/heads/main' &&
+          github.actor == github.repository_owner &&
+          github.triggering_actor == github.repository_owner &&
+          matrix.runner == 'ubuntu-26.04'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-ubuntu-26.04-x64-inspection
+          path: |
+            ${{ runner.temp }}/symul-ubuntu-26-inspection/symul-ubuntu-managed.deb
+            ${{ runner.temp }}/symul-ubuntu-26-inspection/SHA256SUMS
+            ${{ runner.temp }}/symul-ubuntu-26-inspection/acceptance.json
+          if-no-files-found: error
+          compression-level: 0
 
   windows-client:
     runs-on: windows-2022
