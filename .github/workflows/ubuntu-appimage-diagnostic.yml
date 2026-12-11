@@ -1,0 +1,147 @@
+name: Ubuntu 26.04 AppImage compatibility diagnostic
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ubuntu-appimage-diagnostic.yml'
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  stock-ubuntu:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - name: Record the default sandbox policy without changing it
+        run: |
+          set -euo pipefail
+          test "$(id -u)" != 0
+          cat /etc/os-release
+          uname -r
+          cat /sys/module/apparmor/parameters/enabled || true
+          sysctl kernel.apparmor_restrict_unprivileged_userns kernel.unprivileged_userns_clone || true
+          restriction="$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || printf unavailable)"
+          if unshare -Ur true; then
+            echo 'The runner allows an unprivileged user namespace. This is not the reported host restriction.'
+          elif [[ "$restriction" == 1 ]]; then
+            echo 'The runner has AppArmor user namespace restrictions on and unshare failed, matching the reported baseline.'
+          else
+            echo 'The runner denied unshare but does not match the reported AppArmor setting.'
+          fi
+      - name: Prepare OS test dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse3 libasound2t64 libgbm1 libgtk-3-0t64 libnss3 libxss1 openbox xauth xdotool xvfb
+          if [[ ! -c /dev/fuse ]]; then sudo modprobe fuse; fi
+          [[ -c /dev/fuse && -r /dev/fuse && -w /dev/fuse ]]
+      - name: Fetch the exact distributed inspection artifact
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/symul-ubuntu-diagnostic"
+          cd "$RUNNER_TEMP/symul-ubuntu-diagnostic"
+          gh api repos/Chibbit-99/Symul-Browser/actions/artifacts/16355086453/zip > inspection.zip
+          printf '%s  %s\n' 20c85d45f05129c833e64012d6422641458b187bc9b8ed4a379380c9e2ff2163 inspection.zip | sha256sum --check --strict
+          unzip -q inspection.zip Symul-inspection-x86_64.AppImage
+          chmod u+x Symul-inspection-x86_64.AppImage
+      - name: Check a normal mounted launch and renderer isolation
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/symul-ubuntu-diagnostic"
+          env -u APPIMAGE_EXTRACT_AND_RUN -u APPIMAGE_EXTRACT_AND_RUN_NO_CLEANUP -u CHROME_DEVEL_SANDBOX \
+            -u LD_LIBRARY_PATH -u LD_PRELOAD -u SYMUL_CEF_RESOURCES \
+            xvfb-run -a -s '-screen 0 1024x768x24 -nolisten tcp' bash -eu -o pipefail <<'SMOKE'
+          browser= server= wm=
+          cleanup() {
+            for process in "$browser" "$server" "$wm"; do
+              [[ -z "$process" ]] || kill "$process" 2>/dev/null || true
+            done
+          }
+          trap cleanup EXIT
+          mkdir site
+          printf '%s\n' '<!doctype html><title>Symul Ubuntu 26 baseline</title><main>Local fixture</main>' > site/index.html
+          python3 -u - <<'SERVER' > server.log 2>&1 &
+          import http.server, pathlib
+          handler = lambda *args, **kwargs: http.server.SimpleHTTPRequestHandler(*args, directory="site", **kwargs)
+          with http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
+              pathlib.Path("port").write_text(str(server.server_port))
+              server.serve_forever()
+          SERVER
+          server=$!
+          for _ in {1..50}; do
+            [[ -s port ]] && break
+            sleep 0.1
+          done
+          port="$(cat port)"
+          [[ "$port" =~ ^[0-9]+$ ]]
+          openbox > wm.log 2>&1 &
+          wm=$!
+          ./Symul-inspection-x86_64.AppImage "--start-url=http://127.0.0.1:$port/index.html" > browser.log 2>&1 &
+          browser=$!
+          window=
+          for _ in {1..140}; do
+            if ! kill -0 "$browser" 2>/dev/null; then break; fi
+            window="$(xdotool search --onlyvisible --name 'Symul.*Ubuntu 26 baseline' 2>/dev/null | head -n 1 || true)"
+            [[ -z "$window" ]] || break
+            sleep 0.25
+          done
+          if [[ -z "$window" ]]; then
+            tail -40 browser.log >&2
+            exit 1
+          fi
+          pid="$(xdotool getwindowpid "$window")"
+          [[ "$pid" =~ ^[0-9]+$ ]]
+          executable="$(readlink "/proc/$pid/exe")"
+          [[ "$(findmnt --noheadings --output FSTYPE --target "$executable")" == fuse* ]]
+          grep -E '/\.mount_[^/]+/usr/lib/symul-cef/libcef\.so([[:space:]]|$)' "/proc/$pid/maps" > /dev/null
+          grep -F '"GET /index.html HTTP/' server.log
+          python3 - "$pid" <<'RENDERER'
+          import os, pathlib, sys
+          root = int(sys.argv[1])
+          raw = pathlib.Path("/proc")
+          processes = {}
+          for node in raw.iterdir():
+              if not node.name.isdecimal():
+                  continue
+              try:
+                  fields = dict(line.split(":", 1) for line in (node / "status").read_text().splitlines() if ":" in line)
+                  uid = fields["Uid"].split()[0]
+                  if int(uid) != os.getuid():
+                      continue
+                  args = (node / "cmdline").read_bytes().split(b"\0")
+                  processes[int(node.name)] = (int(fields["PPid"]), fields, args)
+              except (OSError, KeyError, ValueError):
+                  continue
+          def descendant(pid):
+              seen = set()
+              while pid in processes and pid not in seen:
+                  if pid == root:
+                      return True
+                  seen.add(pid)
+                  pid = processes[pid][0]
+              return False
+          renderers = [fields for pid, (_, fields, args) in processes.items()
+                       if pid != root and descendant(pid) and b"--type=renderer" in args]
+          assert renderers, "No owned renderer found after the real page loaded"
+          assert all(f.get("Seccomp", "").strip() == "2" and f.get("NoNewPrivs", "").strip() == "1"
+                     for f in renderers), "Renderer seccomp/no-new-privileges not confirmed"
+          print("Owned renderer has seccomp filtering and no-new-privileges.")
+          RENDERER
+          timeout 5 xdotool windowactivate --sync "$window" key alt+F4
+          for _ in {1..80}; do
+            if ! kill -0 "$browser" 2>/dev/null; then
+              wait "$browser"
+              browser=
+              echo 'Exact artifact loaded through a normal FUSE mount and exited normally.'
+              exit 0
+            fi
+            sleep 0.25
+          done
+          echo 'AppImage did not exit normally.' >&2
+          exit 1
+          SMOKE
