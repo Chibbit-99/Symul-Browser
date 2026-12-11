@@ -1,5 +1,7 @@
 use std::{num::NonZeroU64, time::Duration};
-use symul_portable::focus_timer::{FOCUS_DURATION, FocusTimer, Observation, Rejection, State};
+use symul_portable::focus_timer::{
+    CustomMinutes, FOCUS_DURATION, FocusTimer, Observation, Rejection, State,
+};
 
 fn owner(id: u64) -> NonZeroU64 {
     NonZeroU64::new(id).unwrap()
@@ -176,4 +178,59 @@ fn receipts_and_time_samples_are_independent_between_owners() {
     first.observe(first.view().receipt, seconds(101)).unwrap();
     assert_seconds(&first, 1499);
     assert_seconds(&second, 1500);
+}
+
+#[test]
+fn custom_minutes_are_bounded_and_adjusting_does_not_start_either_owner() {
+    for invalid in [0, 4, 6, 24, 91, 95, u8::MAX] {
+        assert_eq!(CustomMinutes::new(invalid), None);
+    }
+    assert_eq!(CustomMinutes::new(5).unwrap().step(false), None);
+    assert_eq!(CustomMinutes::new(90).unwrap().step(true), None);
+    let draft = CustomMinutes::DEFAULT
+        .step(true)
+        .unwrap()
+        .step(true)
+        .unwrap()
+        .step(false)
+        .unwrap();
+    assert_eq!(draft.minutes(), 30);
+    assert_eq!(FocusTimer::new(owner(1)).view().state, State::Ready);
+    assert_eq!(FocusTimer::new(owner(2)).view().state, State::Ready);
+}
+
+#[test]
+fn custom_start_restart_and_reset_keep_exact_owner_receipts_and_default() {
+    let mut timer = FocusTimer::new(owner(1));
+    let mut peer = FocusTimer::new(owner(2));
+    let draft = CustomMinutes::new(35).unwrap();
+    let ready = timer.view().receipt;
+    assert_eq!(
+        peer.start_custom(ready, seconds(0), draft),
+        Err(Rejection::StaleReceipt),
+    );
+    timer.start_custom(ready, seconds(1), draft).unwrap();
+    assert_seconds(&timer, 2100);
+    assert_eq!(
+        timer.start_custom(ready, seconds(2), draft),
+        Err(Rejection::StaleReceipt),
+    );
+    assert_eq!(
+        timer.start_custom(timer.view().receipt, seconds(2), draft),
+        Err(Rejection::NotReadyToStart),
+    );
+    timer.pause(timer.view().receipt, seconds(10)).unwrap();
+    assert_eq!(
+        timer.view().state,
+        State::Paused {
+            remaining_seconds: 2091,
+        },
+    );
+    timer.restart_paused(timer.view().receipt, seconds(11)).unwrap();
+    assert_seconds(&timer, 2100);
+    timer.stop(timer.view().receipt, seconds(12)).unwrap();
+    assert_eq!(timer.view().state, State::Ready);
+    assert_eq!(peer.view().state, State::Ready);
+    timer.start(timer.view().receipt, seconds(13)).unwrap();
+    assert_seconds(&timer, 1500);
 }
