@@ -333,9 +333,20 @@ try:
         assert width == 900 and frame.draft(window)
     elif mode == "wide-deck":
         assert width == 900
+        failures = []
         for left in (256, width-12):
-            assert all(p == 0x1d7358 for row in
-                       frame.capture(window, width, left, 83, 8, 525) for p in row)
+            rows = frame.capture(window, width, left, 83, 8, 525)
+            bad = [(x, y, f"{p:06x}") for y, row in enumerate(rows, 83)
+                   for x, p in enumerate(row, left) if p != 0x1d7358]
+            if bad:
+                bad_rows = sorted({y for _, y, _ in bad})
+                palette = sorted({rgb for _, _, rgb in bad})
+                failures.append((left, len(bad), len(bad_rows),
+                                 bad_rows[0], bad_rows[-1], palette[:8], bad[:8]))
+        if failures:
+            raise SystemExit("owned 900px full green deck mismatch "
+                             "(left, bad pixels, bad rows, first/last y, colors, sample X/Y/RGB): "
+                             f"{failures}")
     elif mode == "focus":
         # The stock native toolbar has 8px insets; Home is fourth.
         left, span, top, height = (140, 38, 0, 58) if width == 320 else (116, 32, 37, 45)
@@ -385,11 +396,18 @@ home_focus() {
 }
 toolbar_step() {
   local window=$1 width=$2 chord=$3 expected=$4
-  home_focus "$window" "$width" && key "$window" "$chord" &&
-    wait_for 8 has_role "$window" "$expected" && wait_for 8 surface_closed "$window" "$width" &&
-    key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" &&
-    requests_are "$baseline" ||
-    fail "Exact $width toolbar $chord did not reach the expected owned $expected page and focus."
+  home_focus "$window" "$width" ||
+    fail "Exact $width toolbar $chord did not establish owned Home focus."
+  key "$window" "$chord" ||
+    fail "Exact $width toolbar $chord could not deliver source keyboard input."
+  wait_for 8 has_role "$window" "$expected" ||
+    fail "Exact $width toolbar $chord did not select the owned $expected title."
+  wait_for 8 surface_closed "$window" "$width" ||
+    fail "Selected the owned $expected title via $width toolbar $chord, but full deck paint did not settle."
+  key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" ||
+    fail "Selected and painted owned $expected via $width toolbar $chord, but renderer key focus is unproven."
+  requests_are "$baseline" ||
+    fail "Exact $width toolbar $chord changed the full request ledger."
 }
 find_visible() { deck "$1" && (( top >= $2 + 43 && top <= $2 + 70 )); }
 
