@@ -63,6 +63,46 @@ def descendants(parent):
     return [(pid, processes[pid][1]) for pid in reachable if pid != parent]
 
 
+def expect_restricted_cef_descendant(pid, expected_uid=None):
+    """Require the existing Debian kernel witness, independently of Chromium's OS title."""
+    parent_filters = int(process_field(pid, "Seccomp_filters"))
+    last_sample = []
+
+    def restricted_descendant():
+        last_sample.clear()
+        for child, args in sorted(descendants(pid)):
+            try:
+                seccomp = process_field(child, "Seccomp")
+                no_new_privs = process_field(child, "NoNewPrivs")
+                filters = int(process_field(child, "Seccomp_filters"))
+                uid = process_field(child, "Uid").split()[0]
+            except (OSError, StopIteration, ValueError, IndexError):
+                continue
+            switches = {token.split(b"=", 1)[0] for arg in args for token in arg.split()}
+            forbidden = {b"--no-sandbox", b"--disable-seccomp-filter-sandbox"}
+            if (seccomp == "2" and no_new_privs == "1" and filters > parent_filters
+                    and (expected_uid is None or uid == str(expected_uid))
+                    and not switches.intersection(forbidden)):
+                return child
+            if len(last_sample) < 12:
+                # Role labels are diagnostic only: forked CEF processes can retain
+                # the inherited zygote argv when proc-title initialization fails.
+                title_tokens = args[0].split(b" ", 2) if args else []
+                tokens = tuple(args[1:2]) + tuple(title_tokens[1:2])
+                role = next((r for r in (b"renderer", b"zygote", b"utility", b"gpu-process")
+                             if b"--type=" + r in tokens), b"unclassified").decode("ascii")
+                last_sample.append((child, role, uid, seccomp, no_new_privs, filters))
+        return None
+
+    try:
+        return wait_for(restricted_descendant, "owned restricted CEF descendant")
+    except AssertionError as error:
+        raise AssertionError(
+            f"{error}; parent filters={parent_filters}; child sample "
+            f"(pid, title role, uid, seccomp, no_new_privs, filters)={last_sample}"
+        ) from error
+
+
 def run(args, env):
     result = subprocess.run(args, env=env, text=True, capture_output=True)
     if result.returncode:
@@ -293,20 +333,7 @@ def main():
                 cookie = navigate(window, path)
                 if path == "/reopen":
                     assert cookie == "symul_installed=retained", cookie
-                filters = int(process_field(pid, "Seccomp_filters"))
-
-                def restricted_descendant():
-                    for child, _ in descendants(pid):
-                        try:
-                            if (process_field(child, "Seccomp") == "2"
-                                and process_field(child, "NoNewPrivs") == "1"
-                                and int(process_field(child, "Seccomp_filters")) > filters):
-                                return child
-                        except (OSError, StopIteration):
-                            continue
-                    return None
-
-                wait_for(restricted_descendant, "restricted CEF descendant")
+                expect_restricted_cef_descendant(pid)
                 close_window(window, env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)

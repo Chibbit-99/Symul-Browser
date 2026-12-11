@@ -1,43 +1,86 @@
-name: Debian 13 installer candidate
+name: Publish Release
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/debian-installer-candidate.yml'
+      - 'scripts/publish-debian-release.sh'
+      - 'scripts/symul-first-use.py'
+      - 'scripts/test-symul-first-use.py'
+      - 'scripts/test-debian-first-launch.py'
+      - 'scripts/test-debian-candidate-vm.sh'
   workflow_dispatch:
     inputs:
-      source_commit:
-        description: Exact reviewed 40-character main commit
-        required: true
-        type: string
       version:
-        description: Approved Debian candidate version (X.Y.Z)
+        description: Debian 13 release version (X.Y.Z)
         required: true
         type: string
+      mode:
+        description: Test only, publish a release, or publish a prerelease after verification
+        type: choice
+        options:
+          - test
+          - release
+          - prerelease
+        default: test
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: debian-installer-${{ github.ref }}
+  group: symul-debian13-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
   candidate:
-    name: Build, install and dry-run Debian 13 x86-64
+    if: >-
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    name: Build and verify Debian 13 x86-64
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    permissions:
+      contents: read
     env:
-      REQUESTED_COMMIT: ${{ inputs.source_commit }}
-      REQUESTED_VERSION: ${{ inputs.version }}
+      REQUESTED_VERSION: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
+      RELEASE_MODE: ${{ github.event_name == 'pull_request' && 'test' || inputs.mode }}
+    outputs:
+      artifact_id: ${{ steps.upload.outputs.artifact-id }}
+      artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
+      artifact_name: ${{ steps.source.outputs.artifact_name }}
     steps:
-      - name: Confirm the exact main SHA and version
+      - name: Validate the dispatch SHA and version
+        id: source
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$GITHUB_REF" == 'refs/heads/main' && "$REQUESTED_COMMIT" == "$GITHUB_SHA" ]]
-          [[ "$REQUESTED_COMMIT" =~ ^[a-f0-9]{40}$ && "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            [[ "$GITHUB_REF" == refs/heads/main ]]
+          else
+            [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ && "$RELEASE_MODE" == test ]]
+          fi
+          [[ "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          case "$RELEASE_MODE" in test|release|prerelease) ;; *) exit 2 ;; esac
+          [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
+          artifact=debian13-x86-64-production-candidate
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then artifact+="-$GITHUB_RUN_ATTEMPT"; fi
+          printf 'artifact_name=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
+          printf 'Debian 13 x86-64 build: `%s` at `%s`.\n' "$REQUESTED_VERSION" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify the checkout was not advanced
+        run: test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+      - name: Test the launcher-only setup and first-use guards without network
+        run: python3 -BI scripts/test-symul-first-use.py
       - name: Provision QEMU and the pinned Rust compiler
         run: |
           sudo apt-get update
@@ -52,7 +95,7 @@ jobs:
       - name: Build the requested candidate and historical browser baseline
         run: |
           install -d -m 700 "$RUNNER_TEMP/debian-candidate"
-          bash scripts/build-debian-candidate.sh "$REQUESTED_COMMIT" "$REQUESTED_VERSION" \
+          bash scripts/build-debian-candidate.sh "$GITHUB_SHA" "$REQUESTED_VERSION" \
             "$RUNNER_TEMP/debian13-cef.tar.bz2" "$RUNNER_TEMP/debian-candidate" manual
       - name: Install and test the exact bytes in the clean VM
         run: |
@@ -60,11 +103,44 @@ jobs:
       - name: Verify the exact candidate and its installed VM receipt
         run: |
           python3 -BI scripts/debian-candidate-receipt.py check --work "$RUNNER_TEMP/debian-candidate" \
-            --require-approved --commit "$REQUESTED_COMMIT" --producer-run "$GITHUB_RUN_ID" \
+            --require-approved --commit "$GITHUB_SHA" --producer-run "$GITHUB_RUN_ID" \
             --version "$REQUESTED_VERSION"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        id: upload
         with:
-          name: debian13-x86-64-production-candidate
+          name: ${{ steps.source.outputs.artifact_name }}
           path: ${{ runner.temp }}/debian-candidate/candidate/assets/
           if-no-files-found: error
           compression-level: 0
+
+  publish:
+    needs: candidate
+    if: >-
+      (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
+      needs.candidate.result == 'success' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner
+    name: Verify uploaded bytes and publish the owner-selected Debian release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact candidate and publish only its verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.candidate.outputs.artifact_name }}
+        run: bash scripts/publish-debian-release.sh

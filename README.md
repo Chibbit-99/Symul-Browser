@@ -4,43 +4,41 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Installation quickstart: Debian 13 x86-64
 
-Symul’s per-user installer installs the browser and its shared launcher together. Use Debian 13 on an x86-64 machine or graphical VM, with Python 3.10+ and the [Linux runtime libraries](docs/linux-target-acceptance.md). Run it as your normal user, without `sudo`. This installer is not for Windows or Ubuntu.
+On a Debian 13 x86-64 graphical desktop with `curl` and Python 3.10+, paste this **one Bash command** as your normal user (no `sudo`). It installs only the small Symul launcher and its Applications shortcut. It does not download the browser or CEF.
 
-1. Download a Debian 13 x86-64 bundle from [Releases](https://github.com/Chibbit-99/Symul-Browser/releases), or get the `debian13-x86-64-production-candidate` ZIP from a successful [Debian candidate run](https://github.com/Chibbit-99/Symul-Browser/actions/workflows/debian-installer-candidate.yml). If no Debian release is listed, use the candidate artifact; [maintainers can build one in GitHub Actions](docs/github-debian-release-quickstart.md#build-and-test-without-publishing).
-2. Extract the Actions ZIP into a new folder under your home directory and open a terminal there. Keep the files together. If you downloaded separate release assets, put `CEF-LICENSE.txt`, `RUST-DEPENDENCIES.txt`, and `Symul-LICENSE.txt` in a `notices/` folder with their names unchanged. Leave the `symul-…tar.gz` browser archive packed.
-3. Verify the files and install. Use the version and full **40-character source commit** from the successful run (or the release’s tag), not whatever happens to be on `main` now. Run this from the directory containing `SHA256SUMS` and `install.sh`:
+```bash
+bash -c 'set -euo pipefail; tmp=$(mktemp -d); trap "rm -rf -- \"\$tmp\"" EXIT; curl -fsSL --proto "=https" --proto-redir "=https" -o "$tmp/symul-first-use.py" "$1"; printf "%s  %s\n" "$2" "$tmp/symul-first-use.py" | sha256sum --strict --check; /usr/bin/python3 -BI "$tmp/symul-first-use.py" setup' install-symul 'https://raw.githubusercontent.com/Chibbit-99/Symul-Browser/0a3948edb0a7db3983dd94752c0b144835e0aa75/scripts/symul-first-use.py' 'e3e6e6bd228afb51f0e84552ebab151a20e32a43840f051327bc02bb04d12e50'
+```
 
-   ```bash
-   (
-     set -euo pipefail
-     VERSION=0.1.0 # Set this to the version you downloaded.
-     read -r -p 'Full source commit SHA: ' SOURCE_COMMIT
-     [[ "$SOURCE_COMMIT" =~ ^[0-9a-f]{40}$ ]]
-     archive="symul-$VERSION-linux-x86_64-${SOURCE_COMMIT:0:12}.tar.gz"
-     test -f "$archive"
-     sha256sum --strict --check SHA256SUMS
-     manifest_hash() {
-       local hash
-       hash=$(awk -v name="$1" '$2 == name || $2 == "*" name { print $1 }' SHA256SUMS)
-       [[ "$hash" =~ ^[0-9a-f]{64}$ ]] || return 1
-       printf '%s\n' "$hash"
-     }
-     archive_sha=$(manifest_hash "$archive")
-     launcher_sha=$(manifest_hash symul-launcher)
-     bootstrap_sha=$(manifest_hash install.sh)
-     printf '%s  %s\n' "$bootstrap_sha" install.sh | sha256sum --strict --check
-     sh ./install.sh install \
-       --archive "$PWD/$archive" --sha256 "$archive_sha" \
-       --source-commit "$SOURCE_COMMIT" \
-       --launcher "$PWD/symul-launcher" --launcher-sha256 "$launcher_sha"
-   )
-   ```
+Open **Symul Browser** from Applications. A terminal shows the download choices and progress on first open (a terminal app is required). **Stable** is the default. **Prerelease** warns that the build may be unstable and requires confirmation before downloading. The launcher verifies the published GitHub assets and then installs and opens the browser. Later launches use the installed browser offline; this does not enable automatic updates.
 
-4. Open **Symul Browser** from your applications menu. For a quick test, load a page, close the browser, and open it again. Prefer a fresh VM or disposable user for a first test. If sandbox startup fails, stop and report the error rather than disabling the sandbox.
+First opening requires a matching published [Debian release](https://github.com/Chibbit-99/Symul-Browser/releases), Internet access, and the [Linux runtime libraries](docs/linux-target-acceptance.md). If nothing has been released yet, you can still install the launcher. To test an unpublished browser, use the [unpublished test artifact path](#install-an-unpublished-test-artifact). For removal and profile retention, see [Per-user installer candidates](docs/per-user-installer.md). This command is not for Ubuntu or Windows. If you already uninstalled a native Symul build and kept its profile, use the [same-build recovery path](docs/per-user-installer.md#install-a-reviewed-linux-candidate) instead of trying to replace it with this first-use launcher.
 
-To uninstall, run `sh ./install.sh uninstall` from the verified installer folder. It removes the browser, launcher, and shortcut but keeps the profile. For upgrade and rollback details, see [Per-user installer candidates](docs/per-user-installer.md).
+**Maintainers:** [Build a test artifact or publish a Debian release in one GitHub workflow](docs/github-debian-release-quickstart.md).
 
-**Maintainers:** [Build a test artifact or publish a Debian release from GitHub](docs/github-debian-release-quickstart.md).
+### Install an unpublished test artifact
+
+This is the maintainer test path, separate from first-use downloads from public Releases. Download the ZIP from a successful **test** run in Actions, extract it into a fresh folder on Debian 13 x86-64, and open a Bash terminal there. Use a disposable account or graphical VM. From the folder containing `build.json`, `SHA256SUMS`, and `install.sh`, paste:
+
+```bash
+(
+  set -euo pipefail
+  sha256sum --strict --check SHA256SUMS
+  commit=$(python3 -c 'import json; print(json.load(open("build.json"))["commit"])')
+  version=$(python3 -c 'import json; print(json.load(open("build.json"))["version"])')
+  [[ "$commit" =~ ^[a-f0-9]{40}$ && "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+  archive="symul-$version-linux-x86_64-${commit:0:12}.tar.gz"
+  hash_for() { local hash; hash=$(awk -v name="$1" '$2 == name || $2 == "*" name {print $1}' SHA256SUMS); [[ "$hash" =~ ^[a-f0-9]{64}$ ]] && printf '%s\n' "$hash"; }
+  archive_hash=$(hash_for "$archive")
+  launcher_hash=$(hash_for symul-launcher)
+  bootstrap_hash=$(hash_for install.sh)
+  printf '%s  %s\n' "$bootstrap_hash" install.sh | sha256sum --strict --check
+  sh ./install.sh install --archive "$PWD/$archive" --sha256 "$archive_hash" \
+    --source-commit "$commit" --launcher "$PWD/symul-launcher" --launcher-sha256 "$launcher_hash"
+)
+```
+
+That installs the tested bundle without a public release. Open **Symul Browser** from Applications, or use the verified folder’s `sh ./install.sh uninstall` to remove the browser and launcher while keeping the profile.
 
 ## Where things stand
 
@@ -66,4 +64,4 @@ The [Python UI concept](https://github.com/Chibbit-99/Symul-Browser/tree/2cc77f4
 
 ## How work moves here
 
-Keep the existing work in its original branches until a small reviewed transfer or independent Rust implementation passes the new repository's checks. No Python runtime, inherited brand assets, live browser profiles or secrets belong in the product. The [migration roadmap](docs/legacy-evidence.md#migration-roadmap) explains the cutover and separate approval for distributing installers.
+Keep the existing work in its original branches until a small reviewed transfer or independent Rust implementation passes the new repository's checks. The Rust browser does not depend on the Python UI concept. The Debian first-use launcher uses system Python; no inherited brand assets, live browser profiles or secrets belong in the repo. The [migration roadmap](docs/legacy-evidence.md#migration-roadmap) explains the cutover and separate approval for distributing installers.
