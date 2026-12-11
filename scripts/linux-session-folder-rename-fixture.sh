@@ -477,9 +477,12 @@ try:
             ink = sum((p & 255) < 128 for scan in row for p in scan[start:start+22])
             print(f"action band x={312+start}..{334+start}: dark samples={ink}")
         raise SystemExit(0)
-    assert actual_edge == base+146
+    folder_mode = mode in ("folders", "use-folder", "unfiled")
+    assert actual_edge == base+(118 if folder_mode else 146), (mode, actual_edge)
     for x in (4, width//2-4, width-12):
-        assert all(value == green for row in frame.capture(win, width, x, 608, 8, 8) for value in row)
+        for top in (actual_edge+12, 608):
+            assert all(value == green for row in frame.capture(win, width, x, top, 8, 8)
+                       for value in row)
     if mode == "pointer":
         ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
         pointer = frame.x.XQueryPointer
@@ -497,16 +500,22 @@ try:
         y = base+6
         if mode == "action":
             rect = (318, y+4*28, 126, 23)
+        elif mode == "remove":
+            rect = (164, y+4*28, 76, 23)
         elif mode == "status":
             rect = (8, y+2*28, 250, 23)
-        elif mode == "heading":
+        elif mode in ("heading", "folders"):
             rect = (8, y, 200, 23)
+        elif mode == "use-folder":
+            rect = (94, y+3*28, 96, 23)
+        elif mode == "unfiled":
+            rect = (8, y+3*28, 80, 23)
         elif mode == "entry":
             rect = (64, y+3*28, width-128, 23)
         else:
             raise SystemExit("unknown move witness")
         actual, point = words(rect)
-        if (actual != expected or point is None) and mode in ("heading", "entry"):
+        if (actual != expected or point is None) and mode in ("heading", "entry", "folders", "use-folder", "unfiled"):
             reads = [actual]
             for raster in ({"normalized": True}, {"scale": 3}):
                 actual, point = words(rect, **raster)
@@ -517,7 +526,7 @@ try:
                 raise SystemExit(f"expected complete {mode} {expected!r}, saw {reads!r}")
         if actual != expected or point is None:
             raise SystemExit(f"expected complete {mode} {expected!r}, saw {actual!r}")
-        if mode == "action":
+        if mode in ("action", "remove", "unfiled"):
             print(*point)
 finally:
     frame.close()
@@ -532,6 +541,32 @@ move_hit() {
 wide_click() {
   is_focused "$first" && xdo mousemove --window "$first" "$1" "$2" &&
     is_focused "$first" && xdo click 1
+}
+show_folders() {
+  visible_owned "$first" 'Rename fixture Saved' && wide_click 344 "$((origin+17))" &&
+    wait_until 8 wide_probe "$first" 456 folders sessionfolders
+}
+choose_named_by_focus() {
+  # Folders explicitly focuses Use folder. First prove its exact caption in
+  # the owned folder pane, then only a real key may activate that destination.
+  # A prior Foldered links view cannot satisfy both heading witnesses.
+  show_folders && wait_until 8 wide_probe "$first" 456 use-folder usefolder &&
+    visible_owned "$first" 'Rename fixture Saved' && press "$first" Return &&
+    wait_until 8 wide_probe "$first" 456 heading folderedlinks
+}
+choose_unfiled_by_pointer() {
+  local result x y
+  show_folders && ( result=$(wide_probe "$first" 456 unfiled unfiled) &&
+    [[ "$result" =~ ^[0-9]+\ [0-9]+$ ]] &&
+    read -r x y <<<"$result" && wide_click "$x" "$y" ) &&
+    wait_until 8 wide_probe "$first" 456 heading sessionlinks
+}
+remove_named_probe() {
+  local result x y
+  result=$(wide_probe "$first" 456 remove remove) &&
+    [[ "$result" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r x y <<<"$result"
+  wide_click "$x" "$y"
 }
 review_move() {
   wait_until 8 move_hit movelink && wide_click "$move_x" "$move_y" &&
@@ -570,6 +605,16 @@ wait_until 8 wide_probe "$first" 456 status linknamesaved ||
 phase='wide setup: exact second named link and synthetic host before any Move'
 wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 && requests_are "$baseline" ||
   move_failure 'The exact selected ordinal, name or host was not witnessed, or traffic changed.'
+phase='choose Unfiled by its exact pointer target and see the independent saved row'
+choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 11inboxnote127001 &&
+  requests_are "$baseline" || move_failure 'The Unfiled pointer did not reveal the exact Inbox note.'
+phase='restore the exact named-folder selection across physical scope switches'
+choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || move_failure 'The Use folder key did not restore the exact Transfer note.'
+phase='choosing the same named scope again keeps the exact selected record'
+choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  requests_are "$baseline" || move_failure 'Same-scope keyboard selection lost the exact row or fetched.'
+
 phase='wide setup: locate the ordinary Move link before any preview or Escape input'
 wait_until 8 move_hit movelink || move_failure 'The initial Move link control was not witnessed.'
 phase='pointer arms exact move without changing source folder or ledger'
@@ -613,15 +658,35 @@ review_move && wide_click "$move_x" "$move_y" &&
   wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
   requests_are "$baseline" || fail 'Move changed the exact record, sibling order or network.'
 
-phase='the source folder retained only its untouched existing link'
-wide_click 344 "$((origin+17))" && wide_click 140 "$((origin+17+3*28))" &&
-  wait_until 8 wide_probe "$first" 456 heading folderedlinks &&
-  wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
-  wide_click 344 "$((origin+17))" && wide_click 44 "$((origin+17+3*28))" &&
+phase='discard the moved ID from its old scope and revisit the exact unfiled selection'
+choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  wide_click 31 "$((origin+17+3*28))" &&
   wait_until 8 wide_probe "$first" 456 entry 12inboxnote127001 &&
   wide_click 428 "$((origin+17+3*28))" &&
   wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
-  requests_are "$baseline" || fail 'The source retained a duplicate or lost the original sibling.'
+  requests_are "$baseline" || fail 'Scope memory lost the current identity or an unaffected sibling.'
+
+phase='create and name a synthetic removal probe with the established compact editor'
+# These Add/Apply coordinates are 320px only: both controls are positioned
+# after stretchable inputs, so clicking them at 456px would hit the editor.
+xdo windowsize "$first" 320 620 && wait_until 8 edge "$first" "$((origin+146))" &&
+  slot "$first" 80 "$origin" 1 && fill "$first" "http://127.0.0.1:$port/selection-memory-unused" &&
+  slot "$first" 280 "$origin" 1 && slot "$first" 132 "$origin" 4 &&
+  fill "$first" 'Selection probe' && read_paint "$first" "$origin" 2 '' &&
+  slot "$first" 207 "$origin" 1 && requests_are "$baseline" ||
+  fail 'Could not prepare the synthetic removal probe using the exact compact controls.'
+phase='retire a selected temporary link without resurrecting it, navigating or switching owners'
+xdo windowsize "$first" 456 620 && wait_until 8 wide_probe "$first" 456 status linknamesaved &&
+  wait_until 8 wide_probe "$first" 456 entry 33selectionprobe127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 33selectionprobe127001 &&
+  wait_until 8 wide_probe "$first" 456 remove remove && remove_named_probe &&
+  wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  choose_named_by_focus && wait_until 8 wide_probe "$first" 456 entry 11reference127001 &&
+  choose_unfiled_by_pointer && wait_until 8 wide_probe "$first" 456 entry 22transfernote127001 &&
+  visible_owned "$second" 'Rename fixture Second' && requests_are "$baseline" ||
+  move_failure 'The removed selection leaked across scopes or owners, or changed the exact ledger.'
 
 phase='only the original explicit Open fetches the exact moved query and fragment'
 wide_click 65 "$((origin+17+4*28))" &&

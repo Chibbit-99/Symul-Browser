@@ -240,6 +240,8 @@ struct SessionLinks {
     next_order: u32,
     restores: u64,
     selected: usize,
+    // Exact per-scope cursors, indexed by unfiled / named folder; never URLs.
+    remembered_selection: [Option<BookmarkId>; 2],
     status: Status,
 }
 
@@ -369,8 +371,23 @@ impl SessionLinks {
         if folder && self.folder.is_none() {
             return false;
         }
+        let current_scope = usize::from(self.parent.is_some());
+        let current = self.scoped().get(self.selected).map(|row| row.id);
+        self.remembered_selection[current_scope] = current;
         self.parent = folder.then_some(SESSION_FOLDER);
-        self.selected = 0;
+        let desired = self.remembered_selection[usize::from(folder)];
+        // Reconcile against the current validated tree in the destination.
+        // Index zero selects only when an actual first row exists; an empty
+        // or invalid tree remains unselected by every mounted consumer.
+        let (selected, reconciled) = {
+            let rows = self.scoped();
+            let selected = desired
+                .and_then(|id| rows.iter().position(|row| row.id == id))
+                .unwrap_or(0);
+            (selected, rows.get(selected).map(|row| row.id))
+        };
+        self.selected = selected;
+        self.remembered_selection[usize::from(folder)] = reconciled;
         self.status = Status::Ready;
         true
     }
@@ -498,8 +515,11 @@ impl SessionLinks {
         self.records[index].parent = plan.destination;
         self.records[index].order = order;
         self.next_order = order;
+        // The outgoing selection moved; its former scope must not hold it.
+        self.remembered_selection[usize::from(self.parent.is_some())] = None;
         self.parent = plan.destination;
         self.selected = selected;
+        self.remembered_selection[usize::from(self.parent.is_some())] = Some(plan.selected);
         self.status = Status::LinkMoved;
         true
     }
@@ -3086,6 +3106,14 @@ fn dispatch(window: &Window, driver: &Driver, action: Action) {
             }
         }
         Action::UseFolder | Action::Unfiled if folders => {
+            // Retire old Open authority before reconciling the next scope.
+            retire_open(window, driver);
+            if visible_panel(window).is_none()
+                || window.is_active() == 0
+                || !driver.folders_visible.get()
+            {
+                return;
+            }
             let chosen = driver
                 .links
                 .borrow_mut()
@@ -3168,6 +3196,8 @@ fn is_registered_scoped_action(window: &Window, button: &Button, action: Action)
         Action::BeginRename => RENAME_FOLDER,
         Action::CancelRename => CANCEL_RENAME,
         Action::SaveFolder => CREATE_FOLDER,
+        Action::UseFolder => USE_FOLDER,
+        Action::Unfiled => UNFILED,
         Action::ReviewRoots => TAB_ROOTS,
         Action::BulkPrevious => BULK_PREVIOUS,
         Action::BulkNext => BULK_NEXT,
@@ -4245,7 +4275,7 @@ mod tests {
         assert_eq!(fresh.apply(&owner, &mut links, &fresh_hit, later), None);
         assert_eq!(links.scoped()[0].address.as_str(), "https://x.test/unfiled");
         assert!(links.choose_scope(true));
-        links.step(true);
+        assert_eq!(links.scoped()[links.selected].id, original[2]);
         let reopened = ChoiceView { epoch: 9, ..fresh };
         assert_eq!(reopened.apply(&owner, &mut links, &fresh_hit, later), None);
         let later_hit = ChoiceTarget {
@@ -4426,6 +4456,74 @@ mod tests {
     }
 
     #[test]
+    fn folder_scope_restores_only_the_exact_remembered_record() {
+        let owner = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.create_folder("Plan"), Status::FolderCreated);
+        assert_eq!(links.add("https://one.test/unfiled"), Status::Added);
+        let exact_unfiled = "https://two.test/unfiled?keep=exact#fragment";
+        assert_eq!(links.add(exact_unfiled), Status::Added);
+        assert!(links.choose_scope(true));
+        assert!(OpenTarget::selected(&owner, &links).is_none());
+        assert_eq!(links.add("https://one.test/folder"), Status::Added);
+        let exact_folder = "https://two.test/folder?keep=other#fragment";
+        assert_eq!(links.add(exact_folder), Status::Added);
+
+        assert!(links.choose_scope(false));
+        assert_eq!(links.current().unwrap().as_str(), exact_unfiled);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.current().unwrap().as_str(), exact_folder);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.current().unwrap().as_str(), exact_folder);
+        assert_eq!(links.rename_folder("Renamed"), Status::FolderRenamed);
+        assert!(links.choose_scope(false));
+        assert_eq!(links.current().unwrap().as_str(), exact_unfiled);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.current().unwrap().as_str(), exact_folder);
+
+        let mut independent = SessionLinks::default();
+        assert_eq!(independent.create_folder("Renamed"), Status::FolderCreated);
+        assert!(independent.choose_scope(true));
+        assert!(OpenTarget::selected(&WindowKey::new(), &independent).is_none());
+    }
+
+    #[test]
+    fn folder_cursor_rejects_moved_and_removed_ids_and_invalid_current_tree() {
+        let owner = WindowKey::new();
+        let mut links = SessionLinks::default();
+        assert_eq!(links.create_folder("Plan"), Status::FolderCreated);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.add("https://one.test/stays"), Status::Added);
+        assert_eq!(links.add("https://two.test/moves"), Status::Added);
+        let plan = ScopeMove::capture(&owner, &links).unwrap();
+        let retired = plan.selected;
+        assert!(links.move_selected(&owner, &plan));
+        assert_eq!(links.current().unwrap().as_str(), "https://two.test/moves");
+        // An older cursor in the old scope could still refer to this exact
+        // ID. The ID is real but is never allowed to cross its new parent.
+        links.remembered_selection[1] = Some(retired);
+        assert!(links.choose_scope(true));
+        assert_eq!(links.current().unwrap().as_str(), "https://one.test/stays");
+        assert!(links.choose_scope(false));
+        assert_eq!(links.remove().unwrap().id, retired);
+        assert!(links.choose_scope(true));
+        links.remembered_selection[0] = Some(retired);
+        assert!(links.choose_scope(false));
+        assert!(OpenTarget::selected(&owner, &links).is_none());
+
+        // Corrupt tree projections stay empty rather than accepting a raw
+        // Vec position as a fallback.
+        assert_eq!(links.add("https://one.test/a"), Status::Added);
+        assert_eq!(links.add("https://one.test/b"), Status::Added);
+        let n = links.records.len();
+        let duplicate = links.records[n - 2].order;
+        links.records[n - 1].order = duplicate;
+        assert!(links.choose_scope(true));
+        assert!(links.choose_scope(false));
+        assert!(OpenTarget::selected(&owner, &links).is_none());
+    }
+
+    #[test]
     fn renaming_a_session_folder_preserves_its_identity_selection_and_links() {
         let mut shelf = SessionLinks::default();
         assert_eq!(shelf.rename_folder("No folder yet"), Status::FolderMissing);
@@ -4506,7 +4604,10 @@ mod tests {
         assert!(shelf.current().is_none());
         assert_eq!(shelf.add("https://other.test/"), Status::Added);
         assert!(shelf.choose_scope(true));
-        assert_eq!(shelf.current().unwrap().as_str(), "https://example.test/");
+        assert_eq!(
+            shelf.current().unwrap().as_str(),
+            format!("https://a.test/{}", LIMIT - 1)
+        );
         assert_eq!(shelf.records.len(), LIMIT);
     }
 }
