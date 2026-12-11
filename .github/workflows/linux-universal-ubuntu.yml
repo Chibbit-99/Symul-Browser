@@ -1,0 +1,268 @@
+name: Build Universal Linux managed Ubuntu packages
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Exact X.Y.Z release version
+        required: true
+        type: string
+      release_mode:
+        description: "stable, prerelease, or test"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  ubuntu-common:
+    if: >-
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      ((github.event_name == 'pull_request' && inputs.release_mode == 'test') ||
+       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
+        github.actor == github.repository_owner &&
+        github.triggering_actor == github.repository_owner))
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    env:
+      VERSION: ${{ inputs.version }}
+      RELEASE_MODE: ${{ inputs.release_mode }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Validate channel and pin every source input to this workflow attempt
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          case "$RELEASE_MODE" in
+            stable) archive_version="$VERSION" ;;
+            prerelease|test) archive_version="$VERSION-test" ;;
+            *) exit 1 ;;
+          esac
+          printf 'ARCHIVE_VERSION=%s\n' "$archive_version" >> "$GITHUB_ENV"
+      - name: Intake the pinned Linux CEF archive
+        run: |
+          set -euo pipefail
+          curl --fail --show-error --silent --retry 3 --proto '=https' \
+            --output "$RUNNER_TEMP/cef.tar.bz2" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$RUNNER_TEMP/cef.tar.bz2" "$RUNNER_TEMP/cef"
+      - name: Build the common Linux browser once and stage only its checked archive
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.1 --profile minimal --component rust-docs
+          export RUSTUP_TOOLCHAIN=1.100.1 CEF_PATH="$RUNNER_TEMP/cef" SYMUL_BUILD_COMMIT="$GITHUB_SHA"
+          [[ $(rustc -V) == 'rustc 1.100.1 (20ddd0171 2026-11-25)' ]]
+          cargo build --locked --release --bin symul --features desktop
+          cargo build --locked --release --manifest-path crates/symul-launcher/Cargo.toml --bin symul-launcher
+          # Reuse the existing locked notice audit rather than shipping the
+          # normal test notice inventory (which explicitly awaits review).
+          python3 -BI scripts/debian-candidate-notices.py --output "$RUNNER_TEMP/cargo-notices.txt"
+          python3 -BI - <<'PY'
+          from pathlib import Path
+          import os
+
+          root = Path(os.environ["RUNNER_TEMP"])
+          notice = (root / "cargo-notices.txt").read_bytes()
+          old_title = b"Symul Debian 13 x86-64 dependency notices\n"
+          old_provider = b"Debian supplies the separately installed system libraries.\n"
+          if not notice.startswith(old_title) or notice.count(old_provider) != 1:
+              raise SystemExit("The existing locked license generator changed its scope heading.")
+          title = b"Symul Linux x86-64 dependency notices\n"
+          provider = b"Ubuntu supplies the separately installed system libraries.\n"
+          (root / "ubuntu-cargo-notices.txt").write_bytes(
+              title + notice[len(old_title):].replace(old_provider, provider, 1))
+          PY
+          assets="$RUNNER_TEMP/installer-assets"
+          python3 -BI scripts/stage-linux-user.py --binary "$PWD/target/release/symul" \
+            --launcher "$PWD/crates/symul-launcher/target/release/symul-launcher" \
+            --runtime "$CEF_PATH" --commit "$GITHUB_SHA" --version "$ARCHIVE_VERSION" \
+            --reviewed-rust-notices "$RUNNER_TEMP/ubuntu-cargo-notices.txt" --output "$assets"
+          (cd "$assets" && sha256sum --strict --check SHA256SUMS)
+          archive="symul-$ARCHIVE_VERSION-linux-x86_64-${GITHUB_SHA:0:12}.tar.gz"
+          digest="$(sha256sum "$assets/$archive" | cut -d ' ' -f 1)"
+          grep -Fqx "$digest  $archive" "$assets/SHA256SUMS"
+          common="$RUNNER_TEMP/ubuntu-universal-common"
+          mkdir -m 700 "$common"
+          ln "$assets/$archive" "$common/$archive"
+          printf '%s  %s\n' "$digest" "$archive" > "$common/SHA256SUMS"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-universal-ubuntu-common-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ubuntu-universal-common/
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+  ubuntu-managed:
+    needs: ubuntu-common
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: ['24.04', '26.04']
+    runs-on: ubuntu-${{ matrix.distro }}
+    timeout-minutes: 35
+    env:
+      DISTRO: ${{ matrix.distro }}
+      VERSION: ${{ inputs.version }}
+      RELEASE_MODE: ${{ inputs.release_mode }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: linux-universal-ubuntu-common-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ubuntu-universal-common
+      - name: Provision the same managed package and disposable guest tooling as CI
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apparmor binutils dpkg-dev gcc libc6-dev \
+            libasound2-dev libgbm1 libgtk-3-dev libnss3 libxss1 \
+            qemu-system-x86 qemu-utils genisoimage openssh-client ubuntu-keyring gpgv
+      - name: Audit target ABI, build the exact managed package, and verify AppArmor policy syntax
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+          case "$RELEASE_MODE" in
+            stable) archive_version="$VERSION" ;;
+            prerelease|test) archive_version="$VERSION-test" ;;
+            *) exit 1 ;;
+          esac
+          common="$RUNNER_TEMP/ubuntu-universal-common"
+          name="symul-$archive_version-linux-x86_64-${GITHUB_SHA:0:12}.tar.gz"
+          archive="$common/$name"
+          [[ -f "$archive" && ! -L "$archive" && -f "$common/SHA256SUMS" && ! -L "$common/SHA256SUMS" ]]
+          archive_digest="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          [[ $(cat "$common/SHA256SUMS") == "$archive_digest  $name" ]]
+          directory="$(mktemp -d "$HOME/.symul-universal-ubuntu.XXXXXX")"
+          printf 'MANAGED_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
+          python3 -BI scripts/test-build-ubuntu-managed-deb.py
+          gcc -std=c17 -O2 -static -Wall -Wextra -Werror -fstack-protector-strong -Wl,-z,noexecstack \
+            "-DSYMUL_MANAGED_COMMIT=\"$GITHUB_SHA\"" packaging/linux/symul-ubuntu-launcher.c -o "$directory/symul-managed"
+          sed "s/@COMMIT@/$GITHUB_SHA/g" packaging/linux/symul-ubuntu-managed.apparmor.in > "$directory/apparmor.policy"
+          /usr/sbin/apparmor_parser --skip-kernel-load --skip-cache "$directory/apparmor.policy"
+          python3 -BI scripts/audit-ubuntu-managed-dependencies.py --archive "$archive" --sha256 "$archive_digest" \
+            --source-commit "$GITHUB_SHA" --scratch-parent "$directory" --ubuntu "$DISTRO" \
+            --output "$directory/dependencies.json"
+          deb="$directory/symul-$VERSION-ubuntu-$DISTRO-amd64.deb"
+          python3 -BI scripts/build-ubuntu-managed-deb.py --archive "$archive" --sha256 "$archive_digest" \
+            --source-commit "$GITHUB_SHA" --scratch-parent "$directory" --ubuntu "$DISTRO" \
+            --launcher "$directory/symul-managed" \
+            --launcher-sha256 "$(sha256sum "$directory/symul-managed" | cut -d ' ' -f 1)" \
+            --apparmor-profile "$directory/apparmor.policy" \
+            --apparmor-sha256 "$(sha256sum "$directory/apparmor.policy" | cut -d ' ' -f 1)" \
+            --depends-audited "$directory/dependencies.json" \
+            --depends-sha256 "$(sha256sum "$directory/dependencies.json" | cut -d ' ' -f 1)" \
+            --output "$deb"
+          printf 'MANAGED_DEB_SHA256=%s\n' "$(sha256sum "$deb" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+          printf 'MANAGED_SOURCE_SHA256=%s\n' "$archive_digest" >> "$GITHUB_ENV"
+      - name: Prove the exact managed installer and confinement in a clean matching guest
+        run: |
+          set -euo pipefail
+          package="$MANAGED_DIR/symul-$VERSION-ubuntu-$DISTRO-amd64"
+          bash scripts/test-ubuntu-managed-vm.sh "$DISTRO" "$MANAGED_DIR" \
+            "$package.deb" "$package.receipt.json" "$MANAGED_DEB_SHA256" "$GITHUB_SHA"
+      - name: Verify the complete native evidence and stage only its exact package and receipts
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/main' &&
+          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+          (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease')
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -BI - <<'PY'
+          import hashlib, json, os, shutil, stat
+          from pathlib import Path
+
+          def need(ok, message):
+              if not ok:
+                  raise SystemExit(message)
+
+          def regular(path):
+              return stat.S_ISREG(path.lstat().st_mode)
+
+          def digest(path):
+              with path.open("rb") as stream:
+                  return hashlib.file_digest(stream, "sha256").hexdigest()
+
+          def read_receipt(path):
+              need(regular(path) and 0 < path.stat().st_size <= 128 * 1024, f"Invalid receipt: {path.name}")
+              return json.loads(path.read_bytes())
+
+          commit, version, distro, mode, sha, archive_sha = (
+              os.environ[key] for key in ("GITHUB_SHA", "VERSION", "DISTRO", "RELEASE_MODE",
+                                          "MANAGED_DEB_SHA256", "MANAGED_SOURCE_SHA256")
+          )
+          need(distro in ("24.04", "26.04") and mode in ("stable", "prerelease"),
+               "Invalid release matrix target or channel.")
+          base = Path(os.environ["MANAGED_DIR"])
+          stem = f"symul-{version}-ubuntu-{distro}-amd64"
+          deb, produced, native = (base / (stem + ".deb"), base / (stem + ".receipt.json"),
+                                   base / "acceptance.json")
+          p, a = read_receipt(produced), read_receipt(native)
+          channel = "~test" if mode == "prerelease" else ""
+          label = f"symul-managed-{commit}"
+          desktop = "org.symul.ManagedBrowser.desktop"
+          need(regular(deb) and p.get("schema") == 1 and p.get("status") == "candidate-unverified-install"
+               and (p.get("package"), p.get("ubuntu"), p.get("architecture"))
+                   == ("symul-ubuntu-managed", distro, "amd64")
+               and p.get("source_commit") == commit and p.get("source_archive_sha256") == archive_sha
+               and p.get("dpkg_version") == f"{version}{channel}-1~ubuntu{distro}"
+               and p.get("package_sha256") == digest(deb) == sha and p.get("package_size") == deb.stat().st_size
+               and p.get("apparmor_label") == label and p.get("desktop_id") == desktop,
+               "The target package and producer receipt are not the exact common input and channel.")
+          need(a.get("schema") == "symul-ubuntu-managed/1" and a.get("commit") == commit
+               and a.get("candidate_sha256") == sha and a.get("candidate_receipt_sha256") == digest(produced)
+               and a.get("clean_ubuntu_server_vm", {}).get("distro") == distro
+               and a.get("shared_ordinary_profile") is True and a.get("cookie_reopen") is True
+               and a.get("package_removed_profile_preserved") is True
+               and a.get("graphical_install_authentication_tested") is False,
+               "The exact accepted managed guest receipt is missing.")
+          need(all(a.get("package_lifecycle", {}).get(key) is True for key in (
+              "unpacked_cohort_root_only", "live_removal_refused_same_browser_responsive",
+              "same_boot_policy_retained", "same_boot_reinstall_refused",
+              "reboot_managed_policy_absent_stock_policy_preserved",
+          )), "Incomplete managed package lifecycle evidence.")
+          launches = a.get("launches", [])
+          need(len(launches) == 2 and all(
+              launch.get("launch") == phase and launch.get("real_js") is True
+              and launch.get("shutdown") is True and launch.get("actual_desktop_entry") == desktop
+              and launch.get("live_removal_refused_same_browser_responsive") is (phase == "reopen")
+              and launch.get("witness", {}).get("profile") == label
+              and launch.get("witness", {}).get("renderer_role_proof") ==
+                  {"scope": "owned-loopback-dedicated-worker", "stages": [0, 1, 3, 0]}
+              for phase, launch in zip(("first", "reopen"), launches)
+          ), "Missing causal ordinary-user renderer evidence.")
+          out = base / "release-artifact"
+          out.mkdir(mode=0o700)
+          for src, name in ((deb, deb.name), (produced, f"ubuntu-{distro}-producer.json"),
+                            (native, f"ubuntu-{distro}-acceptance.json")):
+              shutil.copyfile(src, out / name)
+          need(digest(out / deb.name) == sha, "The release package changed during staging.")
+          PY
+      - name: Upload only the exact verified release package and its two receipts
+        if: >-
+          success() && github.event_name == 'workflow_dispatch' &&
+          github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/main' &&
+          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
+          (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease')
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-universal-ubuntu-${{ matrix.distro }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.MANAGED_DIR }}/release-artifact/symul-${{ inputs.version }}-ubuntu-${{ matrix.distro }}-amd64.deb
+            ${{ env.MANAGED_DIR }}/release-artifact/ubuntu-${{ matrix.distro }}-producer.json
+            ${{ env.MANAGED_DIR }}/release-artifact/ubuntu-${{ matrix.distro }}-acceptance.json
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3

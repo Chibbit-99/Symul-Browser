@@ -2,6 +2,12 @@
 
 Symul is a new desktop browser being built in Rust with Chromium Embedded Framework (CEF). This is the standalone product repository. Its history starts here, not in the earlier reference repo.
 
+## Linux universal releases
+
+When a `vX.Y.Z-linux-universal` release is available, use its one-line command to install the launcher-only AppImage and its Applications shortcut. The launcher selects a verified browser package for Debian 13, Ubuntu 24.04, or Ubuntu 26.04 on x86-64. See the [Linux release and installation guide](docs/github-linux-universal-release.md) for prerequisites, prerelease testing and the owner-only **Publish Release** workflow.
+
+The Debian-only quickstart below applies to older `vX.Y.Z-debian13-x64` releases and does not install Ubuntu builds.
+
 ## Installation quickstart: Debian 13 x86-64
 
 On a Debian 13 x86-64 graphical desktop with `curl` and Python 3.10+, paste this **one Bash command** as your normal user (no `sudo`). It installs only the small Symul launcher and its Applications shortcut. It does not download the browser or CEF.
