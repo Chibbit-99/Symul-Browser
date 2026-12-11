@@ -273,3 +273,119 @@ fn merging_second_deduplicates_live_members_without_switching_the_native_tab() {
     assert_eq!(work.current_label(), Some("Second set"));
     assert!(work.observe(active_c).unwrap().rows().is_empty());
 }
+
+#[test]
+fn reviewed_move_changes_only_exact_membership_and_keeps_order_pins_and_active() {
+    let mut chrome = Chrome::default();
+    let a = chrome.open_tab("Alpha").unwrap();
+    let b = chrome.open_tab("Beta").unwrap();
+    let c = chrome.open_tab("Cedar").unwrap();
+    assert!(chrome.activate_tab(a));
+    let pin = chrome.plan_active_pin(number(1), true).unwrap().unwrap();
+    assert!(chrome.commit_active_pin(number(1), &pin));
+    chrome.request_address_focus();
+    let order = [a, b, c];
+    let active = live(1, 1, a, &order);
+    let mut sets = WorkSets::new(number(1));
+    assert!(sets.rename(
+        &sets.observe(active).unwrap(),
+        active,
+        Some("Research".into())
+    ));
+    assert!(sets.set_active_member(&sets.observe(active).unwrap(), active, true));
+    assert!(
+        sets.move_plan(&sets.observe(active).unwrap(), active)
+            .is_none()
+    );
+    let cedar = live(1, 2, c, &order);
+    assert!(sets.set_active_member(&sets.observe(cedar).unwrap(), cedar, true));
+    assert!(sets.create_second(&sets.observe(active).unwrap(), active));
+    assert!(sets.switch(&sets.observe(active).unwrap(), active, WorkSetSlot::Second));
+    assert!(sets.rename(
+        &sets.observe(active).unwrap(),
+        active,
+        Some("Writing".into())
+    ));
+    let beta = live(1, 3, b, &order);
+    assert!(sets.set_active_member(&sets.observe(beta).unwrap(), beta, true));
+    assert!(sets.switch(&sets.observe(active).unwrap(), active, WorkSetSlot::First));
+
+    let shown = sets.observe(active).unwrap();
+    let plan = sets.move_plan(&shown, active).unwrap();
+    assert_eq!(plan.destination_label(), "Writing");
+    assert_eq!(shown.rows(), &[a, c]); // Reviewing is not a mutation.
+    assert!(sets.move_plan(&sets.observe(beta).unwrap(), beta).is_none());
+    for drifted in [
+        live(2, 1, a, &order),
+        live(1, 2, a, &order),
+        live(1, 1, b, &order),
+        live(1, 1, a, &[a, c, b]),
+        live(1, 1, a, &[a, b]),
+    ] {
+        assert!(!sets.move_active(&shown, drifted, &plan));
+    }
+    // An explicitly mounted confirmation has a new presentation serial, but
+    // keeps the original membership/source plan. Old controls cannot use it.
+    let confirming = live(1, 4, a, &order);
+    let confirm_view = sets.observe(confirming).unwrap();
+    assert!(sets.move_active(&confirm_view, confirming, &plan));
+    assert!(!sets.move_active(&confirm_view, confirming, &plan));
+    let source = sets.observe(confirming).unwrap();
+    assert_eq!(source.rows(), &[c]);
+    assert_eq!(sets.current_label(), Some("Research"));
+    assert_eq!(sets.other(), Some((WorkSetSlot::Second, "Writing")));
+    assert!(sets.switch(&source, confirming, WorkSetSlot::Second));
+    assert_eq!(sets.observe(confirming).unwrap().rows(), &[a, b]);
+
+    let chrome_view = chrome.view(u32::MAX);
+    assert_eq!(chrome_view.active, Some(a));
+    assert_eq!(
+        chrome_view
+            .visible_tabs
+            .iter()
+            .map(|tab| (tab.id(), tab.is_pinned()))
+            .collect::<Vec<_>>(),
+        [(a, true), (b, false), (c, false)]
+    );
+    assert_eq!(chrome.take_focus_request(), Some(FocusRequest::Address));
+}
+
+#[test]
+fn destination_changes_or_existing_membership_refuse_the_whole_move() {
+    let a = Chrome::default().open_tab("Alpha").unwrap();
+    let order = [a];
+    let current = live(1, 1, a, &order);
+    let mut sets = WorkSets::new(number(1));
+    assert!(sets.set_active_member(&sets.observe(current).unwrap(), current, true));
+    assert!(sets.create_second(&sets.observe(current).unwrap(), current));
+    let plan = sets
+        .move_plan(&sets.observe(current).unwrap(), current)
+        .unwrap();
+    assert!(sets.switch(
+        &sets.observe(current).unwrap(),
+        current,
+        WorkSetSlot::Second
+    ));
+    let longest = "W".repeat(20);
+    let shown = sets.observe(current).unwrap();
+    assert!(sets.rename(&shown, current, Some(longest.clone())));
+    let shown = sets.observe(current).unwrap();
+    assert!(sets.switch(&shown, current, WorkSetSlot::First));
+    let shown = sets.observe(current).unwrap();
+    let fresh = sets.move_plan(&shown, current).unwrap();
+    assert_eq!(fresh.destination_label(), longest);
+    assert!(!sets.move_active(&shown, current, &plan));
+    assert_eq!(sets.observe(current).unwrap().rows(), &[a]);
+    assert!(sets.switch(
+        &sets.observe(current).unwrap(),
+        current,
+        WorkSetSlot::Second
+    ));
+    assert!(sets.set_active_member(&sets.observe(current).unwrap(), current, true));
+    assert!(sets.switch(&sets.observe(current).unwrap(), current, WorkSetSlot::First));
+    assert!(
+        sets.move_plan(&sets.observe(current).unwrap(), current)
+            .is_none()
+    );
+    assert_eq!(sets.observe(current).unwrap().rows(), &[a]);
+}

@@ -32,7 +32,8 @@ pub(super) struct NameRow {
     name: LabelButton,
     group: Option<LabelButton>,
     merge: Option<LabelButton>,
-    reviewing_merge: bool,
+    move_control: Option<LabelButton>,
+    review_heading: Option<String>,
     draft: RefCell<Option<Rc<Draft>>>,
     retired: RefCell<Option<Rc<Draft>>>,
 }
@@ -44,7 +45,8 @@ impl NameRow {
         empty: bool,
         group: Option<LabelButton>,
         merge: Option<LabelButton>,
-        reviewing_merge: bool,
+        move_control: Option<LabelButton>,
+        review_heading: Option<String>,
     ) -> Option<Self> {
         let row = panel_create(None)?;
         let layout = row.set_to_box_layout(Some(&BoxLayoutSettings {
@@ -64,7 +66,8 @@ impl NameRow {
         let mut view = View::from(&heading);
         row.add_child_view(Some(&mut view));
         layout.set_flex_for_view(Some(&mut view), 1);
-        for control in [&merge, &group].into_iter().flatten() {
+        // Every stock fixed-width control remains anchored at the right.
+        for control in [&move_control, &merge, &group].into_iter().flatten() {
             row.add_child_view(Some(&mut View::from(control)));
         }
         row.add_child_view(Some(&mut View::from(&name)));
@@ -78,7 +81,8 @@ impl NameRow {
             name,
             group,
             merge,
-            reviewing_merge,
+            move_control,
+            review_heading,
             draft: RefCell::new(None),
             retired: RefCell::new(None),
         })
@@ -110,11 +114,11 @@ impl NameRow {
             self.scrub();
         }
         let editing = self.draft.borrow().is_some();
-        let caption = match (fits, name, self.empty) {
-            (true, _, _) if self.reviewing_merge => "Remove second grouping and name?".to_owned(),
+        let caption = match (fits, name, self.empty, self.review_heading.as_deref()) {
+            (true, _, _, Some(heading)) => heading.to_owned(),
             // This heading is deliberately bounded independently of any web title.
-            (true, Some(name), _) => format!("Work tabs: {name}"),
-            (_, _, true) => "Work tabs: no marked tabs".to_owned(),
+            (true, Some(name), _, _) => format!("Work tabs: {name}"),
+            (_, _, true, _) => "Work tabs: no marked tabs".to_owned(),
             _ => "Work tabs".to_owned(),
         };
         let text = CefString::from(caption.as_str());
@@ -122,12 +126,18 @@ impl NameRow {
         self.heading.set_accessible_name(Some(&text));
         self.heading.set_visible(i32::from(!editing));
         self.name
-            .set_enabled(i32::from(fits && !editing && !self.reviewing_merge));
+            .set_enabled(i32::from(fits && !editing && self.review_heading.is_none()));
         self.name.set_visible(i32::from(fits && !editing));
         paint_label(appearance, &self.heading);
         appearance.apply_tab(&self.name, false);
         for control in [&self.merge, &self.group].into_iter().flatten() {
             let available = !editing && window.is_some_and(group_fits);
+            control.set_enabled(i32::from(available));
+            control.set_visible(i32::from(available));
+            appearance.apply_tab(control, false);
+        }
+        if let Some(control) = &self.move_control {
+            let available = !editing && window.is_some_and(move_fits);
             control.set_enabled(i32::from(available));
             control.set_visible(i32::from(available));
             appearance.apply_tab(control, false);
