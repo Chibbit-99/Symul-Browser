@@ -76,6 +76,10 @@ profile symul-managed-@COMMIT@ /usr/lib/symul/versions/@COMMIT@/symul flags=(enf
   owner @{HOME}/.local/share/ r,
   owner @{HOME}/.local/share/symul-ubuntu-managed/ rw,
   owner @{HOME}/.local/share/symul-ubuntu-managed/** rwk,
+  # Chromium's profile singleton creates a mode-0700 mkdtemp directory
+  # and exactly these two socket artifacts in it.
+  owner /tmp/org.chromium.Chromium.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]/ rw,
+  owner /tmp/org.chromium.Chromium.[A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9][A-Za-z0-9]/{SingletonCookie,SingletonSocket} rw,
   owner /tmp/.org.chromium.Chromium.*/ rw,
   owner /tmp/.org.chromium.Chromium.*/** rwk,
 }
