@@ -15,18 +15,6 @@ on:
         description: Approved Debian release version (X.Y.Z)
         required: true
         type: string
-      public_key:
-        description: Owner public OpenPGP key (base64, single line)
-        required: true
-        type: string
-      installer_signature:
-        description: Detached install.sh.asc (base64, single line)
-        required: true
-        type: string
-      manifest_signature:
-        description: Detached SHA256SUMS.asc (base64, single line)
-        required: true
-        type: string
 
 permissions: {}
 
@@ -57,7 +45,7 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - name: Download the successful manual candidate from the exact main commit
+      - name: Verify the successful manual candidate and its exact Actions artifact
         run: |
           set -euo pipefail
           [[ "$COMMIT" =~ ^[a-f0-9]{40}$ && "$RUN_ID" =~ ^[1-9][0-9]{0,19}$ ]]
@@ -70,24 +58,23 @@ jobs:
               .head_branch == "main" and .head_sha == $commit and .head_repository.full_name == $repo and
               .event == "workflow_dispatch" and .conclusion == "success"
             '
-          gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" \
-            --dir "$RUNNER_TEMP/debian-release/candidate/assets"
-      - name: Verify the exact candidate and owner signatures
-        env:
-          PUBLIC_KEY: ${{ inputs.public_key }}
-          INSTALLER_SIGNATURE: ${{ inputs.installer_signature }}
-          MANIFEST_SIGNATURE: ${{ inputs.manifest_signature }}
-          FINGERPRINT: ${{ vars.SYMUL_DEBIAN_RELEASE_FINGERPRINT }}
-        run: |
-          set -euo pipefail
+          artifact=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$RUN_ID/artifacts?per_page=100" |
+            jq -ces --arg name "$ARTIFACT" '
+              [.[].artifacts[] | select(.name == $name)] |
+              if length != 1 or .[0].expired != false or
+                 (.[0].digest // "" | test("^sha256:[a-f0-9]{64}$") | not) then
+                error("Expected one unexpired candidate artifact with a SHA-256 digest")
+              else .[0] end
+            ')
+          artifact_id=$(jq -er '.id | tostring | select(test("^[1-9][0-9]*$"))' <<< "$artifact")
+          artifact_digest=$(jq -er .digest <<< "$artifact")
           umask 077
           work="$RUNNER_TEMP/debian-release"
-          assets="$work/candidate/assets"
-          printf '%s' "$PUBLIC_KEY" | base64 --decode > "$work/public.asc"
-          printf '%s' "$INSTALLER_SIGNATURE" | base64 --decode > "$assets/install.sh.asc"
-          printf '%s' "$MANIFEST_SIGNATURE" | base64 --decode > "$assets/SHA256SUMS.asc"
-          bash scripts/debian-publisher-dry-run.sh "$work" --signed \
-            "$COMMIT" "$RUN_ID" "$VERSION" "$work/public.asc" "$FINGERPRINT"
+          mkdir "$work"
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$artifact_id/zip" > "$work/candidate.zip"
+          python3 -BI scripts/debian-candidate-receipt.py check --work "$work" \
+            --artifact-zip "$work/candidate.zip" --artifact-digest "$artifact_digest" \
+            --require-approved --commit "$COMMIT" --producer-run "$RUN_ID" --version "$VERSION"
       - name: Stage a draft at the owner's existing tag and verify the upload
         run: |
           set -euo pipefail
@@ -119,7 +106,7 @@ jobs:
                       local[path.name] = "sha256:" + hashlib.file_digest(stream, "sha256").hexdigest()
           release = json.loads(Path(sys.argv[2]).read_text())
           remote = {asset["name"]: asset["digest"] for asset in release["assets"]}
-          if not release["draft"] or remote != local:
+          if not release["draft"] or len(release["assets"]) != len(remote) or remote != local:
               raise SystemExit("Draft asset digests do not match the verified files")
           print("Verified all draft asset digests. The owner can now publish from GitHub Releases.")
           PY

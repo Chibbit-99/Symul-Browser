@@ -57,8 +57,11 @@ jobs:
       - name: Install and test the exact bytes in the clean VM
         run: |
           bash scripts/test-debian-candidate-vm.sh "$RUNNER_TEMP/debian-candidate" "$RUNNER_TEMP/debian13.qcow2"
-      - name: Verify release-shaped artifacts and record the unsigned gate
-        run: bash scripts/debian-publisher-dry-run.sh "$RUNNER_TEMP/debian-candidate" --unsigned
+      - name: Verify the exact candidate and its installed VM receipt
+        run: |
+          python3 -BI scripts/debian-candidate-receipt.py check --work "$RUNNER_TEMP/debian-candidate" \
+            --require-approved --commit "$REQUESTED_COMMIT" --producer-run "$GITHUB_RUN_ID" \
+            --version "$REQUESTED_VERSION"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: debian13-x86-64-production-candidate

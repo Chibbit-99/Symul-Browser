@@ -41,7 +41,7 @@ Both browser launches closed normally. The second launch sent the
 uninstalled the browser and shortcut and confirmed the profile remained
 before tearing down the scratch directory. This run covered one locally
 built test candidate. It did not test rollback in this VM or qualify a
-future signed production artifact.
+future production artifact.
 
 [image]: https://cloud.debian.org/images/cloud/trixie/latest/
 [fixture]: ../scripts/test-linux-user-install.py

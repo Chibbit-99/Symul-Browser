@@ -15,9 +15,9 @@ selection in place.
 
 Use an ordinary account with the target distribution's runtime dependencies.
 The bootstrap, launcher and archive bytes each need an independently approved
-digest. For a public release, verify the bootstrap signature with an
-independently obtained key first. CI checksums identify candidate bytes within
-a run. Treat them as test evidence rather than a public trust root.
+digest. For a Debian 13 release, obtain the digests from the manifest on
+the project's GitHub release. For the multi-platform release path, verify
+the bootstrap signature using an independently obtained key.
 
 ```sh
 printf '%s  %s\n' "$approved_bootstrap_sha256" /absolute/path/install.sh | sha256sum -c
@@ -77,5 +77,5 @@ managed Ubuntu compatibility path and the
 for the exact producer handoff.
 
 The [Debian 13 production candidate runbook](debian-13-production-candidate.md)
-covers the separate Debian-only builder, exact installed test, and OpenPGP
-handoff.
+covers the separate Debian-only builder, exact installed test, and
+owner-only draft staging.
