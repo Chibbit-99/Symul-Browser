@@ -414,7 +414,7 @@ h = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))
 edge = runpy.run_path(str(here / "linux-deck-paint.py"))["viewport_top"]
 frame = h["NativeFrame"]()
 
-def words(rect, normalized=False, scale=4):
+def words(rect, normalized=False, scale=4, diagnostics=None):
     x, y, w, height = rect
     rows = frame.capture(win, width, x, y, w, height)
     pad = 0
@@ -427,6 +427,8 @@ def words(rect, normalized=False, scale=4):
         ranked = sorted(v for row in gray for v in row)
         dark, light = ranked[len(ranked)//200], ranked[len(ranked)*3//4]
         if light-dark < 24:
+            if diagnostics is not None:
+                diagnostics.append((rect, scale, normalized, "low contrast", light-dark))
             return "", None
         pad = 16
         gray_width = w*scale + 2*pad
@@ -454,9 +456,14 @@ def words(rect, normalized=False, scale=4):
     observed = re.sub("[^a-z0-9]", "", "".join(part[11] for part in parsed).casefold())
     boxes = [tuple(int(part[i]) for i in range(6, 10)) for part in parsed]
     if not boxes:
+        if diagnostics is not None:
+            diagnostics.append((rect, scale, normalized, observed, "no word boxes"))
         return observed, None
     l, t = min(v[0] for v in boxes)-pad, min(v[1] for v in boxes)-pad
     r, b = max(u+v for u, _, v, _ in boxes)-pad, max(v+h for _, v, _, h in boxes)-pad
+    if diagnostics is not None:
+        diagnostics.append((rect, scale, normalized, observed, (l, t, r, b),
+                            (w*scale, height*scale)))
     if not (0 < l < r < w*scale and 0 < t < b < height*scale):
         return observed, None
     return observed, (x+(l+r)//(2*scale), y+(t+b)//(2*scale))
@@ -556,7 +563,24 @@ try:
             rect = (8, y, 200, 23)
         else:
             raise SystemExit("unknown move witness")
-        actual, point = words(rect)
+        if mode == "page-url-draft":
+            readings = []
+            # The first run recognized the exact draft at 3x but did not
+            # produce a strictly interior word box. Keep the proven sampling
+            # first, then recapture the same editor from its full 26px row
+            # with 3px more at left. Neither crop reaches the Add button or
+            # touches a different row. Font aliases/border boxes still fail.
+            editor_row = (9, y+26, width-87, 26)
+            for crop, raster in (
+                    (rect, {}), (rect, {"normalized": True}), (rect, {"scale": 3}),
+                    (editor_row, {"scale": 3})):
+                actual, point = words(crop, diagnostics=readings, **raster)
+                if actual == expected and point is not None:
+                    break
+            else:
+                raise SystemExit(f"expected complete {mode} {expected!r}, saw {readings!r}")
+        else:
+            actual, point = words(rect)
         if (actual != expected or point is None) and (
                 page_url or mode in ("heading", "entry", "folders", "use-folder", "unfiled")):
             reads = [actual]
@@ -817,14 +841,26 @@ is_focused "$first" && xdo mousemove --window "$first" "$held_x" "$held_y" &&
   wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
   requests_are "$baseline" || fail 'A held action leaked across window deactivation.'
 
-phase='an intentional draft is not overwritten even with an eligible owned page'
-wide_click 80 "$((page_url_base+17+28))" && fill "$first" KeepDraft &&
-  wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft &&
-  wait_until 8 page_url_target page-url-action usepageurl && wide_click "$url_x" "$url_y" &&
-  wait_until 8 wide_probe "$first" 600 page-url-status existingurldraftkept &&
-  wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft &&
-  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
-  requests_are "$baseline" || fail 'The action overwrote an intentional draft or affected saved data.'
+phase='dirty draft: owned loaded page and exact complete field text before any action'
+visible_owned "$first" 'Rename fixture Page URL' &&
+  wide_click 80 "$((page_url_base+17+28))" && fill "$first" KeepDraft &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft && requests_are "$baseline" ||
+  fail 'The owned field did not show the full typed draft before Use page URL.'
+
+phase='dirty draft: exact Use page URL pointer target and refusal status'
+wait_until 8 page_url_target page-url-action usepageurl && wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status existingurldraftkept ||
+  fail 'The exact action did not show that it kept the existing draft.'
+
+phase='dirty draft: full field text, existing selection and ledger after the action'
+wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft ||
+  fail 'The full field text was not witnessed after the refusal.'
+phase='dirty draft: exact saved row after the action'
+wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 ||
+  fail 'The exact saved row was not witnessed after the refusal.'
+phase='dirty draft: the same owned page and network ledger after the action'
+visible_owned "$first" 'Rename fixture Page URL' && requests_are "$baseline" ||
+  fail 'The dirty-draft refusal changed the owned page or exact network ledger.'
 
 phase='same-tab same-URL reload retires the document receipt without changing the draft'
 wide_click 80 "$((page_url_base+17+28))" && press "$first" ctrl+a && press "$first" BackSpace &&
