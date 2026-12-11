@@ -2078,6 +2078,14 @@ impl Tabs {
         step().is_some()
     }
 
+    pub(super) fn dismiss_find_from_focused_button(&self, window: &Window) -> bool {
+        self.find_bar
+            .try_borrow()
+            .ok()
+            .and_then(|bar| bar.clone())
+            .is_some_and(|bar| bar.dismiss_from_focused_button(window))
+    }
+
     pub(super) fn dismiss_find(&self, window: &Window) {
         if let Some(bar) = self.find_bar() {
             bar.dismiss(window, false);

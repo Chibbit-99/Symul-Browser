@@ -14,6 +14,7 @@ pub(super) const OPEN_FIND: i32 = 131;
 const KEY_F: i32 = 70;
 const KEY_G: i32 = 71;
 const KEY_RETURN: i32 = 13;
+const KEY_ESCAPE: i32 = 27;
 const KEY_F3: i32 = 114;
 const FIELD_ID: i32 = 132;
 const STATUS_ID: i32 = 133;
@@ -50,6 +51,16 @@ fn live_step_key(kind: KeyEventType, key: i32, modifiers: u32, system: i32) -> O
         (KEY_F3, 0) | (KEY_G, CTRL) => Some(modifiers & SHIFT == 0),
         _ => None,
     }
+}
+
+pub(super) fn find_button_escape(kind: KeyEventType, key: i32, flags: u32, system: i32) -> bool {
+    use sys::cef_event_flags_t as Flag;
+    const ALLOWED: u32 = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+        | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+    // Native non-editor controls use the window's post-target callback.
+    // Do not intercept alternate shortcuts, repeats or release/char events.
+    kind == KeyEventType::RAWKEYDOWN && key == KEY_ESCAPE && system == 0 && flags & !ALLOWED == 0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -744,6 +755,63 @@ impl FindBar {
         dismiss(window, &self.state, restore_page_focus)
     }
 
+    pub(super) fn dismiss_from_focused_button(&self, window: &Window) -> bool {
+        let owned_browser = || -> Option<Browser> {
+            if currently_on(ThreadId::UI) == 0 || self.panel.is_drawn() == 0 {
+                return None;
+            }
+            let mut panel = window.view_for_id(PANEL_ID)?;
+            let focused = window.focused_view()?.as_button()?;
+            let id = focused.id();
+            if !matches!(
+                id,
+                PREVIOUS_ID
+                    | NEXT_ID
+                    | CLOSE_ID
+                    | CASE_BUTTON_ID
+                    | CLEAR_BUTTON_ID
+                    | UNDO_CLEAR_BUTTON_ID
+            ) || self.panel.is_same(Some(&mut panel)) == 0
+                || focused.is_valid() == 0
+                || focused.is_attached() == 0
+                || focused.is_drawn() == 0
+                || focused.is_enabled() == 0
+                || focused.has_focus() == 0
+            {
+                return None;
+            }
+            option_owner(window, &focused, id)
+        };
+        let Some(browser) = owned_browser() else {
+            return false;
+        };
+        let Ok(mut state) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        let owner = browser.identifier();
+        if state
+            .session
+            .as_ref()
+            .is_none_or(|session| session.browser != owner)
+        {
+            return false;
+        }
+        let Some(closed) = state.close() else {
+            return false;
+        };
+        drop(state);
+        if let Some(view) = finish_dismiss(window, &self.state, closed)
+            && window.is_active() != 0
+            && view.is_drawn() != 0
+            && window
+                .view_for_id(ACTIVE_VIEW_ID)
+                .is_some_and(|mut current| view.is_same(Some(&mut current)) != 0)
+        {
+            view.request_focus();
+        }
+        true
+    }
+
     pub(super) fn handler(&self) -> FindHandler {
         NativeFindResults::new(Rc::downgrade(&self.state))
     }
@@ -898,16 +966,19 @@ fn dismiss(window: &Window, state: &RefCell<FindState>, restore_page_focus: bool
     let Some(owner) = state.borrow_mut().close() else {
         return false;
     };
-    hide(window, state);
-    if let Some((view, browser)) =
-        active(window).filter(|(_, browser)| browser.identifier() == owner)
+    if let Some(view) = finish_dismiss(window, state, owner)
+        && restore_page_focus
     {
-        dispatch(&browser, Some(Command::Stop));
-        if restore_page_focus {
-            view.request_focus();
-        }
+        view.request_focus();
     }
     true
+}
+
+fn finish_dismiss(window: &Window, state: &RefCell<FindState>, owner: i32) -> Option<BrowserView> {
+    hide(window, state);
+    let (view, browser) = active(window).filter(|(_, browser)| browser.identifier() == owner)?;
+    dispatch(&browser, Some(Command::Stop));
+    Some(view)
 }
 
 fn hide(window: &Window, state: &RefCell<FindState>) {
@@ -983,7 +1054,7 @@ wrap_textfield_delegate! {
                 return 0;
             }
             match event.windows_key_code {
-                27 => i32::from(dismiss(&window, &state, true)),
+                KEY_ESCAPE => i32::from(dismiss(&window, &state, true)),
                 _ => 0,
             }
         }
@@ -1260,6 +1331,37 @@ wrap_find_handler! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn window_find_escape_accepts_only_plain_initial_escape() {
+        use sys::cef_event_flags_t as Flag;
+        let down = KeyEventType::RAWKEYDOWN;
+        let locks = Flag::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_NUM_LOCK_ON.0
+            | Flag::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+        assert!(find_button_escape(down, KEY_ESCAPE, 0, 0));
+        assert!(find_button_escape(down, KEY_ESCAPE, locks, 0));
+        assert!(!find_button_escape(down, KEY_RETURN, 0, 0));
+        assert!(!find_button_escape(down, KEY_ESCAPE, 0, 1));
+        for event in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            assert!(!find_button_escape(event, KEY_ESCAPE, 0, 0));
+        }
+        for flag in [
+            Flag::CEF_EVENTFLAG_SHIFT_DOWN,
+            Flag::CEF_EVENTFLAG_CONTROL_DOWN,
+            Flag::CEF_EVENTFLAG_ALT_DOWN,
+            Flag::CEF_EVENTFLAG_COMMAND_DOWN,
+            Flag::CEF_EVENTFLAG_ALTGR_DOWN,
+            Flag::CEF_EVENTFLAG_IS_KEY_PAD,
+            Flag::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            assert!(!find_button_escape(down, KEY_ESCAPE, locks | flag.0, 0));
+        }
+    }
 
     fn find(text: &str, forward: bool, next: bool) -> Command {
         Command::Find {

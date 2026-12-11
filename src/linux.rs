@@ -438,6 +438,29 @@ wrap_window_delegate! {
             })
         }
 
+        fn on_keyboard_event(
+            &self,
+            window: Option<&mut Window>,
+            event: Option<&KeyboardInputEvent>,
+        ) -> i32 {
+            let (Some(window), Some(event)) = (window, event) else {
+                return 0;
+            };
+            #[cfg(test)]
+            if split_focus_fixture::exclusive(window) {
+                return 0;
+            }
+            i32::from(
+                find_bar::find_button_escape(
+                    event.type_,
+                    event.windows_key_code,
+                    event.modifiers,
+                    event.is_system_key,
+                ) && self.owner.owns(window)
+                    && self.tabs.dismiss_find_from_focused_button(window),
+            )
+        }
+
         fn can_resize(&self, _window: Option<&mut Window>) -> i32 {
             1
         }
