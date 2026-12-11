@@ -129,6 +129,13 @@ document.addEventListener("keydown", e => {
     e.preventDefault();
     mark("Toolbar keyboard arrived");
   }
+  if (ownFocus && document.hasFocus() && e.key === "F9" && ("ROLE" !== "A" || editor.value === draft)) {
+    e.preventDefault();
+    const outline = getComputedStyle(page);
+    const visibleOutline = e.target === page && page.matches(":focus-visible")
+      && outline.outlineStyle !== "none" && parseFloat(outline.outlineWidth) > 0;
+    mark(visibleOutline ? "Renderer outline active" : "Renderer focus only");
+  }
   const editing = ownFocus && e.target === editor;
   const pageKey = ownFocus && (e.target === page || e.target === document.body);
   if (pageKey && e.key === "j") {
@@ -331,22 +338,37 @@ try:
         raise SystemExit("wrong client size")
     if mode == "draft":
         assert width == 900 and frame.draft(window)
-    elif mode == "wide-deck":
+    elif mode in ("wide-deck", "wide-signature"):
         assert width == 900
+        if mode == "wide-signature":
+            # Same known Concept toolbar rule used by the Page Info
+            # fixture. The compared renderer signature starts below it.
+            for left in (4, 256, width-21):
+                if frame.capture(window, width, left, 82, 4, 1) != [[0xdadce0] * 4]:
+                    raise SystemExit(f"exact 900px native toolbar rule missing at x={left}")
+        samples = [(left, frame.capture(window, width, left, 83, 8, 525))
+                   for left in (256, width-12)]
+        green, outline = 0x1d7358, 0x101010
+        # Exactly two possible full byte signatures. No row is ignored.
+        # Disabling the strict-green mode requires the independent stock
+        # renderer comparison in the caller, not paint eligibility alone.
+        tops = {p for _, rows in samples for p in rows[0]}
+        head = outline if mode == "wide-signature" and tops == {outline} else green
         failures = []
-        for left in (256, width-12):
-            rows = frame.capture(window, width, left, 83, 8, 525)
+        for left, rows in samples:
             bad = [(x, y, f"{p:06x}") for y, row in enumerate(rows, 83)
-                   for x, p in enumerate(row, left) if p != 0x1d7358]
+                   for x, p in enumerate(row, left) if p != (head if y == 83 else green)]
             if bad:
                 bad_rows = sorted({y for _, y, _ in bad})
                 palette = sorted({rgb for _, _, rgb in bad})
                 failures.append((left, len(bad), len(bad_rows),
                                  bad_rows[0], bad_rows[-1], palette[:8], bad[:8]))
         if failures:
-            raise SystemExit("owned 900px full green deck mismatch "
+            raise SystemExit("owned 900px full deck signature mismatch "
                              "(left, bad pixels, bad rows, first/last y, colors, sample X/Y/RGB): "
                              f"{failures}")
+        if mode == "wide-signature":
+            print("outline83" if head == outline else "green")
     elif mode == "focus":
         # The stock native toolbar has 8px insets; Home is fourth.
         left, span, top, height = (140, 38, 0, 58) if width == 320 else (116, 32, 37, 45)
@@ -391,21 +413,96 @@ surface_closed() {
   if [[ "$2" == 320 ]]; then closed "$1"; else toolbar_native "$1" 900 wide-deck; fi
 }
 home_focus() {
-  wait_for 8 surface_closed "$1" "$2" && key "$1" ctrl+l && key "$1" shift+Tab &&
-    wait_for 8 toolbar_native "$1" "$2" focus && at "$1"
+  if [[ "$2" == 900 ]]; then
+    # Stock Ctrl+L retires renderer focus first. This exact all-green
+    # witness is separate from the post-selection renderer comparison.
+    key "$1" ctrl+l && wait_for 8 surface_closed "$1" "$2" || return 1
+  else
+    wait_for 8 surface_closed "$1" "$2" && key "$1" ctrl+l || return 1
+  fi
+  key "$1" shift+Tab && wait_for 8 toolbar_native "$1" "$2" focus && at "$1"
+}
+declare -A wide_stock_deck=() wide_stock_focus=()
+wide_deck_signature() {
+  wide_deck=
+  wide_deck=$(toolbar_native "$1" 900 wide-signature) &&
+    at "$1" && [[ "$wide_deck" == green || "$wide_deck" == outline83 ]]
+}
+wide_renderer_signature() {
+  if title "$1" "Cycle $2 Renderer outline active"; then
+    wide_focus=outline
+  elif title "$1" "Cycle $2 Renderer focus only"; then
+    wide_focus=plain
+  else
+    return 1
+  fi
+  at "$1"
+}
+wide_same_stock_deck() {
+  has_role "$1" "$2" && wide_deck_signature "$1" &&
+    [[ "$wide_deck" == "${wide_stock_deck[$2]}" ]]
+}
+wide_same_stock_focus() {
+  wide_renderer_signature "$1" "$2" &&
+    [[ "$wide_focus" == "${wide_stock_focus[$2]}" ]]
+}
+capture_stock_wide() {
+  local window=$1 source=$2 target=$3 chord=$4 restore before
+  if [[ "$chord" == ctrl+Next ]]; then restore=ctrl+shift+Tab; else restore=ctrl+Tab; fi
+  # This physical click lands in the page body, not the rail, the
+  # address editor, or the synthetic form. j positively proves it.
+  point "$window" 420 290 && key "$window" j &&
+    expect_title "$window" "Cycle $source Focused" &&
+    key "$window" "$chord" && wait_for 8 has_role "$window" "$target" ||
+    fail "The unchanged renderer $chord did not select the owned $target reference."
+  wait_for 8 wide_deck_signature "$window" ||
+    fail "The stock 900px $target reference did not paint an exact full-deck signature."
+  before=$wide_deck
+  key "$window" F8 && expect_title "$window" "Cycle $target Toolbar keyboard arrived" &&
+    key "$window" F9 && wait_for 8 wide_renderer_signature "$window" "$target" ||
+    fail "The stock 900px $target reference did not attest renderer focus and its draft."
+  if [[ "$before" == outline83 && "$wide_focus" != outline ]]; then
+    fail "The stock $target dark top row has no independently witnessed renderer outline."
+  fi
+  wide_stock_deck[$target]=$before
+  wide_stock_focus[$target]=$wide_focus
+  wait_for 8 wide_same_stock_deck "$window" "$target" && requests_are "$baseline" ||
+    fail "The stock $target focus proof changed its exact deck signature or request ledger."
+  printf 'Stock 900px role %s: full %s deck, %s renderer focus.\n' "$target" "$before" "$wide_focus"
+  # Restore only the source with the old native cycle shortcut. Do not
+  # click, edit, navigate or reload the sampled target between routes.
+  key "$window" "$restore" && wait_for 8 has_role "$window" "$source" &&
+    requests_are "$baseline" ||
+    fail "The stock comparison did not restore the exact owned $source tab."
 }
 toolbar_step() {
-  local window=$1 width=$2 chord=$3 expected=$4
+  local window=$1 width=$2 chord=$3 expected=$4 source=${5:-}
+  if [[ "$width" == 900 ]]; then
+    capture_stock_wide "$window" "$source" "$expected" "$chord"
+  fi
   home_focus "$window" "$width" ||
     fail "Exact $width toolbar $chord did not establish owned Home focus."
   key "$window" "$chord" ||
     fail "Exact $width toolbar $chord could not deliver source keyboard input."
   wait_for 8 has_role "$window" "$expected" ||
     fail "Exact $width toolbar $chord did not select the owned $expected title."
-  wait_for 8 surface_closed "$window" "$width" ||
-    fail "Selected the owned $expected title via $width toolbar $chord, but full deck paint did not settle."
+  if [[ "$width" == 900 ]]; then
+    wait_for 8 wide_same_stock_deck "$window" "$expected" ||
+      fail "Selected $expected via 900 toolbar $chord, but the full deck did not match its stock reference."
+  else
+    wait_for 8 surface_closed "$window" "$width" ||
+      fail "Selected the owned $expected title via $width toolbar $chord, but full deck paint did not settle."
+  fi
   key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" ||
     fail "Selected and painted owned $expected via $width toolbar $chord, but renderer key focus is unproven."
+  if [[ "$width" == 900 ]]; then
+    key "$window" F9 && wait_for 8 wide_same_stock_focus "$window" "$expected" &&
+      wait_for 8 wide_same_stock_deck "$window" "$expected" ||
+      fail "The owned $expected renderer focus and full deck did not match the stock 900px reference."
+    # Keep the original completion receipt for later independent-window checks.
+    key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" ||
+      fail "The owned $expected renderer lost its trusted focus or draft after the comparison."
+  fi
   requests_are "$baseline" ||
     fail "Exact $width toolbar $chord changed the full request ledger."
 }
@@ -416,16 +513,17 @@ find_visible() { deck "$1" && (( top >= $2 + 43 && top <= $2 + 70 )); }
 for width in 320 900; do
   enter_phase "native toolbar cycling and untouched modifiers at $width pixels"
   front "$first" && xdo windowsize "$first" "$width" 620 &&
-    wait_for 8 has_role "$first" B && home_focus "$first" "$width" ||
+    wait_for 8 has_role "$first" B || fail 'Missing the exact starting tab before toolbar cycling.'
+  home_focus "$first" "$width" ||
     fail 'Missing the owned Home button focus before the modifier checks.'
   key "$first" Next && key "$first" ctrl+shift+Next &&
     wait_for 8 toolbar_native "$first" "$width" focus && has_role "$first" B &&
     requests_are "$baseline" ||
     fail 'Bare or modified Page key disturbed the native Home control or page.'
-  toolbar_step "$first" "$width" ctrl+Next A
-  toolbar_step "$first" "$width" ctrl+Prior B
-  toolbar_step "$first" "$width" ctrl+Prior C
-  toolbar_step "$first" "$width" ctrl+Next B
+  toolbar_step "$first" "$width" ctrl+Next A B
+  toolbar_step "$first" "$width" ctrl+Prior B A
+  toolbar_step "$first" "$width" ctrl+Prior C B
+  toolbar_step "$first" "$width" ctrl+Next B C
 done
 
 enter_phase 'focused native address keeps its draft and does not switch tabs'
