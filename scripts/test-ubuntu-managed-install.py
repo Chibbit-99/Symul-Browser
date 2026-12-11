@@ -95,9 +95,16 @@ def trusted_file(path):
     for component in (path, *path.parents):
         info = component.lstat()
         expected = stat.S_ISREG if component == path else stat.S_ISDIR
-        need(expected(info.st_mode) and info.st_uid == 0 and info.st_gid == 0
-             and not (info.st_mode & 0o6022),
-             f"Managed package file/path is not an immutable non-set-ID root path: {component}")
+        # Only this shared menu data directory may have a distro-owned group
+        # and directory setgid. Neither confers write access. The desktop file,
+        # executable, policy, and all code ancestors keep the strict check.
+        menu_parent = path == DESKTOP and component == DESKTOP.parent
+        mask = 0o4022 if menu_parent else 0o6022
+        need(expected(info.st_mode) and info.st_uid == 0
+             and (info.st_gid == 0 or menu_parent) and not (info.st_mode & mask),
+             f"Managed package file/path is not trusted: {component}; "
+             f"type={stat.filemode(info.st_mode)[0]} uid={info.st_uid} gid={info.st_gid} "
+             f"mode={stat.S_IMODE(info.st_mode):04o}")
 
 
 def archive_witness(deb, expected_files):
@@ -302,7 +309,7 @@ def browser_sessions(args, app, cef):
                     first_profile = profile_id
                 else:
                     need(profile_id == first_profile, "Relaunch switched away from the ordinary profile.")
-                protection = witness(pid, app, cef, f"symul-managed-{args.commit} (enforce)")
+                protection = witness(pid, app, cef, f"symul-managed-{args.commit}")
                 need(isinstance(protection, dict) and protection, "No protected process witness.")
                 children = {child for child, _ in helper["descendants"](pid)}
                 need(bool(children), "No owned CEF child available at normal close.")
@@ -326,6 +333,9 @@ def browser_sessions(args, app, cef):
                         os.kill(pid, signal.SIGTERM)
                     except ProcessLookupError:
                         pass
+                    except PermissionError:
+                        print("Cleanup signal denied by the managed policy; "
+                              "the disposable runner will be torn down.", flush=True)
             server.shutdown()
 
 
