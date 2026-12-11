@@ -254,43 +254,105 @@ timeout 5 xdotool mousemove --window "$window" 175 "$((menu_edge - 18))" click 1
 xdotool mousemove --window "$window" 20 410
 
 view() {
-  local phase="$1"
+  local phase="$1" width="${2:-320}" order_caption="${3:-}"
   # The existing read-only X11 helper only samples this owned XID and the
   # mutually verified green page edges. Reuse its exact normalization, add
   # fixture-specific expected rows and crop the status before Prev/Next.
-  python3 - "$here/linux-history-text.py" "$window" "$phase" <<'PY'
+  python3 - "$here/linux-history-text.py" "$here/linux-omnibox-surface-fixture.py" \
+    "$window" "$phase" "$width" "$order_caption" "$closed" <<'PY'
 import importlib.util
 import os
+import re
+import runpy
+import subprocess
 import sys
 
-path, xid, phase = sys.argv[1:]
+path, native, xid, phase, width, order_caption, closed = sys.argv[1:]
+xid, width, closed = int(xid), int(width), int(closed)
+assert width in (320, 425, 456)
 spec = importlib.util.spec_from_file_location("fixture_pixels", path)
 sample = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(sample)
+sample.CLIENT_WIDTH = width
+sample.RIGHT = width-8
 expected = {
     "unfiltered": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "7 earlier pages 1 3"),
     "first": ("127001 trail golf", "localhost trail foxtrot", "127001 trail echo", "7 matches 1 3"),
     "second": ("localhost trail delta", "127001 trail charlie", "localhost trail bravo", "7 matches 2 3"),
     "third": ("127001 trail alpha", "7 matches 3 3"),
     "bravo": ("localhost trail bravo", "1 match"),
+    "oldest-first": ("127001 trail alpha", "localhost trail bravo", "127001 trail charlie",
+                     "7 earlier pages 1 3"),
+    "oldest-next": ("localhost trail delta", "127001 trail echo", "localhost trail foxtrot",
+                    "7 earlier pages 2 3"),
+    "oldest-last": ("127001 trail golf", "7 earlier pages 3 3"),
 }[phase]
-edge = sample.sample_fixture(int(xid), None, 0)
-rows = sample.sample_fixture(int(xid), edge, len(expected))
+edge = sample.sample_fixture(xid, None, 0)
+rows = sample.sample_fixture(xid, edge, len(expected))
 env = dict(os.environ, OMP_THREAD_LIMIT="1")
 for i, (rgb, phrase) in enumerate(zip(rows, expected, strict=True)):
     if i == len(rows)-1:
         # Status begins near x8; both fixed 54px pager controls follow x196.
         rgb = [row[:176] + [row[175]] * (len(row) - 176) for row in rgb]
-    if sample.optical_line(rgb, env) != phrase:
-        raise SystemExit(f"Owned pager phase {phase}, slot {i+1} did not match.")
+    observed = sample.optical_line(rgb, env)
+    if observed != phrase:
+        raise SystemExit(f"Owned pager phase {phase}, width {width}, slot {i+1}: "
+                         f"expected {phrase!r}, observed {observed[:80]!r}.")
+if order_caption:
+    assert width == 456 and len(expected) == 4
+    frame = runpy.run_path(native)["NativeFrame"]()
+    try:
+        assert frame.bounds(xid) == (456, 590, 24)
+        # The stock editor determines filter-row height and stretches
+        # the button. Bound the entire row between the fixed 24px header
+        # plus 2px gap and the gap above the four already witnessed rows.
+        # Do not sample only the bottom 24px of this stock editor.
+        x, y = width-108, closed+26
+        bottom = edge-26*len(expected)
+        height = bottom-y
+        assert 85 <= closed <= 88 and 24 <= height <= 44, (closed, edge, y, bottom)
+        raw = frame.capture(xid, width, x, y, 100, height)
+        grays = [[(77*(p >> 16) + 150*((p >> 8)&255) + 29*(p&255)) >> 8
+                  for p in row] for row in raw]
+        # Exclude CEF's saturated blue focus paint. The complete dark
+        # caption must lie strictly inside its own slot before OCR.
+        ink = [(col, row) for row, span in enumerate(raw) for col, p in enumerate(span)
+               if max(p >> 16, (p >> 8)&255, p&255) < 160]
+        assert len(ink) >= 12, ("missing dark order caption", x, y, height)
+        left, top = min(a for a, _ in ink), min(b for _, b in ink)
+        right, last = max(a for a, _ in ink), max(b for _, b in ink)
+        assert 1 < left < right < 98 and 1 < top < last < height-2, (
+            "order caption clipped", x, y, height, (left, top, right, last))
+        scale, pad = 4, 16
+        span = (right-left+1)*scale+2*pad
+        border = b"\xff"*pad
+        raster = [b"\xff"*span]*pad
+        for row in grays[top:last+1]:
+            values = b"".join(bytes([p])*scale for p in row[left:right+1])
+            raster.extend([border + values + border]*scale)
+        raster.extend([b"\xff"*span]*pad)
+        pgm = f"P5\n{span} {len(raster)}\n255\n".encode("ascii") + b"".join(raster)
+        out = subprocess.run(
+            ["tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+            input=pgm, capture_output=True, check=True, timeout=2, env=env,
+        )
+        observed = " ".join(re.findall(r"[a-z0-9]+", out.stdout.decode("utf-8").casefold()))
+        if observed != order_caption:
+            raise SystemExit(f"Owned complete order slot ({x},{y}) 100x{height}, "
+                             f"ink=({left},{top},{right},{last}), edge={edge}, "
+                             f"expected {order_caption!r}, observed {observed[:80]!r}.")
+        print(x+(left+right)//2, y+(top+last)//2)
+    finally:
+        frame.close()
 PY
 }
 wait_view() {
   local expected_view="$1"
   phase="history-$expected_view"
   for _ in {1..24}; do
-    owned_focus
-    if view "$expected_view" 2>"$scratch/probe.log"; then return 0; fi
+    owned_focus && [[ "$(xdotool getwindowname "$window")" == 'Symul | Pager Current' ]] ||
+      return 1
+    if order_point=$(view "$@" 2>"$scratch/probe.log"); then return 0; fi
     sleep 0.15
   done
   cat "$scratch/probe.log" >&2
@@ -335,6 +397,42 @@ owned_focus
 timeout 5 xdotool type --clearmodifiers 'Bravo'
 wait_view bravo
 wait_title 'Pager Current'
+
+# Preserve all compact assertions above. The same real filter retains focus
+# across widening; this is the only Tab before the positive button outcome.
+keys ctrl+a BackSpace
+wait_view unfiltered
+xdotool windowsize "$window" 456 590
+wait_view unfiltered 456 'oldest first'
+cmp -s "$scratch/expected" "$scratch/ledger"
+keys Tab space
+wait_view oldest-first 456 'newest first'
+cmp -s "$scratch/expected" "$scratch/ledger"
+keys shift+Tab Next
+wait_view oldest-next 456
+keys Next
+wait_view oldest-last 456
+keys Next
+wait_view oldest-last 456
+keys Prior Prior
+wait_view oldest-first 456 'newest first'
+[[ "$order_point" =~ ^[0-9]+\ [0-9]+$ ]]
+read -r ox oy <<<"$order_point"
+owned_focus && timeout 5 xdotool mousemove --window "$window" "$ox" "$oy" &&
+  owned_focus && timeout 5 xdotool click 1
+wait_view unfiltered 456 'oldest first'
+# The pointer left the native toggle focused. Activate again, then shrink
+# below the exact 426px fit while its focus is still live.
+keys space
+wait_view oldest-first 456 'newest first'
+xdotool windowsize "$window" 425 590
+wait_view unfiltered 425
+owned_focus
+timeout 5 xdotool type --clearmodifiers 'Bravo'
+wait_view bravo 425
+cmp -s "$scratch/expected" "$scratch/ledger"
+xdotool windowsize "$window" 320 590
+wait_view bravo
 keys Escape
 closed_again=''
 for _ in {1..40}; do
@@ -364,4 +462,4 @@ done
 if kill -0 -- "-$browser_group" 2>/dev/null; then fail 'The isolated browser group did not drain.'; fi
 browser_group=''
 cmp -s "$scratch/expected" "$scratch/ledger"
-echo 'Physical History paging kept the filter, tab, no-wrap order and eight exact loopback visits.'
+echo 'Physical History paging at 320px and exact 456px newest/oldest toggle, compact retirement, editor focus and eight unchanged requests.'
