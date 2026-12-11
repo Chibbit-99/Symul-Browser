@@ -46,7 +46,7 @@ python3 -BI scripts/debian-candidate-receipt.py check --work "$work" \
 
 assets="$work/candidate/assets"
 grep -Fxq 'first-use-setup: only exact launcher frontend and owned desktop shortcut; no network or browser payload' "$assets/debian13-vm.log"
-grep -Fxq 'first-use-launch: private PTY exact helper, synthetic transport, real stock bootstrap and restricted native renderer' "$assets/debian13-vm.log"
+grep -Fxq 'first-use-launch: private PTY exact helper, synthetic transport, real stock bootstrap and restricted CEF descendant' "$assets/debian13-vm.log"
 grep -Fxq 'first-use-reopen: actual stock GIO entry, retained cookie and selection, zero additional release fixture requests' "$assets/debian13-vm.log"
 api_no_cache() {
   gh api -H 'Cache-Control: no-cache' "$@"

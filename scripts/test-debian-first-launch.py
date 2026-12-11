@@ -133,27 +133,12 @@ def test(assets, source, stock_fixture, commit):
         assert int(stock.process_field(pid, "Uid").split()[0]) == 1000
         assert stock.BROWSER_CLASS in stock.run(["xprop", "-id", window, "WM_CLASS"], env)
 
-        def renderer():
-            filters = int(stock.process_field(pid, "Seccomp_filters"))
-            for child, args in stock.descendants(pid):
-                try:
-                    if (b"--type=renderer" in args
-                            and not any(a in (b"--no-sandbox", b"--disable-seccomp-filter-sandbox") for a in args)
-                            and int(stock.process_field(child, "Uid").split()[0]) == 1000
-                            and stock.process_field(child, "Seccomp") == "2"
-                            and stock.process_field(child, "NoNewPrivs") == "1"
-                            and int(stock.process_field(child, "Seccomp_filters")) > filters):
-                        return child
-                except (OSError, StopIteration, ValueError):
-                    continue
-            return None
-
         stock.run(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers", "ctrl+l"], env)
         stock.run(["xdotool", "type", f"http://127.0.0.1:{server.server_port}{path}"], env)
         stock.run(["xdotool", "key", "Return"], env)
         route, cookie = requests.get(timeout=25)
         assert route == path and requests.get(timeout=20)[0] == "/rendered" + path
-        stock.wait_for(renderer, "owned restricted CEF renderer")
+        stock.expect_restricted_cef_descendant(pid, expected_uid=1000)
         stock.close_window(window, env)
         stock.wait_for(lambda: not stock.installed_pids(app), "owned normal close")
         return cookie
@@ -219,7 +204,7 @@ def test(assets, source, stock_fixture, commit):
             assert events[2] == urls["build.json"], events
             assert events[3] in tuple(meta)[2:], events
             assert events[4:] == list(payload)[1:], events
-            print("first-use-launch: private PTY exact helper, synthetic transport, real stock bootstrap and restricted native renderer", flush=True)
+            print("first-use-launch: private PTY exact helper, synthetic transport, real stock bootstrap and restricted CEF descendant", flush=True)
 
             after = desktop.read_text()
             assert f'Exec="{root / "symul-launcher"}" --installed\n' in after and "Terminal=false\n" in after
