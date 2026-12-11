@@ -1,4 +1,8 @@
 name: Publish Release
+run-name: >-
+  ${{ github.event_name == 'pull_request' &&
+      format('PR #{0} | Linux verification only', github.event.pull_request.number) ||
+      format('Manual Linux {0} | v{1}', inputs.mode, inputs.version) }}
 
 on:
   pull_request:
@@ -6,6 +10,14 @@ on:
     paths:
       - '.github/workflows/debian-installer-candidate.yml'
       - 'scripts/publish-debian-release.sh'
+      - '.github/workflows/linux-universal-ubuntu.yml'
+      - 'scripts/linux-universal-candidate.py'
+      - 'scripts/test-linux-universal-candidate.py'
+      - 'scripts/prepare-linux-universal-assets.sh'
+      - 'scripts/publish-linux-universal-release.sh'
+      - 'scripts/build-linux-universal-launcher.sh'
+      - 'scripts/symul-universal-launcher.py'
+      - 'scripts/test-linux-universal-launcher.py'
       - 'scripts/symul-first-use.py'
       - 'scripts/test-symul-first-use.py'
       - 'scripts/test-debian-first-launch.py'
@@ -13,7 +25,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: Debian 13 release version (X.Y.Z)
+        description: Linux release version (X.Y.Z)
         required: true
         type: string
       mode:
@@ -28,7 +40,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: symul-debian13-${{ github.event_name }}-${{ github.ref }}
+  group: symul-linux-universal-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
@@ -114,19 +126,124 @@ jobs:
           if-no-files-found: error
           compression-level: 0
 
-  publish:
-    needs: candidate
+  ubuntu:
     if: >-
-      (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
-      needs.candidate.result == 'success' &&
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    uses: ./.github/workflows/linux-universal-ubuntu.yml
+    permissions:
+      contents: read
+    with:
+      version: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
+      release_mode: ${{ github.event_name == 'pull_request' && 'test' || (inputs.mode == 'release' && 'stable' || inputs.mode) }}
+
+  launcher:
+    if: >-
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      ((github.event_name == 'workflow_dispatch' &&
+        github.ref == 'refs/heads/main' &&
+        github.actor_id == github.repository_owner_id &&
+        github.triggering_actor == github.repository_owner) ||
+       (github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository))
+    name: Build and verify the launcher-only x86-64 AppImage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    env:
+      VERSION: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
+      RELEASE_MODE: ${{ github.event_name == 'pull_request' && 'test' || inputs.mode }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Test the Linux release assembler without GitHub
+        run: python3 -BI scripts/test-linux-universal-candidate.py
+      - name: Install packaging dependencies on the disposable runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends squashfs-tools fuse3
+      - name: Test and build the exact launcher AppImage
+        run: |
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          bash scripts/build-linux-universal-launcher.sh "$GITHUB_SHA" "$VERSION" "$RUNNER_TEMP/linux-universal-launcher"
+      - name: Require the launcher runtime source kit before distributing the image
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          set -euo pipefail
+          output="$RUNNER_TEMP/linux-universal-launcher"
+          for asset in AppImage-Runtime-Source.tar.gz AppImage-Runtime-Notices.txt; do
+            if [[ ! -s "$output/$asset" || -L "$output/$asset" ]]; then
+              echo "AppImage runtime distribution evidence is not ready; the image ran in CI but will not be uploaded." >&2
+              exit 1
+            fi
+          done
+      - if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-universal-launcher-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/linux-universal-launcher/Symul-Launcher-x86_64.AppImage
+            ${{ runner.temp }}/linux-universal-launcher/launcher-appimage.json
+            ${{ runner.temp }}/linux-universal-launcher/AppImage-Runtime-Source.tar.gz
+            ${{ runner.temp }}/linux-universal-launcher/AppImage-Runtime-Notices.txt
+          if-no-files-found: error
+          compression-level: 0
+
+  verify-test:
+    needs: [candidate, ubuntu, launcher]
+    if: >-
+      inputs.mode == 'test' &&
       github.event_name == 'workflow_dispatch' &&
       github.repository == 'Chibbit-99/Symul-Browser' &&
       github.ref == 'refs/heads/main' &&
       github.actor_id == github.repository_owner_id &&
       github.triggering_actor == github.repository_owner
-    name: Verify uploaded bytes and publish the owner-selected Debian release
+    name: Verify all Linux candidates without publishing
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble the verified manifest and check all candidate artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.candidate.outputs.artifact_name }}
+        run: bash scripts/prepare-linux-universal-assets.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-universal-test-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux-universal-release/candidate/assets/linux-universal.json
+          if-no-files-found: error
+
+  publish:
+    needs: [candidate, ubuntu, launcher]
+    if: >-
+      (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == github.repository_owner_id &&
+      github.triggering_actor == github.repository_owner
+    name: Publish only the verified owner-selected Linux release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       actions: read
       contents: write
@@ -135,7 +252,7 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - name: Verify the exact candidate and publish only its verified draft
+      - name: Verify the exact candidates and publish only their verified draft
         env:
           GH_TOKEN: ${{ github.token }}
           VERSION: ${{ inputs.version }}
@@ -143,4 +260,4 @@ jobs:
           ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
           ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
           ARTIFACT_NAME: ${{ needs.candidate.outputs.artifact_name }}
-        run: bash scripts/publish-debian-release.sh
+        run: bash scripts/publish-linux-universal-release.sh

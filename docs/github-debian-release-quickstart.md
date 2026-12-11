@@ -1,5 +1,7 @@
 # Debian 13 releases: maintainer quickstart
 
+> Historical Debian-only release workflow. For new releases, use the [Linux universal guide](github-linux-universal-release.md). Existing Debian-only downloads remain available.
+
 This workflow handles only the **Debian 13 x86-64** per-user installer. The separate all-platform release workflow, Windows, and automatic updates are unchanged.
 
 ## Build and test without publishing
