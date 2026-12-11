@@ -88,7 +88,7 @@ fi
 "${guest[@]}" symul-debian-guest 'mkdir -m 700 -p witness/candidate witness/baseline'
 "${copy[@]}" -r "$candidate/." symul-debian-guest:witness/candidate/
 "${copy[@]}" -r "$baseline/." symul-debian-guest:witness/baseline/
-"${copy[@]}" scripts/test-linux-user-install.py symul-debian-guest:witness/
+"${copy[@]}" scripts/test-linux-user-install.py scripts/test-debian-first-launch.py scripts/symul-first-use.py symul-debian-guest:witness/
 {
   printf 'vm-image-sha512=%s\n' "$image_sha"
   "${guest[@]}" symul-debian-guest bash -s -- "$commit" "$previous" <<'GUEST'
@@ -111,6 +111,8 @@ printf 'unprivileged-userns=%s\n' "$(cat /proc/sys/kernel/unprivileged_userns_cl
 mkdir -m 700 "$HOME/witness/tmp"
 export TMPDIR="$HOME/witness/tmp"
 export SYMUL_X11_NATIVE_CLOSE=1
+xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-debian-first-launch.py \
+  --assets candidate --launcher-source symul-first-use.py --stock-fixture test-linux-user-install.py --commit "$1"
 printf 'fresh-candidate-start\n'
 xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user-install.py \
   --assets candidate --commit "$1"
