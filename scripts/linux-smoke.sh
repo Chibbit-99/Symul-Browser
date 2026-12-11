@@ -1436,6 +1436,37 @@ alloy_observed_staging=''
 alloy_staging_lstat_race=''
 alloy_staging_present=0
 
+scan_alloy_download_artifacts() {
+  local attempt hit status vanished prefix suffix
+  local -a errors
+  prefix="find: '$download_case/tmp/"
+  suffix="': No such file or directory"
+  # GNU find can still fail while descending into a directory that vanished
+  # after enumeration, even with -ignore_readdir_race. Retry only that exact
+  # scratch URL-fetcher disappearance, never a positive artifact witness.
+  for attempt in 1 2; do
+    status=0
+    hit="$(LC_ALL=C find "$@" 2>"$scratch/alloy-find.log")" || status=$?
+    if [[ -n "$hit" ]]; then
+      printf '%s\n' "$hit"
+      return 0  # The caller rejects any positive match, even after a scan error.
+    fi
+    if (( status == 0 )); then return 0; fi
+    mapfile -t errors <"$scratch/alloy-find.log"
+    if (( attempt == 1 && status == 1 && ${#errors[@]} == 1 )) &&
+       [[ ${errors[0]} == "$prefix"*"$suffix" ]]; then
+      vanished="${errors[0]#"$prefix"}"
+      vanished="${vanished%"$suffix"}"
+      if [[ "$vanished" =~ ^org\.chromium\.Chromium\.chromium_chrome_url_fetcher_\.[A-Za-z0-9]{6}$ ]] &&
+         [[ ! -e "$download_case/tmp/$vanished" && ! -L "$download_case/tmp/$vanished" ]]; then
+        continue
+      fi
+    fi
+    cat "$scratch/alloy-find.log" >&2
+    return "$status"
+  done
+}
+
 check_alloy_download_artifacts() {
   local phase="$1" artifact basename metadata mode bytes links unexpected
   local LC_ALL=C
@@ -1474,10 +1505,10 @@ check_alloy_download_artifacts() {
   # The download file implementation can fall back to an ordinary flat
   # temporary file under TMPDIR. A fallback staging file is not exempt.
   # Chromium can also create unrelated temporary directories there.
-  unexpected="$(find "$download_case/tmp" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
+  unexpected="$(scan_alloy_download_artifacts "$download_case/tmp" -ignore_readdir_race -mindepth 1 -maxdepth 1 \
     ! -type d -name '.org.chromium.Chromium.*' -print -quit)" || return 1
   if [[ -z "$unexpected" ]]; then
-    unexpected="$(find "$download_case" -ignore_readdir_race \
+    unexpected="$(scan_alloy_download_artifacts "$download_case" -ignore_readdir_race \
       \( -iname '*symul-alloy-default-proof*' -o -iname '*.crdownload' \
         -o -iname '*.part' -o -iname '*.partial' -o -iname '*.download' \) -print -quit)" || return 1
   fi
