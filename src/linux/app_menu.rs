@@ -279,7 +279,6 @@ impl AppMenu {
         tab_suggestions.set_enabled(0);
         tab_suggestions.set_visible(0);
         action_row.add_child_view(Some(&mut View::from(&tab_suggestions)));
-        let page_info = page_info::Disclosure::build(&action_row, tabs.clone())?;
         let appearance_row = panel_create(None)?;
         // 124 + 75 + 72 + two gaps + both insets = 299px.
         // Keep the tile actions on the existing second row.
@@ -331,6 +330,8 @@ impl AppMenu {
         focus_timer.set_enabled(0);
         focus_timer.set_visible(0);
         appearance_row.add_child_view(Some(&mut View::from(&focus_timer)));
+        let page_info =
+            page_info::Disclosure::build(&action_row, &appearance_row, tabs.clone(), appearance)?;
         let window_row = panel_create(None)?;
         window_row.set_to_box_layout(Some(&BoxLayoutSettings {
             horizontal: 1,
