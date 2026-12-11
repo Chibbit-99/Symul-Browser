@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prospective native omnibox paint and draft witness on an isolated Linux Xvfb."""
 
+from contextlib import contextmanager
 import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -22,6 +23,36 @@ COMPACT_DARK_FOCUS = 0x8AB4F8
 RAIL = {"light": 0xDEE1E6, "dark": 0x1F1F23}
 FIXTURE_TITLE = "Symul | Omnibox Fixture"
 TIMEOUT = 12
+WITNESS_ERRORS = (AssertionError, KeyError, OSError, ValueError, RuntimeError,
+                  subprocess.SubprocessError)
+MATTE_ANCHORS = ((164, 42), (165, 42), (166, 43),
+                 (164, 44), (164, 75), (165, 75))
+
+
+class WitnessFailure(RuntimeError):
+    pass
+
+
+@contextmanager
+def witness(theme, phase, diagnostic=None):
+    # Only fixed test phase names, bounded match counts, and known exception
+    # classes can leave this isolated fixture. Never print native IDs, raw
+    # pixels, command lines, paths, page text, OCR output or host configuration.
+    try:
+        yield
+    except WitnessFailure:
+        raise
+    except WITNESS_ERRORS as error:
+        detail = ""
+        if diagnostic is not None:
+            try:
+                detail = f" {diagnostic()}"
+            except WITNESS_ERRORS:
+                detail = " class=not-attested"
+        raise WitnessFailure(
+            f"theme={theme} phase={phase} error={type(error).__name__}{detail}"
+        ) from None
+    print(f"OMNIBOX_WITNESS passed theme={theme} phase={phase}", flush=True)
 
 
 def wait(predicate):
@@ -172,6 +203,54 @@ class NativeFrame:
         return (is_native_blend(self.pixel(xid, 900, *fringe), native_border)
                 and is_native_blend(self.pixel(xid, 900, 167, 44), native_fill))
 
+    def matte_tally(self, xid, theme):
+        toolbar = TOOLBAR[theme]
+        pale, white, stock_border = 0xF6F5F4, 0xFFFFFF, 0xC7C7C7
+        # Only classify blends when the independent in-field evidence still
+        # attests the exact ordinary hosted native fill and idle center stroke.
+        can_classify = (self.pixel(xid, 900, 620, 58) == white
+                        and self.ring(xid) == stock_border)
+
+        def near_source_over(pixel, bottom, top):
+            def channels(color):
+                return tuple((color >> shift) & 0xFF for shift in (16, 8, 0))
+
+            observed, low, high = map(channels, (pixel, bottom, top))
+            return any(all(abs(o - (lo * (255 - a) + hi * a + 127) // 255) <= 1
+                           for o, lo, hi in zip(observed, low, high)) for a in range(1, 255))
+
+        def classify(pixel):
+            for color, name in ((toolbar, "toolbar"), (pale, "pale"), (white, "white")):
+                if pixel == color:
+                    return name
+            if can_classify:
+                if pixel == stock_border:
+                    return "native-border"
+                if near_source_over(pixel, toolbar, stock_border):
+                    return "border-alpha"
+                if near_source_over(pixel, toolbar, white):
+                    return "field-alpha"
+                if near_source_over(pixel, stock_border, white):
+                    return "border-field"
+            return "other"
+
+        samples = [self.pixel(xid, 900, x, y) for x, y in MATTE_ANCHORS]
+        details = []
+        for number, ((x, y), sample) in enumerate(zip(MATTE_ANCHORS, samples), 1):
+            if sample == toolbar:
+                continue
+            toward_center = 1 if y < 59 else -1
+            points = ((x - 1, y), (x, y - toward_center), (x + 1, y + toward_center))
+            left, outside, inside = (classify(self.pixel(xid, 900, xx, yy)) for xx, yy in points)
+            # Anchor numbers index the fixed tuple above; only known paint
+            # classes are emitted, never a raw color or image.
+            details.append(f"a{number}={classify(sample)}:{left}:{outside}:{inside}")
+        return (f"matte_toolbar={samples.count(toolbar)}/6 "
+                f"matte_stock_light={samples.count(pale)}/6 "
+                f"matte_native_white={samples.count(white)}/6 "
+                f"stock_field_and_border={int(can_classify)} "
+                f"anchor_class_left_outer_inner={','.join(details) or 'none'}")
+
     def compact_home_focus(self, xid, theme, focused):
         expected = COMPACT_DARK_FOCUS if focused and theme == "dark" else COMPACT_TOOLBAR[theme]
         # x=140 begins the fourth 38px legacy button; avoid the glyph and
@@ -275,36 +354,54 @@ def exercise(binary, lib, base, frame, server, theme, count):
                 pass
             return None
 
-        which = wait(start)
-        assert owned(which, p.pid)
-        xdo("windowactivate", "--sync", which)
-        deliver(which, p.pid, "windowsize", which, 900, 620)
-        wait(lambda: frame.bounds(which) == (900, 620, 24))
-        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "ctrl+a")
-        deliver(which, p.pid, "type", "--clearmodifiers",
-                f"http://127.0.0.1:{server.server_port}/paint")
-        deliver(which, p.pid, "key", "--clearmodifiers", "Return")
-        wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == FIXTURE_TITLE)
+        with witness(theme, "exact-owned-start-900"):
+            which = wait(start)
+            assert owned(which, p.pid)
+            xdo("windowactivate", "--sync", which)
+            deliver(which, p.pid, "windowsize", which, 900, 620)
+            wait(lambda: frame.bounds(which) == (900, 620, 24))
+        with witness(theme, "actual-address-to-synthetic-site"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "ctrl+a")
+            deliver(which, p.pid, "type", "--clearmodifiers",
+                    f"http://127.0.0.1:{server.server_port}/paint")
+            deliver(which, p.pid, "key", "--clearmodifiers", "Return")
+            wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == FIXTURE_TITLE)
 
         def traffic():
             with server.guard:
                 assert server.ledger == ["paint"] * count
 
-        wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme))
-        wait(lambda: focused(which, p.pid) and frame.editor_matte(which, theme))
+        def matte_receipt():
+            if not focused(which, p.pid) or frame.bounds(which) != (900, 620, 24):
+                return "class=not-attested"
+            return frame.matte_tally(which, theme)
+
+        def field_receipt():
+            if not focused(which, p.pid) or frame.bounds(which) != (900, 620, 24):
+                return "class=not-attested"
+            return (f"native_white_center={int(frame.pixel(which, 900, 620, 58) == 0xFFFFFF)} "
+                    f"stock_light_border={int(frame.ring(which) == 0xC7C7C7)}")
+
+        with witness(theme, "wide-idle-chrome-and-site-prefers-light"):
+            wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme))
+        with witness(theme, "wide-idle-six-rounded-matte-anchors", matte_receipt):
+            wait(lambda: focused(which, p.pid) and frame.editor_matte(which, theme))
         # The hosted desktop is light in both cases. Only app chrome changes:
         # the idle native editor keeps its own fill and the web prefers-light
         # region is still green (not the prefers-dark magenta).
-        native_fill = frame.pixel(which, 900, 620, 58)
-        assert native_fill == 0xFFFFFF, "native editor no longer has stock light fill"
-        idle_ring = frame.ring(which)
-        assert idle_ring not in (0, TOOLBAR[theme])
-        # Exact stock-light samples are backed by the real archived captures.
-        # Do not guess a stock CEF dark ring: its owner can be the OS theme.
-        if theme == "light":
-            assert idle_ring == 0xC7C7C7
-        traffic()
-        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
+        with witness(theme, "wide-idle-stock-native-field-and-border", field_receipt):
+            native_fill = frame.pixel(which, 900, 620, 58)
+            assert native_fill == 0xFFFFFF, "native editor no longer has stock light fill"
+            idle_ring = frame.ring(which)
+            assert idle_ring not in (0, TOOLBAR[theme])
+            # Exact light samples are backed by real captures. In dark app
+            # chrome the native ring remains owned by the hosted OS theme.
+            if theme == "light":
+                assert idle_ring == 0xC7C7C7
+        with witness(theme, "exact-initial-request-ledger"):
+            traffic()
+        with witness(theme, "send-physical-address-focus"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
 
         def active_ring():
             if not focused(which, p.pid) or not frame.chrome(which, 900, theme):
@@ -314,57 +411,77 @@ def exercise(binary, lib, base, frame, server, theme, count):
                 return 0
             return color if theme == "dark" or color == 0x0B57D0 else 0
 
-        on_ring = wait(active_ring)
-        deliver(which, p.pid, "type", "--clearmodifiers", "Paint Draft")
-        wait(lambda: focused(which, p.pid) and frame.draft(which))
-        traffic()
+        with witness(theme, "wide-physical-address-focus-and-stock-ring"):
+            on_ring = wait(active_ring)
+        with witness(theme, "wide-typed-draft-and-unchanged-ledger"):
+            deliver(which, p.pid, "type", "--clearmodifiers", "Paint Draft")
+            wait(lambda: focused(which, p.pid) and frame.draft(which))
+            traffic()
         for width in (720, 719, 320, 900):
-            deliver(which, p.pid, "windowsize", which, width, 620)
-            wait(lambda: focused(which, p.pid) and frame.chrome(which, width, theme))
+            with witness(theme, f"exact-resize-{width}-toolbar-and-site"):
+                deliver(which, p.pid, "windowsize", which, width, 620)
+                wait(lambda: focused(which, p.pid) and frame.chrome(which, width, theme))
+            with witness(theme, f"exact-resize-{width}-document-and-request-ledger"):
+                assert xdo("getwindowname", which) == FIXTURE_TITLE
+                traffic()
+        with witness(theme, "retained-native-focus-and-draft-after-resize"):
+            wait(lambda: focused(which, p.pid) and frame.ring(which) == on_ring
+                 and frame.draft(which))
+        with witness(theme, "physical-escape-reverted-draft-and-native-focus"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "Escape")
+            wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme)
+                 and frame.ring(which) == idle_ring)
+            assert xdo("getwindowname", which) == FIXTURE_TITLE
+        with witness(theme, "post-escape-six-rounded-matte-anchors", matte_receipt):
+            assert frame.editor_matte(which, theme)
+        with witness(theme, "post-escape-stock-native-field-and-ledger", field_receipt):
+            assert frame.pixel(which, 900, 620, 58) == native_fill
+            traffic()
+
+        with witness(theme, "compact-320-idle-toolbar-and-site"):
+            deliver(which, p.pid, "windowsize", which, 320, 620)
+            wait(lambda: focused(which, p.pid) and frame.chrome(which, 320, theme))
+        with witness(theme, "compact-320-idle-home-button-palette"):
+            wait(lambda: focused(which, p.pid) and frame.chrome(which, 320, theme)
+                 and frame.compact_home_focus(which, theme, False))
+        with witness(theme, "compact-320-unchanged-native-field"):
+            assert frame.pixel(which, 320, 295, 21) == native_fill
+        with witness(theme, "compact-physical-focus-to-home-paint"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "shift+Tab")
+            wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
+        with witness(theme, "compact-focus-retains-document-and-request-ledger"):
             assert xdo("getwindowname", which) == FIXTURE_TITLE
             traffic()
-        wait(lambda: focused(which, p.pid) and frame.ring(which) == on_ring
-             and frame.draft(which))
-        deliver(which, p.pid, "key", "--clearmodifiers", "Escape")
-        wait(lambda: focused(which, p.pid) and frame.chrome(which, 900, theme)
-             and frame.ring(which) == idle_ring)
-        assert xdo("getwindowname", which) == FIXTURE_TITLE
-        assert frame.editor_matte(which, theme)
-        assert frame.pixel(which, 900, 620, 58) == native_fill
-        traffic()
-
-        deliver(which, p.pid, "windowsize", which, 320, 620)
-        wait(lambda: focused(which, p.pid) and frame.chrome(which, 320, theme)
-             and frame.compact_home_focus(which, theme, False))
-        assert frame.pixel(which, 320, 295, 21) == native_fill
-        deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l", "shift+Tab")
-        wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
-        assert xdo("getwindowname", which) == FIXTURE_TITLE
-        traffic()
         if theme == "dark":
-            deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
-            wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, False))
-            deliver(which, p.pid, "key", "--clearmodifiers", "shift+Tab")
-            wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
-        traffic()
+            with witness(theme, "compact-dark-focus-fill-clears-and-returns"):
+                deliver(which, p.pid, "key", "--clearmodifiers", "ctrl+l")
+                wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, False))
+                deliver(which, p.pid, "key", "--clearmodifiers", "shift+Tab")
+                wait(lambda: focused(which, p.pid) and frame.compact_home_focus(which, theme, True))
+        with witness(theme, "compact-focus-did-not-navigate"):
+            traffic()
         # Focus itself did not navigate. The first deliberate key on that
         # actual toolbar control is Home, whose default destination is local.
-        deliver(which, p.pid, "key", "--clearmodifiers", "Return")
-        wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == "Symul | Start")
-        traffic()
-        deliver(which, p.pid, "key", "--clearmodifiers", "alt+F4")
-        assert p.wait(timeout=TIMEOUT) == 0
-        traffic()
+        with witness(theme, "actual-focused-home-enter-opens-offline-start"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "Return")
+            wait(lambda: focused(which, p.pid) and xdo("getwindowname", which) == "Symul | Start")
+            traffic()
+        with witness(theme, "normal-owned-close-and-exact-ledger"):
+            deliver(which, p.pid, "key", "--clearmodifiers", "alt+F4")
+            assert p.wait(timeout=TIMEOUT) == 0
+            traffic()
     finally:
         close_child(p)
 
 
 def main(argv):
-    assert_private_display()
-    binary, lib = (Path(s).resolve(strict=True) for s in argv)
-    assert binary.name == "symul" and os.access(binary, os.X_OK)
-    assert lib.name == "libcef.so" and (lib.parent / "resources.pak").is_file()
-    assert (lib.parent / "locales").is_dir()
+    with witness("setup", "authenticated-private-display"):
+        assert_private_display()
+    with witness("setup", "exact-browser-and-cef-resources"):
+        binary, lib = (Path(s).resolve(strict=True) for s in argv)
+        assert binary.name == "symul" and os.access(binary, os.X_OK)
+        assert lib.name == "libcef.so" and (lib.parent / "resources.pak").is_file()
+        assert (lib.parent / "locales").is_dir()
     here = Path(__file__).resolve().parent
     with tempfile.TemporaryDirectory(prefix="symul-omnibox-", dir="/tmp") as tmp:
         scratch = Path(tmp)
@@ -374,13 +491,14 @@ def main(argv):
                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                               stdin=subprocess.DEVNULL)
         try:
-            wait(lambda: ready.exists() and ready.stat().st_size > 0)
-            owner = ready.read_text(encoding="ascii").strip()
-            assert re.fullmatch(r"[1-9][0-9]{0,9}", owner)
-            subprocess.run([sys.executable, "-IB", here / "linux-offline-x11-ready.py",
-                            "verify", owner], check=True, timeout=4,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            frame = NativeFrame()
+            with witness("setup", "exact-owned-openbox-and-x11"):
+                wait(lambda: ready.exists() and ready.stat().st_size > 0)
+                owner = ready.read_text(encoding="ascii").strip()
+                assert re.fullmatch(r"[1-9][0-9]{0,9}", owner)
+                subprocess.run([sys.executable, "-IB", here / "linux-offline-x11-ready.py",
+                                "verify", owner], check=True, timeout=4,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                frame = NativeFrame()
             try:
                 with ThreadingHTTPServer(("127.0.0.1", 0), Source) as server:
                     server.ledger, server.guard = [], threading.Lock()
@@ -403,6 +521,7 @@ def main(argv):
 if __name__ == "__main__":
     try:
         main(sys.argv[1:])
-    except (AssertionError, KeyError, OSError, ValueError, RuntimeError,
-            subprocess.SubprocessError):
-        sys.exit("Native omnibox fixture could not prove its exact isolated paint/input contract.")
+    except WitnessFailure as error:
+        sys.exit(f"OMNIBOX_WITNESS failed {error}")
+    except WITNESS_ERRORS as error:
+        sys.exit(f"OMNIBOX_WITNESS failed phase=outer-fixture error={type(error).__name__}")
