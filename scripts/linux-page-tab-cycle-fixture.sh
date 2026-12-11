@@ -338,7 +338,7 @@ try:
                        frame.capture(window, width, left, 83, 8, 525) for p in row)
     elif mode == "focus":
         # The stock native toolbar has 8px insets; Home is fourth.
-        left, span, top, height = (140, 38, 0, 47) if width == 320 else (116, 32, 37, 45)
+        left, span, top, height = (140, 38, 0, 58) if width == 320 else (116, 32, 37, 45)
         pixels = frame.capture(window, width, left-1, top, span+2, height)
         blue = 0x0b57d0
 
@@ -350,7 +350,15 @@ try:
                   if run(pixels[y], 4, span-2) and run(pixels[y+1], 1, span+1)]
         lowers = [y for y in range(29, height)
                   if run(pixels[y-1], 1, span+1) and run(pixels[y], 4, span-2)]
-        if not (len(uppers) == len(lowers) == 1 and 30 <= lowers[0]-uppers[0] <= 42):
+        if width == 320:
+            # The owned 38px Home slot painted full inner rails at y=3
+            # and y=46, with the matching top outer rail at y=2.
+            # Require the complete symmetric outer lower rail at y=47;
+            # the old crop ended at y=46 and could never witness it.
+            focused = uppers == [2] and lowers == [47]
+        else:
+            focused = len(uppers) == len(lowers) == 1 and 30 <= lowers[0]-uppers[0] <= 42
+        if not focused:
             bands = []
             for row_y, row in enumerate(pixels, start=top):
                 start = None
@@ -360,7 +368,8 @@ try:
                     elif color != blue and start is not None:
                         bands.append((row_y, start, x-1))
                         start = None
-            raise SystemExit(f"exact Home focus not painted: {width}px blue rails {bands}")
+            raise SystemExit(f"exact Home focus not painted: {width}px, "
+                             f"upper/lower rows {uppers}/{lowers}, blue rails {bands}")
     else:
         raise SystemExit("unknown native toolbar sample")
 finally:
