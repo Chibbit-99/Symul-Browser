@@ -16,6 +16,11 @@ RUNTIME_SOURCE = "AppImage-Runtime-Source.tar.gz"
 RUNTIME_NOTICES = "AppImage-Runtime-Notices.txt"
 VERSION = r"(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})\.(?:0|[1-9][0-9]{0,8})"
 SHA = r"[a-f0-9]{64}"
+APPIMAGE_GUESTS = {
+    "debian-13": ("57c43b80ddfa1d097bbc97d4cade1b13e6804bbd292e529354a5abe492e43a4f9b215f38ec6229cd517621caa2970fba7905a3df5b7869de26faa42e5ad77795", None, None),
+    "ubuntu-24.04": (None, "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94", "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"),
+    "ubuntu-26.04": (None, "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d", "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"),
+}
 LIFECYCLE = (
     "unpacked_cohort_root_only", "live_removal_refused_same_browser_responsive",
     "same_boot_policy_retained", "same_boot_reinstall_refused",
@@ -142,6 +147,31 @@ def launcher_evidence(folder, version, commit):
     require(meta.get("runtime_source_sha256") == digest(folder / RUNTIME_SOURCE)
             and meta.get("runtime_notices_sha256") == digest(folder / RUNTIME_NOTICES),
             "AppImage runtime source/relink kit or notices are not bound to this release")
+    witnesses = meta.get("target_witnesses")
+    require(isinstance(witnesses, dict) and set(witnesses) == set(APPIMAGE_GUESTS),
+            "AppImage does not have all three exact native launcher receipts")
+    for target, image in APPIMAGE_GUESTS.items():
+        row = witnesses[target]
+        fuse3 = row.get("fuse3")
+        namespace = row.get("namespace_sysctls", {})
+        require(type(row.get("schema")) is int and row["schema"] == 1
+                and (row.get("target"), row.get("filename"), row.get("architecture"))
+                    == (target, APPIMAGE, "x86_64")
+                and (row.get("guest_image_sha512"), row.get("guest_image_sha256"),
+                     row.get("guest_image_signer")) == image
+                and row.get("sha256") == meta["sha256"] and row.get("size") == meta["size"]
+                and type(row.get("ordinary_uid")) is int and row["ordinary_uid"] > 0
+                and all(row.get(k) is True for k in
+                        ("apparmor", "fuse_device_unchanged", "native_fuse_launch", "pty_cancel"))
+                and row.get("prerequisites") in ("stock", "apt-fuse3")
+                and (row["prerequisites"] == "stock"
+                     or (isinstance(fuse3, dict) and fuse3.get("name") == "fuse3"
+                         and fuse3.get("architecture") == "amd64"
+                         and isinstance(fuse3.get("version"), str) and fuse3["version"]))
+                and (target == "debian-13" or
+                     namespace == {"apparmor_restrict_unprivileged_userns": "1",
+                                   "unprivileged_userns_clone": "1"}),
+                f"AppImage launch evidence does not match {target}")
 
 
 def main():

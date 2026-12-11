@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Build and positively verify the official launcher-only universal AppImage.
 set -euo pipefail
-[[ $# == 3 && "$1" =~ ^[a-f0-9]{40}$ &&
+[[ ( $# == 3 || $# == 4 ) && "$1" =~ ^[a-f0-9]{40}$ &&
    "$2" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ &&
-   "$3" == /* ]] || { echo 'Usage: build-linux-universal-launcher.sh COMMIT VERSION /fresh/output' >&2; exit 2; }
+   "$3" == /* ]] || { echo 'Usage: build-linux-universal-launcher.sh COMMIT VERSION /fresh/output [/absolute/runtime-kit]' >&2; exit 2; }
 commit=$1 version=$2 output=$3
+kit=${4:-}
+[[ -z "$kit" || "$kit" == /* ]] || exit 2
 here=$(CDPATH='' cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(dirname -- "$here")
 [[ $EUID != 0 && "$(uname -sm)" == 'Linux x86_64' &&
@@ -91,7 +93,45 @@ verified_fetch() {
     --max-time 90 --max-filesize 2097152 -o "$path" "$url"
   printf '%s  %s\n' "$sha" "$path" | sha256sum --strict --check -
 }
-verified_fetch "$runtime_url" "$runtime_hash" "$scratch/runtime"
+if [[ -z "$kit" ]]; then
+  verified_fetch "$runtime_url" "$runtime_hash" "$scratch/runtime"
+else
+  python3 -BI - "$kit" "$scratch/runtime" "$DIR/usr/share/licenses/symul-launcher" <<'KIT_PREFIX'
+import hashlib
+import json
+from pathlib import Path
+import re
+import shutil
+import sys
+kit, dst, licenses = map(Path, sys.argv[1:])
+source, notes = "AppImage-Runtime-Source.tar.gz", "AppImage-Runtime-Notices.txt"
+runtime, proof = kit / "runtime-x86_64", kit / "runtime-rebuild.json"
+assert proof.is_file() and not proof.is_symlink() and proof.stat().st_size <= 16384
+m = json.loads(proof.read_bytes())
+assert set(m) == {"schema", "upstream_commit", "runtime_sha256", "runtime_size",
+                  "runtime_source_sha256", "runtime_notices_sha256",
+                  "same_inputs_relink_byte_identical", "native_fuse_launch"}
+assert type(m["schema"]) is int and m["schema"] == 1
+assert m["upstream_commit"] == "dd6cebedcbddde9c82f89b011e8e1d40b6e43868"
+assert m["same_inputs_relink_byte_identical"] is True and m["native_fuse_launch"] is False
+assert type(m["runtime_size"]) is int and 0 < m["runtime_size"] < 8 * 1024**2
+def check(path, wanted, cap):
+    assert path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= cap
+    assert re.fullmatch("[a-f0-9]{64}", wanted)
+    with path.open("rb") as f:
+        assert hashlib.file_digest(f, "sha256").hexdigest() == wanted
+assert runtime.stat().st_size == m["runtime_size"]
+check(runtime, m["runtime_sha256"], 8 * 1024**2)
+check(kit / source, m["runtime_source_sha256"], 32 * 1024**2)
+check(kit / notes, m["runtime_notices_sha256"], 4 * 1024**2)
+shutil.copyfile(runtime, dst)
+shutil.copyfile(kit / notes, licenses / notes)
+check(dst, m["runtime_sha256"], 8 * 1024**2)
+check(licenses / notes, m["runtime_notices_sha256"], 4 * 1024**2)
+KIT_PREFIX
+  runtime_hash=$(sha256sum "$scratch/runtime" | cut -d' ' -f1)
+  runtime_url='Reviewable rebuilt runtime (source + relink kit, not upstream binary)'
+fi
 verified_fetch "$license_url" "$license_hash" "$DIR/usr/share/licenses/symul-launcher/AppImage-runtime-MIT"
 printf '%s\n' "Bundled AppImage type-2 runtime 20251108 (AppImage upstream)." \
   "Source: $runtime_origin/tree/20251108" "Release: $runtime_url" \
@@ -117,17 +157,20 @@ mksquashfs "$DIR" "$payload" -noappend -no-progress -no-xattrs -all-root \
   -comp gzip -processors 1 -mkfs-time 0 -all-time 0
 payload_list="$scratch/payload-files"
 unsquashfs -ls "$payload" > "$payload_list"
-python3 -BI - "$payload_list" <<'VERIFY_PAYLOAD'
+python3 -BI - "$payload_list" "$kit" <<'VERIFY_PAYLOAD'
 from pathlib import Path
 import sys
 p = set(line.removeprefix("squashfs-root/") for line in Path(sys.argv[1]).read_text().splitlines()
         if line.startswith("squashfs-root/"))
-assert p == {".DirIcon", "AppRun", "org.symul.Launcher.desktop", "org.symul.Launcher.svg",
+expected = {".DirIcon", "AppRun", "org.symul.Launcher.desktop", "org.symul.Launcher.svg",
              "usr", "usr/lib", "usr/lib/symul", "usr/lib/symul/symul-first-use.py",
              "usr/lib/symul/symul-universal-launcher.py", "usr/share", "usr/share/licenses",
              "usr/share/licenses/symul-launcher", "usr/share/licenses/symul-launcher/LICENSE",
              "usr/share/licenses/symul-launcher/AppImage-runtime-MIT",
-             "usr/share/licenses/symul-launcher/AppImage-runtime-SOURCE"}, p
+             "usr/share/licenses/symul-launcher/AppImage-runtime-SOURCE"}
+if sys.argv[2]:
+    expected.add("usr/share/licenses/symul-launcher/AppImage-Runtime-Notices.txt")
+assert p == expected, p
 VERIFY_PAYLOAD
 filename=Symul-Launcher-x86_64.AppImage
 image="$scratch/$filename"

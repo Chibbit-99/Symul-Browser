@@ -16,6 +16,11 @@ LABEL = "symul-managed-" + COMMIT
 APP = "Symul-Launcher-x86_64.AppImage"
 PROOF = "launcher-appimage.json"
 DISTROS = ("24.04", "26.04")
+APPIMAGE_GUESTS = {
+    "debian-13": ("57c43b80ddfa1d097bbc97d4cade1b13e6804bbd292e529354a5abe492e43a4f9b215f38ec6229cd517621caa2970fba7905a3df5b7869de26faa42e5ad77795", None, None),
+    "ubuntu-24.04": (None, "04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94", "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"),
+    "ubuntu-26.04": (None, "28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d", "D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81"),
+}
 
 
 def sha(data):
@@ -90,6 +95,24 @@ class Candidate(unittest.TestCase):
                 proof["native_fuse_launch"] = False
             if mutation == "launcher-only":
                 proof["launcher_only"] = False
+            proof["target_witnesses"] = {
+                target: dict(schema=1, target=target, filename=APP, architecture="x86_64",
+                             sha256=sha(app), size=len(app), guest_image_sha512=pins[0],
+                             guest_image_sha256=pins[1], guest_image_signer=pins[2],
+                             ordinary_uid=1000, apparmor=True, fuse_device_unchanged=True,
+                             native_fuse_launch=True, pty_cancel=True, prerequisites="stock",
+                             namespace_sysctls=dict(apparmor_restrict_unprivileged_userns="1",
+                                                    unprivileged_userns_clone="1"))
+                for target, pins in APPIMAGE_GUESTS.items()
+            }
+            if mutation == "missing-guest":
+                proof["target_witnesses"].pop("ubuntu-26.04")
+            if mutation == "wrong-guest":
+                proof["target_witnesses"]["ubuntu-26.04"]["guest_image_sha256"] = "b" * 64
+            if mutation == "guest-root":
+                proof["target_witnesses"]["ubuntu-26.04"]["ordinary_uid"] = 0
+            if mutation == "guest-image-bytes":
+                proof["target_witnesses"]["ubuntu-26.04"]["sha256"] = "b" * 64
             bins["launcher"] = {APP: app}
             if mutation != "missing-runtime-source":
                 runtime_source = b"synthetic test input, not a redistribution kit"
@@ -143,6 +166,8 @@ class Candidate(unittest.TestCase):
             ("launcher-only", "native FUSE proof"),
             ("missing-runtime-source", "Wrong or duplicate"),
             ("bad-runtime-hash", "runtime source/relink kit"),
+            ("missing-guest", "all three exact native"), ("wrong-guest", "does not match ubuntu-26.04"),
+            ("guest-root", "does not match ubuntu-26.04"), ("guest-image-bytes", "does not match ubuntu-26.04"),
         ):
             with self.subTest(mutation=mutation):
                 self.run_case(mutation=mutation, phrase=phrase)

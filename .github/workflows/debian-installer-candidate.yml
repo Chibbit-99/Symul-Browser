@@ -16,6 +16,10 @@ on:
       - 'scripts/prepare-linux-universal-assets.sh'
       - 'scripts/publish-linux-universal-release.sh'
       - 'scripts/build-linux-universal-launcher.sh'
+      - 'scripts/build-reviewable-appimage-runtime.sh'
+      - 'scripts/join-tested-appimage-runtime-kit.py'
+      - 'scripts/test-linux-universal-launcher-vm.sh'
+      - 'scripts/test-native-launcher-appimage.py'
       - 'scripts/symul-universal-launcher.py'
       - 'scripts/test-linux-universal-launcher.py'
       - 'scripts/symul-first-use.py'
@@ -153,7 +157,7 @@ jobs:
         github.event.pull_request.head.repo.full_name == github.repository))
     name: Build and verify the launcher-only x86-64 AppImage
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 45
     permissions:
       contents: read
     env:
@@ -169,11 +173,43 @@ jobs:
       - name: Install packaging dependencies on the disposable runner
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends squashfs-tools fuse3
-      - name: Test and build the exact launcher AppImage
+          sudo apt-get install -y --no-install-recommends squashfs-tools fuse3 gcc make binutils \
+            meson ninja-build patch autoconf automake libtool pkgconf zlib1g-dev xz-utils gzip \
+            qemu-system-x86 qemu-utils seabios genisoimage openssh-client ubuntu-keyring gpgv
+      - name: Rebuild and bind the launcher AppImage and corresponding runtime sources
         run: |
+          set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          bash scripts/build-linux-universal-launcher.sh "$GITHUB_SHA" "$VERSION" "$RUNNER_TEMP/linux-universal-launcher"
+          kit="$RUNNER_TEMP/linux-launcher-runtime-kit"
+          tested="$RUNNER_TEMP/linux-launcher-tested"
+          accepted="$RUNNER_TEMP/linux-universal-launcher"
+          witnesses="$RUNNER_TEMP/linux-launcher-guests"
+          bash scripts/build-reviewable-appimage-runtime.sh "$kit"
+          bash scripts/build-linux-universal-launcher.sh "$GITHUB_SHA" "$VERSION" "$tested" "$kit"
+          python3 -BI scripts/join-tested-appimage-runtime-kit.py \
+            --launcher-dir "$tested" --runtime-kit "$kit" --output "$accepted"
+          app="$accepted/Symul-Launcher-x86_64.AppImage"
+          read -r sha _ < <(sha256sum -- "$app")
+          bash scripts/test-linux-universal-launcher-vm.sh "$app" "$sha" "$witnesses" all
+          python3 -BI - "$accepted/launcher-appimage.json" "$witnesses" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+
+          path, folder = map(Path, sys.argv[1:])
+          proof = json.loads(path.read_bytes())
+          targets = ("debian-13", "ubuntu-24.04", "ubuntu-26.04")
+          if set(p.name for p in folder.iterdir()) != {t + ".json" for t in targets}:
+              raise SystemExit("Missing/extra launcher target receipts")
+          rows = {target: json.loads((folder / f"{target}.json").read_bytes()) for target in targets}
+          for target, row in rows.items():
+              if ((row.get("target"), row.get("sha256"), row.get("size")) !=
+                      (target, proof["sha256"], proof["size"])
+                      or row.get("native_fuse_launch") is not True or row.get("pty_cancel") is not True):
+                  raise SystemExit("Wrong same-byte launcher target receipt")
+          proof["target_witnesses"] = rows
+          path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="ascii")
+          PY
       - name: Require the launcher runtime source kit before distributing the image
         if: github.event_name == 'workflow_dispatch'
         run: |
