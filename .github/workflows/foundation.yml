@@ -15,13 +15,17 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  linux:
-    name: Ubuntu Rust and CEF launch
+  build:
+    name: Build and check Ubuntu Foundation
     runs-on: ubuntu-22.04
-    timeout-minutes: 35
+    timeout-minutes: 14
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
+          ref: ${{ github.sha }}
           persist-credentials: false
       - name: Set the runner-local CEF path
         run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -54,124 +58,162 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Fetch and verify the pinned Linux CEF archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/foundation-cef.tar.bz2"
+          curl -fLSs --connect-timeout 15 --max-time 120 --retry 2 --proto '=https' --proto-redir '=https' -o "$archive" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$archive" "$CEF_PATH"
       - name: Build the native executable
         run: cargo +stable build --locked --bin symul --features desktop
       - name: Validate lint
         run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
-      - name: Run the real browser under Xvfb
+      - name: Run native unit checks and assemble the exact browser and fixture binaries
+        id: package
         run: |
-          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
-          if [[ "${#libraries[@]}" != 1 ]]; then
-            printf 'Expected one CEF runtime, found %s.\n' "${#libraries[@]}" >&2
-            exit 1
-          fi
-          runtime="$(dirname "${libraries[0]}")"
-          test -r "$runtime/resources.pak"
-          test -d "$runtime/locales"
-          export SYMUL_CEF_RESOURCES="$runtime"
-          export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          readelf -d target/debug/symul | grep -E "NEEDED|RPATH|RUNPATH"
-          ldd target/debug/symul | grep -E "lib(c\.so|cef\.so)"
-          native_test_json="$(cargo +stable test --locked --features desktop --bin symul --no-run --message-format=json)"
-          native_test="$(printf '%s\n' "$native_test_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("profile",{}).get("test") and o.get("target",{}).get("name")=="symul"]; assert len(paths)==1, paths; print(paths[0])')"
-          listed="$(env LD_PRELOAD="${libraries[0]}" "$native_test" --list)"
-          grep -q 'linux::page_status::tests::' <<< "$listed"
-          grep -q 'linux::find_bar::tests::' <<< "$listed"
-          env LD_PRELOAD="${libraries[0]}" "$native_test"
-          run_native_fixture() {
-            local fixture=$1 status=0
-            shift
-            printf 'Native fixture: %s\n' "$fixture" || :
-            xvfb-run "$@" || status=$?
-            if (( status != 0 )); then
-              printf 'Native fixture failed: %s (exit %d)\n' "$fixture" "$status" >&2 || :
-            fi
-            return "$status"
+          set -euo pipefail
+          payload="$RUNNER_TEMP/foundation-native-build"
+          bash scripts/build-foundation-native-artifact.sh "$payload"
+          archive="$RUNNER_TEMP/foundation-native.tar.gz"
+          tar -czf "$archive" -C "$payload" .
+          sha=$(sha256sum "$archive")
+          printf 'archive_sha256=%s\n' "${sha%% *}" >> "$GITHUB_OUTPUT"
+          printf 'artifact_name=foundation-native-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'Foundation native artifact: %s bytes\n' "$(stat -c %s "$archive")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ runner.temp }}/foundation-native.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  native:
+    name: Ubuntu CEF native shard ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/foundation-download
+      - name: Verify and unpack the exact build artifact
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          archive="$RUNNER_TEMP/foundation-download/foundation-native.tar.gz"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive" | sha256sum --strict --check
+          payload="$RUNNER_TEMP/foundation-native-build"
+          mkdir -m 700 "$payload"
+          python3 - "$archive" <<'PY_ARCHIVE'
+          import sys
+          import tarfile
+
+          expected = {
+              "commit", "version", "symul", "linux-history-fixture",
+              "linux-split-geometry-fixture", "linux-offline-save-fixture",
+              "linux-private-context-fixture", "linux-context-cancel-fixture",
+              "linux-window-lifetime-fixture", "linux-window-fullscreen-fixture",
           }
-          # Check the scoped audio shortcut against two real browser windows.
-          run_native_fixture 'scripts/linux-picker-background-audio-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-picker-background-audio-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-concept-rail-fixture.py' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-rail-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-bookmark-preview-fixture.sh (--toolbar)' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --toolbar
-          run_native_fixture 'scripts/linux-extensions-viewport-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-extensions-viewport-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 132 59
-          run_native_fixture 'scripts/linux-downloads-panel-fixture.py' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-downloads-panel-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" 96 59
-          # Exercise both themes and physical navigation before the broader browser fixtures.
-          run_native_fixture 'scripts/linux-toolbar-glyphs-fixture.py' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-glyphs-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-concept-menu-glyph-fixture.py' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-concept-menu-glyph-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-concept-native-chrome-fixture.sh' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-concept-native-chrome-fixture.sh (--long-title-tooltip)' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --long-title-tooltip
-          run_native_fixture 'scripts/linux-home-settings-fixture.sh' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-home-settings-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-new-tab-page-fixture.sh' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" bash scripts/linux-new-tab-page-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-concept-native-chrome-fixture.sh (--minimum-six-behavior)' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-concept-native-chrome-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --minimum-six-behavior
-          run_native_fixture 'scripts/linux-tab-pin-fixture.sh' -a -s "-screen 0 2304x900x24 -nolisten tcp -dpi 96" bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-tab-pin-fixture.sh (--stale-sibling)' -a -s "-screen 0 2304x900x24 -nolisten tcp -dpi 96" bash scripts/linux-tab-pin-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --stale-sibling
-          run_native_fixture 'scripts/linux-smoke.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-suggestion-dismissal.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-suggestion-dismissal.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-image-rule-baseline.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-image-rule-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          history_json="$(cargo +stable test --locked --features desktop --test linux-history-fixture --no-run --message-format=json)"
-          history_test="$(printf '%s\n' "$history_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-history-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-history-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-history-fixture.sh "$history_test" "${libraries[0]}"
-          split_json="$(cargo +stable test --locked --features desktop --test linux-split-geometry-fixture --no-run --message-format=json)"
-          split_test="$(printf '%s\n' "$split_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-split-geometry-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          normal_tree="$(cargo +stable tree --locked --edges normal)"
-          if grep -Fq 'symul-layout' <<< "$normal_tree"; then exit 1; fi
-          if grep -Fq 'symul-offline-bundle' <<< "$normal_tree"; then exit 1; fi
-          run_native_fixture 'scripts/linux-split-geometry-fixture.sh' -a -s "-screen 0 1280x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-split-geometry-fixture.sh (pointer)' -a -s "-screen 0 1280x768x24 -nolisten tcp" bash scripts/linux-split-geometry-fixture.sh "$split_test" "${libraries[0]}" pointer
-          run_native_fixture 'scripts/linux-split-pointer-revocation-fixture.sh' -a -s "-screen 0 1280x768x24 -nolisten tcp" bash scripts/linux-split-pointer-revocation-fixture.sh "$split_test" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-split-pointer-recovery-fixture.sh' -a -s "-screen 0 1280x768x24 -nolisten tcp" bash scripts/linux-split-pointer-recovery-fixture.sh "$split_test" "${libraries[0]}"
-          offline_json="$(cargo +stable test --locked --features desktop --test linux-offline-save-fixture --no-run --message-format=json)"
-          offline_test="$(printf '%s\n' "$offline_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-offline-save-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-offline-save-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-offline-save-fixture.sh "$offline_test" "${libraries[0]}" "$PWD/target/debug/symul"
-          private_json="$(cargo +stable test --locked --features desktop --test linux-private-context-fixture --no-run --message-format=json)"
-          private_test="$(printf '%s\n' "$private_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-private-context-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-private-context-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-private-context-fixture.sh "$private_test" "${libraries[0]}"
-          context_cancel_json="$(cargo +stable test --locked --features desktop --test linux-context-cancel-fixture --no-run --message-format=json)"
-          context_cancel_test="$(printf '%s\n' "$context_cancel_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-context-cancel-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-context-cancel-fixture.sh' -a -s "-screen 0 1280x800x24 -nolisten tcp" bash scripts/linux-context-cancel-fixture.sh "$context_cancel_test" "${libraries[0]}"
-          lifetime_json="$(cargo +stable test --locked --features desktop --test linux-window-lifetime-fixture --no-run --message-format=json)"
-          lifetime_test="$(printf '%s\n' "$lifetime_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-lifetime-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-window-lifetime-fixture.sh' -a -s "-screen 0 2304x900x24 -nolisten tcp" bash scripts/linux-window-lifetime-fixture.sh "$lifetime_test" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-new-window-product-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-new-window-product-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-picker-new-tab-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-picker-new-tab-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-picker-endpoints-fixture.py' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-picker-endpoints-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-about-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-about-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-toolbar-about-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-toolbar-about-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          page_info_version="$(cargo +stable metadata --no-deps --format-version 1 | python3 -c 'import json,sys; rows=[p["version"] for p in json.load(sys.stdin)["packages"] if p["name"]=="symul"]; assert len(rows)==1; print(rows[0])')"
-          run_native_fixture 'scripts/linux-page-info-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-page-info-fixture.py "$PWD/target/debug/symul" "${libraries[0]}" "$page_info_version"
-          run_native_fixture 'scripts/linux-menu-shortcuts-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-menu-shortcuts-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          fullscreen_json="$(cargo +stable test --locked --features desktop --test linux-window-fullscreen-fixture --no-run --message-format=json)"
-          fullscreen_test="$(printf '%s\n' "$fullscreen_json" | python3 -c 'import json,sys; paths=[o["executable"] for o in map(json.loads,sys.stdin) if o.get("reason")=="compiler-artifact" and o.get("executable") and o.get("target",{}).get("kind")==["test"] and o.get("target",{}).get("name")=="linux-window-fullscreen-fixture"]; assert len(paths)==1, paths; print(paths[0])')"
-          run_native_fixture 'scripts/linux-window-fullscreen-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-window-fullscreen-fixture.sh "$fullscreen_test" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-manual-home-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp" bash scripts/linux-manual-home-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-address-new-tab-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-new-tab-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-new-tab-placement-fixture.py' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-new-tab-placement-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-omnibox-surface-fixture.py' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-omnibox-surface-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-address-live-palette-fixture.py' -a -s "-screen 0 1440x900x24 -nolisten tcp -dpi 96" python3 -IB scripts/linux-address-live-palette-fixture.py "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-session-folder-rename-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-folder-rename-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-reload-keys-smoke.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-reload-keys-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-reload-post-baseline.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-reload-post-baseline.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-menu-page-mute-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-page-mute-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-picker-mute-markers-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-picker-mute-markers-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-picker-same-title-host-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-picker-same-title-host-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-find-case-control-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-case-control-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-alt-d-address-smoke.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-alt-d-address-smoke.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-f6-address-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-f6-address-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-session-link-chooser-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-link-chooser-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-session-link-name-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-session-link-name-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-history-filter-paging-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-filter-paging-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-history-site-groups-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-site-groups-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-history-clear-filter-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-history-clear-filter-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-last-tab-shortcut-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-last-tab-shortcut-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-page-tab-cycle-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-tab-cycle-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-menu-tab-order-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-tab-order-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-menu-recent-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-recent-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-page-close-window-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-close-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-page-new-window-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-page-new-window-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-find-replace-query-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-find-replace-query-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-bookmark-preview-fixture.sh (--paging)' -a -s "-screen 0 1280x800x24 -nolisten tcp -dpi 96" bash scripts/linux-bookmark-preview-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --paging
-          run_native_fixture 'scripts/linux-first-bookmark-save-fixture.sh (--held-confirm)' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-first-bookmark-save-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}" --held-confirm
-          run_native_fixture 'scripts/linux-address-calculator-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-address-calculator-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-focus-timer-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-focus-timer-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-work-tab-set-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-work-tab-set-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-menu-open-page-copy-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-menu-open-page-copy-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
-          run_native_fixture 'scripts/linux-open-tab-suggestions-preference-fixture.sh' -a -s "-screen 0 1024x768x24 -nolisten tcp -dpi 96" bash scripts/linux-open-tab-suggestions-preference-fixture.sh "$PWD/target/debug/symul" "${libraries[0]}"
+          seen = set()
+          with tarfile.open(sys.argv[1], "r:gz") as source:
+              for entry in source:
+                  if entry.name == "." and entry.isdir():
+                      continue
+                  name = entry.name.removeprefix("./")
+                  if name not in expected or name in seen or not entry.isfile():
+                      raise SystemExit("Unexpected Foundation build archive member")
+                  seen.add(name)
+          if seen != expected:
+              raise SystemExit("Missing Foundation build archive member")
+          PY_ARCHIVE
+          tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$payload"
+          [[ "$(< "$payload/commit")" == "$GITHUB_SHA" ]]
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Fetch and verify the pinned Linux CEF archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/foundation-cef.tar.bz2"
+          curl -fLSs --connect-timeout 15 --max-time 120 --retry 2 --proto '=https' --proto-redir '=https' -o "$archive" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$archive" "$CEF_PATH"
+      - name: Run this shard of real browser fixtures under Xvfb
+        env:
+          NATIVE_SHARD: ${{ matrix.shard }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          bash scripts/run-foundation-native-shard.sh "$NATIVE_SHARD" \
+            "$RUNNER_TEMP/foundation-native-build" "$RUNNER_TEMP/native-shard-$NATIVE_SHARD.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-shard-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    # This is the existing branch-protection check name. A failed, skipped,
+    # or canceled producer/shard must never be mistaken for a green check.
+    name: Ubuntu Rust and CEF launch
+    needs: [build, native]
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require the build and every native browser shard to pass
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: |
+          set -euo pipefail
+          printf 'Foundation build: %s; native matrix: %s\n' "$BUILD_RESULT" "$NATIVE_RESULT"
+          [[ "$BUILD_RESULT" == success && "$NATIVE_RESULT" == success ]]
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ${{ needs.build.outputs.artifact_name }}-shard-*
+          path: ${{ runner.temp }}/foundation-receipts
+      - name: Confirm all eight shards completed their complete fixture lists
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          python3 - "$RUNNER_TEMP/foundation-receipts" "$GITHUB_SHA" "$ARCHIVE_SHA256" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root, sha, archive_digest = sys.argv[1:]
+          if not re.fullmatch("[a-f0-9]{40}", sha) or not re.fullmatch("[a-f0-9]{64}", archive_digest):
+              raise SystemExit("Invalid Foundation build identity")
+          expected = dict(enumerate((1, 7, 9, 10, 10, 10, 10, 10), 1))
+          seen = set()
+          for receipt in Path(root).rglob("*.txt"):
+              match = re.fullmatch(r"native-shard-([1-8])\.txt", receipt.name)
+              if not match or receipt.stat().st_size > 128:
+                  raise SystemExit(f"Invalid Foundation shard receipt: {receipt.name}")
+              shard = int(match.group(1))
+              if receipt.read_text() != f"{sha}\n{archive_digest}\n{shard}\n{expected[shard]}\n":
+                  raise SystemExit(f"Foundation shard {shard} completed a different build or fixture list")
+              seen.add(shard)
+          if seen != set(expected):
+              raise SystemExit(f"Missing Foundation shard receipts: {sorted(set(expected) - seen)}")
+          print(f"Verified {sum(expected.values())} completed fixtures across all {len(seen)} shards.")
+          PY

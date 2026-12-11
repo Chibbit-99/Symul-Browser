@@ -12,9 +12,17 @@ here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 scratch=$(mktemp -d "${RUNNER_TEMP:-/tmp}/symul-page-tab-cycle.XXXXXX")
 export TMPDIR="$scratch"
 wm='' server='' browser=''
+enter_phase() {
+  phase=$1
+  printf 'Page-key tab cycling phase: %s\n' "$phase"
+}
+tracked_job_active() {
+  jobs -pr | grep -Fxq -- "$1" || jobs -ps | grep -Fxq -- "$1"
+}
 cleanup() {
   local rc=$? pid
   trap - EXIT
+  printf 'Page-key tab cycling cleanup started after %s (exit %d).\n' "$phase" "$rc" >&2
   if (( rc )); then
     printf 'Page-key tab cycling failed at %s.\n' "$phase" >&2
     for log in requests paint.log browser.log wm.log; do
@@ -23,13 +31,30 @@ cleanup() {
   fi
   for pid in "$browser" "$server" "$wm"; do
     [[ -n "$pid" ]] || continue
-    kill "$pid" 2>/dev/null || true
-    for _ in {1..20}; do
-      if ! jobs -pr | grep -Fxq -- "$pid"; then break; fi
-      sleep 0.1
-    done
-    if jobs -pr | grep -Fxq -- "$pid"; then kill -KILL "$pid" 2>/dev/null || true; fi
-    wait "$pid" 2>/dev/null || true
+    if tracked_job_active "$pid"; then
+      printf 'Page-key tab cycling cleanup: stopping owned job %s.\n' "$pid" >&2
+      kill -TERM "$pid" 2>/dev/null || true
+      # Noninteractive Bash may report a stopped job as running; either way
+      # resume this tracked child so any pending TERM can take effect.
+      kill -CONT "$pid" 2>/dev/null || true
+      for _ in {1..20}; do
+        if ! tracked_job_active "$pid"; then break; fi
+        sleep 0.1
+      done
+      if tracked_job_active "$pid"; then
+        kill -KILL "$pid" 2>/dev/null || true
+        for _ in {1..10}; do
+          if ! tracked_job_active "$pid"; then break; fi
+          sleep 0.1
+        done
+      fi
+    fi
+    if tracked_job_active "$pid"; then
+      printf 'Page-key tab cycling cleanup: owned job %s did not stop; not waiting indefinitely.\n' "$pid" >&2
+      if (( rc == 0 )); then rc=1; fi
+    else
+      wait "$pid" 2>/dev/null || true
+    fi
   done
   rm -rf -- "$scratch"
   exit "$rc"
@@ -46,6 +71,7 @@ wait_for() {
   return 1
 }
 xdo() { timeout -k 1s 3s xdotool "$@"; }
+enter_phase 'start private window manager and loopback server'
 env -u LD_PRELOAD -u LD_LIBRARY_PATH timeout -k 3s 240s python3 \
   "$here/linux-offline-x11-ready.py" start "$scratch/wm" "$(type -P openbox)" >"$scratch/wm.log" 2>&1 &
 wm=$!
@@ -193,9 +219,9 @@ expect_title() {
   return 1
 }
 gone() { ! xdo getwindowgeometry "$1" >/dev/null 2>&1; }
-browser_gone() { ! jobs -pr | grep -Fxq -- "$browser"; }
+browser_gone() { ! tracked_job_active "$browser"; }
 
-phase='create three real ordinary tabs at 320 pixels'
+enter_phase 'create three real ordinary tabs at 320 pixels'
 wait_for 25 find_title 'Cycle A Ready' || fail 'Missing the unique source client.'
 first=$found
 front "$first" && xdo windowsize "$first" 320 620 && wait_for 8 closed "$first" ||
@@ -204,7 +230,7 @@ open_tab "$first" b && wait_for 8 title "$first" 'Cycle B Ready' &&
   open_tab "$first" c && wait_for 8 title "$first" 'Cycle C Ready' ||
   fail 'Could not attach the second and third fixture pages.'
 
-phase='open an unrelated ordinary window'
+enter_phase 'open an unrelated ordinary window'
 wait_for 8 closed "$first" || fail 'Missing the narrow closed deck before the menu.'
 menu_base=$top
 key "$first" alt+f && wait_for 8 edge "$first" "$((menu_base + 102))" &&
@@ -230,13 +256,13 @@ focus_mark() {
     key "$1" "$2" && expect_title "$1" "$3"
 }
 
-phase='establish the current ordinary page and bare-key pass-through'
+enter_phase 'establish the current ordinary page and bare-key pass-through'
 front "$first" && page_focus "$first" C && step "$first" ctrl+1 A &&
   page_focus "$first" A && key "$first" Next &&
   expect_title "$first" 'Cycle A Bare Page Down delivered' ||
   fail 'Bare Page Down did not reach the real focused webpage.'
 
-phase='cycle forward and backward with both wrap boundaries'
+enter_phase 'cycle forward and backward with both wrap boundaries'
 step "$first" ctrl+Next B
 key "$first" u && expect_title "$first" 'Cycle B Arrived by physical key' ||
   fail 'The selected page did not accept the next physical key without a focus click.'
@@ -246,7 +272,7 @@ step "$first" ctrl+Prior C
 step "$first" ctrl+Prior B
 step "$first" ctrl+Prior A
 
-phase='one tab editor keeps its draft and other tab receives no draft'
+enter_phase 'one tab editor keeps its draft and other tab receives no draft'
 page_focus "$first" A && point "$first" 86 "$((top + 40))" &&
   fill "$first" 'only tab A keeps this' && expect_title "$first" 'Cycle A Draft' &&
   key "$first" ctrl+Next && key "$first" k &&
@@ -264,7 +290,7 @@ wait_for 8 closed "$first" && point "$first" 86 "$((top + 40))" &&
   requests_are "$baseline" ||
   fail 'The original document and its draft did not survive being deselected.'
 
-phase='Shift changes order without changing selection or Ctrl+Tab'
+enter_phase 'Shift changes order without changing selection or Ctrl+Tab'
 page_focus "$first" A && key "$first" ctrl+shift+Next &&
   focus_mark "$first" v 'Cycle A Same page after shift move' ||
   fail 'The existing move chord selected another tab or lost its source document.'
@@ -272,7 +298,7 @@ page_focus "$first" A && key "$first" ctrl+shift+Next &&
 step "$first" ctrl+Next C
 step "$first" ctrl+Tab B
 
-phase='one tab is a no-op and the independent window stays isolated'
+enter_phase 'one tab is a no-op and the independent window stays isolated'
 title "$other" 'Cycle Remote Ready' && front "$other" &&
   xdo windowsize "$other" 320 620 && page_focus "$other" Remote &&
   step "$other" ctrl+Next Remote && step "$other" ctrl+Prior Remote &&
@@ -280,7 +306,7 @@ title "$other" 'Cycle Remote Ready' && front "$other" &&
   title "$first" 'Cycle B Empty editor in this tab' && requests_are "$baseline" ||
   fail 'A chord changed the independent window or targeted another client.'
 
-phase='normally close both owned windows'
+enter_phase 'normally close both owned windows'
 front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
   front "$first" && key "$first" alt+F4 && wait_for 12 browser_gone ||
   fail 'The two native windows did not close normally.'
