@@ -75,6 +75,9 @@ const MOVE_SCOPE: i32 = 234;
 const MOVE_SCOPE_MIN_WIDTH: i32 = 456;
 const MOVE_SCOPE_WIDTH: i32 = 128;
 const MOVE_WIDTH: i32 = 27;
+const USE_PAGE_URL: i32 = 19716;
+const USE_PAGE_URL_MIN_WIDTH: i32 = 600;
+const USE_PAGE_URL_WIDTH: i32 = 120;
 const NAME_BYTES: usize = 20;
 // Match the existing exact ASCII root review display bound.
 const ROOT_LINE_BYTES: usize = 24;
@@ -111,6 +114,10 @@ enum Status {
     Restored,
     NoRoom,
     SiteUnavailable,
+    PageUrlStaged,
+    PageUrlKeepDraft,
+    PageUrlUnavailable,
+    PageUrlChanged,
     BulkUnavailable,
     BulkChanged,
     BulkTooLong,
@@ -142,6 +149,10 @@ impl Status {
             Self::Restored => "Link restored",
             Self::NoRoom => "No room for a new tab",
             Self::SiteUnavailable => "Open a loaded site root first",
+            Self::PageUrlStaged => "Review the page URL before adding",
+            Self::PageUrlKeepDraft => "Existing URL draft kept",
+            Self::PageUrlUnavailable => "No plain loaded page URL available",
+            Self::PageUrlChanged => "Page changed. Reopen Session Links",
             Self::BulkUnavailable => "No verified tab roots available",
             Self::BulkChanged => "Tabs changed. Review roots again.",
             Self::BulkTooLong => "A root is too long to review",
@@ -789,6 +800,7 @@ impl PendingOpen {
 
 type OpenLink = dyn Fn(&Window, &str) -> bool;
 type CaptureSite = dyn Fn(&Window) -> Option<String>;
+type CapturePage = dyn Fn(&Window) -> Option<PageUrlReceipt>;
 type CaptureBulk = dyn Fn(&Window) -> Option<Vec<Candidate>>;
 type RestoreFocus = dyn Fn(&Window);
 
@@ -949,6 +961,7 @@ struct Driver {
     capture_bulk: Box<CaptureBulk>,
     open_link: Box<OpenLink>,
     capture_site: Box<CaptureSite>,
+    capture_page: Box<CapturePage>,
     restore_menu_focus: Box<RestoreFocus>,
 }
 
@@ -962,6 +975,8 @@ impl Drop for Driver {
 struct ScopeMoveUi {
     mount: RefCell<Option<ScopeMoveMount>>,
     retired: RefCell<Option<LabelButton>>,
+    page_url: RefCell<Option<PageUrlMount>>,
+    retired_page_url: RefCell<Option<LabelButton>>,
     size: Cell<Option<(i32, i32)>>,
     epoch: Cell<u64>,
     syncing: Cell<bool>,
@@ -973,6 +988,37 @@ struct ScopeMoveMount {
     control: LabelButton,
     page: View,
     browser: i32,
+}
+
+struct PageUrlMount {
+    control: LabelButton,
+    page: View,
+    browser: i32,
+    parent: Option<FolderId>,
+    receipt: Option<PageUrlReceipt>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct PageUrlReceipt {
+    document: u64,
+    address: String,
+}
+
+impl PageUrlReceipt {
+    pub(super) fn new(document: u64, raw: &str) -> Option<Self> {
+        if document == 0 || document == u64::MAX {
+            return None;
+        }
+        eligible_site::plain_page(raw)?;
+        Some(Self {
+            document,
+            address: raw.to_owned(),
+        })
+    }
+
+    fn retained_address(&self, current: Option<&Self>) -> Option<&str> {
+        (Some(self) == current).then_some(self.address.as_str())
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1020,6 +1066,7 @@ impl LinkShelf {
         appearance: ChromeAppearance,
         open_link: impl Fn(&Window, &str) -> bool + 'static,
         capture_site: impl Fn(&Window) -> Option<String> + 'static,
+        capture_page: impl Fn(&Window) -> Option<PageUrlReceipt> + 'static,
         key: WindowKey,
         capture_bulk: impl Fn(&Window) -> Option<Vec<Candidate>> + 'static,
         restore_menu_focus: impl Fn(&Window) + 'static,
@@ -1054,6 +1101,7 @@ impl LinkShelf {
             capture_bulk: Box::new(capture_bulk),
             open_link: Box::new(open_link),
             capture_site: Box::new(capture_site),
+            capture_page: Box::new(capture_page),
             restore_menu_focus: Box::new(restore_menu_focus),
         });
         let mut layout_delegate = ScopeMoveLayout::new(driver.weak_self.clone());
@@ -1336,7 +1384,8 @@ impl LinkShelf {
     pub(super) fn revoke_scope_move(&self, window: &Window) {
         if self.is_open()
             && attached_to(&View::from(&self.panel), window)
-            && self.driver.scope_move.mount.borrow().is_some()
+            && (self.driver.scope_move.mount.borrow().is_some()
+                || self.driver.scope_move.page_url.borrow().is_some())
         {
             retire_scope_move(&self.driver);
             refresh_scope_move(window, &self.driver, None);
@@ -2410,19 +2459,27 @@ fn retire_scope_move(driver: &Driver) {
     if let Some(old) = old {
         state.retired.replace(Some(old.control));
     }
+    if let Some(old) = state.page_url.borrow_mut().take() {
+        state.retired_page_url.replace(Some(old.control));
+    }
 }
 
 fn remove_retired_scope_move(window: &Window, driver: &Driver) {
-    let retired = driver.scope_move.retired.borrow_mut().take();
-    let Some(retired) = retired else { return };
-    retired.set_enabled(0);
-    retired.set_visible(0);
-    if let Some(actions) = window
-        .view_for_id(LINK_ACTIONS)
-        .and_then(|view| view.as_panel())
-        && attached_to(&View::from(&retired), window)
-    {
-        actions.remove_child_view(Some(&mut View::from(&retired)));
+    for (parent, retired) in [
+        (LINK_ACTIONS, driver.scope_move.retired.borrow_mut().take()),
+        (
+            LINK_ACTIONS,
+            driver.scope_move.retired_page_url.borrow_mut().take(),
+        ),
+    ] {
+        let Some(retired) = retired else { continue };
+        retired.set_enabled(0);
+        retired.set_visible(0);
+        if let Some(parent) = window.view_for_id(parent).and_then(|view| view.as_panel())
+            && attached_to(&View::from(&retired), window)
+        {
+            parent.remove_child_view(Some(&mut View::from(&retired)));
+        }
     }
 }
 
@@ -2448,7 +2505,8 @@ fn refresh_scope_move(window: &Window, driver: &Driver, review: Option<ScopeMove
     if visible_panel(window).is_some() && links_mode(driver) {
         set_label(window, STATUS_TEXT, &status);
     }
-    if mounted && window.is_valid() != 0 && window.is_closed() == 0 {
+    let page_url_mounted = review.is_none() && mount_page_url(window, driver, size);
+    if (mounted || page_url_mounted) && window.is_valid() != 0 && window.is_closed() == 0 {
         window.layout();
     }
     state.syncing.set(false);
@@ -2670,6 +2728,158 @@ wrap_task! {
                 refresh_scope_move(&self.window, &driver, Some((*self.plan).clone()));
             }
             self.window.layout();
+        }
+    }
+}
+
+fn mount_page_url(window: &Window, driver: &Driver, size: (i32, i32)) -> bool {
+    let create = || -> Option<()> {
+        let state = &driver.scope_move;
+        let epoch = state.epoch.get();
+        // The 320px stock actions plus both possible additions (128px
+        // Move, 120px Use URL and two 6px gaps) need 580px. At 600px
+        // neither the existing controls nor the URL editor has to shrink.
+        if size.0 < USE_PAGE_URL_MIN_WIDTH
+            || epoch == u64::MAX
+            || state.page_url.try_borrow().ok()?.is_some()
+            || !links_mode(driver)
+            || window.is_closed() != 0
+        {
+            return None;
+        }
+        visible_panel(window)?;
+        let (page, browser) = current_choice_page(window)?;
+        let actions = window.view_for_id(LINK_ACTIONS)?.as_panel()?;
+        let parent = driver.links.try_borrow().ok()?.parent;
+        // Reused frame IDs and URL equality alone cannot bind an old click
+        // after a reload or A→B→A. Capture a host document revision.
+        let receipt = (driver.capture_page)(window);
+        let mut delegate = UsePageUrlButton::new(driver.weak_self.clone());
+        let caption = CefString::from("Use page URL");
+        let control = label_button_create(Some(&mut delegate), Some(&caption))?;
+        let description = CefString::from(
+            "Use page URL. Fill the draft from the current page; Add saves it separately.",
+        );
+        control.set_id(USE_PAGE_URL);
+        control.set_accessible_name(Some(&description));
+        control.set_tooltip_text(Some(&description));
+        control.set_focusable(1);
+        control.set_enabled(1);
+        driver.appearance.apply_tab(&control, false);
+        if state.epoch.get() != epoch || scope_move_size(window) != size || !links_mode(driver) {
+            return None;
+        }
+        state.page_url.replace(Some(PageUrlMount {
+            control: control.clone(),
+            page,
+            browser,
+            parent,
+            receipt,
+        }));
+        actions.add_child_view(Some(&mut View::from(&control)));
+        (state.epoch.get() == epoch).then_some(())
+    };
+    create().is_some()
+}
+
+fn owned_page_url(
+    window: &Window,
+    driver: &Driver,
+    source: &View,
+) -> Option<(u64, Option<PageUrlReceipt>, Textfield)> {
+    let size = scope_move_size(window);
+    let state = &driver.scope_move;
+    if currently_on(ThreadId::UI) == 0
+        || source.id() != USE_PAGE_URL
+        || !links_mode(driver)
+        || !name_source(window, source, LINK_ACTIONS, false)
+        || size.0 < USE_PAGE_URL_MIN_WIDTH
+        || state.size.get() != Some(size)
+        || !contains(
+            &window.client_area_bounds_in_screen(),
+            &source.bounds_in_screen(),
+        )
+    {
+        return None;
+    }
+    let (page, browser) = current_choice_page(window)?;
+    let mounted = state.page_url.try_borrow().ok()?;
+    let mounted = mounted.as_ref()?;
+    if mounted.browser != browser
+        || page.is_same(Some(&mut mounted.page.clone())) == 0
+        || source.is_same(Some(&mut View::from(&mounted.control))) == 0
+        || driver.links.try_borrow().ok()?.parent != mounted.parent
+    {
+        return None;
+    }
+    let input = field(window)?;
+    if !name_source(window, &View::from(&input), LINK_FORM, false) {
+        return None;
+    }
+    Some((state.epoch.get(), mounted.receipt.clone(), input))
+}
+
+fn stage_page_url(window: &Window, driver: &Driver, source: &View) {
+    let Some((epoch, expected, input)) = owned_page_url(window, driver, source) else {
+        return;
+    };
+    let status = if !CefString::from(&input.text()).to_string().is_empty() {
+        Status::PageUrlKeepDraft
+    } else {
+        let current = (driver.capture_page)(window);
+        let Some((live_epoch, live_expected, live_input)) = owned_page_url(window, driver, source)
+        else {
+            return;
+        };
+        if live_epoch != epoch
+            || live_expected != expected
+            || live_input.is_same(Some(&mut View::from(&input))) == 0
+        {
+            return;
+        }
+        if !CefString::from(&live_input.text()).to_string().is_empty() {
+            Status::PageUrlKeepDraft
+        } else if let Some(raw) = expected
+            .as_ref()
+            .and_then(|receipt| receipt.retained_address(current.as_ref()))
+        {
+            // Set only the editable draft. Do not route through Add, Open or
+            // focus an action that could reinterpret the still-held input.
+            live_input.set_text(Some(&CefString::from(raw)));
+            Status::PageUrlStaged
+        } else if expected.is_some() || current.is_some() {
+            // Reopening reprojects an action for the current document. The
+            // old click must not silently acquire fresh gesture authority.
+            Status::PageUrlChanged
+        } else {
+            Status::PageUrlUnavailable
+        }
+    };
+    // Repaint only the same window's transient status, without replacing
+    // the selection, Open registration or native URL editor.
+    if let Ok(mut links) = driver.links.try_borrow_mut() {
+        links.status = status;
+        drop(links);
+        set_label(window, STATUS_TEXT, status.label());
+    }
+}
+
+wrap_button_delegate! {
+    struct UsePageUrlButton {
+        driver: Weak<Driver>,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: USE_PAGE_URL_WIDTH, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(driver), Some(button)) = (self.driver.upgrade(), button) else { return };
+            let Some(window) = button.window() else { return };
+            stage_page_url(&window, &driver, &View::from(&*button));
         }
     }
 }
@@ -3670,6 +3880,19 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn page_url_draft_refuses_reused_address_after_document_revision_changes() {
+        let raw = "http://127.0.0.1:49123/kp";
+        let old = PageUrlReceipt::new(14, raw).unwrap();
+        let reloaded = PageUrlReceipt::new(17, raw).unwrap();
+        assert_eq!(old.retained_address(Some(&old)), Some(raw));
+        assert_eq!(old.retained_address(None), None);
+        assert_eq!(old.retained_address(Some(&reloaded)), None);
+        assert_eq!(reloaded.retained_address(Some(&reloaded)), Some(raw));
+        assert!(PageUrlReceipt::new(0, raw).is_none());
+        assert!(PageUrlReceipt::new(u64::MAX, raw).is_none());
+    }
 
     #[test]
     fn link_url_submit_requires_plain_physical_return() {

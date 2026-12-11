@@ -132,14 +132,14 @@ from threading import Lock
 
 directory = Path(sys.argv[1])
 pages = {"/source": "Source", "/saved": "Saved", "/second": "Second",
-         "/move-target?proof=exact": "Moved Wrong Fragment"}
+         "/move-target?proof=exact": "Moved Wrong Fragment", "/kp": "Page URL"}
 lock = Lock()
 seen = []
 
 
 def record(tag):
     with lock:
-        if len(seen) >= 5:
+        if len(seen) >= 8:
             return
         seen.append(tag)
         staged = directory / "requests.next"
@@ -165,6 +165,9 @@ class Fixture(BaseHTTPRequestHandler):
 <script>
 if (location.pathname === "/move-target" && location.hash === "#chosen") {
   document.title = "Rename fixture Moved Exact";
+}
+if (location.pathname === "/kp" && performance.getEntriesByType("navigation")[0].type === "reload") {
+  document.title = "Rename fixture Page URL Fresh";
 }
 </script>
 """.replace("TITLE", role)
@@ -388,7 +391,9 @@ slot "$first" 44 "$origin" 3 && wait_until 8 edge "$first" "$((origin+146))" &&
 wide_probe() {
   local wid=$1 width=$2 mode=$3
   shift 3
-  is_focused "$wid" && timeout -k 1s 6s python3 - "$script_dir" "$wid" "$width" "$origin" "$mode" "$@" \
+  local base=$origin
+  if [[ "$mode" == page-url-* ]]; then base=${page_url_base:-0}; fi
+  is_focused "$wid" && timeout -k 1s 6s python3 - "$script_dir" "$wid" "$width" "$base" "$mode" "$@" \
     2>"$scratch/move-paint.log" <<'WIDE'
 import ctypes as c
 from pathlib import Path
@@ -399,8 +404,12 @@ import sys
 
 here = Path(sys.argv[1])
 win, width, base = map(int, sys.argv[2:5])
-assert width in (455, 456) and base in (86, 87)
 mode = sys.argv[5]
+page_url = mode.startswith("page-url-")
+if page_url:
+    assert width in (599, 600) and (mode == "page-url-base" or 70 <= base <= 96)
+else:
+    assert width in (455, 456) and base in (86, 87)
 h = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))
 edge = runpy.run_path(str(here / "linux-deck-paint.py"))["viewport_top"]
 frame = h["NativeFrame"]()
@@ -478,12 +487,17 @@ try:
             print(f"action band x={312+start}..{334+start}: dark samples={ink}")
         raise SystemExit(0)
     folder_mode = mode in ("folders", "use-folder", "unfiled")
-    assert actual_edge == base+(118 if folder_mode else 146), (mode, actual_edge)
+    if mode == "page-url-base":
+        assert 70 <= actual_edge <= 96, ("closed source page", actual_edge)
+    else:
+        assert actual_edge == base+(118 if folder_mode else 146), (mode, actual_edge)
     for x in (4, width//2-4, width-12):
         for top in (actual_edge+12, 608):
             assert all(value == green for row in frame.capture(win, width, x, top, 8, 8)
                        for value in row)
-    if mode == "pointer":
+    if mode == "page-url-base":
+        print(actual_edge)
+    elif mode in ("pointer", "page-url-pointer"):
         ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
         pointer = frame.x.XQueryPointer
         pointer.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid), *([c.POINTER(i)]*4), c.POINTER(u)]
@@ -495,6 +509,19 @@ try:
         assert width == 455
         paint = frame.capture(win, width, 325, base+120, 109, 20)
         assert len({v for row in paint for v in row}) == 1, "Move action is still painted at 455px"
+    elif mode == "page-url-cutoff":
+        assert width == 599
+        # The fixture has an exact saved row and both folder scopes: Move
+        # remains in its old slot, while the following action does not paint.
+        for raster in ({}, {"normalized": True}, {"scale": 3}):
+            actual, point = words((318, base+118, 128, 23), **raster)
+            if actual == "movelink" and point is not None:
+                break
+        else:
+            raise SystemExit(f"599px stock Move not witnessed: {actual!r}")
+        paint = frame.capture(win, width, 452, base+120, 120, 20)
+        background = frame.pixel(win, width, 583, base+130)
+        assert all(v == background for row in paint for v in row), "Use URL still painted at 599px"
     else:
         expected = sys.argv[6]
         y = base+6
@@ -510,12 +537,28 @@ try:
             rect = (94, y+3*28, 96, 23)
         elif mode == "unfiled":
             rect = (8, y+3*28, 80, 23)
-        elif mode == "entry":
+        elif mode in ("entry", "page-url-entry"):
             rect = (64, y+3*28, width-128, 23)
+        elif mode == "page-url-action":
+            assert width == 600
+            rect = (452, y+4*28, 120, 23)
+        elif mode == "page-url-reload":
+            assert width == 600
+            # Same 76px legacy Reload slot used by the stock full browser fixture.
+            rect = (172, 7, 76, 32)
+        elif mode == "page-url-add":
+            rect = (width-70, y+28, 62, 23)
+        elif mode == "page-url-draft":
+            rect = (12, y+28, width-92, 23)
+        elif mode == "page-url-status":
+            rect = (8, y+2*28, width-16, 23)
+        elif mode == "page-url-scope":
+            rect = (8, y, 200, 23)
         else:
             raise SystemExit("unknown move witness")
         actual, point = words(rect)
-        if (actual != expected or point is None) and mode in ("heading", "entry", "folders", "use-folder", "unfiled"):
+        if (actual != expected or point is None) and (
+                page_url or mode in ("heading", "entry", "folders", "use-folder", "unfiled")):
             reads = [actual]
             for raster in ({"normalized": True}, {"scale": 3}):
                 actual, point = words(rect, **raster)
@@ -526,7 +569,8 @@ try:
                 raise SystemExit(f"expected complete {mode} {expected!r}, saw {reads!r}")
         if actual != expected or point is None:
             raise SystemExit(f"expected complete {mode} {expected!r}, saw {actual!r}")
-        if mode in ("action", "remove", "unfiled"):
+        if mode in ("action", "remove", "unfiled", "page-url-action",
+                    "page-url-add", "page-url-reload"):
             print(*point)
 finally:
     frame.close()
@@ -696,6 +740,140 @@ wide_click 65 "$((origin+17+4*28))" &&
 baseline+=$'\nmove-target?proof=exact'
 requests_are "$baseline" || fail 'The stock Open route did not make exactly one target GET.'
 
+page_url_target() {
+  local point
+  point=$(wide_probe "$first" 600 "$1" "$2") &&
+    [[ "$point" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r url_x url_y <<<"$point"
+}
+page_url_layout() {
+  xdo windowsize "$first" 600 620 &&
+    page_url_base=$(wide_probe "$first" 600 page-url-base) &&
+    [[ "$page_url_base" =~ ^[0-9]{2}$ ]]
+}
+page_url_resize_from_closed() {
+  wait_until 8 page_url_layout &&
+    xdo windowsize "$first" 320 620 && wait_until 8 edge "$first" "$origin" &&
+    open_links "$first" "$origin"
+}
+
+phase='page URL is absent at 599px and cannot stage the exact query/fragment page at 600px'
+visible_owned "$first" 'Rename fixture Moved Exact' && page_url_resize_from_closed &&
+  xdo windowsize "$first" 599 620 &&
+  wait_until 8 wide_probe "$first" 599 page-url-cutoff &&
+  xdo windowsize "$first" 600 620 &&
+  wait_until 8 page_url_target page-url-action usepageurl &&
+  wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status noplainloadedpageurlavailable &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  visible_owned "$first" 'Rename fixture Moved Exact' && requests_are "$baseline" ||
+  fail 'Query/fragment staging changed the exact draft, selection or request ledger.'
+
+phase='load exactly the new synthetic plain page, then prove the original shelf is still owned'
+press "$first" Escape && xdo windowsize "$first" 320 620 &&
+  wait_until 8 edge "$first" "$origin" &&
+  press "$first" ctrl+l && press "$first" ctrl+a &&
+  fill "$first" "http://127.0.0.1:$port/kp" && press "$first" Return &&
+  wait_until 8 visible_owned "$first" 'Rename fixture Page URL' ||
+  fail 'The exact plain page was not loaded with the native address field.'
+baseline+=$'\nkp'
+requests_are "$baseline" && page_url_resize_from_closed &&
+  xdo windowsize "$first" 600 620 &&
+  wait_until 8 page_url_target page-url-action usepageurl &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 ||
+  fail 'Existing owned selection or the full-width form did not settle on the plain page.'
+
+phase='held page-URL action loses its old view across 599/600; release stages nothing'
+held_x=$url_x held_y=$url_y
+is_focused "$first" && xdo mousemove --window "$first" "$held_x" "$held_y" &&
+  wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 0 &&
+  xdo mousedown 1 && wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 256 &&
+  xdo windowsize "$first" 599 620 &&
+  wait_until 8 wide_probe "$first" 599 page-url-cutoff &&
+  xdo windowsize "$first" 600 620 &&
+  wait_until 8 page_url_target page-url-action usepageurl &&
+  wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 256 &&
+  xdo mouseup 1 && wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 0 &&
+  wait_until 8 wide_probe "$first" 600 page-url-status clearedwhenthiswindowcloses &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'An obsolete held action staged, saved or fetched a page.'
+
+phase='another owned window retires the held action without staging or saving'
+held_x=$url_x held_y=$url_y
+is_focused "$first" && xdo mousemove --window "$first" "$held_x" "$held_y" &&
+  wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 0 &&
+  xdo mousedown 1 && wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 256 &&
+  foreground "$second" && ! is_focused "$first" &&
+  visible_owned "$second" 'Rename fixture Second' &&
+  wait_until 8 edge "$second" "$((independent_origin+146))" &&
+  foreground "$first" && visible_owned "$first" 'Rename fixture Page URL' &&
+  wait_until 8 page_url_target page-url-action usepageurl &&
+  wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 256 &&
+  xdo mouseup 1 && wide_probe "$first" 600 page-url-pointer "$held_x" "$held_y" 0 &&
+  wait_until 8 wide_probe "$first" 600 page-url-status clearedwhenthiswindowcloses &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'A held action leaked across window deactivation.'
+
+phase='an intentional draft is not overwritten even with an eligible owned page'
+wide_click 80 "$((page_url_base+17+28))" && fill "$first" KeepDraft &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft &&
+  wait_until 8 page_url_target page-url-action usepageurl && wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status existingurldraftkept &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft keepdraft &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'The action overwrote an intentional draft or affected saved data.'
+
+phase='same-tab same-URL reload retires the document receipt without changing the draft'
+wide_click 80 "$((page_url_base+17+28))" && press "$first" ctrl+a && press "$first" BackSpace &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 page_url_target page-url-reload reload && wide_click "$url_x" "$url_y" &&
+  wait_until 8 visible_owned "$first" 'Rename fixture Page URL Fresh' ||
+  fail 'The exact owned physical Reload did not produce a fresh document at the same URL.'
+baseline+=$'\nkp'
+wait_until 8 requests_are "$baseline" &&
+  wait_until 8 page_url_target page-url-action usepageurl && wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status pagechangedreopensessionlinks &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  requests_are "$baseline" || fail 'An action for the pre-reload document staged or saved its address.'
+press "$first" Escape && page_url_resize_from_closed &&
+  xdo windowsize "$first" 600 620 &&
+  wait_until 8 page_url_target page-url-action usepageurl &&
+  visible_owned "$first" 'Rename fixture Page URL Fresh' && requests_are "$baseline" ||
+  fail 'Explicitly reopening the shelf did not reproject the current document.'
+
+phase='a fresh action stages the full native URL but neither adds a row nor requests it'
+page_url_text="http127001${port}kp"
+wide_click 80 "$((page_url_base+17+28))" &&
+  press "$first" ctrl+a && press "$first" BackSpace &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  wait_until 8 page_url_target page-url-action usepageurl && wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status reviewthepageurlbeforeadding &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft "$page_url_text" &&
+  wait_until 8 wide_probe "$first" 600 page-url-scope sessionlinks &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry 22transfernote127001 &&
+  visible_owned "$first" 'Rename fixture Page URL Fresh' &&
+  visible_owned "$second" 'Rename fixture Second' && requests_are "$baseline" ||
+  fail 'Staging did not preserve the complete draft, selected link or page/network ownership.'
+
+phase='existing Add saves once, and only existing Open sends the third exact request'
+wait_until 8 page_url_target page-url-add add && wide_click "$url_x" "$url_y" &&
+  wait_until 8 wide_probe "$first" 600 page-url-status linkadded &&
+  wait_until 8 wide_probe "$first" 600 page-url-entry "33$page_url_text" &&
+  wait_until 8 wide_probe "$first" 600 page-url-scope sessionlinks &&
+  wait_until 8 wide_probe "$first" 600 page-url-draft httpsexamplecom &&
+  requests_are "$baseline" &&
+  wide_click 65 "$((page_url_base+17+4*28))" &&
+  wait_until 8 visible_owned "$first" 'Rename fixture Page URL' ||
+  fail 'Explicit Add/Open did not use the exact staged path.'
+baseline+=$'\nkp'
+wait_until 8 requests_are "$baseline" && visible_owned "$second" 'Rename fixture Second' &&
+  foreground "$second" && wait_until 8 edge "$second" "$((independent_origin+146))" ||
+  fail 'The third exact request or the independent window shelf was not preserved.'
+
 phase='normal close both windows'
 missing() { ! exists "$1"; }
 stopped() { ! kill -0 "$browser_pid" 2>/dev/null; }
@@ -704,4 +882,4 @@ foreground "$second" && press "$second" alt+F4 && wait_until 8 missing "$second"
   wait_until 12 stopped && wait "$browser_pid" && missing "$first" &&
   requests_are "$baseline" || fail 'The owned windows did not close normally.'
 browser_pid=''
-echo 'Native folder rename at 320px and Session Link move at 456px preserved exact URLs and owner scope.'
+echo 'Native folder rename at 320px, link move at 456px, and page URL staging at 600px preserved exact ownership and traffic.'
