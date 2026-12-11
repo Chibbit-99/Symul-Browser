@@ -16,7 +16,8 @@ import stat
 import subprocess
 import tarfile
 import tempfile
-from threading import Thread
+from threading import Event, Thread
+import time
 
 SCRIPTS = Path(__file__).resolve().parent
 PACKAGE = "symul-ubuntu-managed"
@@ -24,6 +25,7 @@ LAUNCHER = Path("/usr/bin/symul-managed")
 DESKTOP = Path("/usr/share/applications/org.symul.ManagedBrowser.desktop")
 POLICY = Path("/etc/apparmor.d/symul-ubuntu-managed")
 POLICY_SOURCE = Path("/usr/share/symul-ubuntu-managed/apparmor.policy")
+LIFECYCLE_ACK = Path("/var/cache/symul-managed-native-witness/removal-refused")
 SUPPORTED = {"26.04", "24.04"}
 SYSCTL = Path("/proc/sys/kernel")
 
@@ -107,8 +109,9 @@ def trusted_file(path):
              f"mode={stat.S_IMODE(info.st_mode):04o}")
 
 
-def archive_witness(deb, expected_files):
+def archive_witness(deb, expected_files, cohort):
     wanted = {str(path).lstrip("/"): path for path in expected_files}
+    sealed_path, sealed = str(cohort).lstrip("/"), False
     found = {}
     # Stream only the exact expected regular members; never extract the archive.
     with subprocess.Popen(["dpkg-deb", "--fsys-tarfile", str(deb)], stdout=subprocess.PIPE) as proc:
@@ -116,6 +119,10 @@ def archive_witness(deb, expected_files):
             with tarfile.open(fileobj=proc.stdout, mode="r|") as archive:
                 for member in archive:
                     name = str(PurePosixPath(member.name))
+                    if name == sealed_path:
+                        need(not sealed and member.isdir() and member.uid == member.gid == 0
+                             and member.mode == 0o700, "The staged cohort is not root-sealed.")
+                        sealed = True
                     if name not in wanted:
                         continue
                     need(name not in found and member.isfile() and member.uid == member.gid == 0
@@ -127,7 +134,9 @@ def archive_witness(deb, expected_files):
         finally:
             if proc.poll() is None:
                 proc.kill()
-    need(set(found) == set(wanted), "Managed artifact does not contain all required package files.")
+    need(set(found) == set(wanted) and sealed
+         and stat.S_IMODE(cohort.lstat().st_mode) == 0o755,
+         "Missing sealed archive cohort or configured root-owned cohort is not visible.")
     for name, digest in found.items():
         path = wanted[name]
         trusted_file(path)
@@ -181,7 +190,7 @@ def verify_package(args):
     app = Path("/usr/lib/symul/versions") / args.commit / "symul"
     cef = app.parent / "cef/libcef.so"
     expect_files = (LAUNCHER, DESKTOP, POLICY_SOURCE, app, cef)
-    installed = archive_witness(args.deb, expect_files)
+    installed = archive_witness(args.deb, expect_files, app.parent)
     # The package configure hook manages /etc; do not use dpkg's ownership
     # report for that generated file. Read it and verify its exact bytes.
     trusted_file(POLICY)
@@ -227,6 +236,28 @@ def owned_profile(path):
     return (info.st_dev, info.st_ino)
 
 
+def await_refused_live_removal(commit, pid, start_tick):
+    # Root orchestrates apt separately; this ordinary process only hands off
+    # the owned browser identity, then reads one root-owned bounded receipt.
+    expected = f"{commit} {pid} {start_tick}\n"
+    with (Path.cwd() / "live-removal-request").open("x", encoding="ascii") as stream:
+        stream.write(expected)
+    deadline = time.monotonic() + 150
+    while time.monotonic() < deadline:
+        try:
+            meta = LIFECYCLE_ACK.lstat()
+        except FileNotFoundError:
+            time.sleep(0.2)
+            continue
+        need(stat.S_ISREG(meta.st_mode) and (meta.st_uid, meta.st_gid) == (0, 0)
+             and stat.S_IMODE(meta.st_mode) == 0o644 and meta.st_size == len(expected),
+             "Unexpected admin live-removal receipt.")
+        need(LIFECYCLE_ACK.read_text(encoding="ascii") == expected,
+             "Admin live-removal receipt did not match the owned browser identity.")
+        return
+    need(False, "Timed out waiting for the admin's verified removal refusal.")
+
+
 def browser_sessions(args, app, cef):
     helper = runpy.run_path(str(SCRIPTS / "test-linux-user-install.py"))
     witness_module = runpy.run_path(str(SCRIPTS / "symul_managed_ubuntu_witness.py"))
@@ -237,16 +268,30 @@ def browser_sessions(args, app, cef):
     token = secrets.token_hex(12)
     cookie = f"symul_ubuntu_managed={token}"
     challenge = witness_module["LoopbackWorkerChallenge"](token, cookie)
+    post_token = secrets.token_hex(12)
+    need(post_token != token, "The separate post-refusal fixture token collided.")
+    post_challenge = witness_module["LoopbackWorkerChallenge"](post_token, cookie)
+    post_path = f"/{post_token}/reopen"
+    post_enabled = Event()
     host_env = {name: os.environ[name] for name in
                 ("DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG",
                  "LANGUAGE", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME") if name in os.environ}
 
     class Fixture(BaseHTTPRequestHandler):
+        def worker_request(self, method):
+            if self.path.startswith(f"/worker-proof/{post_token}/"):
+                if not post_enabled.is_set():
+                    self.send_error(404)
+                    return True
+                return post_challenge.handle(self, method)
+            return challenge.handle(self, method)
+
         def do_GET(self):
-            if challenge.handle(self, "GET"):
+            if self.worker_request("GET"):
                 return
             is_initial = self.path == f"/{token}/first"
-            if is_initial or self.path == f"/{token}/reopen":
+            is_post = post_enabled.is_set() and self.path == post_path
+            if is_initial or self.path == f"/{token}/reopen" or is_post:
                 receipts.put((self.path, self.headers.get("Cookie")))
                 self.send_response(200)
                 self.send_header("Cache-Control", "no-store")
@@ -254,10 +299,12 @@ def browser_sessions(args, app, cef):
                 if is_initial:
                     self.send_header("Set-Cookie", f"{cookie}; Max-Age=3600; HttpOnly; Path=/")
                 self.end_headers()
+                page_challenge = post_challenge if is_post else challenge
                 self.wfile.write(b"<title>Managed Symul local proof</title>"
-                                 + challenge.page_script()
+                                 + page_challenge.page_script()
                                  + b"<p>Local managed browser proof</p>")
-            elif self.path in (f"/js/{token}/first", f"/js/{token}/reopen"):
+            elif (self.path in (f"/js/{token}/first", f"/js/{token}/reopen")
+                  or post_enabled.is_set() and self.path == "/js" + post_path):
                 receipts.put((self.path, self.headers.get("Cookie")))
                 self.send_response(204)
                 self.send_header("Cache-Control", "no-store")
@@ -266,7 +313,7 @@ def browser_sessions(args, app, cef):
                 self.send_error(404)
 
         def do_POST(self):
-            if not challenge.handle(self, "POST"):
+            if not self.worker_request("POST"):
                 self.send_error(404)
 
         def log_message(self, *_args):
@@ -320,6 +367,29 @@ def browser_sessions(args, app, cef):
                 protection = witness(pid, app, cef, f"symul-managed-{args.commit}",
                                      lambda index, count: challenge.drive(phase, index, count))
                 need(isinstance(protection, dict) and protection, "No protected process witness.")
+                refused = False
+                if phase == "reopen":
+                    start_tick = protection["browser"]["start_tick"]
+                    await_refused_live_removal(args.commit, pid, start_tick)
+                    need(int(command(["xdotool", "getwindowpid", window], env).strip()) == pid,
+                         "The original owned window was lost during rejected removal.")
+                    post_enabled.set()
+                    path = post_path
+                    command(["xdotool", "windowfocus", "--sync", window, "key", "--clearmodifiers",
+                             "ctrl+l"], env)
+                    command(["xdotool", "type", f"http://127.0.0.1:{server.server_port}{path}"], env)
+                    command(["xdotool", "key", "Return"], env)
+                    need(receipts.get(timeout=25) == (path, cookie)
+                         and receipts.get(timeout=25) == ("/js" + path, cookie),
+                         "Browser did not remain responsive after live removal refusal.")
+                    after = witness(pid, app, cef, f"symul-managed-{args.commit}",
+                                    lambda index, count: post_challenge.drive("reopen", index, count))
+                    post_challenge.complete("reopen")
+                    need(after["browser"]["start_tick"] == start_tick
+                         and after["kernel_policy"] == protection["kernel_policy"]
+                         and owned_profile(profile) == first_profile,
+                         "Browser or confinement changed during rejected removal.")
+                    refused = True
                 children = {child for child, _ in helper["descendants"](pid)}
                 need(bool(children), "No owned CEF child available at normal close.")
                 helper["close_window"](window, env | {"SYMUL_X11_NATIVE_CLOSE": "1"})
@@ -327,7 +397,8 @@ def browser_sessions(args, app, cef):
                                                for child in children | {pid}),
                                    "normal managed browser and CEF child shutdown")
                 facts.append({"launch": phase, "witness": protection, "real_js": True,
-                              "shutdown": True, "actual_desktop_entry": DESKTOP.name})
+                              "shutdown": True, "actual_desktop_entry": DESKTOP.name,
+                              "live_removal_refused_same_browser_responsive": refused})
             for phase in ("first", "reopen"):
                 challenge.complete(phase)
             need(not helper["installed_pids"](app) and receipts.empty(),

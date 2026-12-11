@@ -21,6 +21,7 @@ for file in test-ubuntu-managed-install.py symul_managed_ubuntu_witness.py test-
 done
 vm=$(mktemp -d "${TMPDIR:-/tmp}/symul-ubuntu-managed.XXXXXXXX")
 qemu_pid=
+ordinary_pid=
 receipt_tmp=
 admin=()
 cleanup() {
@@ -36,6 +37,7 @@ cleanup() {
     kill "$qemu_pid" 2>/dev/null || :
     wait "$qemu_pid" 2>/dev/null || :
   fi
+  if [[ -n "$ordinary_pid" ]]; then wait "$ordinary_pid" 2>/dev/null || :; fi
   if [[ -n "$receipt_tmp" ]]; then rm -f -- "$receipt_tmp"; fi
   rm -rf -- "$vm"
 }
@@ -107,7 +109,7 @@ CONFIG
 accel=(-accel tcg -cpu max)
 if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=(-accel kvm -cpu host); fi
 qemu-system-x86_64 "${accel[@]}" -smp 2 -m 4096 -machine pc \
-  -display none -serial "file:$vm/serial.log" -monitor none -no-reboot \
+  -display none -serial "file:$vm/serial.log" -monitor none \
   -drive "if=virtio,format=qcow2,file=$vm/guest.qcow2,discard=unmap" \
   -drive "if=virtio,format=raw,file=$vm/seed.iso,readonly=on" \
   -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" \
@@ -149,7 +151,7 @@ GUEST
 
 # Package bytes are independently checked again at the guest's root-owned APT path.
 "${copy[@]}" "$deb" ubuntu@symul-ubuntu-managed-guest:symul-reviewed-candidate.deb
-"${admin[@]}" bash -s -- "$sha" <<'ADMIN'
+"${admin[@]}" bash -s -- "$sha" "$commit" <<'ADMIN'
 set -euo pipefail
 staging=/var/cache/symul-managed-native-witness
 test ! -e "$staging" && test ! -L "$staging"
@@ -160,12 +162,32 @@ name=$(dpkg-deb -f "$staging/candidate.deb" Package)
 test "$name" = symul-ubuntu-managed
 if dpkg-query -W "$name" >/dev/null 2>&1; then echo "Candidate already installed" >&2; exit 1; fi
 sudo -n apt-get -o DPkg::Lock::Timeout=120 update
+# Observe the real dpkg unpack/configure boundary; the unconfigured cohort
+# must not expose its exact immutable executable to the ordinary account.
+mapfile -t dependencies < <(dpkg-deb -f "$staging/candidate.deb" Depends |
+  tr ',' '\n' | awk '{print $1}')
+(( ${#dependencies[@]} > 0 ))
+for dep in "${dependencies[@]}"; do [[ "$dep" =~ ^[a-z0-9][a-z0-9+.-]+$ ]]; done
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 \
-  -y --no-install-recommends install "$staging/candidate.deb" \
+  -y --no-install-recommends install "${dependencies[@]}" \
   libglib2.0-bin xauth xdotool x11-utils xvfb fonts-liberation
+sudo -n dpkg --unpack "$staging/candidate.deb"
+cohort="/usr/lib/symul/versions/$2"
+test "$(sudo -n stat -c '%u:%g:%a' -- "$cohort")" = '0:0:700'
+if sudo -n -u symul-test test -x "$cohort/symul"; then
+  echo "Unconfigured managed ELF was executable by the ordinary user" >&2; exit 1
+fi
+test ! -e /etc/apparmor.d/symul-ubuntu-managed
+profiles=$(sudo -n cat /sys/kernel/security/apparmor/profiles)
+if grep -Fxq -- "symul-managed-$2 (enforce)" <<< "$profiles"; then
+  echo "Cohort monitoring observed an unexpected profile before configure" >&2; exit 1
+fi
+sudo -n dpkg --configure -- "$name"
+test "$(stat -c '%u:%g:%a' -- "$cohort")" = '0:0:755'
+sudo -n grep -Fxq -- "symul-managed-$2 (enforce)" /sys/kernel/security/apparmor/profiles
 ADMIN
 
-"${user[@]}" bash -s -- "$distro" "$sha" "$commit" <<'GUEST'
+"${user[@]}" bash -s -- "$distro" "$sha" "$commit" <<'GUEST' &
 set -euo pipefail
 umask 077
 cd "$HOME/witness"
@@ -183,6 +205,60 @@ done > retained-profile.sha256
 test -s retained-profile.sha256
 GUEST
 
+ordinary_pid=$!
+
+# Hold the proved reopened browser while a distinct admin APT attempt must
+# refuse for exactly the known live-cohort reason.
+for attempt in {1..180}; do
+  if "${admin[@]}" 'sudo -n test -f /home/symul-test/witness/live-removal-request' \
+      > /dev/null 2>&1; then break; fi
+  kill -0 "$ordinary_pid"
+  (( attempt < 180 )) || fail "The owned browser did not reach the live removal checkpoint."
+  sleep 2
+done
+"${admin[@]}" bash -s -- "$commit" <<'ADMIN'
+set -euo pipefail
+request=$(sudo -n /usr/bin/python3 -BI - "$1" <<'PY'
+import os, pathlib, pwd, re, stat, sys
+commit = sys.argv[1]
+target = pathlib.Path("/home/symul-test/witness/live-removal-request")
+with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
+    info = os.fstat(stream.fileno())
+    uid = pwd.getpwnam("symul-test").pw_uid
+    if not (stat.S_ISREG(info.st_mode) and info.st_uid == uid
+            and stat.S_IMODE(info.st_mode) == 0o600 and 0 < info.st_size <= 100):
+        sys.exit("Ordinary client's live removal request was not an exact owned file.")
+    raw = stream.read(101).decode("ascii")
+match = re.fullmatch(r"([0-9a-f]{40}) ([1-9][0-9]{0,9}) ([1-9][0-9]{0,19})\n", raw)
+if not match or match[1] != commit:
+    sys.exit("Live removal request was not for this cohort.")
+proc = pathlib.Path("/proc") / match[2]
+status_uid = next(line for line in (proc / "status").read_text().splitlines()
+                  if line.startswith("Uid:")).split()[1]
+start = (proc / "stat").read_text().rpartition(") ")[2].split()[19]
+if (int(status_uid) != uid or start != match[3]
+    or os.readlink(proc / "exe") != f"/usr/lib/symul/versions/{commit}/symul"
+    or (proc / "attr/current").read_text().strip() != f"symul-managed-{commit} (enforce)"):
+    sys.exit("The live removal target did not match the protected browser.")
+print(raw.rstrip("\n"))
+PY
+)
+if sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 \
+    -y remove symul-ubuntu-managed > "$HOME/live-remove.log" 2>&1; then
+  echo "APT removed a live managed browser" >&2
+  exit 1
+fi
+grep -Fxq -- 'symul-ubuntu-managed: close all managed Symul Browser windows before removal' "$HOME/live-remove.log"
+dpkg-query -W -f='${db:Status-Status}\n' symul-ubuntu-managed | grep -Fx installed
+test "$(stat -c '%u:%g:%a' -- "/usr/lib/symul/versions/$1")" = '0:0:755'
+sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/profiles
+printf '%s\n' "$request" > "$HOME/removal-refused"
+sudo -n install -o root -g root -m 0644 "$HOME/removal-refused" \
+  /var/cache/symul-managed-native-witness/removal-refused
+ADMIN
+wait "$ordinary_pid"
+ordinary_pid=
+
 # Remove the tested package normally, not by deleting or changing any policy ourselves.
 "${admin[@]}" bash -s -- "$commit" <<'ADMIN'
 set -euo pipefail
@@ -194,10 +270,19 @@ for path in /usr/bin/symul-managed /usr/share/applications/org.symul.ManagedBrow
   /etc/apparmor.d/symul-ubuntu-managed "/usr/lib/symul/versions/$1/symul"; do
   test ! -e "$path" && test ! -L "$path"
 done
-sudo -n cat /sys/kernel/security/apparmor/profiles > "$HOME/apparmor-after-remove.txt"
-if grep -F "symul-managed-$1 " "$HOME/apparmor-after-remove.txt"; then
-  echo "Exact application profile remains loaded after package removal" >&2; exit 1
+# Removing the disk policy must not unconfine processes that raced prerm.
+sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/profiles
+if sudo -n dpkg --unpack /var/cache/symul-managed-native-witness/candidate.deb \
+    > "$HOME/stale-policy-reinstall.log" 2>&1; then
+  echo "Same-label reinstall unexpectedly accepted the retired policy" >&2; exit 1
 fi
+grep -Fxq -- 'symul-ubuntu-managed: a registered policy is still retained; reboot before reinstall.' \
+  "$HOME/stale-policy-reinstall.log"
+for path in /usr/bin/symul-managed /usr/share/applications/org.symul.ManagedBrowser.desktop \
+  /etc/apparmor.d/symul-ubuntu-managed "/usr/lib/symul/versions/$1/symul"; do
+  test ! -e "$path" && test ! -L "$path"
+done
+sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/profiles
 ADMIN
 
 "${user[@]}" bash -s -- "$distro" <<'GUEST'
@@ -214,6 +299,40 @@ if read_policy(sys.argv[1]) != json.loads(pathlib.Path("baseline.json").read_tex
     sys.exit("Stock AppArmor/userns policy changed after managed package removal.")
 PY
 GUEST
+# Reboot only this disposable QEMU guest. The old process context is gone
+# and the usual AppArmor loader must not rediscover the removed disk copy.
+old_boot=$("${admin[@]}" 'cat /proc/sys/kernel/random/boot_id')
+"${admin[@]}" 'sudo -n systemctl reboot' || :
+for attempt in {1..120}; do
+  new_boot=$("${admin[@]}" 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null) || new_boot=
+  if [[ -n "$new_boot" && "$new_boot" != "$old_boot" ]] &&
+      "${admin[@]}" 'systemctl is-active --quiet apparmor'; then break; fi
+  kill -0 "$qemu_pid"
+  (( attempt < 120 )) || fail "Rebooted fixture did not restore the unchanged AppArmor service."
+  sleep 2
+done
+"${admin[@]}" bash -s -- "$commit" <<'ADMIN'
+set -euo pipefail
+test ! -e /etc/apparmor.d/symul-ubuntu-managed && test ! -L /etc/apparmor.d/symul-ubuntu-managed
+profiles=$(sudo -n cat /sys/kernel/security/apparmor/profiles)
+if grep -Eq "^symul-managed-$1 \([a-z]+\)$" <<< "$profiles"; then
+  echo "The retired managed profile reappeared after reboot" >&2; exit 1
+fi
+ADMIN
+"${user[@]}" bash -s -- "$distro" <<'GUEST'
+set -euo pipefail
+cd "$HOME/witness"
+test "$(stat -c '%u:%a:%i:%d' "$HOME/.local/share/symul-ubuntu-managed/profile")" = "$(cat retained-profile.stat)"
+sha256sum --strict --check retained-profile.sha256
+python3 -BI - "$1" <<'PY'
+import json, pathlib, runpy, sys
+stock = runpy.run_path("test-ubuntu-managed-install.py")["read_policy"]
+before = json.loads(pathlib.Path("baseline.json").read_text())
+after = stock(sys.argv[1])
+if before.pop("boot_digest") == after.pop("boot_digest") or before != after:
+    sys.exit("Managed uninstall/reboot did not preserve the original stock restrictions.")
+PY
+GUEST
 "${copy[@]}" symul-test@symul-ubuntu-managed-guest:witness/native-acceptance.json "$vm/native-acceptance.json"
 receipt_tmp=$(mktemp "$out/.acceptance.XXXXXXXX.json")
 if ! python3 - "$vm/native-acceptance.json" "$candidate" "$distro" "$sha" "$commit" "$image_sha" "$image_url" "$cloud_signer" "${accel[1]}" > "$receipt_tmp" <<'PY'
@@ -226,6 +345,8 @@ if not (receipt.get("schema") == "symul-ubuntu-managed/1"
         and receipt.get("candidate_receipt_sha256") == hashlib.sha256(candidate_bytes).hexdigest()
         and json.loads(candidate_bytes).get("ubuntu") == distro
         and receipt.get("shared_ordinary_profile") is True and receipt.get("cookie_reopen") is True
+        and [launch.get("live_removal_refused_same_browser_responsive")
+             for launch in receipt.get("launches", [])] == [False, True]
         and all(launch.get("witness") and launch.get("actual_desktop_entry") ==
                 "org.symul.ManagedBrowser.desktop" for launch in receipt.get("launches", []))
         and [(launch.get("launch"), launch.get("real_js"), launch.get("shutdown"))
@@ -235,6 +356,13 @@ receipt["clean_ubuntu_server_vm"] = {"image": image_url, "image_sha256": image_s
                                      "image_signer": cloud_signer, "accelerator": accel,
                                      "distro": distro}
 receipt["package_removed_profile_preserved"] = True
+receipt["package_lifecycle"] = {
+    "unpacked_cohort_root_only": True,
+    "live_removal_refused_same_browser_responsive": True,
+    "same_boot_policy_retained": True,
+    "same_boot_reinstall_refused": True,
+    "reboot_managed_policy_absent_stock_policy_preserved": True,
+}
 receipt["graphical_install_authentication_tested"] = False
 print(json.dumps(receipt, indent=2, sort_keys=True))
 PY

@@ -78,13 +78,21 @@ class PureContract(unittest.TestCase):
             self.assertNotIn(b"setuid", hook)
             subprocess.run(["/bin/sh", "-n"], input=hook, check=True)
         self.assertIn(b'VERSION_ID="26.04"', hooks[0])
-        self.assertIn(b'apparmor_parser --replace --skip-cache "$conf"', hooks[1])
-        self.assertIn(b"if registered && ! marked;", hooks[1])
-        self.assertLess(hooks[1].index(b"if registered && ! marked;"),
-                        hooks[1].index(b'apparmor_parser --replace'))
-        self.assertIn(b'apparmor_parser --remove "$src"', hooks[2])
+        self.assertIn(b"reboot before reinstall", hooks[0])
+        self.assertIn(b'apparmor_parser --add --skip-cache "$conf"', hooks[1])
+        self.assertIn(b"unconfigured cohort is not sealed", hooks[1])
+        self.assertLess(hooks[1].index(b"apparmor_parser --add"),
+                        hooks[1].rindex(b"open_cohort"))
         self.assertIn(b'upgrade|failed-upgrade|deconfigure)', hooks[2])
-        self.assertIn(b'appArmor'.lower(), hooks[1].lower())
+        self.assertIn(b'close all managed Symul Browser windows', hooks[2])
+        self.assertLess(hooks[2].index(b"\ndie_if_managed_active\n"),
+                        hooks[2].index(b"chmod 0700 --"))
+        self.assertIn(b"retained for safety until reboot", hooks[3])
+        self.assertIn(b'managed executable remains on disk', hooks[3])
+        for hook in hooks:
+            self.assertNotIn(b"apparmor_parser --remove", hook)
+            self.assertNotIn(b"apparmor_parser --replace", hook)
+            self.assertNotIn(b"kill ", hook)
 
     def test_distinct_desktop_without_default_browser_or_flags(self):
         desktop = PACKAGE["DESKTOP"]
@@ -194,7 +202,11 @@ class PackageEnvelope(unittest.TestCase):
         with tarfile.open(fileobj=io.BytesIO(self.dpkg("--fsys-tarfile", self.deb))) as archive:
             paths = {}
             for info in archive:
-                self.assertIn((info.uid, info.gid, info.mode), ((0, 0, 0o644), (0, 0, 0o755)))
+                if info.name.removeprefix("./").rstrip("/") == BINARY[1:].rsplit("/", 1)[0]:
+                    self.assertTrue(info.isdir())
+                    self.assertEqual((info.uid, info.gid, info.mode), (0, 0, 0o700))
+                else:
+                    self.assertIn((info.uid, info.gid, info.mode), ((0, 0, 0o644), (0, 0, 0o755)))
                 self.assertTrue(info.isdir() or info.isreg())
                 if info.isreg():
                     paths[info.name.removeprefix("./")] = archive.extractfile(info).read()
@@ -207,8 +219,38 @@ class PackageEnvelope(unittest.TestCase):
                              for p in paths))
         with tarfile.open(fileobj=io.BytesIO(self.dpkg("--ctrl-tarfile", self.deb))) as control:
             self.assertEqual({p.name.removeprefix("./") for p in control if p.isreg()},
-                             {"control", "preinst", "postinst", "prerm"})
+                             {"control", "preinst", "postinst", "prerm", "postrm"})
         self.assertNotEqual(self.build().returncode, 0)
+
+    def test_refuses_exact_executable_and_scoped_label_in_synthetic_proc(self):
+        generated = PACKAGE["activation_hooks"](LABEL, "a"*64, "26.04")[2].decode()
+        proc = self.root / "proc"
+        (proc / "self").mkdir(parents=True)
+        (proc / "self/status").write_text("synthetic status")
+        task = proc / "301"
+        (task / "attr/apparmor").mkdir(parents=True)
+        attr = task / "attr/apparmor/current"
+        probe = task / "exe"
+        # This private executable fixture changes only what the hook can see.
+        # No synthetic path is a production flag or usable by a packaged hook.
+        generated = (generated.replace("/proc/", f"{proc}/")
+                     .replace("/var/lib/symul-ubuntu-managed", f"{self.root}/absent-state")
+                     .replace("/etc/apparmor.d/symul-ubuntu-managed", f"{self.root}/absent-policy")
+                     .replace(f"cohort={BINARY.rsplit('/', 1)[0]}", f"cohort={self.root}/absent-cohort"))
+        def removal():
+            return subprocess.run(["/bin/sh", "-s", "remove"], input=generated, text=True,
+                                  capture_output=True, timeout=10)
+        probe.symlink_to(BINARY)
+        fail = removal()
+        self.assertEqual(fail.returncode, 1)
+        self.assertIn("close all managed Symul Browser windows before removal", fail.stderr)
+        probe.unlink()
+        attr.write_text(f"{LABEL}//renderer (enforce)")
+        fail = removal()
+        self.assertEqual(fail.returncode, 1)
+        self.assertIn("close all managed Symul Browser windows before removal", fail.stderr)
+        attr.write_text(f"{LABEL}-unrelated (enforce)")
+        self.assertEqual(removal().returncode, 0)
 
     def test_exact_shared_test_archive_builds_without_renaming_or_repacking_the_input(self):
         self.open_archive("0.1.0-test")

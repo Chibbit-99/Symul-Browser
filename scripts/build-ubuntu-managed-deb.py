@@ -149,8 +149,13 @@ def final_copy(source, output, mode):
 
 
 def activation_hooks(label, digest, ubuntu):
-    # No debconf answer, service restart, global reload, user action, networking
-    # or fallback. The /etc copy is write-once and tracked outside the payload.
+    # Never unload or replace registered AppArmor policy: doing so can change
+    # confinement of a still-running browser. Disk policy and in-kernel
+    # attachment deliberately retire on different boundaries.
+    commit = label.removeprefix("symul-managed-")
+    need(COMMIT.fullmatch(commit) and label == f"symul-managed-{commit}",
+         "Invalid managed AppArmor label.")
+    browser = f"/usr/lib/symul/versions/{commit}/symul"
     preflight = f"""#!/bin/sh
 set -eu
 [ "$1" = install ] || exit 0
@@ -158,6 +163,20 @@ if ! grep -xq '^ID=ubuntu$' /etc/os-release ||
     ! grep -xq '^VERSION_ID="{ubuntu}"$' /etc/os-release ||
     [ "$(/usr/bin/dpkg --print-architecture)" != amd64 ]; then
     echo "{PACKAGE}: this candidate requires Ubuntu {ubuntu} x86-64." >&2
+    exit 1
+fi
+cohort={browser.rsplit("/", 1)[0]}
+if [ -e "$cohort" ] || [ -L "$cohort" ]; then
+    echo "{PACKAGE}: refusing a pre-existing managed cohort directory." >&2
+    exit 1
+fi
+profiles=/sys/kernel/security/apparmor/profiles
+[ -r "$profiles" ] || {{
+    echo "{PACKAGE}: AppArmor is not available; nothing was installed." >&2
+    exit 1
+}}
+if grep -Eq '^{label} \\([a-z]+\\)$' "$profiles"; then
+    echo "{PACKAGE}: a registered policy is still retained; reboot before reinstall." >&2
     exit 1
 fi
 """
@@ -171,6 +190,9 @@ marker="$state/policy.sha256"
 src=/{DEDICATED}/apparmor.policy
 digest={digest}
 label={label}
+browser={browser}
+cohort={browser.rsplit("/", 1)[0]}
+entry=/usr/bin/{ENTRY}
 profiles=/sys/kernel/security/apparmor/profiles
 die() {{ echo "{PACKAGE}: $*" >&2; exit 1; }}
 hash_ok() {{ [ -f "$1" ] && [ ! -L "$1" ] &&
@@ -183,13 +205,27 @@ marked() {{ [ -d "$state" ] && [ ! -L "$state" ] &&
     [ "$(cat -- "$marker")" = "$digest" ]; }}
 loaded() {{ grep -Fq -x -- "$label (enforce)" "$profiles"; }}
 registered() {{ grep -Eq "^$label \\([a-z]+\\)$" "$profiles"; }}
+cohort_mode() {{ [ -d "$cohort" ] && [ ! -L "$cohort" ] &&
+    stat -c '%u:%g:%a' -- "$cohort"; }}
+open_cohort() {{
+    mode=$(cohort_mode) || die "managed cohort directory is unavailable"
+    case "$mode" in
+        0:0:700) chmod 0755 -- "$cohort";;
+        0:0:755) ;;
+        *) die "unexpected managed cohort ownership or mode";;
+    esac
+}}
 """
     post = fixed + r'''[ "$1" = configure ] || exit 0
 hash_ok "$src" || die "packaged AppArmor policy digest changed"
 [ -r "$profiles" ] || die "AppArmor is not available; policy was not changed"
-if registered && ! marked; then
-    die "refusing to replace a pre-existing registered profile"
+if registered; then
+    marked && hash_ok "$conf" && loaded ||
+        die "a registered policy is still retained; reboot before reinstall"
+    open_cohort
+    exit 0
 fi
+[ "$(cohort_mode)" = '0:0:700' ] || die "unconfigured cohort is not sealed"
 if [ ! -e "$state" ] && [ ! -L "$state" ]; then
     mkdir -m 0700 -- "$state"
 fi
@@ -215,18 +251,15 @@ else
     rm -- "$tmp"
     trap - EXIT HUP INT TERM
 fi
-# Parse and load only our fixed reviewed policy. Fail if it isn't enforced.
+# Add only: the kernel must refuse an unexpectedly concurrent same-label load.
 hash_ok "$conf" || die "generated AppArmor policy digest changed"
-if ! /usr/sbin/apparmor_parser --replace --skip-cache "$conf" || ! loaded; then
-    if registered; then
-        /usr/sbin/apparmor_parser --remove "$src" ||
-            die "could not remove the unsuccessfully configured policy"
-    fi
+if ! /usr/sbin/apparmor_parser --add --skip-cache "$conf" || ! loaded; then
     if marked && hash_ok "$conf"; then
         rm -- "$conf"
     fi
-    die "the managed profile could not be loaded in enforce mode"
+    die "the managed profile could not be loaded in enforce mode; reboot if still registered"
 fi
+open_cohort
 '''
     pre = fixed + r'''case "$1" in
     upgrade|failed-upgrade|deconfigure)
@@ -234,28 +267,67 @@ fi
     remove) ;;
     *) exit 0;;
 esac
-if [ -e "$conf" ] || [ -L "$conf" ]; then
-    marked && hash_ok "$conf" || die "not removing a pre-existing or edited policy"
-fi
-if [ -r "$profiles" ] && registered; then
-    marked && hash_ok "$src" || die "not unloading a policy without its verified receipt"
-    /usr/sbin/apparmor_parser --remove "$src"
-    if registered; then
-        die "managed profile is still loaded"
+die_if_managed_active() {
+    [ -r /proc/self/status ] || die "cannot inspect managed browser processes"
+    for task in /proc/[0-9]*; do
+        exe=$(readlink -- "$task/exe" 2>/dev/null) || exe=
+        case "$exe" in
+            "$browser"|"$browser (deleted)"|"$entry"|"$entry (deleted)")
+                die "close all managed Symul Browser windows before removal";;
+        esac
+        mode=$(cat "$task/attr/apparmor/current" 2>/dev/null) ||
+            mode=$(cat "$task/attr/current" 2>/dev/null) || mode=
+        case "$mode" in
+            "$label ("*|"$label//"*)
+                die "close all managed Symul Browser windows before removal";;
+        esac
+    done
+}
+# Existing windows are normally refused before even sealing the cohort.
+die_if_managed_active
+restore=0
+restore_on_failure() {
+    if [ "$restore" -eq 1 ] && [ -r "$profiles" ] && loaded; then
+        open_cohort
     fi
-elif [ ! -r "$profiles" ] && [ -r /sys/module/apparmor/parameters/enabled ] &&
-        [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ]; then
-    die "cannot verify unloading the managed profile"
+}
+trap restore_on_failure EXIT
+trap 'exit 1' HUP INT TERM
+if [ -e "$cohort" ] || [ -L "$cohort" ]; then
+    mode=$(cohort_mode) || die "managed cohort directory is not trusted"
+    case "$mode" in
+        0:0:755) restore=1; chmod 0700 -- "$cohort";;
+        0:0:700) ;;
+        *) die "unexpected managed cohort ownership or mode";;
+    esac
 fi
+# Catch an already observed instance from the first scan/permission window.
+# This is not a proof against an independently held executable file descriptor.
+die_if_managed_active
+if marked && { [ -e "$conf" ] || [ -L "$conf" ]; }; then
+    hash_ok "$conf" || die "not removing an edited managed policy"
+fi
+restore=0
+'''
+    after = fixed + r'''case "$1" in
+    remove|purge) ;;
+    *) exit 0;;
+esac
+[ ! -e "$browser" ] && [ ! -L "$browser" ] &&
+    [ ! -e "$entry" ] && [ ! -L "$entry" ] || die "managed executable remains on disk"
 if marked; then
-    if [ -e "$conf" ]; then
+    if [ -e "$conf" ] || [ -L "$conf" ]; then
+        hash_ok "$conf" || die "not removing an edited managed policy"
         rm -- "$conf"
     fi
     rm -- "$marker"
     rmdir -- "$state" 2>/dev/null || :
 fi
+if [ -r "$profiles" ] && registered; then
+    echo "symul-ubuntu-managed: the in-kernel policy is retained for safety until reboot; reboot before reinstall."
+fi
 '''
-    return preflight.encode(), post.encode(), pre.encode()
+    return preflight.encode(), post.encode(), pre.encode(), after.encode()
 
 
 def managed_version(version, ubuntu):
@@ -311,13 +383,17 @@ Depends: {depends}
 Description: Symul Browser (Ubuntu managed candidate)
  Ubuntu x86-64 browser with a package-owned CEF cohort and exact AppArmor attachment.
 """.encode())
-    preinst, postinst, prerm = activation_hooks(label, args.apparmor_sha256, args.ubuntu)
+    preinst, postinst, prerm, postrm = activation_hooks(label, args.apparmor_sha256, args.ubuntu)
     put(stage, "DEBIAN/preinst", preinst, 0o755)
     put(stage, "DEBIAN/postinst", postinst, 0o755)
     put(stage, "DEBIAN/prerm", prerm, 0o755)
+    put(stage, "DEBIAN/postrm", postrm, 0o755)
     for path in [stage, *stage.rglob("*")]:
         if path.is_dir():
             path.chmod(0o755)
+    # dpkg leaves this package-owned ancestor sealed until postinst observes
+    # the exact enforcing policy. No ordinary direct exec by staged pathname.
+    (stage / base).chmod(0o700)
     out = work / "package.deb"
     subprocess.run(
         ["/usr/bin/dpkg-deb", "--root-owner-group", "-Zgzip", "-z6", "--uniform-compression",
