@@ -33,7 +33,7 @@ struct Draft {
     field: Textfield,
     status: LabelButton,
     actions: Panel,
-    buttons: [LabelButton; 3],
+    buttons: [LabelButton; 4],
     id: Rc<()>,
     receipt: (ToolbarReceipt, u64),
     revision: Cell<u64>,
@@ -45,6 +45,7 @@ enum Action {
     Apply,
     Start,
     Cancel,
+    RestoreSaved,
 }
 
 impl Action {
@@ -53,6 +54,7 @@ impl Action {
             Self::Apply => 0,
             Self::Start => 1,
             Self::Cancel => 2,
+            Self::RestoreSaved => 3,
         }
     }
 }
@@ -319,6 +321,9 @@ impl Driver {
             action(Action::Apply, "Apply Home")?,
             action(Action::Start, "Use Start")?,
             action(Action::Cancel, "Cancel")?,
+            // Appending preserves the existing Apply, Use Start and Cancel
+            // focus positions. Including gaps and insets the row uses 458 DIP.
+            action(Action::RestoreSaved, "Restore saved")?,
         ];
         panel.add_child_view(Some(&mut View::from(&actions)));
         Some(Rc::new(Draft {
@@ -388,6 +393,45 @@ impl Driver {
             return;
         };
         if draft.revision.get() != revision || !draft.pending.replace(false) {
+            return;
+        }
+        if matches!(action, Action::RestoreSaved) {
+            let Some(saved) = self.saved_address(window, draft.receipt) else {
+                return;
+            };
+            let Some(next) = revision.checked_add(1) else {
+                return;
+            };
+            if draft.revision.get() != revision
+                || draft.pending.get()
+                || self
+                    .action_draft(window, source, id, action)
+                    .is_none_or(|current| !Rc::ptr_eq(&current, &draft))
+            {
+                return;
+            }
+
+            // Restore only this still-owned editor. Invalidate every earlier
+            // candidate; a held activation returns to the existing editor
+            // which consumes Enter rather than applying or starting Home.
+            draft.revision.set(next);
+            let text = CefString::from(saved.as_ref().map_or("", url::Url::as_str));
+            draft.field.set_text(Some(&text));
+            if self
+                .current_draft(window)
+                .is_none_or(|current| !Rc::ptr_eq(&current, &draft))
+            {
+                return;
+            }
+            draft.field.clear_edit_history();
+            let caption = CefString::from(if saved.is_some() {
+                "Restored saved Home · This window only"
+            } else {
+                "Restored offline Start · This window only"
+            });
+            draft.status.set_text(Some(&caption));
+            draft.status.set_accessible_name(Some(&caption));
+            draft.field.request_focus();
             return;
         }
         if matches!(action, Action::Apply) && candidate.is_none() {
@@ -516,7 +560,12 @@ wrap_button_delegate! {
 
     impl ViewDelegate {
         fn preferred_size(&self, _view: Option<&mut View>) -> Size {
-            Size { width: 104, height: 26 }
+            let width = if matches!(self.action, Action::RestoreSaved) {
+                112
+            } else {
+                104
+            };
+            Size { width, height: 26 }
         }
     }
 
