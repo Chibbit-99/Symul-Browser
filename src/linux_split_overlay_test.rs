@@ -601,7 +601,7 @@ mod fixture {
         }
     }
 
-    wrap_label_button_delegate! {
+    wrap_button_delegate! {
         struct RootWitness { state: Weak<State> }
         impl ViewDelegate {}
         impl ButtonDelegate {
@@ -628,7 +628,6 @@ mod fixture {
                 eprintln!("Overlay chrome: actual root button received the formerly covered click.");
             }
         }
-        impl LabelButtonDelegate {}
     }
 
     fn root_chrome(state: &Rc<State>, top: &Panel) -> Option<RootChrome> {
