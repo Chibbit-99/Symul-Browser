@@ -363,6 +363,7 @@ impl Tabs {
         let rail = Rail::build(Rc::downgrade(self))?;
         let owner = Rc::downgrade(self);
         let capture = Rc::downgrade(self);
+        let capture_page = Rc::downgrade(self);
         let capture_bulk = Rc::downgrade(self);
         let restore = Rc::downgrade(self);
         let window_key = WindowKey::new();
@@ -375,6 +376,7 @@ impl Tabs {
                     .is_some_and(|tabs| tabs.can_open_tab() && tabs.open(window, address).is_some())
             },
             move |window| capture.upgrade()?.capture_session_site(window),
+            move |window| capture_page.upgrade()?.capture_session_page(window),
             window_key,
             move |window| {
                 capture_bulk
@@ -3922,6 +3924,50 @@ impl Tabs {
             owned
         };
         reopen_address(&owned)
+    }
+
+    fn capture_session_page(&self, window: &Window) -> Option<link_shelf::PageUrlReceipt> {
+        let owner = self.window_owner.get()?;
+        if self.destroyed.get()
+            || window.is_closed() != 0
+            || !owner.is_normal()
+            || !owner.owns(window)
+        {
+            return None;
+        }
+        let active = self.model.try_borrow().ok()?.view(u32::MAX).active?;
+        if self.tab_closes.try_borrow().ok()?.contains_key(&active) {
+            return None;
+        }
+        let (view, ticket, receipt) = {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == active)?;
+            (live.view.clone(), live.ticket?, live.site_receipt.clone())
+        };
+        let mut actual = window.view_for_id(navigation::ACTIVE_VIEW_ID)?;
+        if view.is_drawn() == 0
+            || view.is_same(Some(&mut actual)) == 0
+            || !view
+                .window()
+                .is_some_and(|actual| actual.is_same(Some(&mut View::from(window))) != 0)
+        {
+            return None;
+        }
+        let browser = view.browser()?;
+        if !owner.has_browser(ticket, browser.identifier()) {
+            return None;
+        }
+        receipt.with_plain_page_address(&browser, |document, raw| {
+            let views = self.views.try_borrow().ok()?;
+            let live = views.iter().find(|live| live.id == active)?;
+            if live.ticket != Some(ticket)
+                || !live.site_receipt.same_bookmark_stamp(&receipt)
+                || self.model.try_borrow().ok()?.view(u32::MAX).active != Some(active)
+            {
+                return None;
+            }
+            link_shelf::PageUrlReceipt::new(document, raw)
+        })
     }
 
     pub(super) fn attachment_handler(self: &Rc<Self>, id: TabId) -> DownloadHandler {
