@@ -41,10 +41,15 @@ profile symul-managed-@COMMIT@ /usr/lib/symul/versions/@COMMIT@/symul flags=(enf
   /dev/{null,zero,random,urandom} rw,
   /dev/shm/ rw,
   owner /dev/shm/{.org.chromium.Chromium.*,org.chromium.Chromium.*,sem.*} rwk,
+  # Chromium opens the procfs directory before sealing its namespace sandbox.
+  # Keep this directory-only; it does not grant access to its contents.
+  /proc/ r,
   /proc/{cpuinfo,meminfo,stat,sys/kernel/random/boot_id,sys/kernel/pid_max} r,
   owner /proc/[0-9]*/{auxv,cgroup,cmdline,environ,limits,maps,mountinfo,oom_score,stat,statm,status} r,
   owner /proc/[0-9]*/{oom_score_adj,clear_refs} rw,
   owner /proc/[0-9]*/{gid_map,setgroups,uid_map} rw,
+  # The same-user descriptor audit opens fd itself, not just descendants.
+  owner /proc/[0-9]*/fd/ r,
   owner /proc/[0-9]*/{fd,fdinfo,ns,task}/** r,
   /sys/devices/system/cpu/** r,
 
