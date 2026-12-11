@@ -61,6 +61,13 @@ remain release gates. See [Windows first-boot acceptance](windows-first-boot-acc
 
 [Installer candidate CI](../.github/workflows/installer-candidate.yml) publishes
 only test artifacts and performs a checksum-and-notice staging dry run.
+Pushes to `main` and relevant pull requests test the Ubuntu 22.04 install as an
+ordinary user, plus the Windows compile-only candidate. To retest stock Ubuntu
+24.04 or 26.04, manually run **Installer candidates** with
+**probe_unsupported_ubuntu** enabled. Both are currently unsupported for this
+no-admin installer: the install can finish, but Chromium fails before opening
+because it cannot start its sandbox under default AppArmor settings. Probe
+failures stay visible. The separate multi-platform publication gates are unchanged.
 [Manual publication](../.github/workflows/installer-publish.yml) requires a
 protected `symul-release` environment with independent reviewers, the
 owner-approved key and fingerprint in repository settings, a successful
@@ -78,4 +85,4 @@ for the exact producer handoff.
 
 The [Debian 13 production candidate runbook](debian-13-production-candidate.md)
 covers the separate Debian-only builder, exact installed test, and
-owner-only draft staging.
+owner-only **Publish Release** workflow.
