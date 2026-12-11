@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Use real native chrome and a loopback attachment; no test-only product hooks."""
 
+import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -13,6 +14,7 @@ import threading
 
 HERE = Path(__file__).resolve().parent
 SUPPORT = runpy.run_path(str(HERE / "linux-omnibox-surface-fixture.py"))
+VIEWPORT_TOP = runpy.run_path(str(HERE / "linux-deck-paint.py"))["viewport_top"]
 WIDTH, HEIGHT = 900, 620
 EMPTY = "no recorded downloads"
 CANCELED = "1 attachment not saved"
@@ -142,6 +144,66 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
     def check_panel(xid, title, text):
         return settled(xid, title) and text in native_words(frame, xid)
 
+    def exact_reset(xid, title, observation=None):
+        def no_reset(reason):
+            if observation is not None:
+                observation["reset_caption"] = reason
+            return None
+
+        if not settled(xid, title):
+            return no_reset("exact owner/title/geometry did not settle")
+        words = native_words(frame, xid)
+        if CANCELED not in words:
+            return no_reset(f"count not recognized in panel paint {words[:160]!r}")
+        # Native three 24px rows plus two 2px gaps. Both owned page
+        # stripes give the same deck edge; the Reset slot is left of Done.
+        green = 0x17AC79
+        edge = VIEWPORT_TOP(frame.capture(xid, WIDTH, 256, 0, 8, 260),
+                            frame.capture(xid, WIDTH, WIDTH-12, 0, 8, 260), green)
+        if edge is None or not 149 <= edge <= 195:
+            return no_reset(f"owned deck edge {edge}, expected 149..195")
+        y = edge-76
+        x, w, h = WIDTH-12-62-6-112, 112, 24
+        rows = frame.capture(xid, WIDTH, x, y, w, h)
+        ink = [(u, v) for v, row in enumerate(rows) for u, p in enumerate(row)
+               if max(p >> 16, (p >> 8)&255, p&255) < 160]
+        if len(ink) < 12:
+            return no_reset(f"complete caption crop at {(x, y, w, h)} has {len(ink)} ink pixels")
+        left, first = min(u for u, _ in ink), min(v for _, v in ink)
+        right, last = max(u for u, _ in ink), max(v for _, v in ink)
+        if not (1 < left < right < w-2 and 0 < first < last < h-1):
+            return no_reset(f"caption ink {(left, first, right, last)} escapes {(x, y, w, h)}")
+        scale, pad = 4, 16
+        width = (right-left+1)*scale+2*pad
+        border = b"\xff"*pad
+        bitmap = [b"\xff"*width]*pad
+        for row in rows[first:last+1]:
+            gray = b"".join(bytes([(77*(p >> 16) + 150*((p >> 8)&255) + 29*(p&255)) >> 8])*scale
+                            for p in row[left:right+1])
+            bitmap.extend([border + gray + border]*scale)
+        bitmap.extend([b"\xff"*width]*pad)
+        output = subprocess.run(
+            ["/usr/bin/tesseract", "stdin", "stdout", "-l", "eng", "--psm", "7", "--dpi", "300"],
+            input=f"P5\n{width} {len(bitmap)}\n255\n".encode("ascii")+b"".join(bitmap),
+            capture_output=True, timeout=4, check=True,
+        ).stdout.decode("utf-8")
+        actual = " ".join(re.findall("[a-z]+", output.casefold()))
+        if actual != "reset count":
+            return no_reset(f"strict OCR yielded {actual[:80]!r} at {(x, y, w, h)}")
+        return (x+(left+right)//2, y+(first+last)//2)
+
+    def pointer_state(xid):
+        query = frame.x.XQueryPointer
+        ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+        query.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                          *([c.POINTER(i)]*4), c.POINTER(u)]
+        query.restype = i
+        root, child = wid(), wid()
+        rx, ry, x, y, mask = i(), i(), i(), i(), u()
+        need(query(frame.display, xid, *(c.byref(value) for value in
+                                        (root, child, rx, ry, x, y, mask))))
+        return x.value, y.value, mask.value
+
     def check_hidden(xid, title):
         if not settled(xid, title):
             return False
@@ -214,13 +276,107 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
         wait(lambda: check_panel(other, "Start", EMPTY))
         need(not check_panel(other, "Start", CANCELED))
         traffic()
+        keys(other, "Escape")
+        wait(lambda: check_hidden(other, "Start"))
+        xdo("windowactivate", "--sync", xid)
+        wait(lambda: settled(xid, "Download Control"))
+
+        PHASE = "a held old Reset action is revoked by genuine window deactivation"
+        click_downloads(xid)
+        hit_x, hit_y = wait(lambda: exact_reset(xid, "Download Control"))
+        action(xid, "mousemove", "--window", xid, hit_x, hit_y)
+        need(pointer_state(xid) == (hit_x, hit_y, 0))
+        action(xid, "mousedown", "1")
+        try:
+            need(pointer_state(xid) == (hit_x, hit_y, 256))
+            xdo("windowactivate", "--sync", other)
+            wait(lambda: settled(other, "Start") and not focused(xid, proc.pid))
+            xdo("windowactivate", "--sync", xid)
+            wait(lambda: check_hidden(xid, "Download Control"))
+            # Keep the original action coordinates and demonstrably held button.
+            need(pointer_state(xid) == (hit_x, hit_y, 256))
+        finally:
+            xdo("mouseup", "1")
+        need(pointer_state(xid) == (hit_x, hit_y, 0))
+        wait(lambda: check_hidden(xid, "Download Control"))
+        traffic()
+
+        PHASE = "a real focused key resets only the still-open owned activity count"
+        click_downloads(xid)
+        wait(lambda: exact_reset(xid, "Download Control"))  # stale input did not reset
+        # Open normally focuses Done; Shift+Tab reaches the sole Reset control.
+        keys(xid, "shift+Tab", "space")
+        wait(lambda: check_panel(xid, "Download Control", EMPTY))
+        need(not check_panel(xid, "Download Control", CANCELED))
+        keys(xid, "Escape")
+        wait(lambda: check_hidden(xid, "Download Control"))
+        click_downloads(xid)
+        wait(lambda: check_panel(xid, "Download Control", EMPTY))
+        traffic()
+
+        observation = {}
+
+        def renewed_receipt():
+            observation["destination_empty"] = not any(destination.iterdir())
+            observation["terminal_notice"] = (
+                observation["destination_empty"] and shows_cancellation_notice()
+            )
+            return observation["terminal_notice"]
+
+        def renewed_panel(text):
+            if not settled(xid, "Download Witness"):
+                observation["panel_paint"] = "exact owner/title/geometry did not settle"
+                return False
+            words = native_words(frame, xid)
+            observation["panel_paint"] = words[:160]
+            return text in words
+
+        try:
+            PHASE = "renewed cancellation: Escape dismisses the old empty panel"
+            keys(xid, "Escape")
+            wait(lambda: check_hidden(xid, "Download Control"))
+            PHASE = "renewed cancellation: explicit navigation settles in the original XID"
+            keys(xid, "ctrl+l", "ctrl+a")
+            action(xid, "type", "--clearmodifiers", f"{url}/start")
+            keys(xid, "Return")
+            expected.append("/start")
+            wait(lambda: settled(xid, "Download Witness"))
+            PHASE = "renewed cancellation: physical link click gives the exact request ledger"
+            action(xid, "mousemove", "--window", xid, 464, 280)
+            action(xid, "click", "1")
+            expected.append("/attachment")
+            wait(got_attachment)
+            PHASE = "renewed cancellation: exact owned terminal notice and no destination entry"
+            wait(renewed_receipt)
+            PHASE = "renewed cancellation: exact single count and complete Reset caption"
+            click_downloads(xid)
+            hit_x, hit_y = wait(lambda: exact_reset(xid, "Download Witness", observation))
+            PHASE = "renewed cancellation: physical reset shows empty in the same owned panel"
+            action(xid, "mousemove", "--window", xid, hit_x, hit_y)
+            action(xid, "click", "1")
+            wait(lambda: renewed_panel(EMPTY))
+            PHASE = "renewed cancellation: no additional request from the pointer reset"
+            traffic()
+        except (AssertionError, RuntimeError, subprocess.SubprocessError):
+            # This server stores only three fixture paths or the literal "unexpected".
+            # The frame samples above come only from the authenticated fixture window.
+            with server.guard:
+                actual = server.ledger[:12]
+                extra = len(server.ledger) - len(actual)
+            print(f"Downloads synthetic evidence: ledger={actual!r}; extra={extra}; "
+                  f"expected={expected!r}; last checks={observation!r}", file=sys.stderr)
+            raise
+
+        PHASE = "the independent window stayed empty and both close normally"
+        xdo("windowactivate", "--sync", other)
+        wait(lambda: settled(other, "Start"))
+        click_downloads(other)
+        wait(lambda: check_panel(other, "Start", EMPTY))
+        need(not check_panel(other, "Start", CANCELED))
         keys(other, "alt+F4")
         wait(lambda: lookup("Start") is None)
         xdo("windowactivate", "--sync", xid)
-        wait(lambda: settled(xid, "Download Control"))
-        click_downloads(xid)
-        wait(lambda: check_panel(xid, "Download Control", CANCELED))
-        traffic()
+        wait(lambda: settled(xid, "Download Witness"))
         keys(xid, "alt+F4")
         need(proc.wait(timeout=SUPPORT["TIMEOUT"]) == 0)
         traffic()
@@ -269,7 +425,8 @@ def main(args):
                            stderr=subprocess.DEVNULL)
         finally:
             SUPPORT["close_child"](wm)
-    print("Native Downloads: exact toolbar, confirmed cancellation, local-window isolation and normal close.")
+    print("Native Downloads: confirmed cancellation, exact count reset by keys and pointer, "
+          "stale release and window isolation, no destination file, and normal close.")
 
 
 if __name__ == "__main__":
