@@ -322,7 +322,7 @@ title "$other" 'Cycle Remote Ready' && front "$other" &&
 # insist on paired full native focus rails in the exact owned window.
 toolbar_native() {
   at "$1" || return 1
-  timeout -k 1s 5s python3 -IB - "$here" "$1" "$2" "$3" <<'TOOLBAR'
+  timeout -k 1s 5s python3 -IB - "$here" "$1" "$2" "$3" "${4:-}" <<'TOOLBAR'
 import runpy
 from pathlib import Path
 import sys
@@ -369,6 +369,25 @@ try:
                              f"{failures}")
         if mode == "wide-signature":
             print("outline83" if head == outline else "green")
+    elif mode == "menu-new-focus":
+        # Stock New is the first command in the second native Menu row.
+        # Use the same x=8..77 paired rails as the existing Page Info
+        # focus proof, with the exact compact closed canvas edge here.
+        base = int(sys.argv[5])
+        assert width == 320 and base in (86, 87)
+        top = base + 32
+        colors = frame.capture(window, width, 7, top, 72, 38)
+        blue = 0x0b57d0
+
+        def entire(row, left, right):
+            return (all(p == blue for p in row[left:right])
+                    and row[left-1] != blue and row[right] != blue)
+
+        if not all(entire(colors[row], left, right) for row, left, right in (
+                (0, 4, 68), (1, 1, 71), (36, 1, 71), (37, 4, 68))):
+            bands = [(top+y, [x for x, p in enumerate(row, 7) if p == blue])
+                     for y, row in enumerate(colors) if blue in row]
+            raise SystemExit(f"exact owned compact Menu New focus not painted: {bands}")
     elif mode == "focus":
         # The stock native toolbar has 8px insets; Home is fourth.
         left, span, top, height = (140, 38, 0, 58) if width == 320 else (116, 32, 37, 45)
@@ -534,20 +553,75 @@ key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" 'Paint Draft' &&
   requests_are "$baseline" && key "$first" Escape ||
   fail 'A native address draft was lost, submitted, or used to switch tabs.'
 
-enter_phase 'Find and Menu keep their own keyboard scopes'
+scope_observation() {
+  local window=$1 expected=$2 actual
+  actual=$(xdo getwindowname "$window" 2>/dev/null) || actual=unavailable
+  if deck "$window"; then
+    printf 'Owned scope witness: title=%s expected edge=%s actual edge=%s\n' \
+      "$actual" "$expected" "$top" >&2
+  else
+    printf 'Owned scope witness: title=%s expected edge=%s exact deck unavailable\n' \
+      "$actual" "$expected" >&2
+  fi
+}
+
+enter_phase 'native compact focus calibrates the stock Menu edge'
 xdo windowsize "$first" 320 620 && wait_for 8 closed "$first" || fail 'Missing the narrow document.'
+page_focused_base=$top
+# Menu sends focus to New; measure from an already-native focused control,
+# so the renderer focus outline cannot add a page-colour row to only one side
+# of the height comparison. Home focus is positively proved by the same
+# exact paired rails as the earlier shortcut tests, without pressing Home.
+home_focus "$first" 320 && wait_for 8 closed "$first" &&
+  title "$first" 'Cycle B Toolbar keyboard arrived' &&
+  requests_are "$baseline" || fail 'Native compact calibration changed its page or requests.'
 menu_base=$top
-key "$first" alt+f && wait_for 8 edge "$first" "$((menu_base + 102))" &&
-  key "$first" ctrl+Next && wait_for 8 edge "$first" "$((menu_base + 102))" &&
-  has_role "$first" B && key "$first" Escape && wait_for 8 closed "$first" ||
-  fail 'The new route switched tabs or dismissed the existing Menu.'
+printf 'Compact deck edge before/after native Home focus: %s/%s\n' "$page_focused_base" "$menu_base"
+menu_edge=$((menu_base + 102))
+
+enter_phase 'stock Menu opens before the blocked page chord'
+key "$first" alt+f || fail 'No physical Menu gesture reached the owned window.'
+wait_for 8 edge "$first" "$menu_edge" || {
+  scope_observation "$first" "$menu_edge"
+  fail 'The stock Menu did not reach its exact edge before Ctrl+PageDown.'
+}
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'The stock Menu setup changed the selected B tab before Ctrl+PageDown.'
+wait_for 8 toolbar_native "$first" 320 menu-new-focus "$menu_base" &&
+  edge "$first" "$menu_edge" ||
+  fail 'The stock Menu did not show its exact native New focus before the chord.'
+
+enter_phase 'owned Menu and selected B remain unchanged after Ctrl+PageDown'
+key "$first" ctrl+Next || fail 'No physical PageDown chord reached the owned Menu.'
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'Ctrl+PageDown from the Menu changed the selected B tab.'
+wait_for 8 edge "$first" "$menu_edge" || {
+  scope_observation "$first" "$menu_edge"
+  fail 'The existing Menu did not retain its exact edge after Ctrl+PageDown.'
+}
+wait_for 8 toolbar_native "$first" 320 menu-new-focus "$menu_base" &&
+  edge "$first" "$menu_edge" ||
+  fail 'Ctrl+PageDown changed the native Menu New focus or exact edge.'
+title "$first" 'Cycle B Toolbar keyboard arrived' && requests_are "$baseline" ||
+  fail 'The Menu focus test changed B or the exact request ledger.'
+key "$first" Escape && wait_for 8 closed "$first" ||
+  fail 'The exact retained Menu did not close on its distinct Escape.'
+
+enter_phase 'owned Find and selected B remain unchanged after Ctrl+PageUp'
 find_base=$top
 key "$first" ctrl+f && wait_for 8 find_visible "$first" "$find_base" ||
   fail 'The existing Find panel did not appear.'
 find_edge=$top
-key "$first" ctrl+Prior && wait_for 8 edge "$first" "$find_edge" &&
-  has_role "$first" B && key "$first" Escape && wait_for 8 closed "$first" &&
-  requests_are "$baseline" || fail 'The new route changed existing Find or made a request.'
+key "$first" ctrl+Prior || fail 'No physical PageUp chord reached the owned Find.'
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'Ctrl+PageUp from Find changed the selected B tab.'
+wait_for 8 edge "$first" "$find_edge" || {
+  scope_observation "$first" "$find_edge"
+  fail 'The existing Find panel did not retain its exact edge after Ctrl+PageUp.'
+}
+title "$first" 'Cycle B Toolbar keyboard arrived' && requests_are "$baseline" &&
+  key "$first" Escape && wait_for 8 closed "$first" ||
+  fail 'Find changed the B tab or ledger, or did not close on its distinct Escape.'
 
 enter_phase 'the second owned toolbar cycles only its own two tabs'
 front "$other" && wait_for 8 closed "$other" && open_tab "$other" remote-peer &&
