@@ -1,0 +1,101 @@
+name: Symul P0 current native comparison (capture only)
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/symul-p0-native-visual-capture.yml'
+      - 'scripts/linux-p0-native-visual-capture.py'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-p0-visual-902b289
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    if: github.repository == 'Chibbit-99/Symul-Browser' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'dot/symul-p0-visual-902b289'
+    env:
+      EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 5
+          persist-credentials: false
+      - name: Confirm exact product parent, helper blob and two capture-only paths
+        run: |
+          set -euo pipefail
+          base=902b289f2571149ea70017eed9111002bf0a06ed
+          test "$(git rev-parse HEAD)" = "$EXPECTED_HEAD"
+          test "$(git rev-parse HEAD^)" = '7978ef73af5053c3856f8c225775068c06d16076'
+          test "$(git rev-parse HEAD~4)" = "$base"
+          test "$(git diff --name-status --no-renames "$base" HEAD)" = \
+            "$(printf 'A\t%s\n' '.github/workflows/symul-p0-native-visual-capture.yml' 'scripts/linux-p0-native-visual-capture.py')"
+          test "$(git rev-parse HEAD:scripts/linux-p0-native-visual-capture.py)" = 'd63d190523a582053df2ffa44f04d6d430122839'
+          test -z "$(git status --porcelain=1 --untracked-files=all)"
+          printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the existing Ubuntu Xvfb and CEF fixture dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Build the pinned production browser with native CEF
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked --bin symul --features desktop
+      - name: Capture actual wide and compact Linux chrome without changing its palette
+        run: |
+          set -euo pipefail
+          umask 077
+          mapfile -t libraries < <(find "$CEF_PATH" -type f -name libcef.so -print)
+          test "${#libraries[@]}" -eq 1
+          output="$RUNNER_TEMP/symul-p0-native-visual"
+          receipt="$RUNNER_TEMP/symul-current-native-ui.receipt"
+          mkdir -m 700 -- "$output"
+          timeout -k 10s 240s xvfb-run -a -s "-screen 0 2048x1280x24 -nolisten tcp -dpi 96" \
+            python3 -IB 'scripts/linux-p0-native-visual-capture.py' --compare-current \
+            "$(realpath -e target/debug/symul)" "$(realpath -e "${libraries[0]}")" "$(realpath -e "$output")" \
+            | tee "$receipt"
+          test "$(grep -c -E '^CURRENT_NATIVE_EDITOR_PALETTE=(mixed-native-light-address|native-dark-address)$' "$receipt")" -eq 1
+          test "$(find "$output" -mindepth 1 -maxdepth 1 | wc -l)" -eq 3
+          for capture in symul-current-wide-1920x1152 symul-current-compact-320x620 symul-current-compact-search-320x620; do
+            test -f "$output/$capture.png" && test ! -L "$output/$capture.png"
+          done
+          sha256sum "$output/"*.png | sed 's!  .*/!  !'
+      - name: Record the scope for a visual comparison
+        run: |
+          {
+            set -euo pipefail
+            receipt="$RUNNER_TEMP/symul-current-native-ui.receipt"
+            echo '### Current Symul native Linux chrome: 1920×1152 wide and 320×620 compact'
+            echo 'Exact product parent: 902b289f2571149ea70017eed9111002bf0a06ed. Ubuntu 22.04, CEF pinned by its Cargo.lock, Xvfb at 96 DPI.'
+            echo 'Same stock dark-seeded application client, with two loopback tabs and disposable data. One wide, one compact closed, and one compact Search PNG.'
+            if grep -qx 'CURRENT_NATIVE_EDITOR_PALETTE=mixed-native-light-address' "$receipt"; then
+              grep -qx 'STRICT_DARK_EDITOR_PARITY=failed-mixed-native-palette' "$receipt"
+              echo '**Mixed-theme current product, not a dark match.** The native address field and attached star cap are white on the dark Symul chrome; the sampled text contrast and address focus passed.'
+            elif grep -qx 'CURRENT_NATIVE_EDITOR_PALETTE=native-dark-address' "$receipt"; then
+              echo 'The sampled editor was dark in this isolated session. Full concept parity remains a separate review.'
+            else
+              exit 1
+            fi
+            echo 'The unmodified strict dark gate already failed on this exact product at the editor fill: [strict diagnostic job](https://github.com/Chibbit-99/Symul-Browser/actions/runs/48462816118/job/148867195329). The script still defaults to that strict verifier when comparison mode is not requested.'
+            echo 'Compare the chrome only against the [user’s rendered concept reference](https://github.com/Chibbit-99/Symul-Browser/blob/2c2318b3750b1f160afae8e6bab505ceeb11efcc/docs/ui-concept-rendered.png). The webpage and loopback port are synthetic.'
+            echo 'Client-only X11 raster: Openbox decorations are outside the images. Do not infer absent OS controls or Windows, Wayland, and accessibility parity.'
+            echo 'The purple action is About Symul, not a user profile selector. This is visual evidence, not a distributable build.'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - name: Keep only the three verified synthetic client images
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: symul-current-linux-visual-902b289
+          path: |
+            ${{ runner.temp }}/symul-p0-native-visual/symul-current-wide-1920x1152.png
+            ${{ runner.temp }}/symul-p0-native-visual/symul-current-compact-320x620.png
+            ${{ runner.temp }}/symul-p0-native-visual/symul-current-compact-search-320x620.png
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0
