@@ -9,8 +9,8 @@ use std::{
 
 use cef::*;
 use symul_portable::focus_timer::{
-    FocusTimer, Observation, Preset, Receipt, Round, RoundCadence, RoundEnd, RoundPhase, State,
-    View as TimerView,
+    CustomMinutes, FocusTimer, Observation, Preset, Receipt, Round, RoundCadence, RoundEnd,
+    RoundPhase, State, View as TimerView,
 };
 
 use super::{
@@ -32,6 +32,7 @@ const ROUND_WIDTH: i32 = 86;
 const SHORT_ROUND_WIDTH: i32 = 106;
 // The standard Ready row is unchanged; append one short-cadence slot.
 const SHORT_ROUNDS_CLIENT_MIN: i32 = ROUNDS_CLIENT_MIN + 6 + SHORT_ROUND_WIDTH;
+const CUSTOM_CLIENT_MIN: i32 = 960;
 const PRESETS: [Preset; 3] = [Preset::ShortBreak, Preset::Focus15, Preset::DeepFocus];
 const MENU_BUTTON: i32 = 9020;
 const PANEL: i32 = 9021;
@@ -49,6 +50,11 @@ const ROUNDS_END: i32 = 9032;
 const ROUNDS_BREAK: i32 = 9033;
 const ROUNDS_FOCUS: i32 = 9034;
 const SHORT_ROUNDS_START: i32 = 9035;
+const CUSTOM_OPEN: i32 = 9036;
+const CUSTOM_LESS: i32 = 9037;
+const CUSTOM_MORE: i32 = 9038;
+const CUSTOM_START: i32 = 9039;
+const CUSTOM_CANCEL: i32 = 9040;
 const STATUS_WIDTH: i32 = 188;
 const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
@@ -144,6 +150,45 @@ impl WakeQueue {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum CustomAction {
+    Open,
+    Less,
+    More,
+    Start,
+    Cancel,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CustomStamp {
+    serial: u64,
+    presentation: u64,
+    receipt: Receipt,
+}
+
+struct CustomView {
+    stamp: CustomStamp,
+    minutes: Option<CustomMinutes>,
+    row: Panel,
+    buttons: Vec<(CustomAction, LabelButton)>,
+}
+
+#[derive(Default)]
+struct CustomUi {
+    serial: Cell<u64>,
+    invalidated: Cell<bool>,
+    syncing: Cell<bool>,
+    view: RefCell<Option<CustomView>>,
+}
+
+struct CustomProjection<'a>(&'a Cell<bool>);
+
+impl Drop for CustomProjection<'_> {
+    fn drop(&mut self) {
+        self.0.set(false);
+    }
+}
+
 pub(super) struct FocusPanel {
     owner: WindowId,
     origin: Instant,
@@ -164,6 +209,7 @@ pub(super) struct FocusPanel {
     restart: LabelButton,
     presets: [LabelButton; PRESETS.len()],
     rounds: [LabelButton; ROUND_ACTIONS.len()],
+    custom: CustomUi,
     appearance: ChromeAppearance,
 }
 
@@ -351,6 +397,7 @@ impl FocusPanel {
             restart,
             presets,
             rounds,
+            custom: CustomUi::default(),
             appearance,
         })
     }
@@ -439,6 +486,14 @@ impl FocusPanel {
         .chain(self.presets.iter())
         .chain(self.rounds.iter())
         .any(|control| control.has_focus() != 0)
+            || self.custom.view.try_borrow().is_ok_and(|mounted| {
+                mounted.as_ref().is_some_and(|mounted| {
+                    mounted
+                        .buttons
+                        .iter()
+                        .any(|(_, control)| control.has_focus() != 0)
+                })
+            })
     }
 
     pub(super) fn hide(&self, window: &Window) -> bool {
@@ -448,6 +503,7 @@ impl FocusPanel {
         // Hide invalidates rendering without creating a second pending task.
         self.shown.set(None);
         self.optional_layout_queued.set(None);
+        self.retire_custom();
         self.panel.set_visible(0);
         let empty = CefString::from("");
         self.status.set_text(Some(&empty));
@@ -463,6 +519,9 @@ impl FocusPanel {
     }
 
     fn invoke(&self, tabs: &Tabs, window: &Window, pressed: &Button, action: Action) -> bool {
+        if self.custom_draft().is_some() && action != Action::Done {
+            return false;
+        }
         let expected = match action {
             Action::Start => &self.start,
             Action::Preset(Preset::ShortBreak) => &self.presets[0],
@@ -618,10 +677,14 @@ impl FocusPanel {
     }
 
     fn paint_status(&self, state: State, active_layout: bool, round: Option<Round>) {
-        let caption = round.map_or_else(
-            || caption(state, active_layout),
-            |round| round_caption(state, round),
-        );
+        let caption = if let Some(minutes) = self.custom_draft() {
+            format!("Custom: {} min", minutes.minutes())
+        } else {
+            round.map_or_else(
+                || caption(state, active_layout),
+                |round| round_caption(state, round),
+            )
+        };
         self.status
             .set_text(Some(&CefString::from(caption.as_str())));
         let name = if active_layout {
@@ -674,6 +737,7 @@ impl FocusPanel {
             self.pause.set_visible(i32::from(active_layout));
             self.resume.set_visible(i32::from(active_layout));
         }
+        let custom_changed = self.sync_custom(window);
         self.paint_status(view.state, active_layout, round);
         if let Some(round) = round {
             let name = CefString::from(
@@ -687,8 +751,9 @@ impl FocusPanel {
             next.set_accessible_name(Some(&name));
             next.set_tooltip_text(Some(&name));
         }
-        self.start
-            .set_enabled(i32::from(!active_layout && round.is_none()));
+        self.start.set_enabled(i32::from(
+            !active_layout && round.is_none() && self.custom_draft().is_none(),
+        ));
         self.stop.set_enabled(i32::from(view.state != State::Ready));
         self.appearance.apply_tab_strip(&self.panel);
         for control in [
@@ -701,6 +766,17 @@ impl FocusPanel {
             &self.restart,
         ] {
             self.appearance.apply_tab(control, false);
+        }
+        let custom_buttons = self.custom.view.borrow().as_ref().map(|view| {
+            view.buttons
+                .iter()
+                .map(|(_, button)| button.clone())
+                .collect::<Vec<_>>()
+        });
+        if let Some(buttons) = custom_buttons {
+            for button in buttons {
+                self.appearance.apply_tab(&button, false);
+            }
         }
         let light = ((self.panel.background_color() >> 16) & 0xff) >= 128;
         let foreground = if light { 0xff252138 } else { 0xfff3effe };
@@ -724,7 +800,7 @@ impl FocusPanel {
         );
         self.shown.set(Some(view.receipt));
         let optional_changed = self.sync_optional_controls(window);
-        if layout_changed || optional_changed {
+        if layout_changed || optional_changed || custom_changed {
             window.layout();
         }
     }
@@ -739,6 +815,280 @@ impl FocusPanel {
         self.status.set_focusable(0);
         self.status.set_enabled(0);
         false
+    }
+
+    fn has_custom_view(&self) -> bool {
+        self.custom
+            .view
+            .try_borrow()
+            .is_ok_and(|slot| slot.is_some())
+    }
+
+    fn custom_draft(&self) -> Option<CustomMinutes> {
+        self.custom.view.try_borrow().ok()?.as_ref()?.minutes
+    }
+
+    fn custom_eligible(&self, width: i32) -> bool {
+        width >= CUSTOM_CLIENT_MIN
+            && self.model.try_borrow().is_ok_and(|model| {
+                model.round().is_none()
+                    && matches!(model.view().state, State::Ready | State::Finished)
+            })
+    }
+
+    fn custom_needs_sync(&self, width: i32) -> bool {
+        !self.custom.syncing.get()
+            && (self.custom.invalidated.get()
+                || self.has_custom_view() != self.custom_eligible(width))
+    }
+
+    fn retire_custom(&self) -> bool {
+        let Some(view) = self.custom.view.borrow_mut().take() else {
+            return false;
+        };
+        view.row.set_visible(0);
+        for (_, button) in view.buttons {
+            button.set_enabled(0);
+        }
+        if view
+            .row
+            .parent_view()
+            .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
+        {
+            self.panel
+                .remove_child_view(Some(&mut View::from(&view.row)));
+        }
+        true
+    }
+
+    fn sync_custom(&self, window: &Window) -> bool {
+        let width = self.preset_width(window);
+        if !self.custom_needs_sync(width) {
+            return false;
+        }
+        if self.custom.view.try_borrow().is_ok_and(|view| {
+            view.as_ref().is_some_and(|view| {
+                view.buttons
+                    .iter()
+                    .any(|(_, button)| button.has_focus() != 0)
+            })
+        }) {
+            let _ = self.focus_inert_status();
+        }
+        let retired = self.retire_custom();
+        self.custom.invalidated.set(false);
+        let created = self.custom_eligible(self.preset_width(window))
+            && self.mount_custom(window, None).is_some();
+        retired || created
+    }
+
+    fn mount_custom(&self, window: &Window, minutes: Option<CustomMinutes>) -> Option<()> {
+        if self.custom.syncing.replace(true) {
+            return None;
+        }
+        let _projecting = CustomProjection(&self.custom.syncing);
+        let receipt = self.model.try_borrow().ok()?.view().receipt;
+        let stamp = CustomStamp {
+            serial: self.custom.serial.get().checked_add(1)?,
+            presentation: self.presentation.get(),
+            receipt,
+        };
+        self.custom.serial.set(stamp.serial);
+        let row = panel_create(None)?;
+        row.set_to_box_layout(Some(&BoxLayoutSettings {
+            horizontal: 1,
+            between_child_spacing: 6,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        }))?;
+        let mut buttons = Vec::new();
+        if let Some(minutes) = minutes {
+            for (action, id, caption, spoken, width) in [
+                (
+                    CustomAction::Less,
+                    CUSTOM_LESS,
+                    "Less".to_owned(),
+                    if minutes.step(false).is_some() {
+                        "Subtract five minutes from the custom duration".to_owned()
+                    } else {
+                        "Minimum five minutes reached. No change.".to_owned()
+                    },
+                    60,
+                ),
+                (
+                    CustomAction::More,
+                    CUSTOM_MORE,
+                    "More".to_owned(),
+                    if minutes.step(true).is_some() {
+                        "Add five minutes to the custom duration".to_owned()
+                    } else {
+                        "Maximum ninety minutes reached. No change.".to_owned()
+                    },
+                    60,
+                ),
+                (
+                    CustomAction::Start,
+                    CUSTOM_START,
+                    format!("Start {} min", minutes.minutes()),
+                    format!("Start the selected {}-minute countdown", minutes.minutes()),
+                    132,
+                ),
+                (
+                    CustomAction::Cancel,
+                    CUSTOM_CANCEL,
+                    "Cancel".to_owned(),
+                    "Discard custom duration without starting".to_owned(),
+                    70,
+                ),
+            ] {
+                let button =
+                    custom_button(self.owner, stamp, action, id, &caption, &spoken, width)?;
+                self.appearance.apply_tab(&button, false);
+                row.add_child_view(Some(&mut View::from(&button)));
+                buttons.push((action, button));
+            }
+        } else {
+            let button = custom_button(
+                self.owner,
+                stamp,
+                CustomAction::Open,
+                CUSTOM_OPEN,
+                "Custom timer",
+                "Choose a one-shot custom countdown",
+                112,
+            )?;
+            self.appearance.apply_tab(&button, false);
+            row.add_child_view(Some(&mut View::from(&button)));
+            buttons.push((CustomAction::Open, button));
+        }
+        if self.custom.invalidated.get()
+            || self.presentation.get() != stamp.presentation
+            || !self.registered(window)
+            || !self.custom_eligible(self.preset_width(window))
+            || self.model.try_borrow().ok()?.view().receipt != stamp.receipt
+            || self.has_custom_view()
+        {
+            return None;
+        }
+        // Register the exact native objects before host layout can see them.
+        self.custom.view.replace(Some(CustomView {
+            stamp,
+            minutes,
+            row: row.clone(),
+            buttons,
+        }));
+        self.panel.add_child_view(Some(&mut View::from(&row)));
+        Some(())
+    }
+
+    fn custom_control(
+        &self,
+        tabs: &Tabs,
+        window: &Window,
+        stamp: CustomStamp,
+        action: CustomAction,
+    ) -> Option<(LabelButton, Option<CustomMinutes>)> {
+        if self.custom.invalidated.get()
+            || self.custom.syncing.get()
+            || self.presentation.get() != stamp.presentation
+            || self.shown.get() != Some(stamp.receipt)
+            || window.is_active() == 0
+            || !self.can_update(tabs, window)
+            || !self.custom_eligible(self.preset_width(window))
+            || self.model.try_borrow().ok()?.view().receipt != stamp.receipt
+        {
+            return None;
+        }
+        let current = self.custom.view.try_borrow().ok()?;
+        let current = current.as_ref().filter(|view| view.stamp == stamp)?;
+        let (_, button) = current.buttons.iter().find(|(found, _)| *found == action)?;
+        if !current
+            .row
+            .parent_view()
+            .is_some_and(|parent| same(&parent, &View::from(&self.panel)))
+            || !button
+                .parent_view()
+                .is_some_and(|parent| same(&parent, &View::from(&current.row)))
+            || !exact_control(window, button, &View::from(button).as_button()?)
+        {
+            return None;
+        }
+        Some((button.clone(), current.minutes))
+    }
+
+    fn commit_custom(
+        &self,
+        tabs: &Tabs,
+        window: &Window,
+        stamp: CustomStamp,
+        action: CustomAction,
+    ) {
+        let Some((button, minutes)) = self.custom_control(tabs, window, stamp, action) else {
+            return;
+        };
+        let focused = button.has_focus() != 0;
+        let adjusting = matches!(action, CustomAction::More | CustomAction::Less);
+        if adjusting
+            && minutes
+                .and_then(|minutes| minutes.step(action == CustomAction::More))
+                .is_none()
+        {
+            // Keep the same native focus at a bound. Nothing is reprojected
+            // and advancing to Start still takes a separate Tab and press.
+            return;
+        }
+        if focused && !self.focus_inert_status() {
+            return;
+        }
+        if self.custom_control(tabs, window, stamp, action).is_none() {
+            return;
+        }
+        let next = match (action, minutes) {
+            (CustomAction::Open, None) => Some(CustomMinutes::DEFAULT),
+            (CustomAction::More | CustomAction::Less, Some(minutes)) => {
+                let Some(next) = minutes.step(action == CustomAction::More) else {
+                    return;
+                };
+                Some(next)
+            }
+            (CustomAction::Start, Some(minutes)) => {
+                if self
+                    .model
+                    .borrow_mut()
+                    .start_custom(stamp.receipt, self.origin.elapsed(), minutes)
+                    .is_err()
+                {
+                    return;
+                }
+                None
+            }
+            (CustomAction::Cancel, Some(_)) => None,
+            _ => return,
+        };
+        self.retire_custom();
+        let mut replacement = None;
+        if self.can_update(tabs, window)
+            && self.custom_eligible(self.preset_width(window))
+            && self.mount_custom(window, next).is_some()
+        {
+            replacement = self.custom.view.borrow().as_ref().map(|view| view.stamp);
+        }
+        if self.can_update(tabs, window) {
+            self.paint(window);
+            window.layout();
+            // Adjustment restores only its own role in the exact fresh draft,
+            // never Start or Cancel. Open/Cancel/Start leave inert focus;
+            // ordinary Tab, not a repeat of the old key, chooses a new role.
+            if focused
+                && adjusting
+                && let Some(replacement) = replacement
+                && let Some((same_action, _)) =
+                    self.custom_control(tabs, window, replacement, action)
+            {
+                same_action.request_focus();
+            }
+            self.arm();
+        }
     }
 
     fn preset_width(&self, window: &Window) -> i32 {
@@ -763,16 +1113,14 @@ impl FocusPanel {
             (model.view(), model.round())
         };
         let restart = restart_fits(width, view.state);
+        let drafting = self.custom_draft().is_some();
         self.presets
             .iter()
             .zip(self.preset_visibility(width))
             .chain(std::iter::once((&self.restart, restart)))
-            .chain(
-                self.rounds.iter().zip(
-                    ROUND_ACTIONS
-                        .map(|action| round_control_available(width, view.state, round, action)),
-                ),
-            )
+            .chain(self.rounds.iter().zip(ROUND_ACTIONS.map(|action| {
+                !drafting && round_control_available(width, view.state, round, action)
+            })))
     }
 
     fn sync_optional_controls(&self, window: &Window) -> bool {
@@ -815,10 +1163,16 @@ impl FocusPanel {
     }
 
     fn queue_optional_layout(&self, width: i32) {
+        if width < CUSTOM_CLIENT_MIN && self.has_custom_view() {
+            // Record the cutoff even if a second resize arrives before
+            // the deferred update, so an old held click cannot revive.
+            self.custom.invalidated.set(true);
+        }
         if self.panel.is_visible() == 0
-            || self
-                .optional_controls(width)
-                .all(|(control, show)| control.is_visible() == i32::from(show))
+            || (!self.custom_needs_sync(width)
+                && self
+                    .optional_controls(width)
+                    .all(|(control, show)| control.is_visible() == i32::from(show)))
         {
             return;
         }
@@ -840,9 +1194,12 @@ impl FocusPanel {
         if let Some(window) = self.panel.window()
             && self.presentation.get() == presentation
             && self.can_update(tabs, &window)
-            && self.sync_optional_controls(&window)
         {
-            window.layout();
+            if self.custom_needs_sync(self.preset_width(&window)) {
+                self.paint(&window);
+            } else if self.sync_optional_controls(&window) {
+                window.layout();
+            }
         }
     }
 
@@ -1184,6 +1541,74 @@ wrap_button_delegate! {
                 && timer.invoke(&tabs, &window, button, self.action)
             {
                 tabs.focus_timer_done(&window);
+            }
+        }
+    }
+}
+
+fn custom_button(
+    owner: WindowId,
+    stamp: CustomStamp,
+    action: CustomAction,
+    id: i32,
+    caption: &str,
+    accessible: &str,
+    width: i32,
+) -> Option<LabelButton> {
+    let mut delegate = CustomButton::new(owner, stamp, action, width);
+    let button = label_button_create(Some(&mut delegate), Some(&CefString::from(caption)))?;
+    let name = CefString::from(accessible);
+    button.set_id(id);
+    button.set_focusable(1);
+    button.set_accessible_name(Some(&name));
+    button.set_tooltip_text(Some(&name));
+    Some(button)
+}
+
+wrap_button_delegate! {
+    struct CustomButton {
+        owner: WindowId,
+        stamp: CustomStamp,
+        action: CustomAction,
+        width: i32,
+    }
+
+    impl ViewDelegate {
+        fn preferred_size(&self, _view: Option<&mut View>) -> Size {
+            Size { width: self.width, height: ROW_HEIGHT }
+        }
+    }
+
+    impl ButtonDelegate {
+        fn on_button_pressed(&self, button: Option<&mut Button>) {
+            let (Some(tabs), Some(button)) = (owned_tabs(self.owner), button) else { return };
+            let Some(window) = button.window() else { return };
+            let Some(timer) = tabs.focus_timer_panel() else { return };
+            let Some((expected, _)) = timer.custom_control(&tabs, &window, self.stamp, self.action)
+            else { return };
+            if exact_control(&window, &expected, button) {
+                // Do not detach or restyle the pressed view inside CEF dispatch.
+                let mut task = CommitCustom::new(self.owner, self.stamp, self.action);
+                let _ = post_task(ThreadId::UI, Some(&mut task));
+            }
+        }
+    }
+}
+
+wrap_task! {
+    struct CommitCustom {
+        owner: WindowId,
+        stamp: CustomStamp,
+        action: CustomAction,
+    }
+
+    impl Task {
+        fn execute(&self) {
+            if let Some(tabs) = owned_tabs(self.owner)
+                && let Some(timer) = tabs.focus_timer_panel()
+                && let Some(window) = timer.panel.window()
+            {
+                timer.commit_custom(&tabs, &window, self.stamp, self.action);
             }
         }
     }

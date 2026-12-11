@@ -26,6 +26,31 @@ impl Preset {
     }
 }
 
+/// A bounded local one-shot period in five-minute increments.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CustomMinutes(u8);
+
+impl CustomMinutes {
+    pub const DEFAULT: Self = Self(25);
+
+    pub fn new(minutes: u8) -> Option<Self> {
+        let is_valid = (5..=90).contains(&minutes) && minutes.checked_rem(5) == Some(0);
+        is_valid.then_some(Self(minutes))
+    }
+
+    pub fn minutes(self) -> u8 {
+        self.0
+    }
+
+    pub fn step(self, increase: bool) -> Option<Self> {
+        Self::new(if increase {
+            self.0.checked_add(5)?
+        } else {
+            self.0.checked_sub(5)?
+        })
+    }
+}
+
 /// Opaque identity of the owner and the currently rendered transition.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Receipt {
@@ -179,6 +204,16 @@ impl FocusTimer {
         preset: Preset,
     ) -> Result<(), Rejection> {
         self.start_duration(receipt, now, preset.duration())
+    }
+
+    pub fn start_custom(
+        &mut self,
+        receipt: Receipt,
+        now: Duration,
+        minutes: CustomMinutes,
+    ) -> Result<(), Rejection> {
+        let duration = Duration::from_secs(u64::from(minutes.minutes()) * 60);
+        self.start_duration(receipt, now, duration)
     }
 
     fn start_duration(

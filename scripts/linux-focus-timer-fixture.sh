@@ -217,7 +217,7 @@ import sys
 
 surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
-if expected_width not in (320, 431, 432, 559, 560, 631, 632, 715, 716, 827, 828) or not 0 < xid < 2**32:
+if expected_width not in (320, 431, 432, 559, 560, 631, 632, 715, 716, 827, 828, 959, 960) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
 if surface not in ("solid-primary", "offline-start") or (
     surface == "offline-start" and expected_width != 432
@@ -247,13 +247,14 @@ def pixels(left, top, width, height):
     finally:
         x.XDestroyImage(img)
 
-def local_pointer():
+def local_pointer(with_mask=False):
     root, child = wid(), wid()
     gx, gy, local_x, local_y, keys = ii(), ii(), ii(), ii(), uu()
     if not x.XQueryPointer(d, xid, *(c.byref(v) for v in
                            (root, child, gx, gy, local_x, local_y, keys))):
         return None
-    return local_x.value, local_y.value
+    position = (local_x.value, local_y.value)
+    return (*position, keys.value) if with_mask else position
 
 
 def start(stripe, color):
@@ -405,7 +406,7 @@ try:
         raise SystemExit("missing exact client geometry")
     if (width.value, height.value, depth.value) != (expected_width, 620, 24):
         raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
-    deck_left = 256 if expected_width in (827, 828) else 4
+    deck_left = 256 if expected_width >= 827 else 4
     sample = pixels(deck_left, 608, 8, 8)
     color = sample[0][0]
     if surface == "solid-primary":
@@ -458,7 +459,7 @@ try:
         print(edge)
     else:
         base, mode = int(sys.argv[3]), sys.argv[4]
-        if base not in ((83,) if expected_width in (827, 828) else (86, 87)):
+        if base not in ((83,) if expected_width >= 827 else (86, 87)):
             raise SystemExit("invalid exact timer viewport baseline")
         if mode in ("entry", "no-entry", "about-button", "about-open"):
             if mode == "about-open":
@@ -486,7 +487,7 @@ try:
             else:
                 about_caption(pixels(8, edge-31, 304, 28))
         else:
-            if expected_width not in (432, 559, 560, 631, 632, 715, 716, 827, 828) or edge != base+38:
+            if expected_width not in (432, 559, 560, 631, 632, 715, 716, 827, 828, 959, 960) or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
             if mode in ("ready", "parked-ready"):
@@ -582,7 +583,7 @@ try:
                     if not 0 <= seconds <= 59 or not limit - 30 <= 60*minutes + seconds <= limit:
                         raise SystemExit(f"invalid real {period} clock {minutes:02}:{seconds:02}")
             elif mode in ("restart", "restart-focused"):
-                if expected_width not in (560, 631, 632):
+                if expected_width not in (560, 631, 632) and (mode != "restart" or expected_width != 960):
                     raise SystemExit("Restart needs an exact wide paused client")
                 expect_label(203, top, 63, 28, "resume")
                 if mode == "restart":
@@ -618,6 +619,87 @@ try:
                        for row, ref in zip(pixels(empty_from, top, expected_width-8-empty_from, 28), reference)
                        for pixel in row):
                     raise SystemExit("unexpected chrome in the hidden preset slots")
+            elif mode == "custom-hidden":
+                if expected_width != 959:
+                    raise SystemExit("custom entry absence requires the exact 959px cutoff")
+                expect_label(714, top, 102, 28, "155rounds")
+                reference = pixels(expected_width-8, top, 4, 28)
+                if any(pixel != ref[0] or len(set(ref)) != 1
+                       for row, ref in zip(pixels(824, top, 112, 28), reference)
+                       for pixel in row):
+                    raise SystemExit("a custom timer control still occupies the cutoff slot")
+            elif mode in ("custom-entry", "custom-less", "custom-more", "custom-start",
+                          "custom-cancel", "custom-draft"):
+                if expected_width != 960:
+                    raise SystemExit("custom timer controls require the exact 960px owned client")
+                if mode in ("custom-start", "custom-draft"):
+                    minutes = int(sys.argv[5])
+                    if minutes not in (25, 30, 35):
+                        raise SystemExit("unexpected exact synthetic custom duration")
+                    expect_label(9, top, 186, 28, f"custom{minutes}min")
+                    if mode == "custom-start":
+                        print(*expect_label(544, top, 128, 28, f"start{minutes}min"))
+                else:
+                    left, wide, label = {
+                        "custom-entry": (826, 108, "customtimer"),
+                        "custom-less": (412, 56, "less"),
+                        "custom-more": (478, 56, "more"),
+                        "custom-cancel": (682, 66, "cancel"),
+                    }[mode]
+                    print(*expect_label(left, top, wide, 28, label))
+            elif mode in ("custom-focus-ready", "custom-focus-entry", "custom-focus-action",
+                          "custom-value"):
+                if expected_width != 960 or local_pointer() != (48, 420):
+                    raise SystemExit("custom keyboard witness needs the exact parked owned client")
+                if mode in ("custom-focus-ready", "custom-focus-entry"):
+                    wanted = "start" if mode == "custom-focus-ready" else "customtimer"
+                    slots = [("start", 202, 65), ("done", 339, 65), ("5min", 410, 64),
+                             ("15min", 480, 64), ("50min", 550, 64), ("rounds", 620, 86),
+                             ("155rounds", 712, 106), ("customtimer", 824, 112)]
+                else:
+                    shown, _ = caption(pixels(9, top, 186, 28), 9, top)
+                    match = re.fullmatch(r"custom([0-9]{1,2})min", shown)
+                    if not match:
+                        raise SystemExit(f"expected a review draft, not a countdown: {shown!r}")
+                    minutes = int(match[1])
+                    if not 5 <= minutes <= 90 or minutes % 5:
+                        raise SystemExit(f"unexpected custom duration: {minutes}")
+                    expect_label(544, top, 128, 28, f"start{minutes}min")
+                    if mode == "custom-value":
+                        print(minutes)
+                    else:
+                        wanted = f"start{minutes}min" if sys.argv[5] == "start" else sys.argv[5]
+                        slots = [("done", 339, 65), ("less", 410, 60), ("more", 476, 60),
+                                 (f"start{minutes}min", 542, 132), ("cancel", 680, 70)]
+                if mode != "custom-value":
+                    focus = [
+                        name for name, left, wide in slots
+                        if blue_focus_halo(pixels(left-4, top-5, wide+8, 38), wide)
+                    ]
+                    if focus != [wanted]:
+                        raise SystemExit(f"expected exclusive custom focus {wanted}, saw {focus}")
+                    _, left, wide = next(slot for slot in slots if slot[0] == wanted)
+                    expect_label(left+2, top, wide-4, 28, wanted)
+            elif mode == "custom-pointer":
+                if (expected_width not in (959, 960)
+                        or local_pointer(with_mask=True) != tuple(map(int, sys.argv[5:8]))):
+                    raise SystemExit("the exact owned pointer or physical Button1 state changed")
+            elif mode in ("custom-running", "custom-paused"):
+                if expected_width != 960:
+                    raise SystemExit("custom clock requires exact wide geometry")
+                actual, _ = caption(pixels(9, top, 115, 28), 9, top)
+                if mode == "custom-running":
+                    expect_label(132, top, 63, 28, "pause")
+                    token = re.fullmatch(r"([0-9]{2})([0-9]{2})[a-z]+", actual)
+                else:
+                    expect_label(203, top, 63, 28, "resume")
+                    token = re.fullmatch(r"([0-9]{2})([0-9]{2})paused", actual)
+                if not token:
+                    raise SystemExit(f"expected custom countdown digits, saw {actual!r}")
+                minutes, seconds = map(int, token.groups())
+                if not 0 <= seconds <= 59 or not 1 <= 60*minutes+seconds <= 5400:
+                    raise SystemExit(f"invalid custom clock: {minutes:02}:{seconds:02}")
+                print(60*minutes+seconds)
             elif mode in ("running", "paused", "preset-running", "preset-paused"):
                 # Same 38px row and fixed Stop/Done slots. The active clock now
                 # uses a narrower, independently bounded caption.
@@ -1278,6 +1360,179 @@ wait_for 8 hit_label "$primary" 716 round-end && point "$primary" "$target_x" "$
   title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
   fail 'Short rounds changed cadence, auto-advanced, or altered the exact owner/ledger.'
 
+click_custom() {
+  local raw
+  raw=$(probe "$1" 960 "$base" "$2" "${@:3}") &&
+    [[ "$raw" =~ ^[0-9]+\ [0-9]+$ ]] || return 1
+  read -r target_x target_y <<<"$raw"
+  point "$1" "$target_x" "$target_y"
+}
+custom_clock() {
+  local value
+  value=$(probe "$1" 960 "$base" "$2") && [[ "$value" =~ ^[0-9]{3,4}$ ]] &&
+    (( value >= $3 && value <= $4 )) || return 1
+  custom_seconds=$value
+}
+
+phase='custom timer starts with a draft only and is absent on the exact 959px cutoff'
+xdo windowsize "$primary" 959 620 && park_pointer "$primary" || fail 'Could not reach the cutoff.'
+base=83
+wait_for 8 probe "$primary" 959 "$base" custom-hidden &&
+  xdo windowsize "$primary" 960 620 &&
+  wait_for 8 click_custom "$primary" custom-entry &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 30 &&
+  wait_for 8 click_custom "$primary" custom-less &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 &&
+  wait_for 8 click_custom "$primary" custom-cancel &&
+  wait_for 8 probe "$primary" 960 "$base" ready && requests_are '/primary' ||
+  fail 'The custom duration did not remain an exact unsaved draft and cancel cleanly.'
+
+phase='deactivation setup: exact 30-minute draft in the owned 960px primary'
+wait_for 8 click_custom "$primary" custom-entry &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 30 &&
+  title "$primary" 'Primary Focus' && requests_are '/primary' ||
+  fail 'The primary custom draft was not positively witnessed before switching owners.'
+
+phase='deactivation: the independent owned secondary takes foreground'
+front "$secondary" && ! at "$primary" && title "$secondary" Start ||
+  fail 'Could not establish the independent foreground and keyboard owner.'
+
+phase='deactivation: open the independent secondary through its stock 432px timer entry'
+open_timer "$secondary" ||
+  fail 'The secondary did not reopen its original compact timer from the native Menu.'
+
+phase='deactivation: the secondary remains exact 25-minute Ready'
+wait_for 8 ready "$secondary" && title "$secondary" Start && requests_are '/primary' ||
+  fail 'The independent timer, exact page or one-request ledger changed.'
+
+phase='deactivation: the original primary retakes foreground without a resize'
+front "$primary" && ! at "$secondary" && title "$primary" 'Primary Focus' ||
+  fail 'Could not restore the exact original owned primary.'
+
+phase='deactivation: positively prove the primary timer closed at the exact 960px Concept edge'
+# closed() is the stock classic-width 86/87 witness. At 960px the exact
+# Concept page edge is 83 (a visible timer would instead place it at 121).
+wait_for 8 edge_is "$primary" 960 83 ||
+  fail "The 960px primary timer did not close on deactivation (edge: $(probe "$primary" 960 || true))."
+
+phase='deactivation: use the stock 716px timer entry after proving the wide panel closed'
+xdo windowsize "$primary" 716 620 && open_timer "$primary" 716 ||
+  fail 'Could not reopen the original primary with its exact stock native Menu entry.'
+
+phase='deactivation: the new 960px draft starts from 25, not the retired 30'
+xdo windowsize "$primary" 960 620 || fail 'Could not restore the approved custom width.'
+base=83
+wait_for 8 click_custom "$primary" custom-entry &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 ||
+  fail 'A new draft inherited the canceled 30-minute choice.'
+
+phase='deactivation: cancel leaves both exact pages and the one-request ledger unchanged'
+wait_for 8 click_custom "$primary" custom-cancel &&
+  wait_for 8 probe "$primary" 960 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Cancel after returning to the primary changed the timer, either page, or network.'
+
+hold_custom_key() {
+  at "$1" && [[ "$2" == Return || "$2" == space ]] || return 1
+  if ! xdo keydown "$2"; then
+    xdo keyup "$2" || true
+    return 1
+  fi
+  sleep 1.15
+  xdo keyup "$2" && at "$1"
+}
+
+phase='physical keyboard opens Custom and keeps Enter/Space confined to the focused role'
+wait_for 8 hit_label "$primary" 960 done && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 edge_is "$primary" 960 83 &&
+  xdo windowsize "$primary" 716 620 && open_timer "$primary" 716 &&
+  xdo windowsize "$primary" 960 620 && park_pointer "$primary" ||
+  fail 'Could not restore the exact stock opening focus before the keyboard flow.'
+base=83
+wait_for 8 hit_label "$primary" 960 custom-entry &&
+  wait_for 8 probe "$primary" 960 "$base" custom-focus-ready ||
+  fail 'The owned original Start was not focused with the new entry mounted.'
+for _ in {1..7}; do key "$primary" Tab || fail 'Lost the owned native keyboard route.'; done
+wait_for 8 probe "$primary" 960 "$base" custom-focus-entry &&
+  hold_custom_key "$primary" Return &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action done &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action less &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action more &&
+  hold_custom_key "$primary" Return &&
+  wait_for 8 probe "$primary" 960 "$base" custom-focus-action more &&
+  adjusted=$(probe "$primary" 960 "$base" custom-value) &&
+  [[ "$adjusted" =~ ^[0-9]{2}$ ]] && (( adjusted >= 30 && adjusted <= 90 )) &&
+  key "$primary" shift+Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action less &&
+  hold_custom_key "$primary" space &&
+  wait_for 8 probe "$primary" 960 "$base" custom-focus-action less &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action more &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action start &&
+  key "$primary" Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action cancel &&
+  key "$primary" shift+Tab && wait_for 8 probe "$primary" 960 "$base" custom-focus-action start &&
+  chosen=$(probe "$primary" 960 "$base" custom-value) &&
+  [[ "$chosen" =~ ^[0-9]{1,2}$ ]] && (( chosen >= 5 && chosen <= 90 )) ||
+  fail 'Held keyboard input left its exact role or focus restarted.'
+key "$primary" Return &&
+  wait_for 8 custom_clock "$primary" custom-running "$((chosen*60-12))" "$((chosen*60))" &&
+  wait_for 8 hit_label "$primary" 960 stop && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 probe "$primary" 960 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Only the separately focused native Start should run exactly the displayed duration.'
+
+phase='held custom Start is stale across 959/960 and cannot run a preset on release'
+wait_for 8 click_custom "$primary" custom-entry &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  raw=$(probe "$primary" 960 "$base" custom-start 35) &&
+  [[ "$raw" =~ ^[0-9]+\ [0-9]+$ ]] &&
+  read -r held_x held_y <<<"$raw" &&
+  at "$primary" && xdo mousemove --window "$primary" "$held_x" "$held_y" &&
+  probe "$primary" 960 "$base" custom-pointer "$held_x" "$held_y" 0 &&
+  xdo mousedown 1 &&
+  probe "$primary" 960 "$base" custom-pointer "$held_x" "$held_y" 256 &&
+  xdo windowsize "$primary" 959 620 &&
+  wait_for 8 probe "$primary" 959 "$base" custom-hidden &&
+  probe "$primary" 959 "$base" custom-pointer "$held_x" "$held_y" 256 &&
+  xdo windowsize "$primary" 960 620 &&
+  wait_for 8 hit_label "$primary" 960 custom-entry &&
+  probe "$primary" 960 "$base" custom-pointer "$held_x" "$held_y" 256 &&
+  xdo mouseup 1 &&
+  probe "$primary" 960 "$base" custom-pointer "$held_x" "$held_y" 0 &&
+  wait_for 8 probe "$primary" 960 "$base" ready && requests_are '/primary' ||
+  fail 'The retired Start changed either the exact custom draft state or the ordinary countdown.'
+
+phase='one deliberate Start uses the exact non-preset duration and freezes on Pause'
+wait_for 8 click_custom "$primary" custom-entry &&
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  wait_for 8 click_custom "$primary" custom-more &&
+  wait_for 8 click_custom "$primary" custom-start 35 &&
+  wait_for 8 custom_clock "$primary" custom-running 2080 2100 &&
+  before_pause=$custom_seconds &&
+  wait_for 8 custom_clock "$primary" custom-running 2070 "$((before_pause-1))" &&
+  wait_for 8 hit_label "$primary" 960 pause && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 custom_clock "$primary" custom-paused 2065 "$before_pause" &&
+  frozen=$custom_seconds && title "$primary" 'Primary Focus' && requests_are '/primary' ||
+  fail 'The deliberate custom Start did not produce one exact 35-minute, pausable countdown.'
+
+phase='the second window is unchanged; reopening still owns the exact paused custom duration'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  front "$primary" && xdo windowsize "$primary" 716 620 &&
+  open_timer "$primary" 716 && xdo windowsize "$primary" 960 620 ||
+  fail 'Could not re-open the exact paused primary after checking the independent owner.'
+base=83
+wait_for 8 custom_clock "$primary" custom-paused "$frozen" "$frozen" &&
+  wait_for 8 hit_label "$primary" 960 restart && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 custom_clock "$primary" custom-running "$((frozen+1))" 2100 &&
+  wait_for 8 hit_label "$primary" 960 stop && point "$primary" "$target_x" "$target_y" &&
+  wait_for 8 probe "$primary" 960 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Custom restart/reset lost the selected period, original default or exact window scope.'
+
 phase='close the two exact ordinary windows normally'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -1288,4 +1543,5 @@ requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
 echo 'Native Focus timer preserved compact behavior and verified all three wide one-shot presets, calibrated held Enter, resize/focus, window isolation, and the unchanged one-request ledger.'
 echo 'Paused wide Restart restored the original short-break period, did not repeat or leak, and preserved the 25-minute default.'
 echo 'Window-local 25/5 rounds: exact compact fit, held-key opt-in, deliberate early boundaries, two native phase switches, separate window, Stop, and unchanged requests; natural expiry is not tested here.'
+echo 'Custom timer: non-preset 35-minute draft, explicit start, stale held resize refusal, exact restart and no requests.'
 echo 'Window-local 15/5 rounds: exact wide fit, owned keyboard focus, unaffected second window, deliberate break and next focus, Stop and unchanged requests.'
