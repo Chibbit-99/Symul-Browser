@@ -1,0 +1,26 @@
+name: Windows inert window witness
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-inert-window-witness.yml'
+      - 'scripts/windows-native-window-preflight.py'
+
+permissions:
+  contents: read
+
+jobs:
+  hosted:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/symul-windows-views-link-witness'
+    name: Hosted Windows desktop diagnostics, not browser first boot
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the synthetic token and exact owner receipt policy
+        run: python -IBS scripts/windows-native-window-preflight.py --self-test
+      - name: Observe only the inert owned window in the hosted session
+        run: python -IBS scripts/windows-native-window-preflight.py --run hosted

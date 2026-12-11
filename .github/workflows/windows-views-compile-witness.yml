@@ -1,0 +1,288 @@
+name: Windows Views compile witness
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/windows-views-compile-witness.yml'
+      - 'scripts/stage-windows-views-witness.py'
+      - 'diagnostics/windows/cef_first_window.rs'
+      - 'diagnostics/windows/cef_export_table_abi.cc'
+permissions:
+  contents: read
+jobs:
+  witness:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.head.ref == 'dot/symul-windows-views-link-witness'
+    name: Link real Symul Views with the inert Windows entry
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Run only on hosted x64 Windows.'
+          }
+
+      - name: Check out the exact reviewed delay diagnostic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: probe-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-delay-link-probe.py
+            /scripts/test-windows-delay-link-probe.py
+            /scripts/stage-windows-views-witness.py
+            /diagnostics/windows/cef_first_window.rs
+            /diagnostics/windows/cef_export_table_abi.cc
+            /src/linux/content_deck.rs
+            /src/linux/window_lifetime.rs
+            /crates/symul-chrome/
+            /diagnostics/windows/cef_loader_bridge_contract.cc
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Require-GitHash 'probe-source' 'HEAD' $env:GITHUB_SHA
+          Require-GitHash 'probe-source' 'HEAD:scripts/windows-delay-link-probe.py' '904bc194dc2cb174472fe47232fa27d559bb5eba'
+          Require-GitHash 'probe-source' 'HEAD:scripts/test-windows-delay-link-probe.py' 'd035c85923dd97248ea3a17bae64a1fd7efe3e15'
+          Require-GitHash 'probe-source' 'HEAD:diagnostics/windows/cef_loader_bridge_contract.cc' '5674efd2c3f59d9cc8a0832baf5fe20b708ddbdd'
+          git -C probe-source diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Verify and stage the isolated refusal-entry overlay
+        run: |
+          $helper = Join-Path $env:GITHUB_WORKSPACE 'probe-source/scripts'
+          $client = Join-Path $env:GITHUB_WORKSPACE 'win-client/crates/symul-windows-preview'
+          $audit = Join-Path $env:GITHUB_WORKSPACE 'pe-audit/scripts'
+          $scratch = Join-Path $env:RUNNER_TEMP 'svw'
+          if (Test-Path -LiteralPath $scratch) { throw 'Expected new witness scratch.' }
+          New-Item -ItemType Directory -Path $scratch | Out-Null
+          $staged = Join-Path $scratch 'symul-windows-preview'
+          python (Join-Path $helper 'test-windows-delay-link-probe.py') $client $audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python (Join-Path $helper 'windows-delay-link-probe.py') stage $client $staged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python (Join-Path $helper 'stage-windows-views-witness.py') (Join-Path $env:GITHUB_WORKSPACE 'probe-source') $staged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "DELAY_PROBE_MANIFEST=$(Join-Path $staged 'Cargo.toml')" >> $env:GITHUB_ENV
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --manifest-path $env:DELAY_PROBE_MANIFEST --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Check official Windows declarations and link inert retained wrapper references
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR -or -not $env:DELAY_PROBE_MANIFEST) {
+            throw 'Verified SDK, staged crate or short build path is missing.'
+          }
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if ($LASTEXITCODE -ne 0 -or @($vs).Count -ne 1 -or -not (Test-Path -LiteralPath $vs -PathType Container)) {
+            throw 'Cannot identify exactly one installed Microsoft x64 toolchain.'
+          }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll') -ErrorAction Stop
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=amd64 -host_arch=amd64'
+          $cl = Get-Command cl.exe -CommandType Application -ErrorAction Stop
+          "SYMUL_ABI_MSVC_BIN=$(Split-Path -Parent $cl.Source)" >> $env:GITHUB_ENV
+          $out = Join-Path $env:RUNNER_TEMP 'swabi'
+          if (Test-Path -LiteralPath $out) { throw 'ABI output path must be new.' }
+          New-Item -ItemType Directory -Path $out | Out-Null
+          $cpp = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_loader_bridge_contract.cc'
+          # This translation unit contributes no code or CEF import to the Views DLL.
+          # Compare stable SDK declarations without linking or executing the object.
+          $types = Join-Path $env:GITHUB_WORKSPACE 'probe-source/diagnostics/windows/cef_export_table_abi.cc'
+          $typesObj = Join-Path $out 'stable-cef-layout.obj'
+          if ((git hash-object -- $types) -cne 'c3300cd2b0a2bd4f80154615c83719228b3023d0') {
+            throw 'Stable CEF declarations witness source pin differs.'
+          }
+          & $cl.Source /nologo /TC /std:c11 /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$typesObj" $types
+          if ($LASTEXITCODE -ne 0) { throw 'Stable CEF declarations witness did not compile.' }
+          $coff = [System.IO.File]::ReadAllBytes($typesObj)
+          if ($coff.Length -lt 20 -or [BitConverter]::ToUInt16($coff, 0) -ne 0x8664 -or [BitConverter]::ToUInt16($coff, 16) -ne 0) {
+            throw 'Expected an x64 COFF object, not a PE image.'
+          }
+          $sectionCount = [BitConverter]::ToUInt16($coff, 2)
+          if ($sectionCount -eq 0 -or 20 + 40 * $sectionCount -gt $coff.Length) {
+            throw 'Invalid COFF section table.'
+          }
+          for ($i = 0; $i -lt $sectionCount; $i++) {
+            $s = 20 + 40 * $i
+            $name = [Text.Encoding]::ASCII.GetString($coff, $s, 8).TrimEnd([char]0)
+            $size = [BitConverter]::ToUInt32($coff, $s + 16)
+            $relocations = [BitConverter]::ToUInt16($coff, $s + 32)
+            $flags = [BitConverter]::ToUInt32($coff, $s + 36)
+            # Reject opaque long section names before checking for initializer sections.
+            if ($relocations -or ($size -and (($flags -band 0x20000020) -or $name -match '^(?:\.CRT|/)'))) {
+              throw 'Declarations-only witness emitted relocations, code or a CRT initializer.'
+            }
+          }
+          $typesDump = & (Join-Path (Split-Path -Parent $cl.Source) 'dumpbin.exe') /directives /symbols $typesObj
+          $dumpbinExit = $LASTEXITCODE
+          $unexpectedCoff = @($typesDump | Where-Object { $_ -match '\bUNDEF\b.*\bExternal\s+\||__imp_|[-/](?:DEFAULTLIB|EXPORT|INCLUDE|DELAYLOAD):' })
+          if ($dumpbinExit -ne 0) {
+            $typesDump | Select-Object -Last 6 | ForEach-Object { Write-Host ("COFF audit tool: " + $_.Trim()) }
+            throw "Declarations-only dumpbin audit exited $dumpbinExit."
+          }
+          if ($unexpectedCoff.Count -ne 0) {
+            $unexpectedCoff | Select-Object -First 12 | ForEach-Object { Write-Host ("COFF rejected symbol/directive: " + $_.Trim()) }
+            throw 'Declarations-only witness references a linker import, default library or exported code.'
+          }
+          Write-Host 'Verified stable CEF 15800 declarations and eight incoming callback layouts in an inert x64 COFF object.'
+          & {
+            # An expected compiler refusal must be observed, not made fatal before inspection.
+            $PSNativeCommandUseErrorActionPreference = $false
+            $missingMembers = @(
+              @{ define = 'SYMUL_ABI_PROBE_ABSENT_AX_SETTING'; member = 'ax_viewport_collapse'; type = '_cef_browser_settings_t'; file = 'no-ax-setting.obj' },
+              @{ define = 'SYMUL_ABI_PROBE_ABSENT_AX_METHOD'; member = 'set_ax_viewport_collapse'; type = '_cef_browser_host_t'; file = 'no-ax-method.obj' }
+            )
+            foreach ($probe in $missingMembers) {
+              $negativeObj = Join-Path $out $probe.file
+              $raw = & $cl.Source /nologo /TC /std:c11 /W4 /WX /Zl /c /DCEF_API_VERSION=15800 "/D$($probe.define)" "/I$env:CEF_PATH" "/Fo$negativeObj" $types 2>&1
+              $negativeExit = $LASTEXITCODE
+              $errors = @($raw | ForEach-Object { $_.ToString() } | Where-Object { $_ -match '\b(?:error|warning)\s+[A-Z]\d{4}\b' })
+              $expected = @($errors | Where-Object {
+                $_ -match '\bC2039\b' -and
+                $_ -match ('(?<!\w)' + [regex]::Escape($probe.member) + '(?!\w)') -and
+                $_ -match ('(?<!\w)' + [regex]::Escape($probe.type) + '(?!\w)')
+              })
+              if ($negativeExit -eq 0 -or $expected.Count -ne 1 -or $errors.Count -ne $expected.Count) {
+                $raw | Select-Object -First 12 | ForEach-Object { Write-Host ("CEF AX absence check: " + $_.ToString().Trim()) }
+                throw "Expected only the missing-member error for $($probe.member)."
+              }
+              Write-Host "Stable CEF 15800 excludes $($probe.member)."
+            }
+          }
+          $decl = Join-Path $out 'typecheck.obj'
+          $obj = Join-Path $out 'contract.obj'
+          $map = Join-Path $out 'link.map'
+          & $cl.Source /nologo /std:c++20 /W4 /WX /MT /Zl /c /DCEF_API_VERSION=15800 /DSYMUL_CEF_DECLARATION_ONLY "/I$env:CEF_PATH" "/Fo$decl" $cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $cl.Source /nologo /std:c++20 /W4 /WX /MT /Zl /c /DCEF_API_VERSION=15800 "/I$env:CEF_PATH" "/Fo$obj" $cpp
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($key in @('CARGO_ENCODED_RUSTFLAGS', 'RUSTFLAGS', 'CARGO_BUILD_RUSTFLAGS',
+                              'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS')) {
+            if (Test-Path "Env:$key") { throw "Unexpected competing Rust flags: $key" }
+          }
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = '-C target-feature=+crt-static'
+          cargo "+$env:RUST_VERSION" rustc --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- -C link-arg=/DELAYLOAD:libcef.dll -C "link-arg=$obj" -C link-arg=wintrust.lib -C link-arg=/INCLUDE:symul_cef_contract_anchor_main -C link-arg=/INCLUDE:symul_cef_contract_anchor_child -C "link-arg=/MAP:$map"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $linkMap = Get-Content -LiteralPath $map
+          foreach ($anchor in @('symul_cef_contract_anchor_main', 'symul_cef_contract_anchor_child')) {
+            if (-not ($linkMap | Select-String -SimpleMatch $anchor)) {
+              throw "The requested non-callable link anchor is absent: $anchor"
+            }
+          }
+          foreach ($method in @('LoadInMainAssert', 'LoadInSubProcessAssert')) {
+            $methodPattern = [regex]::Escape($method) + '@CefScopedLibraryLoader'
+            $resolved = $linkMap | Select-String -Pattern $methodPattern |
+              Where-Object { $_.Line -match 'cef_scoped_library_loader_win(?:[.]cc)?[.]obj|libcef_dll_wrapper' }
+            if (-not $resolved) { throw "The official wrapper origin was not proved in the map: $method" }
+            $resolved | ForEach-Object { Write-Host $_.Line.Trim() }
+          }
+
+      - name: Inspect retained Views and delayed CEF imports without loading the DLL
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          $map = Join-Path $env:RUNNER_TEMP 'swabi/link.map'
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf) -or
+              -not (Test-Path -LiteralPath $map -PathType Leaf) -or (Get-Item -LiteralPath $map).Length -gt 32MB) {
+            throw 'Missing or unbounded exact Release witness.'
+          }
+          python -I probe-source/scripts/windows-delay-link-probe.py check pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dump = Join-Path $env:SYMUL_ABI_MSVC_BIN 'dumpbin.exe'
+          $imports = @(& $dump /nologo /imports $dll)
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect exact Release DLL imports.' }
+          foreach ($symbol in @('cef_browser_view_create', 'cef_window_create_top_level', 'cef_label_button_create')) {
+            if (-not ($imports | Select-String -Pattern ('\b' + [regex]::Escape($symbol) + '\b'))) {
+              throw "Missing real CEF Views import: $symbol"
+            }
+          }
+          foreach ($symbol in @('shared_views', 'first_window')) {
+            if (-not (Select-String -LiteralPath $map -SimpleMatch $symbol)) {
+              throw "Missing expected retained Windows link witness: $symbol"
+            }
+          }
+          if ($imports | Select-String -Pattern '(?i)^\s*(?:vcruntime[0-9_]*d?|msvcp[0-9_]*d?|ucrtbase[d]?|api-ms-win-crt-[a-z0-9-]+)\.dll\s*$') {
+            throw 'Unexpected direct dynamic or debug CRT import.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          Write-Host 'Shared Views and delayed CEF import statically witnessed; no Windows browser was run.'
