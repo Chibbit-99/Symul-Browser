@@ -53,7 +53,7 @@ mod fixture {
         resizing: Cell<bool>,
         client: Cell<i32>,
         crossed: Cell<bool>,
-        boundary: Cell<bool>,
+        boundary_survivor: Cell<Option<usize>>,
         committed: Cell<Option<Geometry>>,
         peer_focusable: Cell<i32>,
     }
@@ -94,8 +94,10 @@ mod fixture {
             if width == previous {
                 return Some(());
             }
-            let suspend = self.boundary.get() && (previous, width) == (489, 487);
-            let resume = self.boundary.get() && (previous, width) == (487, 488);
+            let survivor = self.boundary_survivor.get().unwrap_or(0);
+            let boundary = self.boundary_survivor.get().is_some();
+            let suspend = boundary && (previous, width) == (489, 487);
+            let resume = boundary && (previous, width) == (487, 488);
             if !matches!((previous, width), (0, 1252) | (1252, 489)) && !suspend && !resume {
                 return Some(());
             }
@@ -148,8 +150,16 @@ mod fixture {
                     eprintln!("Overlay anchor mismatch: {:?}", rect(target.clone()));
                     return None;
                 }
-                let peer = &m.pages[1];
-                let widths = if suspend { [target.width, 240] } else { cut(target.width)? };
+                let peer_index = 1 - survivor;
+                let peer = &m.pages[peer_index];
+                let widths = if suspend {
+                    // Retain the hidden pane's actual 489px partition: A=241, B=240.
+                    let mut widths = self.widths.get();
+                    widths[survivor] = target.width;
+                    widths
+                } else {
+                    cut(target.width)?
+                };
                 self.widths.set(widths);
                 if suspend {
                     if peer.is_enabled() == 0 || peer.is_drawn() == 0 {
@@ -198,8 +208,11 @@ mod fixture {
                     (widths[0] + GUTTER, 0, widths[1], target.height),
                 ];
                 let valid_rectangles = if suspend {
-                    actual_children[0] == expected_children[0]
-                        && m.pages[0].is_drawn() != 0
+                    actual_children[2 * survivor] == (0, 0, target.width, target.height)
+                        && m.pages[survivor].is_drawn() != 0
+                        && m.pages[survivor].is_enabled() != 0
+                        && (survivor == 0
+                            || actual_children[2 * peer_index] == original.children[2 * peer_index])
                         && peer.is_visible() == 0 && peer.is_drawn() == 0 && peer.is_enabled() == 0
                         && peer.is_focusable() == 0
                         && m.gutter.is_visible() == 0 && m.gutter.is_drawn() == 0
@@ -239,7 +252,10 @@ mod fixture {
                     );
                 }
                 if suspend {
-                    eprintln!("Overlay owner: committed client 487; A only, B hidden and input disabled.");
+                    let (lead, hidden) = if survivor == 0 { ("A", "B") } else { ("B", "A") };
+                    eprintln!(
+                        "Overlay owner: committed client 487; {lead} only, {hidden} hidden and input disabled."
+                    );
                 } else {
                     eprintln!("Overlay owner: committed client {width}, pane widths {widths:?}.");
                 }
@@ -589,12 +605,13 @@ mod fixture {
             ..Settings::default()
         };
         let state = Rc::new(State::default());
-        let boundary = match env::var_os("SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY") {
-            None => false,
-            Some(choice) if choice == "1" => true,
+        let survivor = match env::var_os("SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY") {
+            None => None,
+            Some(choice) if choice == "1" => Some(0),
+            Some(choice) if choice == "2" => Some(1),
             _ => return None,
         };
-        state.boundary.set(boundary);
+        state.boundary_survivor.set(survivor);
         let mut app = OverlayApp::new(Rc::clone(&state), port);
         if initialize(Some(&args), Some(&settings), Some(&mut app), ptr::null_mut()) == 0 {
             return None;
@@ -602,7 +619,7 @@ mod fixture {
         run_message_loop();
         shutdown();
         if state.failed.get() || !state.did_close.get() || !state.crossed.get()
-            || (boundary && state.client.get() != 488)
+            || (survivor.is_some() && state.client.get() != 488)
             || state.loaded.get() != 3 || state.attached.get() != [1, 1]
         {
             return None;

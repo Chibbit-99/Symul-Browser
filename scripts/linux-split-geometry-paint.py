@@ -18,11 +18,11 @@ def solid_rail(pixels):
     return color if color in RAIL_COLORS and all(p == color for p in pixels) else None
 
 
-def green_top(stripe, rail_columns):
+def pane_top(stripe, rail_columns, color):
     # Only the exact left edge of the active fixture, not a later inset, can
     # locate the deck. The compact probe retains its original four columns.
     return next((y for y in range(len(stripe) - 9)
-                 if all(p == GREEN for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
+                 if all(p == color for row in stripe[y:y + 10] for p in row[rail_columns:])), None)
 
 
 def preapply_rail(stripe, top, client_focus):
@@ -43,7 +43,7 @@ def preapply_rail(stripe, top, client_focus):
 
 
 def main():
-    if (len(sys.argv) not in (3, 5) or not sys.argv[1].isascii()
+    if (len(sys.argv) not in (3, 5, 6) or not sys.argv[1].isascii()
             or not sys.argv[1].isdecimal() or not os.environ.get("DISPLAY")):
         raise SystemExit("invalid split fixture probe input")
     xid = int(sys.argv[1])
@@ -93,7 +93,11 @@ def main():
         rail_columns = 4 if deck_left else 0
         stripe = (sample(deck_left - 8, 42, 16, 188)
                   if deck_left else sample(4, 42, 4, 188))
-        top = green_top(stripe, 8 if deck_left else 0)
+        mirror = len(sys.argv) == 6
+        if mirror and (sys.argv[2:] != ["487", "487", "0", "B"] or wide != 487):
+            raise SystemExit("invalid mirrored split fixture probe")
+        first_color = BLUE if mirror else GREEN
+        top = pane_top(stripe, 8 if deck_left else 0, first_color)
         if top is None:
             raise SystemExit("first fixture page has not painted")
         edge = top + 42
@@ -110,9 +114,9 @@ def main():
                     raise SystemExit("split fixture rail and live deck do not meet at the exact seam")
             print(edge)
             return
-        expected_width, left_span, right_span = map(int, sys.argv[2:])
+        expected_width, left_span, right_span = map(int, sys.argv[2:5])
         expected = ([GREEN] * left_span + [GUTTER] * 8 + [BLUE] * right_span
-                    if right_span else [GREEN] * left_span)
+                    if right_span else [first_color] * left_span)
         if expected_width != deck_width or len(expected) != deck_width:
             raise SystemExit("split fixture width does not match the expected partition")
         rail_color = None

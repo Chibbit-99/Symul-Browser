@@ -1,11 +1,16 @@
 #!/usr/bin/env bash
 # Detached CEF test binary only, with the pinned resource directory already configured.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && "$3" == boundary ) ) && -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
+[[ ( $# == 2 || ( $# == 3 && ( "$3" == boundary || "$3" == boundary-b ) ) ) &&
+   -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
 fixtures="$(dirname "$0")"
 lane="${3:-}"
 native_args=()
-if [[ "$lane" == boundary ]]; then native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=1); fi
+case "$lane" in
+  boundary)   native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=1) ;;
+  boundary-b) native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=2) ;;
+esac
+mirror_fresh_key=0
 scratch="$(mktemp -d)"
 browser_pid=''
 fixture_pid=''
@@ -34,7 +39,7 @@ from pathlib import Path
 import sys
 
 trace = Path(sys.argv[2]).read_text(encoding="ascii")
-boundary = int(sys.argv[3] == "boundary")
+boundary = {"boundary": 1, "boundary-b": 2}.get(sys.argv[3], 0)
 assert "</script" not in trace.lower()
 pages = {
     "/symul-split-fixture-a": ("A", "#1d7358"),
@@ -94,7 +99,7 @@ wait_log() {
 
 paint() {
   for _ in {1..50}; do
-    if python3 "$fixtures/linux-split-geometry-paint.py" "$window" "$1" "$2" "$3" >"$scratch/paint.log" 2>&1; then
+    if python3 "$fixtures/linux-split-geometry-paint.py" "$window" "$@" >"$scratch/paint.log" 2>&1; then
       return 0
     fi
     kill -0 "$browser_pid"
@@ -123,15 +128,19 @@ receipt() {
         received_mask="$mask"
         received_resizes="$events"
         received_keys="$keys"
-        (( bad == 0 ))
+        (( bad == 0 )) || return 1
         if (( client == 489 && role <= 12 )); then
-          (( events > 0 ))
-          if (( role == 11 )); then (( (mask & 3) == 3 )); else (( (mask & 5) == 5 )); fi
+          (( events > 0 )) || return 1
+          if (( role == 11 )); then
+            (( (mask & 3) == 3 )) || return 1
+          else
+            (( (mask & 5) == 5 )) || return 1
+          fi
         fi
         return 0
       fi
     fi
-    kill -0 "$browser_pid"
+    kill -0 "$browser_pid" || return 1
     sleep 0.15
   done
   return 1
@@ -216,6 +225,69 @@ if [[ "$lane" == boundary ]]; then
   (( received_mask == 12 && received_keys == 4 ))
   ledger
   echo 'Detached overlay boundary: exact phased widths, suspended B took no keys, and each resumed pane accepted only its own deliberate key.'
+elif [[ "$lane" == boundary-b ]]; then
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool mousemove --window "$window" 400 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 22 240 489 249
+  (( received_mask == 4 && received_keys == 0 ))
+  xdotool mousemove --window "$window" 150 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 21 241 489 0
+  (( received_mask == 2 && received_keys == 0 ))
+
+  # B is the logical survivor. A last accepted a trusted key with a real click.
+  xdotool windowsize "$window" 487 650
+  wait_log 'Overlay owner: committed client 487; B only, A hidden and input disabled.'
+  paint 487 487 0 B
+  receipt 22 487 487 0
+  (( received_mask == 12 && received_resizes == 1 && received_keys == 0 ))
+  ledger
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool key --clearmodifiers x
+  if receipt 22 487 487 0 1; then
+    (( received_mask == 12 && received_resizes == 1 && received_keys == 1 ))
+    mirror_fresh_key=1
+  else
+    # Still test deliberate input and the resumed A ledger before concluding.
+    echo 'Overlay B did not receive fresh x before pointer reacquisition.' >&2
+  fi
+  xdotool mousemove --window "$window" 150 200 click 1
+  xdotool key --clearmodifiers y
+  receipt 22 487 487 0 2
+  (( received_mask == 12 && received_resizes == 1 ))
+  echo "Overlay B settled key receipt: fresh-x=$((received_keys & 1)), deliberate-y=1."
+  xdotool key --clearmodifiers w
+  receipt 32 487 487 0
+  (( received_mask == 8 && received_keys == 0 ))
+
+  xdotool windowsize "$window" 488 650
+  wait_log 'Overlay owner: committed client 488, pane widths [240, 240].'
+  paint 488 240 240
+  receipt 32 240 488 248
+  (( received_mask == 12 && received_resizes == 1 && received_keys == 0 ))
+  # Hidden A held 241 native pixels during suspension. At 488, A must
+  # observe the one legitimate 241 -> 240 transition but no x or y.
+  receipt 21 240 488 0
+  (( received_mask == 6 && received_resizes == 1 && received_keys == 0 ))
+  echo 'Overlay A retained neither x nor y while suspended.'
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+
+  xdotool mousemove --window "$window" 150 200 click 1
+  xdotool key --clearmodifiers u
+  receipt 21 240 488 0 4
+  (( received_mask == 6 && received_resizes == 1 && received_keys == 4 ))
+  receipt 32 240 488 248
+  (( received_mask == 12 && received_resizes == 1 && received_keys == 0 ))
+
+  xdotool mousemove --window "$window" 400 200 click 1
+  xdotool key --clearmodifiers i
+  receipt 32 240 488 248 8
+  (( received_mask == 12 && received_resizes == 1 && received_keys == 8 ))
+  receipt 21 240 488 0
+  (( received_mask == 6 && received_resizes == 1 && received_keys == 4 ))
+  ledger
+  echo 'Detached mirrored overlay boundary: exact phased widths, suspended A took no keys, and both resumed panes accepted only their own deliberate key.'
 fi
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
@@ -230,4 +302,8 @@ wait "$browser_pid"
 browser_pid=''
 grep -xF 'Overlay owner: both same browsers closed, CEF shutdown returned.' "$scratch/browser.log"
 ledger
+if [[ "$lane" == boundary-b ]] && (( mirror_fresh_key != 1 )); then
+  echo 'Detached mirrored overlay did not prove fresh native focus transfer to B.' >&2
+  exit 1
+fi
 echo 'Detached CEF overlay: exact window/pane identity, trusted focus, no sampled stale rail widths and no remounts.'
