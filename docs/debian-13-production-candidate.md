@@ -8,15 +8,26 @@ and AppImage are outside this artifact. [Debian workflow][workflow]
 
 ## Build and acceptance
 
-The manual workflow requires an exact 40-character commit at the current
-`main` tip and an explicitly requested stable version. After validating
-those inputs it requires independent review through the
-`symul-debian13-candidate` GitHub environment. Configure that environment
-with required reviewers, prevent self-review, and restrict it to
-protected `main`. The workflow rejects absent reviewer protection before
-requesting deployment approval. The producer has read-only repository
-permissions. It uploads Actions artifacts after testing and has no
-GitHub Releases step.
+The owner manually starts the candidate build from the exact `main` tip.
+Record its full SHA independently of the artifact and enter it with the
+stable version. The workflow fails if the dispatch ref or actual SHA
+differs. The producer has read-only repository permissions and uploads
+only an Actions artifact after the checks pass. Its only trigger
+is manual dispatch.
+
+For version `0.1.0`, run this from a shell authenticated to GitHub:
+
+```sh
+REPO=Chibbit-99/Symul-Browser
+VERSION=0.1.0
+APPROVED_MAIN_SHA=$(gh api "repos/$REPO/branches/main" --jq .commit.sha)
+git fetch origin main
+git show "$APPROVED_MAIN_SHA"
+# After reviewing the change and recording the full SHA, dispatch the candidate.
+gh workflow run debian-installer-candidate.yml --repo "$REPO" --ref main \
+  -f source_commit="$APPROVED_MAIN_SHA" -f version="$VERSION"
+gh run list --repo "$REPO" --workflow debian-installer-candidate.yml --branch main --event workflow_dispatch
+```
 
 The workflow checks out the exact commit, builds with Rust
 `1.100.1 (20ddd0171 2026-11-25)`, and requires the checked-in SHA-256 of
@@ -40,9 +51,8 @@ browser archive, external copies of the reviewed notices, `build.json`,
 receipt binds the installer, bundle, launcher and notices to the same
 hashes verified inside the guest. The final manifest also covers the
 build and VM records. The artifact includes its producer run, version,
-source SHA, target, toolchain and CEF pin. Its approval window is at most
-seven days. PR runs exercise the same path and upload
-`debian13-x86-64-rehearsal`; the signing scripts reject rehearsal receipts.
+source SHA, target, toolchain and CEF pin. Draft staging requires a candidate
+from a manual build within the seven-day receipt window.
 
 ## Notice review
 
@@ -61,49 +71,55 @@ revision and includes the upstream MIT and Apache 2.0 texts copied from
 it. It also includes the pinned Rust standard library copyright report and
 license texts. Debian supplies the system libraries separately. [CEF Rust source][cef-rs] · [Notice generator][notices]
 
-## Owner signing handoff
+## Verify the candidate
 
-After a protected build passes, download its artifact to
-`WORK_DIRECTORY/candidate/assets` and check the run ID, source commit,
-version and receipt against the approved workflow run. The owner runs one
-command on the machine that already controls the approved OpenPGP identity:
-
-```sh
-bash scripts/sign-debian-candidate-handoff.sh \
-  /absolute/WORK_DIRECTORY APPROVED_PRIMARY_FINGERPRINT /absolute/new-handoff
-```
-
-Return the four generated files from `new-handoff`: the detached
-signatures for `install.sh` and `SHA256SUMS`, the armored public key,
-and its primary fingerprint. The private key stays on the signing
-machine. Establish the approved fingerprint through the owner's
-authenticated approval, independently of the public key file supplied to
-verification. The signed manifest covers the browser payload and its
-VM receipt. First-install users can verify the detached bootstrap
-signature with the independently obtained release public key.
-
-## Publisher dry run
-
-The unsigned rehearsal verifies the exact inventory and VM receipt and
-leaves the signer gate closed. The signed dry run requires the exact
-protected artifact and both signatures:
+Record `APPROVED_RUN_ID` from the successful manual Actions run page and
+confirm that its commit matches the SHA recorded before dispatch. Use a
+fresh absolute `WORK_DIRECTORY` if you want to inspect the artifact
+locally.
 
 ```sh
-bash scripts/debian-publisher-dry-run.sh /absolute/WORK_DIRECTORY --unsigned
-bash scripts/debian-publisher-dry-run.sh /absolute/WORK_DIRECTORY --signed \
-  /absolute/debian-release-public.asc APPROVED_PRIMARY_FINGERPRINT
+gh run watch "$APPROVED_RUN_ID" --repo "$REPO" --exit-status
+gh run download "$APPROVED_RUN_ID" --repo "$REPO" \
+  --name debian13-x86-64-production-candidate \
+  --dir "$WORK_DIRECTORY/candidate/assets"
+python3 -BI scripts/debian-candidate-receipt.py check --work "$WORK_DIRECTORY" \
+  --require-approved --commit "$APPROVED_MAIN_SHA" --producer-run "$APPROVED_RUN_ID" \
+  --version "$VERSION"
 ```
 
-For the signed run put the detached signatures alongside their files in
-`candidate/assets`. The verifier checks the independent primary key pin,
-both detached signatures, the artifact hashes, receipt scope and
-expiration. The dry run creates no tag, release or deployment. A future
-Debian-only publisher still needs its own approval and publication
-authorization. Automatic update downloads remain disabled. [Dry-run script][dry-run]
+## Owner-only release
+
+The owner manually dispatches the draft staging workflow from `main`.
+It checks the GitHub account, the successful Debian candidate workflow run,
+and the recorded commit, run ID and version. It downloads the artifact by ID
+from that run, verifies the ZIP against GitHub's recorded SHA-256, and
+checks every manifest entry and the VM receipt. It requires an existing
+Debian-specific tag pointing to the recorded commit. Only the owner creates
+the tag. Creating a tag alone starts no Debian workflow.
+
+```sh
+TAG="v$VERSION-debian13-x64"
+git tag "$TAG" "$APPROVED_MAIN_SHA"
+git push origin "refs/tags/$TAG"
+
+gh workflow run debian-installer-release.yml --repo "$REPO" --ref main \
+  -f source_commit="$APPROVED_MAIN_SHA" -f candidate_run="$APPROVED_RUN_ID" -f version="$VERSION"
+```
+
+Wait for the draft staging job to report that all uploaded asset digests
+match. If it fails after creating a draft, leave the draft unpublished.
+Once the job passes, open the draft at the Debian-specific tag in GitHub
+Releases, review the assets, and click **Publish release** yourself. To
+check downloaded release assets with `sha256sum --strict --check SHA256SUMS`,
+place the three notice files in `notices/` as listed in the manifest.
+Use this repository's GitHub release as the source of the Debian assets
+and their checksums.
+Automatic update downloads remain disabled. [Draft staging workflow][release]
 
 [workflow]: ../.github/workflows/debian-installer-candidate.yml
 [build]: ../scripts/build-debian-candidate.sh
 [vm]: ../scripts/test-debian-candidate-vm.sh
 [notices]: ../scripts/debian-candidate-notices.py
 [cef-rs]: https://github.com/tauri-apps/cef-rs/tree/32107920c9e9a4ffcd30a8a9bd7243f40d875122
-[dry-run]: ../scripts/debian-publisher-dry-run.sh
+[release]: ../.github/workflows/debian-installer-release.yml

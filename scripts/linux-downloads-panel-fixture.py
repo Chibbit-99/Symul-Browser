@@ -144,27 +144,35 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
     def check_panel(xid, title, text):
         return settled(xid, title) and text in native_words(frame, xid)
 
-    def exact_reset(xid, title):
-        if not settled(xid, title) or not check_panel(xid, title, CANCELED):
+    def exact_reset(xid, title, observation=None):
+        def no_reset(reason):
+            if observation is not None:
+                observation["reset_caption"] = reason
             return None
+
+        if not settled(xid, title):
+            return no_reset("exact owner/title/geometry did not settle")
+        words = native_words(frame, xid)
+        if CANCELED not in words:
+            return no_reset(f"count not recognized in panel paint {words[:160]!r}")
         # Native three 24px rows plus two 2px gaps. Both owned page
         # stripes give the same deck edge; the Reset slot is left of Done.
         green = 0x17AC79
         edge = VIEWPORT_TOP(frame.capture(xid, WIDTH, 256, 0, 8, 260),
                             frame.capture(xid, WIDTH, WIDTH-12, 0, 8, 260), green)
         if edge is None or not 149 <= edge <= 195:
-            return None
+            return no_reset(f"owned deck edge {edge}, expected 149..195")
         y = edge-76
         x, w, h = WIDTH-12-62-6-112, 112, 24
         rows = frame.capture(xid, WIDTH, x, y, w, h)
         ink = [(u, v) for v, row in enumerate(rows) for u, p in enumerate(row)
                if max(p >> 16, (p >> 8)&255, p&255) < 160]
         if len(ink) < 12:
-            return None
+            return no_reset(f"complete caption crop at {(x, y, w, h)} has {len(ink)} ink pixels")
         left, first = min(u for u, _ in ink), min(v for _, v in ink)
         right, last = max(u for u, _ in ink), max(v for _, v in ink)
         if not (1 < left < right < w-2 and 0 < first < last < h-1):
-            return None
+            return no_reset(f"caption ink {(left, first, right, last)} escapes {(x, y, w, h)}")
         scale, pad = 4, 16
         width = (right-left+1)*scale+2*pad
         border = b"\xff"*pad
@@ -181,7 +189,7 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
         ).stdout.decode("utf-8")
         actual = " ".join(re.findall("[a-z]+", output.casefold()))
         if actual != "reset count":
-            return None
+            return no_reset(f"strict OCR yielded {actual[:80]!r} at {(x, y, w, h)}")
         return (x+(left+right)//2, y+(first+last)//2)
 
     def pointer_state(xid):
@@ -306,25 +314,58 @@ def exercise(binary, lib, frame, server, private, right_inset, toolbar_y):
         wait(lambda: check_panel(xid, "Download Control", EMPTY))
         traffic()
 
-        PHASE = "a new actual cancellation is counted again and a fresh pointer reset works"
-        keys(xid, "Escape")
-        wait(lambda: check_hidden(xid, "Download Control"))
-        keys(xid, "ctrl+l", "ctrl+a")
-        action(xid, "type", "--clearmodifiers", f"{url}/start")
-        keys(xid, "Return")
-        expected.append("/start")
-        wait(lambda: settled(xid, "Download Witness"))
-        action(xid, "mousemove", "--window", xid, 464, 280)
-        action(xid, "click", "1")
-        expected.append("/attachment")
-        wait(got_attachment)
-        wait(lambda: not any(destination.iterdir()) and shows_cancellation_notice())
-        click_downloads(xid)
-        hit_x, hit_y = wait(lambda: exact_reset(xid, "Download Witness"))
-        action(xid, "mousemove", "--window", xid, hit_x, hit_y)
-        action(xid, "click", "1")
-        wait(lambda: check_panel(xid, "Download Witness", EMPTY))
-        traffic()
+        observation = {}
+
+        def renewed_receipt():
+            observation["destination_empty"] = not any(destination.iterdir())
+            observation["terminal_notice"] = (
+                observation["destination_empty"] and shows_cancellation_notice()
+            )
+            return observation["terminal_notice"]
+
+        def renewed_panel(text):
+            if not settled(xid, "Download Witness"):
+                observation["panel_paint"] = "exact owner/title/geometry did not settle"
+                return False
+            words = native_words(frame, xid)
+            observation["panel_paint"] = words[:160]
+            return text in words
+
+        try:
+            PHASE = "renewed cancellation: Escape dismisses the old empty panel"
+            keys(xid, "Escape")
+            wait(lambda: check_hidden(xid, "Download Control"))
+            PHASE = "renewed cancellation: explicit navigation settles in the original XID"
+            keys(xid, "ctrl+l", "ctrl+a")
+            action(xid, "type", "--clearmodifiers", f"{url}/start")
+            keys(xid, "Return")
+            expected.append("/start")
+            wait(lambda: settled(xid, "Download Witness"))
+            PHASE = "renewed cancellation: physical link click gives the exact request ledger"
+            action(xid, "mousemove", "--window", xid, 464, 280)
+            action(xid, "click", "1")
+            expected.append("/attachment")
+            wait(got_attachment)
+            PHASE = "renewed cancellation: exact owned terminal notice and no destination entry"
+            wait(renewed_receipt)
+            PHASE = "renewed cancellation: exact single count and complete Reset caption"
+            click_downloads(xid)
+            hit_x, hit_y = wait(lambda: exact_reset(xid, "Download Witness", observation))
+            PHASE = "renewed cancellation: physical reset shows empty in the same owned panel"
+            action(xid, "mousemove", "--window", xid, hit_x, hit_y)
+            action(xid, "click", "1")
+            wait(lambda: renewed_panel(EMPTY))
+            PHASE = "renewed cancellation: no additional request from the pointer reset"
+            traffic()
+        except (AssertionError, RuntimeError, subprocess.SubprocessError):
+            # This server stores only three fixture paths or the literal "unexpected".
+            # The frame samples above come only from the authenticated fixture window.
+            with server.guard:
+                actual = server.ledger[:12]
+                extra = len(server.ledger) - len(actual)
+            print(f"Downloads synthetic evidence: ledger={actual!r}; extra={extra}; "
+                  f"expected={expected!r}; last checks={observation!r}", file=sys.stderr)
+            raise
 
         PHASE = "the independent window stayed empty and both close normally"
         xdo("windowactivate", "--sync", other)
