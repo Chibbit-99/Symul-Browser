@@ -22,11 +22,13 @@ done
 vm=$(mktemp -d "${TMPDIR:-/tmp}/symul-ubuntu-managed.XXXXXXXX")
 qemu_pid=
 ordinary_pid=
+phase="verify signed guest and exact package"
 receipt_tmp=
 admin=()
 cleanup() {
   status=$?
   if (( status != 0 )); then
+    printf 'Ubuntu %s fixture failed during %s (exit %s).\n' "$distro" "$phase" "$status" >&2
     tail -n 35 "$vm/serial.log" "$vm/qemu.log" "$vm/connect.log" 2>/dev/null || :
     if [[ -n "$qemu_pid" && ${#admin[@]} -gt 0 ]]; then
       timeout 15 "${admin[@]}" \
@@ -187,6 +189,7 @@ test "$(stat -c '%u:%g:%a' -- "$cohort")" = '0:0:755'
 sudo -n grep -Fxq -- "symul-managed-$2 (enforce)" /sys/kernel/security/apparmor/profiles
 ADMIN
 
+phase="launch and wait for the ordinary browser removal checkpoint"
 "${user[@]}" bash -s -- "$distro" "$sha" "$commit" <<'GUEST' &
 set -euo pipefail
 umask 077
@@ -212,12 +215,14 @@ ordinary_pid=$!
 for attempt in {1..180}; do
   if "${admin[@]}" 'sudo -n test -f /home/symul-test/witness/live-removal-request' \
       > /dev/null 2>&1; then break; fi
-  kill -0 "$ordinary_pid"
+  kill -0 "$ordinary_pid" 2>/dev/null || fail "Ordinary browser fixture exited before requesting live removal."
   (( attempt < 180 )) || fail "The owned browser did not reach the live removal checkpoint."
   sleep 2
 done
+phase="verify the live package removal refusal"
 "${admin[@]}" bash -s -- "$commit" <<'ADMIN'
 set -euo pipefail
+die() { printf 'Live removal check: %s\n' "$*" >&2; exit 1; }
 request=$(sudo -n /usr/bin/python3 -BI - "$1" <<'PY'
 import os, pathlib, pwd, re, stat, sys
 commit = sys.argv[1]
@@ -243,23 +248,36 @@ if (int(status_uid) != uid or start != match[3]
 print(raw.rstrip("\n"))
 PY
 )
-if sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 \
-    -y remove symul-ubuntu-managed > "$HOME/live-remove.log" 2>&1; then
-  echo "APT removed a live managed browser" >&2
-  exit 1
+apt_rc=0
+sudo -n env LC_ALL=C DEBIAN_FRONTEND=noninteractive apt-get \
+    -o Dpkg::Use-Pty=0 -o DPkg::Lock::Timeout=120 \
+    -y remove symul-ubuntu-managed > "$HOME/live-remove.log" 2>&1 || apt_rc=$?
+if (( apt_rc == 0 )); then
+  tail -n 35 -- "$HOME/live-remove.log" >&2
+  die "APT removed a live managed browser"
 fi
-grep -Fxq -- 'symul-ubuntu-managed: close all managed Symul Browser windows before removal' "$HOME/live-remove.log"
-dpkg-query -W -f='${db:Status-Status}\n' symul-ubuntu-managed | grep -Fx installed
-test "$(stat -c '%u:%g:%a' -- "/usr/lib/symul/versions/$1")" = '0:0:755'
-sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/profiles
+if ! grep -Fxq -- 'symul-ubuntu-managed: close all managed Symul Browser windows before removal' "$HOME/live-remove.log"; then
+  tail -n 35 -- "$HOME/live-remove.log" >&2
+  die "APT returned $apt_rc without the exact live-window refusal"
+fi
+package_status=$(dpkg-query -W -f='${db:Status-Status}' symul-ubuntu-managed) ||
+  die "package is missing after the expected refusal"
+[[ "$package_status" == installed ]] || die "package status after refusal was $package_status"
+[[ "$(stat -c '%u:%g:%a' -- "/usr/lib/symul/versions/$1")" == '0:0:755' ]] ||
+  die "managed cohort did not remain accessible after refusal"
+sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/profiles ||
+  die "exact managed policy was not enforced after refusal"
+echo "Live removal refused; package, cohort, and policy are intact."
 printf '%s\n' "$request" > "$HOME/removal-refused"
 sudo -n install -o root -g root -m 0644 "$HOME/removal-refused" \
   /var/cache/symul-managed-native-witness/removal-refused
 ADMIN
-wait "$ordinary_pid"
+phase="verify same browser remains protected and closes normally"
+wait "$ordinary_pid" || fail "The ordinary fixture failed after the APT refusal."
 ordinary_pid=
 
 # Remove the tested package normally, not by deleting or changing any policy ourselves.
+phase="remove the closed browser and refuse same-boot reinstallation"
 "${admin[@]}" bash -s -- "$commit" <<'ADMIN'
 set -euo pipefail
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -y remove symul-ubuntu-managed
@@ -299,6 +317,7 @@ if read_policy(sys.argv[1]) != json.loads(pathlib.Path("baseline.json").read_tex
     sys.exit("Stock AppArmor/userns policy changed after managed package removal.")
 PY
 GUEST
+phase="reboot the disposable guest after removal"
 # Reboot only this disposable QEMU guest. The old process context is gone
 # and the usual AppArmor loader must not rediscover the removed disk copy.
 old_boot=$("${admin[@]}" 'cat /proc/sys/kernel/random/boot_id')

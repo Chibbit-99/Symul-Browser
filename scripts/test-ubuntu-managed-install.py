@@ -240,8 +240,15 @@ def await_refused_live_removal(commit, pid, start_tick):
     # Root orchestrates apt separately; this ordinary process only hands off
     # the owned browser identity, then reads one root-owned bounded receipt.
     expected = f"{commit} {pid} {start_tick}\n"
-    with (Path.cwd() / "live-removal-request").open("x", encoding="ascii") as stream:
+    target = Path.cwd() / "live-removal-request"
+    temporary = target.with_name(".live-removal-request.tmp")
+    with temporary.open("x", encoding="ascii") as stream:
         stream.write(expected)
+    try:
+        # Publish the exact completed receipt, never a partially written file.
+        os.link(temporary, target)
+    finally:
+        temporary.unlink()
     deadline = time.monotonic() + 150
     while time.monotonic() < deadline:
         try:
