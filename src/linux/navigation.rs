@@ -938,6 +938,63 @@ fn navigation_button(window: &Window, id: i32) -> Option<LabelButton> {
     window.view_for_id(id)?.as_button()?.as_label_button()
 }
 
+fn toolbar_cycle_key(kind: KeyEventType, key: i32, flags: u32, system: i32) -> Option<Cycle> {
+    const CTRL: u32 = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+    const ALLOWED: u32 = CTRL
+        | EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+        | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0
+        | EventFlags::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+    let exact_control = flags & CTRL != 0 && flags & !ALLOWED == 0;
+    if kind != KeyEventType::RAWKEYDOWN || system != 0 || !exact_control {
+        return None;
+    }
+    match key {
+        KEY_PAGE_UP => Some(Cycle::Backward),
+        KEY_PAGE_DOWN => Some(Cycle::Forward),
+        _ => None,
+    }
+}
+
+pub(super) fn toolbar_tab_cycle(window: &Window, event: &KeyboardInputEvent) -> Option<Cycle> {
+    let direction = toolbar_cycle_key(
+        event.type_,
+        event.windows_key_code,
+        event.modifiers,
+        event.is_system_key,
+    )?;
+    if currently_on(ThreadId::UI) == 0
+        || window.is_valid() == 0
+        || window.is_closed() != 0
+        || window.is_active() == 0
+    {
+        return None;
+    }
+    let mut focused = window.focused_view()?;
+    let id = focused.id();
+    let offset = if concept_titlebar::is_presented(window) {
+        CONCEPT_NAV_OFFSET
+    } else {
+        0
+    };
+    if !matches!(id.checked_sub(offset)?, BACK | FORWARD | RELOAD | HOME) {
+        return None;
+    }
+    let mut toolbar = window.view_for_id(TOOLBAR)?;
+    let button = navigation_button(window, id)?;
+    let parent = button.parent_view()?;
+    let mut actual_window = View::from(window);
+    (toolbar.is_drawn() != 0
+        && button.is_valid() != 0
+        && button.is_attached() != 0
+        && button.is_drawn() != 0
+        && button.is_enabled() != 0
+        && button.has_focus() != 0
+        && button.is_same(Some(&mut focused)) != 0
+        && parent.is_same(Some(&mut toolbar)) != 0
+        && button.window()?.is_same(Some(&mut actual_window)) != 0)
+        .then_some(direction)
+}
+
 fn set_button_name(button: &LabelButton, name: &str) {
     let name = CefString::from(name);
     button.set_accessible_name(Some(&name));
@@ -1548,6 +1605,43 @@ wrap_textfield_delegate! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_toolbar_cycle_accepts_only_initial_control_page_keys() {
+        let down = KeyEventType::RAWKEYDOWN;
+        let ctrl = EventFlags::CEF_EVENTFLAG_CONTROL_DOWN.0;
+        let locks = EventFlags::CEF_EVENTFLAG_CAPS_LOCK_ON.0
+            | EventFlags::CEF_EVENTFLAG_NUM_LOCK_ON.0
+            | EventFlags::CEF_EVENTFLAG_SCROLL_LOCK_ON.0;
+        assert_eq!(
+            toolbar_cycle_key(down, KEY_PAGE_UP, ctrl | locks, 0),
+            Some(Cycle::Backward)
+        );
+        assert_eq!(
+            toolbar_cycle_key(down, KEY_PAGE_DOWN, ctrl, 0),
+            Some(Cycle::Forward)
+        );
+        assert_eq!(toolbar_cycle_key(down, KEY_PAGE_DOWN, locks, 0), None);
+        assert_eq!(toolbar_cycle_key(down, KEY_RIGHT, ctrl, 0), None);
+        assert_eq!(toolbar_cycle_key(down, KEY_PAGE_DOWN, ctrl, 1), None);
+        for kind in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
+            assert_eq!(toolbar_cycle_key(kind, KEY_PAGE_DOWN, ctrl, 0), None);
+        }
+        for flag in [
+            EventFlags::CEF_EVENTFLAG_SHIFT_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALT_DOWN,
+            EventFlags::CEF_EVENTFLAG_COMMAND_DOWN,
+            EventFlags::CEF_EVENTFLAG_ALTGR_DOWN,
+            EventFlags::CEF_EVENTFLAG_IS_KEY_PAD,
+            EventFlags::CEF_EVENTFLAG_IS_REPEAT,
+        ] {
+            assert_eq!(toolbar_cycle_key(down, KEY_PAGE_UP, ctrl | flag.0, 0), None);
+        }
+    }
 
     #[test]
     fn native_toolbar_rasters_keep_shape_and_disabled_contrast_at_both_densities() {

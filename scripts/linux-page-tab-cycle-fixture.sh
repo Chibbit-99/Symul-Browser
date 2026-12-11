@@ -91,7 +91,7 @@ from threading import Lock
 import sys
 
 root = Path(sys.argv[1])
-routes = {"/a": "A", "/b": "B", "/c": "C", "/remote": "Remote"}
+routes = {"/a": "A", "/b": "B", "/c": "C", "/remote": "Remote", "/remote-peer": "Peer"}
 lock = Lock()
 
 class Fixture(BaseHTTPRequestHandler):
@@ -125,6 +125,17 @@ editor.addEventListener("input", e => {
 document.addEventListener("keydown", e => {
   if (!e.isTrusted || e.repeat || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
   const ownFocus = e.target === document.activeElement;
+  if (ownFocus && document.hasFocus() && e.key === "F8" && ("ROLE" !== "A" || editor.value === draft)) {
+    e.preventDefault();
+    mark("Toolbar keyboard arrived");
+  }
+  if (ownFocus && document.hasFocus() && e.key === "F9" && ("ROLE" !== "A" || editor.value === draft)) {
+    e.preventDefault();
+    const outline = getComputedStyle(page);
+    const visibleOutline = e.target === page && page.matches(":focus-visible")
+      && outline.outlineStyle !== "none" && parseFloat(outline.outlineWidth) > 0;
+    mark(visibleOutline ? "Renderer outline active" : "Renderer focus only");
+  }
   const editing = ownFocus && e.target === editor;
   const pageKey = ownFocus && (e.target === page || e.target === document.body);
   if (pageKey && e.key === "j") {
@@ -306,6 +317,323 @@ title "$other" 'Cycle Remote Ready' && front "$other" &&
   title "$first" 'Cycle B Empty editor in this tab' && requests_are "$baseline" ||
   fail 'A chord changed the independent window or targeted another client.'
 
+# A title alone cannot establish that the focused Views control is a
+# navigation button. Calibrate the known Home slot (not the editor) and
+# insist on paired full native focus rails in the exact owned window.
+toolbar_native() {
+  at "$1" || return 1
+  timeout -k 1s 5s python3 -IB - "$here" "$1" "$2" "$3" "${4:-}" <<'TOOLBAR'
+import runpy
+from pathlib import Path
+import sys
+
+here = Path(sys.argv[1])
+window, width = map(int, sys.argv[2:4])
+mode = sys.argv[4]
+if width not in (320, 900):
+    raise SystemExit("unsupported native toolbar sample")
+frame = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))["NativeFrame"]()
+try:
+    if frame.bounds(window) != (width, 620, 24):
+        raise SystemExit("wrong client size")
+    if mode == "draft":
+        assert width == 900 and frame.draft(window)
+    elif mode in ("wide-deck", "wide-signature"):
+        assert width == 900
+        if mode == "wide-signature":
+            # Same known Concept toolbar rule used by the Page Info
+            # fixture. The compared renderer signature starts below it.
+            for left in (4, 256, width-21):
+                if frame.capture(window, width, left, 82, 4, 1) != [[0xdadce0] * 4]:
+                    raise SystemExit(f"exact 900px native toolbar rule missing at x={left}")
+        samples = [(left, frame.capture(window, width, left, 83, 8, 525))
+                   for left in (256, width-12)]
+        green, outline = 0x1d7358, 0x101010
+        # Exactly two possible full byte signatures. No row is ignored.
+        # Disabling the strict-green mode requires the independent stock
+        # renderer comparison in the caller, not paint eligibility alone.
+        tops = {p for _, rows in samples for p in rows[0]}
+        head = outline if mode == "wide-signature" and tops == {outline} else green
+        failures = []
+        for left, rows in samples:
+            bad = [(x, y, f"{p:06x}") for y, row in enumerate(rows, 83)
+                   for x, p in enumerate(row, left) if p != (head if y == 83 else green)]
+            if bad:
+                bad_rows = sorted({y for _, y, _ in bad})
+                palette = sorted({rgb for _, _, rgb in bad})
+                failures.append((left, len(bad), len(bad_rows),
+                                 bad_rows[0], bad_rows[-1], palette[:8], bad[:8]))
+        if failures:
+            raise SystemExit("owned 900px full deck signature mismatch "
+                             "(left, bad pixels, bad rows, first/last y, colors, sample X/Y/RGB): "
+                             f"{failures}")
+        if mode == "wide-signature":
+            print("outline83" if head == outline else "green")
+    elif mode == "menu-new-focus":
+        # Stock New is the first command in the second native Menu row.
+        # Use the same x=8..77 paired rails as the existing Page Info
+        # focus proof, with the exact compact closed canvas edge here.
+        base = int(sys.argv[5])
+        assert width == 320 and base in (86, 87)
+        top = base + 32
+        colors = frame.capture(window, width, 7, top, 72, 38)
+        blue = 0x0b57d0
+
+        def entire(row, left, right):
+            return (all(p == blue for p in row[left:right])
+                    and row[left-1] != blue and row[right] != blue)
+
+        if not all(entire(colors[row], left, right) for row, left, right in (
+                (0, 4, 68), (1, 1, 71), (36, 1, 71), (37, 4, 68))):
+            bands = [(top+y, [x for x, p in enumerate(row, 7) if p == blue])
+                     for y, row in enumerate(colors) if blue in row]
+            raise SystemExit(f"exact owned compact Menu New focus not painted: {bands}")
+    elif mode == "focus":
+        # The stock native toolbar has 8px insets; Home is fourth.
+        left, span, top, height = (140, 38, 0, 58) if width == 320 else (116, 32, 37, 45)
+        pixels = frame.capture(window, width, left-1, top, span+2, height)
+        blue = 0x0b57d0
+
+        def run(row, a, b):
+            return (all(p == blue for p in row[a:b])
+                    and row[a-1] != blue and row[b] != blue)
+
+        uppers = [y for y in range(15)
+                  if run(pixels[y], 4, span-2) and run(pixels[y+1], 1, span+1)]
+        lowers = [y for y in range(29, height)
+                  if run(pixels[y-1], 1, span+1) and run(pixels[y], 4, span-2)]
+        if width == 320:
+            # The owned 38px Home slot painted full inner rails at y=3
+            # and y=46, with the matching top outer rail at y=2.
+            # Require the complete symmetric outer lower rail at y=47;
+            # the old crop ended at y=46 and could never witness it.
+            focused = uppers == [2] and lowers == [47]
+        else:
+            focused = len(uppers) == len(lowers) == 1 and 30 <= lowers[0]-uppers[0] <= 42
+        if not focused:
+            bands = []
+            for row_y, row in enumerate(pixels, start=top):
+                start = None
+                for x, color in enumerate([*row, -1], start=left-1):
+                    if color == blue and start is None:
+                        start = x
+                    elif color != blue and start is not None:
+                        bands.append((row_y, start, x-1))
+                        start = None
+            raise SystemExit(f"exact Home focus not painted: {width}px, "
+                             f"upper/lower rows {uppers}/{lowers}, blue rails {bands}")
+    else:
+        raise SystemExit("unknown native toolbar sample")
+finally:
+    frame.close()
+TOOLBAR
+}
+surface_closed() {
+  if [[ "$2" == 320 ]]; then closed "$1"; else toolbar_native "$1" 900 wide-deck; fi
+}
+home_focus() {
+  if [[ "$2" == 900 ]]; then
+    # Stock Ctrl+L retires renderer focus first. This exact all-green
+    # witness is separate from the post-selection renderer comparison.
+    key "$1" ctrl+l && wait_for 8 surface_closed "$1" "$2" || return 1
+  else
+    wait_for 8 surface_closed "$1" "$2" && key "$1" ctrl+l || return 1
+  fi
+  key "$1" shift+Tab && wait_for 8 toolbar_native "$1" "$2" focus && at "$1"
+}
+declare -A wide_stock_deck=() wide_stock_focus=()
+wide_deck_signature() {
+  wide_deck=
+  wide_deck=$(toolbar_native "$1" 900 wide-signature) &&
+    at "$1" && [[ "$wide_deck" == green || "$wide_deck" == outline83 ]]
+}
+wide_renderer_signature() {
+  if title "$1" "Cycle $2 Renderer outline active"; then
+    wide_focus=outline
+  elif title "$1" "Cycle $2 Renderer focus only"; then
+    wide_focus=plain
+  else
+    return 1
+  fi
+  at "$1"
+}
+wide_same_stock_deck() {
+  has_role "$1" "$2" && wide_deck_signature "$1" &&
+    [[ "$wide_deck" == "${wide_stock_deck[$2]}" ]]
+}
+wide_same_stock_focus() {
+  wide_renderer_signature "$1" "$2" &&
+    [[ "$wide_focus" == "${wide_stock_focus[$2]}" ]]
+}
+capture_stock_wide() {
+  local window=$1 source=$2 target=$3 chord=$4 restore before
+  if [[ "$chord" == ctrl+Next ]]; then restore=ctrl+shift+Tab; else restore=ctrl+Tab; fi
+  # This physical click lands in the page body, not the rail, the
+  # address editor, or the synthetic form. j positively proves it.
+  point "$window" 420 290 && key "$window" j &&
+    expect_title "$window" "Cycle $source Focused" &&
+    key "$window" "$chord" && wait_for 8 has_role "$window" "$target" ||
+    fail "The unchanged renderer $chord did not select the owned $target reference."
+  wait_for 8 wide_deck_signature "$window" ||
+    fail "The stock 900px $target reference did not paint an exact full-deck signature."
+  before=$wide_deck
+  key "$window" F8 && expect_title "$window" "Cycle $target Toolbar keyboard arrived" &&
+    key "$window" F9 && wait_for 8 wide_renderer_signature "$window" "$target" ||
+    fail "The stock 900px $target reference did not attest renderer focus and its draft."
+  if [[ "$before" == outline83 && "$wide_focus" != outline ]]; then
+    fail "The stock $target dark top row has no independently witnessed renderer outline."
+  fi
+  wide_stock_deck[$target]=$before
+  wide_stock_focus[$target]=$wide_focus
+  wait_for 8 wide_same_stock_deck "$window" "$target" && requests_are "$baseline" ||
+    fail "The stock $target focus proof changed its exact deck signature or request ledger."
+  printf 'Stock 900px role %s: full %s deck, %s renderer focus.\n' "$target" "$before" "$wide_focus"
+  # Restore only the source with the old native cycle shortcut. Do not
+  # click, edit, navigate or reload the sampled target between routes.
+  key "$window" "$restore" && wait_for 8 has_role "$window" "$source" &&
+    requests_are "$baseline" ||
+    fail "The stock comparison did not restore the exact owned $source tab."
+}
+toolbar_step() {
+  local window=$1 width=$2 chord=$3 expected=$4 source=${5:-}
+  if [[ "$width" == 900 ]]; then
+    capture_stock_wide "$window" "$source" "$expected" "$chord"
+  fi
+  home_focus "$window" "$width" ||
+    fail "Exact $width toolbar $chord did not establish owned Home focus."
+  key "$window" "$chord" ||
+    fail "Exact $width toolbar $chord could not deliver source keyboard input."
+  wait_for 8 has_role "$window" "$expected" ||
+    fail "Exact $width toolbar $chord did not select the owned $expected title."
+  if [[ "$width" == 900 ]]; then
+    wait_for 8 wide_same_stock_deck "$window" "$expected" ||
+      fail "Selected $expected via 900 toolbar $chord, but the full deck did not match its stock reference."
+  else
+    wait_for 8 surface_closed "$window" "$width" ||
+      fail "Selected the owned $expected title via $width toolbar $chord, but full deck paint did not settle."
+  fi
+  key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" ||
+    fail "Selected and painted owned $expected via $width toolbar $chord, but renderer key focus is unproven."
+  if [[ "$width" == 900 ]]; then
+    key "$window" F9 && wait_for 8 wide_same_stock_focus "$window" "$expected" &&
+      wait_for 8 wide_same_stock_deck "$window" "$expected" ||
+      fail "The owned $expected renderer focus and full deck did not match the stock 900px reference."
+    # Keep the original completion receipt for later independent-window checks.
+    key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" ||
+      fail "The owned $expected renderer lost its trusted focus or draft after the comparison."
+  fi
+  requests_are "$baseline" ||
+    fail "Exact $width toolbar $chord changed the full request ledger."
+}
+find_visible() { deck "$1" && (( top >= $2 + 43 && top <= $2 + 70 )); }
+
+# The earlier Shift move made B/A/C; the new route must use precisely
+# that same logical order and settle actual focus in the selected page.
+for width in 320 900; do
+  enter_phase "native toolbar cycling and untouched modifiers at $width pixels"
+  front "$first" && xdo windowsize "$first" "$width" 620 &&
+    wait_for 8 has_role "$first" B || fail 'Missing the exact starting tab before toolbar cycling.'
+  home_focus "$first" "$width" ||
+    fail 'Missing the owned Home button focus before the modifier checks.'
+  key "$first" Next && key "$first" ctrl+shift+Next &&
+    wait_for 8 toolbar_native "$first" "$width" focus && has_role "$first" B &&
+    requests_are "$baseline" ||
+    fail 'Bare or modified Page key disturbed the native Home control or page.'
+  toolbar_step "$first" "$width" ctrl+Next A B
+  toolbar_step "$first" "$width" ctrl+Prior B A
+  toolbar_step "$first" "$width" ctrl+Prior C B
+  toolbar_step "$first" "$width" ctrl+Next B C
+done
+
+enter_phase 'focused native address keeps its draft and does not switch tabs'
+key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" 'Paint Draft' &&
+  wait_for 8 toolbar_native "$first" 900 draft &&
+  key "$first" ctrl+Next && key "$first" ctrl+Prior &&
+  wait_for 8 toolbar_native "$first" 900 draft && has_role "$first" B &&
+  requests_are "$baseline" && key "$first" Escape ||
+  fail 'A native address draft was lost, submitted, or used to switch tabs.'
+
+scope_observation() {
+  local window=$1 expected=$2 actual
+  actual=$(xdo getwindowname "$window" 2>/dev/null) || actual=unavailable
+  if deck "$window"; then
+    printf 'Owned scope witness: title=%s expected edge=%s actual edge=%s\n' \
+      "$actual" "$expected" "$top" >&2
+  else
+    printf 'Owned scope witness: title=%s expected edge=%s exact deck unavailable\n' \
+      "$actual" "$expected" >&2
+  fi
+}
+
+enter_phase 'native compact focus calibrates the stock Menu edge'
+xdo windowsize "$first" 320 620 && wait_for 8 closed "$first" || fail 'Missing the narrow document.'
+page_focused_base=$top
+# Menu sends focus to New; measure from an already-native focused control,
+# so the renderer focus outline cannot add a page-colour row to only one side
+# of the height comparison. Home focus is positively proved by the same
+# exact paired rails as the earlier shortcut tests, without pressing Home.
+home_focus "$first" 320 && wait_for 8 closed "$first" &&
+  title "$first" 'Cycle B Toolbar keyboard arrived' &&
+  requests_are "$baseline" || fail 'Native compact calibration changed its page or requests.'
+menu_base=$top
+printf 'Compact deck edge before/after native Home focus: %s/%s\n' "$page_focused_base" "$menu_base"
+menu_edge=$((menu_base + 102))
+
+enter_phase 'stock Menu opens before the blocked page chord'
+key "$first" alt+f || fail 'No physical Menu gesture reached the owned window.'
+wait_for 8 edge "$first" "$menu_edge" || {
+  scope_observation "$first" "$menu_edge"
+  fail 'The stock Menu did not reach its exact edge before Ctrl+PageDown.'
+}
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'The stock Menu setup changed the selected B tab before Ctrl+PageDown.'
+wait_for 8 toolbar_native "$first" 320 menu-new-focus "$menu_base" &&
+  edge "$first" "$menu_edge" ||
+  fail 'The stock Menu did not show its exact native New focus before the chord.'
+
+enter_phase 'owned Menu and selected B remain unchanged after Ctrl+PageDown'
+key "$first" ctrl+Next || fail 'No physical PageDown chord reached the owned Menu.'
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'Ctrl+PageDown from the Menu changed the selected B tab.'
+wait_for 8 edge "$first" "$menu_edge" || {
+  scope_observation "$first" "$menu_edge"
+  fail 'The existing Menu did not retain its exact edge after Ctrl+PageDown.'
+}
+wait_for 8 toolbar_native "$first" 320 menu-new-focus "$menu_base" &&
+  edge "$first" "$menu_edge" ||
+  fail 'Ctrl+PageDown changed the native Menu New focus or exact edge.'
+title "$first" 'Cycle B Toolbar keyboard arrived' && requests_are "$baseline" ||
+  fail 'The Menu focus test changed B or the exact request ledger.'
+key "$first" Escape && wait_for 8 closed "$first" ||
+  fail 'The exact retained Menu did not close on its distinct Escape.'
+
+enter_phase 'owned Find and selected B remain unchanged after Ctrl+PageUp'
+find_base=$top
+key "$first" ctrl+f && wait_for 8 find_visible "$first" "$find_base" ||
+  fail 'The existing Find panel did not appear.'
+find_edge=$top
+key "$first" ctrl+Prior || fail 'No physical PageUp chord reached the owned Find.'
+title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'Ctrl+PageUp from Find changed the selected B tab.'
+wait_for 8 edge "$first" "$find_edge" || {
+  scope_observation "$first" "$find_edge"
+  fail 'The existing Find panel did not retain its exact edge after Ctrl+PageUp.'
+}
+title "$first" 'Cycle B Toolbar keyboard arrived' && requests_are "$baseline" &&
+  key "$first" Escape && wait_for 8 closed "$first" ||
+  fail 'Find changed the B tab or ledger, or did not close on its distinct Escape.'
+
+enter_phase 'the second owned toolbar cycles only its own two tabs'
+front "$other" && wait_for 8 closed "$other" && open_tab "$other" remote-peer &&
+  expect_title "$other" 'Cycle Peer Ready' || fail 'Could not establish the exact second-window peer.'
+baseline+=$'\n/remote-peer'
+requests_are "$baseline" && title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'The independent setup changed the primary document or requests.'
+toolbar_step "$other" 320 ctrl+Next Remote
+title "$first" 'Cycle B Toolbar keyboard arrived' || fail 'Other Next changed the primary tab.'
+toolbar_step "$other" 320 ctrl+Prior Peer
+title "$first" 'Cycle B Toolbar keyboard arrived' || fail 'Other Previous changed the primary tab.'
+
 enter_phase 'normally close both owned windows'
 front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
   front "$first" && key "$first" alt+F4 && wait_for 12 browser_gone ||
@@ -313,4 +641,4 @@ front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
 wait "$browser"
 browser=''
 requests_are "$baseline" || fail 'Closing changed the exact request ledger.'
-echo 'Native Ctrl+Page Up and Down cycled the focused window at 320px, wrapped both ways, kept editor drafts and window isolation, and made no new requests.'
+echo 'Native Ctrl+Page Up and Down cycled from owned pages and 320/900 navigation buttons; directions, wrap, editable drafts, Find, Menu, two windows and exact requests retained.'

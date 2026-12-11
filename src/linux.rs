@@ -450,6 +450,11 @@ wrap_window_delegate! {
             if split_focus_fixture::exclusive(window) {
                 return 0;
             }
+            if let Some(direction) = navigation::toolbar_tab_cycle(window, event)
+                && self.owner.owns(window)
+            {
+                return i32::from(self.tabs.cycle_from_toolbar(window, direction));
+            }
             i32::from(
                 find_bar::find_button_escape(
                     event.type_,

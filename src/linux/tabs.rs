@@ -2533,6 +2533,30 @@ impl Tabs {
         Some(())
     }
 
+    pub(super) fn cycle_from_toolbar(&self, window: &Window, direction: Cycle) -> bool {
+        let Some((receipt, _)) = self.toolbar_live(window) else {
+            return false;
+        };
+        let deck_ready = self
+            .model
+            .try_borrow()
+            .is_ok_and(|model| model.switcher_view().is_none())
+            && self
+                .tab_closes
+                .try_borrow()
+                .is_ok_and(|closes| closes.is_empty());
+        if !deck_ready
+            || self.menu().is_some_and(|menu| menu.is_open())
+            || self.shelf().is_some_and(|shelf| shelf.is_open())
+            || self.history().is_some_and(|panel| panel.is_open())
+            || self.find_bar().is_some_and(|bar| bar.is_open())
+        {
+            return false;
+        }
+        self.select_tab(window, receipt.tab, TabSelection::Relative(direction));
+        true
+    }
+
     pub(super) fn select_tab(&self, window: &Window, source: TabId, selection: TabSelection) {
         if self.destroyed.get()
             || window.is_closed() != 0
