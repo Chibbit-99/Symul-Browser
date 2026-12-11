@@ -127,7 +127,7 @@ build() {
   gcc -std=gnu99 -Os -fPIE -fstack-protector-strong -ffunction-sections -fdata-sections \
     -D_FILE_OFFSET_BITS=64 "$map" \
     "-DGIT_COMMIT=\"https://github.com/AppImage/type2-runtime/commit/$pin\"" \
-    -I"$prefix/include/squashfuse" -I"$prefix/include/fuse3" \
+    -I"$prefix/include" -I"$prefix/include/squashfuse" -I"$prefix/include/fuse3" \
     -c "$w/upstream/src/runtime/runtime.c" -o "$objects/runtime.o"
   relink "$objects" "$objects/libfuse3.a" "$output/runtime-x86_64"
   relink "$objects" "$objects/libfuse3.a" "$w/independent-relinked-runtime"
