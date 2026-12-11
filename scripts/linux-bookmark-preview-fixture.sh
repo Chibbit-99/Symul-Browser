@@ -438,23 +438,70 @@ check_owned_helper_boundary() {
   fail 'The bounded direct CEF helper property could not be verified.'
 }
 
+report_private_close_failure() {
+  # Read only the tail of this run's private browser log. The only observable
+  # output is a fixed class, never a line, path, option, report or marker.
+  if ! python3 -I -B - "$scratch/browser.log" "$1" 2>/dev/null <<'PY'
+import os
+import re
+import sys
+
+try:
+    with open(sys.argv[1], "rb") as log:
+        end = log.seek(0, os.SEEK_END)
+        log.seek(max(0, end - 16_384))
+        tail = log.read(16_384)
+except OSError:
+    tail = b""
+
+checks = (
+    ("symul-lifetime-invariant", rb"(?m)^Symul native lifetime invariant: "),
+    ("allocator-fatal", rb"(?m)^(?:corrupted (?:double-linked list|size vs\. prev_size)|"
+                        rb"(?:malloc|free|realloc|munmap_chunk)\(\): )"),
+    ("rust-panic", rb"(?m)^thread .* panicked at |^fatal runtime error: "),
+    ("chromium-fatal", rb"(?m)^\[[0-9]+:[0-9]+:[0-9/.]+:FATAL:"),
+)
+label = next((label for label, pattern in checks if re.search(pattern, tail)), None)
+if label is None:
+    label = "unclassified-abort" if sys.argv[2] == "134" else "unclassified-exit"
+print(f"Bookmark close failure class: {label}")
+PY
+  then
+    printf '%s\n' 'Bookmark close failure class: classifier-unavailable'
+  fi
+}
+
 close_owned_browser() {
-  local turn
-  [[ $(xdotool getwindowpid "$window" 2>/dev/null) == "$browser_pid" ]] ||
-    fail 'The native close target was not owned.'
-  timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null &&
-    [[ $(xdotool getactivewindow 2>/dev/null) == "$window" ]] &&
-    xdotool key --clearmodifiers alt+F4 2>/dev/null ||
-    fail 'Could not close the verified native owner.'
-  for turn in {1..80}; do
-    if ! kill -0 "$browser_pid" 2>/dev/null; then
-      wait "$browser_pid" 2>"$scratch/exit.log" || fail 'The normal close did not exit successfully.'
-      browser_pid=''
-      return 0
+  local turn status='' problem=''
+  # Keep Bash's signal/job message (which can include argv) private as well.
+  {
+    if [[ $(xdotool getwindowpid "$window" 2>/dev/null) != "$browser_pid" ]]; then
+      problem=owner
+    elif ! { timeout 5 xdotool windowactivate --sync "$window" 2>/dev/null &&
+      [[ $(xdotool getactivewindow 2>/dev/null) == "$window" ]] &&
+      xdotool key --clearmodifiers alt+F4 2>/dev/null; }; then
+      problem=input
+    else
+      for turn in {1..80}; do
+        if ! kill -0 "$browser_pid" 2>/dev/null; then
+          status=0
+          wait "$browser_pid" || status=$?
+          browser_pid=''
+          break
+        fi
+        sleep 0.15
+      done
     fi
-    sleep 0.15
-  done
-  fail 'Browser did not drain after the normal close.'
+  } 2>"$scratch/exit.log"
+  case "$problem" in
+    owner) fail 'The native close target was not owned.' ;;
+    input) fail 'Could not close the verified native owner.' ;;
+  esac
+  [[ -n $status ]] || fail 'Browser did not drain after the normal close.'
+  if (( status != 0 )); then
+    report_private_close_failure "$status" >&2
+    fail 'The normal close did not exit successfully.'
+  fi
 }
 
 
