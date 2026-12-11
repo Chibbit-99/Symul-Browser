@@ -69,7 +69,7 @@ jobs:
         runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
     runs-on: ${{ matrix.runner }}
     needs: linux-build
-    timeout-minutes: 10
+    timeout-minutes: ${{ matrix.runner == 'ubuntu-22.04' && 10 || 30 }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -78,18 +78,8 @@ jobs:
         with:
           name: linux-x64-installer-test
           path: ${{ runner.temp }}/installer-assets
-      - name: Record the stock managed-Ubuntu sandbox baseline as a standard user
-        if: matrix.runner != 'ubuntu-22.04'
-        env:
-          TARGET: ${{ matrix.runner }}
-        run: |
-          set -euo pipefail
-          distro="${TARGET#ubuntu-}"
-          directory="$(mktemp -d "$HOME/.symul-managed-ci.XXXXXX")"
-          printf 'MANAGED_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
-          python3 -BI scripts/test-ubuntu-managed-install.py baseline --disposable-user-home \
-            --distro "$distro" --output "$directory/stock.json"
       - name: Provision standard desktop and fixture libraries on the disposable runner
+        if: matrix.runner == 'ubuntu-22.04'
         run: |
           cat /etc/os-release
           uname -sr
@@ -109,7 +99,10 @@ jobs:
       - name: Provision managed package assembly and audit tooling on the disposable runner
         if: matrix.runner != 'ubuntu-22.04'
         run: |
-          sudo apt-get install -y --no-install-recommends apparmor binutils dpkg-dev gcc libc6-dev libglib2.0-bin
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends apparmor binutils dpkg-dev gcc libc6-dev \
+            libasound2-dev libgbm1 libgtk-3-dev libnss3 libxss1 \
+            qemu-system-x86 qemu-utils genisoimage openssh-client ubuntu-keyring gpgv
       - name: Build and verify the exact managed Ubuntu package
         if: matrix.runner != 'ubuntu-22.04'
         env:
@@ -118,6 +111,9 @@ jobs:
           set -euo pipefail
           commit="$(git rev-parse HEAD)"
           [[ "$commit" == "$GITHUB_SHA" && "$commit" =~ ^[a-f0-9]{40}$ ]]
+          directory="$(mktemp -d "$HOME/.symul-managed-ci.XXXXXX")"
+          export MANAGED_DIR="$directory"
+          printf 'MANAGED_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
           distro="${TARGET#ubuntu-}"
           assets="$RUNNER_TEMP/installer-assets"
           (cd "$assets" && sha256sum --strict --check SHA256SUMS)
@@ -143,35 +139,16 @@ jobs:
             --depends-sha256 "$(sha256sum "$MANAGED_DIR/dependencies.json" | cut -d ' ' -f 1)" \
             --output "$MANAGED_DIR/symul-ubuntu-managed.deb"
           printf 'MANAGED_DEB_SHA256=%s\n' "$(sha256sum "$MANAGED_DIR/symul-ubuntu-managed.deb" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
-      - name: Install the verified managed package on the disposable runner
-        if: matrix.runner != 'ubuntu-22.04'
-        run: |
-          set -euo pipefail
-          deb="$MANAGED_DIR/symul-ubuntu-managed.deb"
-          printf '%s  %s\n' "$MANAGED_DEB_SHA256" "$deb" | sha256sum --strict --check
-          sudo -- /usr/bin/apt-get install -y --no-install-recommends "$deb"
-      - name: Launch the installed Ubuntu browser twice as the ordinary user
+      - name: Prove the exact managed install in a clean Ubuntu guest
         if: matrix.runner != 'ubuntu-22.04'
         env:
           TARGET: ${{ matrix.runner }}
         run: |
           set -euo pipefail
           distro="${TARGET#ubuntu-}"
-          test ! -e "$HOME/.Xauthority" && test ! -L "$HOME/.Xauthority"
-          (umask 077; set -C; : > "$HOME/.Xauthority")
-          xvfb-run -f "$HOME/.Xauthority" -a -s '-screen 0 1280x800x24 -nolisten tcp' \
-            python3 -BI scripts/test-ubuntu-managed-install.py verify --disposable-user-home \
-            --distro "$distro" --deb "$MANAGED_DIR/symul-ubuntu-managed.deb" \
-            --candidate-receipt "$MANAGED_DIR/symul-ubuntu-managed.receipt.json" \
-            --sha256 "$MANAGED_DEB_SHA256" --commit "$GITHUB_SHA" \
-            --baseline "$MANAGED_DIR/stock.json" --output "$MANAGED_DIR/acceptance.json"
-      - name: Uninstall the managed package and retain the ordinary user's profile
-        if: matrix.runner != 'ubuntu-22.04'
-        run: |
-          set -euo pipefail
-          sudo -- /usr/bin/apt-get remove -y symul-ubuntu-managed
-          test ! -e /usr/bin/symul-managed && test ! -e /etc/apparmor.d/symul-ubuntu-managed
-          test -d "$HOME/.local/share/symul-ubuntu-managed/profile"
+          bash scripts/test-ubuntu-managed-vm.sh "$distro" "$MANAGED_DIR" \
+            "$MANAGED_DIR/symul-ubuntu-managed.deb" "$MANAGED_DIR/symul-ubuntu-managed.receipt.json" \
+            "$MANAGED_DEB_SHA256" "$GITHUB_SHA"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: matrix.runner != 'ubuntu-22.04'
         with:

@@ -1,0 +1,247 @@
+#!/bin/bash
+# Disposable official Ubuntu Server VM for managed DEB native acceptance, not GUI auth.
+set -euo pipefail
+umask 077
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ $# == 6 ]] || fail "usage: $0 DISTRO MANAGED_DIR DEB CANDIDATE_RECEIPT EXPECTED_DEB_SHA256 COMMIT"
+distro=$1 out=$(realpath -e -- "$2") deb=$(realpath -e -- "$3") candidate=$(realpath -e -- "$4")
+sha=$5 commit=$6
+case "$distro" in
+  24.04) release=noble/release-20261017; image_sha=04e8f2461a16a44e78a370284471f29616cdd9baf1893df25807b71f985b6c94 ;;
+  26.04) release=resolute/release-20261129; image_sha=28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d ;;
+  *) fail "This fixture requires Ubuntu 24.04 or 26.04" ;;
+esac
+[[ -d "$out" && -f "$deb" && -f "$candidate" ]] || fail "Missing output dir, DEB or candidate receipt"
+[[ "$sha" =~ ^[0-9a-f]{64}$ && "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "Invalid package SHA256 or source commit"
+[[ ! -e "$out/acceptance.json" && ! -L "$out/acceptance.json" ]] || fail "Refusing to replace acceptance JSON"
+printf '%s  %s\n' "$sha" "$deb" | sha256sum --strict --check
+fixture=$(dirname -- "$(realpath -e -- "${BASH_SOURCE[0]}")")
+for file in test-ubuntu-managed-install.py symul_managed_ubuntu_witness.py test-linux-user-install.py; do
+  [[ -f "$fixture/$file" ]] || fail "Missing native fixture dependency: $file"
+done
+vm=$(mktemp -d "${TMPDIR:-/tmp}/symul-ubuntu-managed.XXXXXXXX")
+qemu_pid=
+receipt_tmp=
+admin=()
+cleanup() {
+  status=$?
+  if (( status != 0 )); then
+    tail -n 35 "$vm/serial.log" "$vm/qemu.log" "$vm/connect.log" 2>/dev/null || :
+    if [[ -n "$qemu_pid" && ${#admin[@]} -gt 0 ]]; then
+      timeout 15 "${admin[@]}" \
+        'sudo -n journalctl -k -b --no-pager -o cat --grep="apparmor=.*DENIED.*symul-managed-" -n 15' || :
+    fi
+  fi
+  if [[ -n "$qemu_pid" ]]; then
+    kill "$qemu_pid" 2>/dev/null || :
+    wait "$qemu_pid" 2>/dev/null || :
+  fi
+  if [[ -n "$receipt_tmp" ]]; then rm -f -- "$receipt_tmp"; fi
+  rm -rf -- "$vm"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+image_base="https://cloud-images.ubuntu.com/releases/$release"
+image_name="ubuntu-$distro-server-cloudimg-amd64.img"
+image_url="$image_base/$image_name"
+cloud_keyring=/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+cloud_signer=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+[[ -r "$cloud_keyring" ]] || fail "Missing Ubuntu Cloud Image public keyring; install ubuntu-keyring on the controller."
+download=(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
+          --retry 2 --max-time 420)
+"${download[@]}" "$image_base/SHA256SUMS" --output "$vm/SHA256SUMS"
+"${download[@]}" "$image_base/SHA256SUMS.gpg" --output "$vm/SHA256SUMS.gpg"
+mkdir -m 0700 "$vm/gpgv"
+gpgv --homedir "$vm/gpgv" --keyring "$cloud_keyring" --status-fd 1 \
+  "$vm/SHA256SUMS.gpg" "$vm/SHA256SUMS" > "$vm/signature.status"
+awk -v signer="$cloud_signer" '
+  $1 == "[GNUPG:]" && $2 == "VALIDSIG" && ($3 == signer || $12 == signer) { ++valid }
+  END { exit valid != 1 }
+' "$vm/signature.status" || fail "Official Ubuntu Cloud Image signer did not attest the exact dated manifest."
+awk -v name="*$image_name" -v digest="$image_sha" '
+  $2 == name { ++found; if ($1 == digest) ++matched }
+  END { exit !(found == 1 && matched == 1) }
+' "$vm/SHA256SUMS" || fail "The signed Ubuntu image entry disagrees with the checked-in digest."
+"${download[@]}" "$image_url" --output "$vm/ubuntu.img"
+printf '%s  %s\n' "$image_sha" "$vm/ubuntu.img" | sha256sum --strict --check
+qemu-img create -f qcow2 -F qcow2 -b "$vm/ubuntu.img" "$vm/guest.qcow2" 12G
+ssh-keygen -q -t ed25519 -N '' -C symul-disposable-guest -f "$vm/ssh-key"
+key=$(cat "$vm/ssh-key.pub")
+cat > "$vm/meta-data" <<'META'
+instance-id: symul-ubuntu-managed-disposable
+local-hostname: symul-ubuntu-managed-test
+META
+cat > "$vm/user-data" <<DATA
+#cloud-config
+users:
+  - default
+  - name: symul-test
+    shell: /bin/bash
+    groups: []
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $key
+ssh_authorized_keys:
+  - $key
+ssh_pwauth: false
+DATA
+genisoimage -quiet -output "$vm/seed.iso" -volid CIDATA -joliet -rock "$vm/meta-data" "$vm/user-data"
+port=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')
+cat > "$vm/ssh.conf" <<CONFIG
+Host symul-ubuntu-managed-guest
+  HostName 127.0.0.1
+  Port $port
+  UserKnownHostsFile "$vm/known-hosts"
+  GlobalKnownHostsFile /dev/null
+  IdentityFile "$vm/ssh-key"
+  StrictHostKeyChecking accept-new
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 3
+  ServerAliveInterval 10
+  ServerAliveCountMax 3
+CONFIG
+# Explicit emulation fallback is selected before startup, never on test failure.
+accel=(-accel tcg -cpu max)
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=(-accel kvm -cpu host); fi
+qemu-system-x86_64 "${accel[@]}" -smp 2 -m 4096 -machine pc \
+  -display none -serial "file:$vm/serial.log" -monitor none -no-reboot \
+  -drive "if=virtio,format=qcow2,file=$vm/guest.qcow2,discard=unmap" \
+  -drive "if=virtio,format=raw,file=$vm/seed.iso,readonly=on" \
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" \
+  -device virtio-net-pci,netdev=net0,romfile= > "$vm/qemu.log" 2>&1 &
+qemu_pid=$!
+admin=(ssh -F "$vm/ssh.conf" ubuntu@symul-ubuntu-managed-guest)
+user=(ssh -F "$vm/ssh.conf" symul-test@symul-ubuntu-managed-guest)
+copy=(scp -q -F "$vm/ssh.conf")
+for attempt in {1..120}; do
+  if "${admin[@]}" 'test -e /var/lib/cloud/instance/boot-finished' > "$vm/connect.log" 2>&1; then break; fi
+  kill -0 "$qemu_pid"
+  (( attempt < 120 )) || fail "Cloud-init did not finish in the disposable Ubuntu guest."
+  sleep 2
+done
+
+printf 'vm-image-url=%s\nvm-image-sha256=%s\nvm-image-signer=%s\nvm-acceleration=%s\n' \
+  "$image_url" "$image_sha" "$cloud_signer" "${accel[1]}"
+"${user[@]}" 'umask 077; mkdir witness'
+"${copy[@]}" "$deb" symul-test@symul-ubuntu-managed-guest:witness/candidate.deb
+"${copy[@]}" "$candidate" symul-test@symul-ubuntu-managed-guest:witness/candidate-receipt.json
+"${copy[@]}" "$fixture"/{test-ubuntu-managed-install.py,symul_managed_ubuntu_witness.py,test-linux-user-install.py} \
+  symul-test@symul-ubuntu-managed-guest:witness/
+"${user[@]}" bash -s -- "$distro" "$sha" <<'GUEST'
+set -euo pipefail
+umask 077
+cd "$HOME/witness"
+test "$(id -u)" -ge 1000
+test "$(id -u)" = "$(id -ru)"
+! id -nG | tr ' ' '\n' | grep -E '^(adm|admin|sudo|root|wheel)$'
+. /etc/os-release
+test "$ID" = ubuntu && test "$VERSION_ID" = "$1"
+printf 'guest-release=%s\n' "$PRETTY_NAME"
+uname -srm
+dpkg --print-architecture | grep -Fx amd64
+printf 'ordinary-test-uid=%s\n' "$(id -u)"
+printf '%s  %s\n' "$2" candidate.deb | sha256sum --strict --check
+python3 -BI test-ubuntu-managed-install.py baseline --distro "$1" --output baseline.json --disposable-user-home
+GUEST
+
+# Package bytes are independently checked again at the guest's root-owned APT path.
+"${copy[@]}" "$deb" ubuntu@symul-ubuntu-managed-guest:symul-reviewed-candidate.deb
+"${admin[@]}" bash -s -- "$sha" <<'ADMIN'
+set -euo pipefail
+staging=/var/cache/symul-managed-native-witness
+test ! -e "$staging" && test ! -L "$staging"
+sudo -n install -d -o root -g root -m 0755 "$staging"
+sudo -n install -o root -g root -m 0644 "$HOME/symul-reviewed-candidate.deb" "$staging/candidate.deb"
+printf '%s  %s\n' "$1" "$staging/candidate.deb" | sha256sum --strict --check
+name=$(dpkg-deb -f "$staging/candidate.deb" Package)
+test "$name" = symul-ubuntu-managed
+if dpkg-query -W "$name" >/dev/null 2>&1; then echo "Candidate already installed" >&2; exit 1; fi
+sudo -n apt-get -o DPkg::Lock::Timeout=120 update
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 \
+  -y --no-install-recommends install "$staging/candidate.deb" \
+  libglib2.0-bin xauth xdotool x11-utils xvfb fonts-liberation
+ADMIN
+
+"${user[@]}" bash -s -- "$distro" "$sha" "$commit" <<'GUEST'
+set -euo pipefail
+umask 077
+cd "$HOME/witness"
+test ! -e "$HOME/.Xauthority" && test ! -L "$HOME/.Xauthority"
+touch "$HOME/.Xauthority"
+xvfb-run -a -f "$HOME/.Xauthority" -s '-screen 0 1280x800x24 -nolisten tcp' \
+  python3 -BI test-ubuntu-managed-install.py verify --distro "$1" --sha256 "$2" --commit "$3" \
+    --baseline baseline.json --deb candidate.deb --candidate-receipt candidate-receipt.json \
+    --output native-acceptance.json --disposable-user-home
+profile="$HOME/.local/share/symul-ubuntu-managed/profile"
+stat -c '%u:%a:%i:%d' "$profile" > retained-profile.stat
+for db in "$profile/Default/Cookies" "$profile/Default/Network/Cookies"; do
+  if [[ -f "$db" && ! -L "$db" ]]; then sha256sum -- "$db"; fi
+done > retained-profile.sha256
+test -s retained-profile.sha256
+GUEST
+
+# Remove the tested package normally, not by deleting or changing any policy ourselves.
+"${admin[@]}" bash -s -- "$commit" <<'ADMIN'
+set -euo pipefail
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=120 -y remove symul-ubuntu-managed
+if dpkg-query -W -f='${db:Status-Status}\n' symul-ubuntu-managed 2>/dev/null | grep -Fx installed; then
+  echo "Candidate still installed after uninstall" >&2; exit 1
+fi
+for path in /usr/bin/symul-managed /usr/share/applications/org.symul.ManagedBrowser.desktop \
+  /etc/apparmor.d/symul-ubuntu-managed "/usr/lib/symul/versions/$1/symul"; do
+  test ! -e "$path" && test ! -L "$path"
+done
+sudo -n cat /sys/kernel/security/apparmor/profiles > "$HOME/apparmor-after-remove.txt"
+if grep -F "symul-managed-$1 " "$HOME/apparmor-after-remove.txt"; then
+  echo "Exact application profile remains loaded after package removal" >&2; exit 1
+fi
+ADMIN
+
+"${user[@]}" bash -s -- "$distro" <<'GUEST'
+set -euo pipefail
+cd "$HOME/witness"
+test "$(stat -c '%u:%a:%i:%d' "$HOME/.local/share/symul-ubuntu-managed/profile")" = "$(cat retained-profile.stat)"
+sha256sum --strict --check retained-profile.sha256
+# dpkg remove may leave non-installed bookkeeping. Recheck the exact policy
+# probe, without pretending a guest after install/removal is a fresh image.
+python3 -BI - "$1" <<'PY'
+import json, pathlib, runpy, sys
+read_policy = runpy.run_path("test-ubuntu-managed-install.py")["read_policy"]
+if read_policy(sys.argv[1]) != json.loads(pathlib.Path("baseline.json").read_text()):
+    sys.exit("Stock AppArmor/userns policy changed after managed package removal.")
+PY
+GUEST
+"${copy[@]}" symul-test@symul-ubuntu-managed-guest:witness/native-acceptance.json "$vm/native-acceptance.json"
+receipt_tmp=$(mktemp "$out/.acceptance.XXXXXXXX.json")
+if ! python3 - "$vm/native-acceptance.json" "$candidate" "$distro" "$sha" "$commit" "$image_sha" "$image_url" "$cloud_signer" "${accel[1]}" > "$receipt_tmp" <<'PY'
+import hashlib, json, pathlib, sys
+native, candidate, distro, sha, commit, image_sha, image_url, cloud_signer, accel = sys.argv[1:]
+receipt = json.loads(pathlib.Path(native).read_bytes())
+candidate_bytes = pathlib.Path(candidate).read_bytes()
+if not (receipt.get("schema") == "symul-ubuntu-managed/1"
+        and receipt.get("commit") == commit and receipt.get("candidate_sha256") == sha
+        and receipt.get("candidate_receipt_sha256") == hashlib.sha256(candidate_bytes).hexdigest()
+        and json.loads(candidate_bytes).get("ubuntu") == distro
+        and receipt.get("shared_ordinary_profile") is True and receipt.get("cookie_reopen") is True
+        and all(launch.get("witness") and launch.get("actual_desktop_entry") ==
+                "org.symul.ManagedBrowser.desktop" for launch in receipt.get("launches", []))
+        and [(launch.get("launch"), launch.get("real_js"), launch.get("shutdown"))
+             for launch in receipt.get("launches", [])] == [("first", True, True), ("reopen", True, True)]):
+    sys.exit("Native witness not bound to this exact candidate and both browser runs.")
+receipt["clean_ubuntu_server_vm"] = {"image": image_url, "image_sha256": image_sha,
+                                     "image_signer": cloud_signer, "accelerator": accel,
+                                     "distro": distro}
+receipt["package_removed_profile_preserved"] = True
+receipt["graphical_install_authentication_tested"] = False
+print(json.dumps(receipt, indent=2, sort_keys=True))
+PY
+then
+  rm -f -- "$receipt_tmp"
+  fail "Did not produce an exact candidate acceptance receipt."
+fi
+ln -- "$receipt_tmp" "$out/acceptance.json"
+rm -- "$receipt_tmp"
+printf 'Verified managed Ubuntu %s native install/reopen/uninstall receipt: %s\n' "$distro" "$out/acceptance.json"
