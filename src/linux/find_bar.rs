@@ -966,7 +966,9 @@ fn dismiss(window: &Window, state: &RefCell<FindState>, restore_page_focus: bool
     let Some(owner) = state.borrow_mut().close() else {
         return false;
     };
-    if let Some(view) = finish_dismiss(window, state, owner) && restore_page_focus {
+    if let Some(view) = finish_dismiss(window, state, owner)
+        && restore_page_focus
+    {
         view.request_focus();
     }
     true
@@ -1341,7 +1343,11 @@ mod tests {
         assert!(find_button_escape(down, KEY_ESCAPE, locks, 0));
         assert!(!find_button_escape(down, KEY_RETURN, 0, 0));
         assert!(!find_button_escape(down, KEY_ESCAPE, 0, 1));
-        for event in [KeyEventType::KEYDOWN, KeyEventType::KEYUP, KeyEventType::CHAR] {
+        for event in [
+            KeyEventType::KEYDOWN,
+            KeyEventType::KEYUP,
+            KeyEventType::CHAR,
+        ] {
             assert!(!find_button_escape(event, KEY_ESCAPE, 0, 0));
         }
         for flag in [
