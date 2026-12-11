@@ -143,7 +143,7 @@ def cancel(image, env):
 
 
 def package():
-    result = subprocess.run(["/usr/bin/dpkg-query", "-W", "-f=$(Status)\t$(Version)\t$(Architecture)", "fuse3"],
+    result = subprocess.run(["/usr/bin/dpkg-query", "-W", r"-f=${Status}\t${Version}\t${Architecture}", "fuse3"],
                             text=True, check=False, capture_output=True, timeout=5)
     values = result.stdout.strip().split("\t")
     if result.returncode == 0 and len(values) == 3 and values[0] == "install ok installed":
