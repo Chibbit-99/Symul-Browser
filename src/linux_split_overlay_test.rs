@@ -17,6 +17,11 @@ mod fixture {
     const RAIL: i32 = 252;
     const GUTTER: i32 = 8;
     const TOP: i32 = 64;
+    const EXTRA_ROW: i32 = 32;
+    const FIELD_ID: i32 = 220;
+    const ROW_BUTTON_ID: i32 = 221;
+    const KEY_F8: i32 = 0x77;
+    const SENTINEL: &str = "qzx";
     const TITLE: &str = "Symul Overlay Ownership Fixture";
 
     #[derive(Clone)]
@@ -29,6 +34,14 @@ mod fixture {
         deck: Panel,
         gutter: Panel,
         pages: [BrowserView; 2],
+        chrome: Option<RootChrome>,
+    }
+
+    #[derive(Clone)]
+    struct RootChrome {
+        field: Textfield,
+        row: Panel,
+        button: LabelButton,
     }
 
     type NativeRect = (i32, i32, i32, i32);
@@ -56,6 +69,11 @@ mod fixture {
         boundary_survivor: Cell<Option<usize>>,
         committed: Cell<Option<Geometry>>,
         peer_focusable: Cell<i32>,
+        root_chrome: Cell<bool>,
+        field_seeded: Cell<bool>,
+        field_blurred: Cell<bool>,
+        chrome_projected: Cell<bool>,
+        chrome_row_hit: Cell<bool>,
     }
 
     fn rect(r: Rect) -> (i32, i32, i32, i32) {
@@ -80,6 +98,109 @@ mod fixture {
 
         fn snapshot(&self) -> Option<Mounted> {
             self.mounted.borrow().clone()
+        }
+
+        fn root_field(&self, field: &Textfield) -> Option<Mounted> {
+            let m = self.snapshot()?;
+            let chrome = m.chrome.as_ref()?;
+            let root = View::from(&m.window);
+            let view = View::from(field);
+            let valid = !self.input_closed.get()
+                && !self.failed.get()
+                && m.window.is_active() != 0
+                && same(&view, &View::from(&chrome.field))
+                && field.window().is_some_and(|w| same(&View::from(&w), &root))
+                && m.window.view_for_id(FIELD_ID).is_some_and(|v| same(&v, &view))
+                && field.is_attached() != 0
+                && field.is_drawn() != 0
+                && field.is_enabled() != 0
+                && field.is_focusable() != 0
+                && field.has_focus() != 0;
+            valid.then_some(m)
+        }
+
+        fn live_documents(&self, m: &Mounted) -> bool {
+            self.loaded.get() == 3
+                && self.attached.get() == [1, 1]
+                && m.pages.iter().enumerate().all(|(index, pane)| {
+                    pane.browser().is_some_and(|b| {
+                        b.is_valid() != 0
+                            && b.identifier() == self.ids.get()[index]
+                            && b.main_frame().is_some_and(|f| f.is_valid() != 0 && f.is_main() != 0)
+                    })
+                })
+        }
+
+        fn project_root_row(&self, field: &Textfield) -> Option<()> {
+            let m = self.root_field(field)?;
+            let chrome = m.chrome.as_ref()?;
+            if !self.field_seeded.get()
+                || self.chrome_projected.get()
+                || CefString::from(&field.text()).to_string() != SENTINEL
+                || !self.live_documents(&m)
+                || !m.owns_views("before root row")
+            {
+                return None;
+            }
+            let client = rect(m.window.client_area_bounds_in_screen());
+            let original = m.geometry();
+            let original_deck = rect(m.deck.bounds());
+            if (client.2, client.3) != (1252, 650)
+                || original.overlay != (RAIL, TOP, 1000, 586)
+                || self.committed.get() != Some(original)
+                || chrome.row.is_visible() != 0
+                || chrome.row.is_drawn() != 0
+            {
+                return None;
+            }
+            self.field_blurred.set(false);
+            chrome.row.set_visible(1);
+            m.window.layout();
+            if rect(m.window.client_area_bounds_in_screen()) != client
+                || m.geometry() != original
+                || rect(m.deck.bounds()) != original_deck
+                || self.field_blurred.get()
+                || self.root_field(field).is_none()
+            {
+                eprintln!("Root row shifted live content, moved the client, or blurred the editor before projection.");
+                return None;
+            }
+
+            let body = m.body.bounds();
+            let anchor = m.anchor.bounds();
+            let target = Rect {
+                x: body.x + anchor.x,
+                y: body.y + anchor.y,
+                width: anchor.width,
+                height: anchor.height,
+            };
+            let wanted = Geometry {
+                overlay: (RAIL, TOP + EXTRA_ROW, 1000, 554),
+                children: [(0, 0, 496, 554), (496, 0, 8, 554), (504, 0, 496, 554)],
+            };
+            if rect(target.clone()) != wanted.overlay
+                || rect(chrome.row.bounds()) != (0, TOP, 1252, EXTRA_ROW)
+            {
+                eprintln!("Root row/anchor did not settle at the specified native rectangles.");
+                return None;
+            }
+            m.overlay.set_bounds(Some(&target));
+            if m.geometry() != wanted
+                || rect(m.window.client_area_bounds_in_screen()) != client
+                || self.field_blurred.get()
+                || self.root_field(field).is_none()
+                || CefString::from(&field.text()).to_string() != SENTINEL
+                || chrome.row.is_drawn() == 0
+                || !self.live_documents(&m)
+                || !m.owns_views("after root row")
+            {
+                eprintln!("Explicit root-row projection changed focus/owner or missed exact geometry.");
+                return None;
+            }
+            self.committed.set(Some(wanted));
+            self.chrome_projected.set(true);
+            eprintln!("Overlay owner: same 1252x650 client, root field retained, deck top 64 -> 96.");
+            Some(())
         }
 
         fn coordinate(&self, native: &Window) -> Option<()> {
@@ -444,6 +565,99 @@ mod fixture {
         )
     }
 
+    wrap_textfield_delegate! {
+        struct RootEditor { state: Weak<State> }
+        impl ViewDelegate {
+            fn on_blur(&self, _view: Option<&mut View>) {
+                if let Some(s) = self.state.upgrade() {
+                    s.field_blurred.set(true);
+                }
+            }
+        }
+        impl TextfieldDelegate {
+            fn on_after_user_action(&self, field: Option<&mut Textfield>) {
+                let (Some(s), Some(field)) = (self.state.upgrade(), field) else { return };
+                let text = CefString::from(&field.text()).to_string();
+                if s.field_seeded.get() && text != SENTINEL {
+                    s.fail("root editor text changed after seed");
+                } else if text == SENTINEL && s.root_field(field).is_some()
+                    && !s.field_seeded.replace(true)
+                {
+                    eprintln!("Overlay chrome: native root editor received qzx.");
+                }
+            }
+
+            fn on_key_event(&self, field: Option<&mut Textfield>, event: Option<&KeyEvent>) -> i32 {
+                let (Some(s), Some(field), Some(event)) = (self.state.upgrade(), field, event)
+                else { return 0 };
+                if event.type_ != KeyEventType::RAWKEYDOWN || event.windows_key_code != KEY_F8 {
+                    return 0;
+                }
+                if s.project_root_row(field).is_none() {
+                    s.fail("root-editor focus or same-size chrome projection");
+                }
+                1
+            }
+        }
+    }
+
+    wrap_label_button_delegate! {
+        struct RootWitness { state: Weak<State> }
+        impl ViewDelegate {}
+        impl ButtonDelegate {
+            fn on_button_pressed(&self, button: Option<&mut Button>) {
+                let (Some(s), Some(button)) = (self.state.upgrade(), button) else { return };
+                let accepted = s.snapshot().is_some_and(|m| {
+                    let Some(chrome) = m.chrome.as_ref() else { return false };
+                    let root = View::from(&m.window);
+                    let actual = View::from(&*button);
+                    s.chrome_projected.get()
+                        && !s.input_closed.get()
+                        && !s.failed.get()
+                        && m.window.is_active() != 0
+                        && same(&actual, &View::from(&chrome.button))
+                        && button.window().is_some_and(|w| same(&View::from(&w), &root))
+                        && m.window.view_for_id(ROW_BUTTON_ID).is_some_and(|v| same(&v, &actual))
+                        && button.is_drawn() != 0 && button.is_enabled() != 0
+                        && m.geometry().overlay == (RAIL, TOP + EXTRA_ROW, 1000, 554)
+                });
+                if !accepted || s.chrome_row_hit.replace(true) {
+                    s.fail("unexpected root row input owner or duplicate click");
+                    return;
+                }
+                eprintln!("Overlay chrome: actual root button received the formerly covered click.");
+            }
+        }
+        impl LabelButtonDelegate {}
+    }
+
+    fn root_chrome(state: &Rc<State>, top: &Panel) -> Option<RootChrome> {
+        let horizontal = BoxLayoutSettings {
+            horizontal: 1,
+            cross_axis_alignment: AxisAlignment::STRETCH,
+            ..BoxLayoutSettings::default()
+        };
+        let mut editor = RootEditor::new(Rc::downgrade(state));
+        let field = textfield_create(Some(&mut editor))?;
+        field.set_id(FIELD_ID);
+        field.set_accessible_name(Some(&CefString::from("Fixture address")));
+        let top_layout = top.set_to_box_layout(Some(&horizontal))?;
+        let mut field_view = View::from(&field);
+        top.add_child_view(Some(&mut field_view));
+        top_layout.set_flex_for_view(Some(&mut field_view), 1);
+
+        let row = fixed(1, EXTRA_ROW, 0xff281e42)?;
+        row.set_visible(0);
+        let row_layout = row.set_to_box_layout(Some(&horizontal))?;
+        let mut press = RootWitness::new(Rc::downgrade(state));
+        let button = label_button_create(Some(&mut press), Some(&CefString::from("Root witness")))?;
+        button.set_id(ROW_BUTTON_ID);
+        let mut button_view = View::from(&button);
+        row.add_child_view(Some(&mut button_view));
+        row_layout.set_flex_for_view(Some(&mut button_view), 1);
+        Some(RootChrome { field, row, button })
+    }
+
     fn install(window: &Window, state: &Rc<State>, port: u16) -> Option<()> {
         let top = fixed(1, TOP, 0xff282633)?;
         let rail = fixed(RAIL, 1, 0xffdee1e6)?;
@@ -465,6 +679,13 @@ mod fixture {
         body_layout.set_flex_for_view(Some(&mut anchor_view), 1);
         let mut body_view = View::from(&body);
         window.add_child_view(Some(&mut View::from(&top)));
+        let chrome = if state.root_chrome.get() {
+            let chrome = root_chrome(state, &top)?;
+            window.add_child_view(Some(&mut View::from(&chrome.row)));
+            Some(chrome)
+        } else {
+            None
+        };
         window.add_child_view(Some(&mut body_view));
         outer.set_flex_for_view(Some(&mut body_view), 1);
         let deck = panel_create(None)?;
@@ -481,7 +702,7 @@ mod fixture {
         deck.add_child_view(Some(&mut b));
         layout.set_flex_for_view(Some(&mut a), 1);
         layout.set_flex_for_view(Some(&mut b), 1);
-        let mount = Mounted { window: window.clone(), overlay, body, rail, anchor, deck, gutter, pages };
+        let mount = Mounted { window: window.clone(), overlay, body, rail, anchor, deck, gutter, pages, chrome };
         if !mount.owns_views("after first mount") {
             return None;
         }
@@ -528,6 +749,14 @@ mod fixture {
             fn can_close(&self, _window: Option<&mut Window>) -> i32 {
                 if self.state.retired.get() == 3 { return 1; }
                 if !self.state.input_closed.replace(true) && let Some(m) = self.state.snapshot() {
+                    if let Some(chrome) = &m.chrome
+                        && (CefString::from(&chrome.field.text()).to_string() != SENTINEL
+                            || !self.state.chrome_row_hit.get()
+                            || !self.state.field_blurred.get()
+                            || chrome.field.has_focus() != 0)
+                    {
+                        self.state.fail("root field changed or retained focus after pane input");
+                    }
                     for page in &m.pages {
                         if let Some(host) = page.browser().and_then(|b| b.host()) {
                             host.close_browser(0);
@@ -612,13 +841,21 @@ mod fixture {
             _ => return None,
         };
         state.boundary_survivor.set(survivor);
+        let root_chrome = match env::var_os("SYMUL_TEST_SPLIT_OVERLAY_ROOT_CHROME") {
+            None => false,
+            Some(choice) if choice == "1" && survivor.is_none() => true,
+            _ => return None,
+        };
+        state.root_chrome.set(root_chrome);
         let mut app = OverlayApp::new(Rc::clone(&state), port);
         if initialize(Some(&args), Some(&settings), Some(&mut app), ptr::null_mut()) == 0 {
             return None;
         }
         run_message_loop();
         shutdown();
-        if state.failed.get() || !state.did_close.get() || !state.crossed.get()
+        if state.failed.get() || !state.did_close.get()
+            || (!root_chrome && !state.crossed.get())
+            || (root_chrome && (!state.chrome_projected.get() || !state.chrome_row_hit.get()))
             || (survivor.is_some() && state.client.get() != 488)
             || state.loaded.get() != 3 || state.attached.get() != [1, 1]
         {

@@ -17,12 +17,11 @@ jobs:
       - name: Verify checkout scope and existing runtime prerequisites
         shell: bash
         run: |
-          test "$(git rev-parse HEAD^)" = '554cba552270de285a112fbe52344fa5b55ca070'
-          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'scripts/linux-split-geometry-paint.py' 'scripts/linux-split-overlay-fixture.sh' 'scripts/linux-split-renderer-trace.js' 'src/linux_split_overlay_test.rs')"
-          test "$(git rev-parse HEAD:src/linux_split_overlay_test.rs)" = '6a564d19642ab2d5f86ae6d1193ae54bba672deb'
-          test "$(git rev-parse HEAD:scripts/linux-split-overlay-fixture.sh)" = '2d0e3375fdce319a54a331980935de59a570844d'
-          test "$(git rev-parse HEAD:scripts/linux-split-renderer-trace.js)" = '135010dd95c4f8a63243dace08bc062a16017408'
-          test "$(git rev-parse HEAD:scripts/linux-split-geometry-paint.py)" = 'a682e50884d0a8423e4e13899eda7dac2542eaa6'
+          test "$(git rev-parse HEAD^)" = '43d7e8ca2f43bd7e7fcbe1e513bf039f7799a11b'
+          test "$(git diff --name-only HEAD^ HEAD)" = "$(printf '%s\n' '.github/workflows/diagnostic-detached-split-overlay.yml' 'scripts/linux-split-overlay-fixture.sh' 'scripts/linux-split-renderer-trace.js' 'src/linux_split_overlay_test.rs')"
+          test "$(git rev-parse HEAD:src/linux_split_overlay_test.rs)" = '786f4f1a3ad2a17863f30e32391257fd1b9dc8b6'
+          test "$(git rev-parse HEAD:scripts/linux-split-overlay-fixture.sh)" = '984b18083fb20db32831f14b33794e3fca4b864a'
+          test "$(git rev-parse HEAD:scripts/linux-split-renderer-trace.js)" = '990b7228b0efc2819ccff6fcd5f8d7808d8fffe4'
           rustup toolchain install stable --profile minimal
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
@@ -45,4 +44,4 @@ jobs:
           test -d "$runtime/locales"
           export SYMUL_CEF_RESOURCES="$runtime"
           export LD_LIBRARY_PATH="$runtime${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-          xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-overlay-fixture.sh "${testbins[0]}" "${libraries[0]}" boundary-b
+          xvfb-run -a -s '-screen 0 1280x768x24 -nolisten tcp -dpi 96' bash scripts/linux-split-overlay-fixture.sh "${testbins[0]}" "${libraries[0]}" root-chrome

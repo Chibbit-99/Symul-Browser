@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Detached CEF test binary only, with the pinned resource directory already configured.
 set -euo pipefail
-[[ ( $# == 2 || ( $# == 3 && ( "$3" == boundary || "$3" == boundary-b ) ) ) &&
+[[ ( $# == 2 || ( $# == 3 && ( "$3" == boundary || "$3" == boundary-b || "$3" == root-chrome ) ) ) &&
    -x "$1" && "$2" == /*/libcef.so && -f "$2" && -n "${DISPLAY:-}" ]]
 fixtures="$(dirname "$0")"
 lane="${3:-}"
@@ -9,6 +9,7 @@ native_args=()
 case "$lane" in
   boundary)   native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=1) ;;
   boundary-b) native_args=(SYMUL_TEST_SPLIT_OVERLAY_BOUNDARY=2) ;;
+  root-chrome) native_args=(SYMUL_TEST_SPLIT_OVERLAY_ROOT_CHROME=1) ;;
 esac
 mirror_fresh_key=0
 scratch="$(mktemp -d)"
@@ -40,6 +41,7 @@ import sys
 
 trace = Path(sys.argv[2]).read_text(encoding="ascii")
 boundary = {"boundary": 1, "boundary-b": 2}.get(sys.argv[3], 0)
+chrome = int(sys.argv[3] == "root-chrome")
 assert "</script" not in trace.lower()
 pages = {
     "/symul-split-fixture-a": ("A", "#1d7358"),
@@ -55,7 +57,8 @@ class Fixture(BaseHTTPRequestHandler):
         data = (
             f'<!doctype html><meta charset="utf-8"><title>Overlay {pane}</title>'
             f'<style>html{{background:{color}}}</style><body>'
-            f'<script data-pane="{pane}" data-overlay-boundary="{boundary}">{trace}</script>'
+            f'<script data-pane="{pane}" data-overlay-boundary="{boundary}" data-overlay-chrome="{chrome}">'
+            f'{trace}</script>'
         ).encode("ascii")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")
@@ -117,14 +120,16 @@ paint() {
 }
 
 receipt() {
-  local signature="$1" view="$2" client="$3" x="$4" want="${5:-0}"
+  local signature="$1" view="$2" client="$3" x="$4" want="${5:-0}" edge="${6:-64}"
+  local dimension=width mask_label=widths-mask
+  if [[ "$lane" == root-chrome ]]; then dimension=height; mask_label=heights-mask; fi
   local words role viewport mask bad events frames keys
   for _ in {1..50}; do
-    if words="$(python3 "$fixtures/linux-split-focus-marker.py" "$window" 64 renderer "$client" "$x" 2>"$scratch/marker.log")"; then
+    if words="$(python3 "$fixtures/linux-split-focus-marker.py" "$window" "$edge" renderer "$client" "$x" 2>"$scratch/marker.log")"; then
       read -r role viewport mask bad events frames keys <<< "$words"
       if [[ "$role" == "$signature" && "$viewport" == "$view" ]] &&
          (( frames > 0 && (keys & want) == want )); then
-        echo "Overlay renderer receipt role=$role width=$viewport widths-mask=$mask first-unexpected-plus-one=$bad resize-events=$events animation-frames=$frames keys-mask=$keys"
+        echo "Overlay renderer receipt role=$role $dimension=$viewport $mask_label=$mask first-unexpected-plus-one=$bad resize-events=$events animation-frames=$frames keys-mask=$keys"
         received_mask="$mask"
         received_resizes="$events"
         received_keys="$keys"
@@ -154,13 +159,76 @@ ledger() {
 xdotool windowsize "$window" 1252 650
 wait_log 'Overlay owner: committed client 1252, pane widths [496, 496].'
 paint 1000 496 496
+if [[ "$lane" == root-chrome ]]; then
+  expected_view=586
+else
+  expected_view=496
+fi
 for side in 0 1; do
   origin=$((252 + 504 * side))
   xdotool mousemove --window "$window" "$((origin + 180))" 200 click 1
   xdotool key --clearmodifiers m
-  receipt "$((11 + side))" 496 1252 "$origin"
+  receipt "$((11 + side))" "$expected_view" 1252 "$origin"
 done
 ledger
+if [[ "$lane" == root-chrome ]]; then
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  # Before the shift, precisely this former overlay band belongs to B.
+  xdotool mousemove --window "$window" 1000 80 click 1
+  receipt 12 586 1252 756 16
+  (( received_mask == 1 && received_keys == 16 ))
+  xdotool mousemove --window "$window" 430 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 21 586 1252 252
+  (( received_mask == 1 && received_resizes == 0 && received_keys == 0 ))
+  xdotool mousemove --window "$window" 1000 200 click 1
+  xdotool key --clearmodifiers v
+  receipt 22 586 1252 756
+  (( received_mask == 1 && received_resizes == 0 && received_keys == 0 ))
+
+  # Route real input from B to the root CEF editor without requesting focus.
+  xdotool mousemove --window "$window" 1000 28 click 1
+  xdotool key --clearmodifiers q z x
+  wait_log 'Overlay chrome: native root editor received qzx.'
+  receipt 21 586 1252 252
+  (( received_keys == 0 ))
+  receipt 22 586 1252 756
+  (( received_keys == 0 ))
+  xdotool key --clearmodifiers F8
+  wait_log 'Overlay owner: same 1252x650 client, root field retained, deck top 64 -> 96.'
+  paint 1000 496 496
+  [[ "$(cat "$scratch/paint.log")" == 96 ]]
+  receipt 21 554 1252 252 0 96
+  (( received_mask == 3 && received_resizes == 1 && received_keys == 0 ))
+  receipt 22 554 1252 756 0 96
+  (( received_mask == 3 && received_resizes == 1 && received_keys == 0 ))
+
+  # The exact same physical coordinates must now click only the root row.
+  [[ "$(xdotool getactivewindow)" == "$window" ]]
+  xdotool mousemove --window "$window" 1000 80 click 1
+  if ! wait_log 'Overlay chrome: actual root button received the formerly covered click.'; then
+    echo 'The formerly covered physical click did not reach the exact root button.' >&2
+    exit 1
+  fi
+  receipt 21 554 1252 252 0 96
+  (( received_keys == 0 ))
+  receipt 22 554 1252 756 0 96
+  (( received_keys == 0 ))
+  xdotool mousemove --window "$window" 430 200 click 1
+  xdotool key --clearmodifiers u
+  receipt 21 554 1252 252 4 96
+  (( received_mask == 3 && received_resizes == 1 && received_keys == 4 ))
+  receipt 22 554 1252 756 0 96
+  (( received_keys == 0 ))
+  xdotool mousemove --window "$window" 1000 200 click 1
+  xdotool key --clearmodifiers i
+  receipt 22 554 1252 756 8 96
+  (( received_mask == 3 && received_resizes == 1 && received_keys == 8 ))
+  receipt 21 554 1252 252 0 96
+  (( received_mask == 3 && received_resizes == 1 && received_keys == 4 ))
+  ledger
+  echo 'Detached root editor and same-size chrome projection: exact height, covered click moved to root, same panes retained.'
+else
 xdotool windowsize "$window" 489 650
 wait_log 'Overlay owner: preserved initial deck and both pane bounds until explicit 489px projection.'
 wait_log 'Overlay owner: committed client 489, pane widths [241, 240].'
@@ -289,6 +357,7 @@ elif [[ "$lane" == boundary-b ]]; then
   ledger
   echo 'Detached mirrored overlay boundary: exact phased widths, suspended A took no keys, and both resumed panes accepted only their own deliberate key.'
 fi
+fi
 timeout 5 xdotool windowactivate --sync "$window" key alt+F4
 for _ in {1..80}; do
   if ! kill -0 "$browser_pid" 2>/dev/null; then break; fi
@@ -306,4 +375,8 @@ if [[ "$lane" == boundary-b ]] && (( mirror_fresh_key != 1 )); then
   echo 'Detached mirrored overlay did not prove fresh native focus transfer to B.' >&2
   exit 1
 fi
-echo 'Detached CEF overlay: exact window/pane identity, trusted focus, no sampled stale rail widths and no remounts.'
+if [[ "$lane" == root-chrome ]]; then
+  echo 'Detached CEF overlay: exact root and pane identity, trusted focus, no sampled wrong dimensions and no remounts.'
+else
+  echo 'Detached CEF overlay: exact window/pane identity, trusted focus, no sampled stale rail widths and no remounts.'
+fi
