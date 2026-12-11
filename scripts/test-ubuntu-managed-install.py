@@ -229,18 +229,22 @@ def owned_profile(path):
 
 def browser_sessions(args, app, cef):
     helper = runpy.run_path(str(SCRIPTS / "test-linux-user-install.py"))
-    witness = runpy.run_path(str(SCRIPTS / "symul_managed_ubuntu_witness.py"))["capture_process_witness"]
+    witness_module = runpy.run_path(str(SCRIPTS / "symul_managed_ubuntu_witness.py"))
+    witness = witness_module["capture_process_witness"]
     need(not helper["installed_pids"](app), "An unrelated copy of the managed browser is already running.")
     need(bool(os.environ.get("DISPLAY")), "An isolated normal-user X11 fixture display is required.")
     receipts = Queue()
     token = secrets.token_hex(12)
     cookie = f"symul_ubuntu_managed={token}"
+    challenge = witness_module["LoopbackWorkerChallenge"](token, cookie)
     host_env = {name: os.environ[name] for name in
                 ("DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "LANG",
                  "LANGUAGE", "LC_ALL", "LC_CTYPE", "USER", "LOGNAME") if name in os.environ}
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
+            if challenge.handle(self, "GET"):
+                return
             is_initial = self.path == f"/{token}/first"
             if is_initial or self.path == f"/{token}/reopen":
                 receipts.put((self.path, self.headers.get("Cookie")))
@@ -251,14 +255,18 @@ def browser_sessions(args, app, cef):
                     self.send_header("Set-Cookie", f"{cookie}; Max-Age=3600; HttpOnly; Path=/")
                 self.end_headers()
                 self.wfile.write(b"<title>Managed Symul local proof</title>"
-                                 b"<script>fetch('/js' + location.pathname)</script>"
-                                 b"<p>Local managed browser proof</p>")
+                                 + challenge.page_script()
+                                 + b"<p>Local managed browser proof</p>")
             elif self.path in (f"/js/{token}/first", f"/js/{token}/reopen"):
                 receipts.put((self.path, self.headers.get("Cookie")))
                 self.send_response(204)
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
             else:
+                self.send_error(404)
+
+        def do_POST(self):
+            if not challenge.handle(self, "POST"):
                 self.send_error(404)
 
         def log_message(self, *_args):
@@ -309,7 +317,8 @@ def browser_sessions(args, app, cef):
                     first_profile = profile_id
                 else:
                     need(profile_id == first_profile, "Relaunch switched away from the ordinary profile.")
-                protection = witness(pid, app, cef, f"symul-managed-{args.commit}")
+                protection = witness(pid, app, cef, f"symul-managed-{args.commit}",
+                                     lambda index, count: challenge.drive(phase, index, count))
                 need(isinstance(protection, dict) and protection, "No protected process witness.")
                 children = {child for child, _ in helper["descendants"](pid)}
                 need(bool(children), "No owned CEF child available at normal close.")
@@ -319,6 +328,8 @@ def browser_sessions(args, app, cef):
                                    "normal managed browser and CEF child shutdown")
                 facts.append({"launch": phase, "witness": protection, "real_js": True,
                               "shutdown": True, "actual_desktop_entry": DESKTOP.name})
+            for phase in ("first", "reopen"):
+                challenge.complete(phase)
             need(not helper["installed_pids"](app) and receipts.empty(),
                  "Unexpected managed browser process or extra fixture navigation.")
             need(any(path.is_file() and not path.is_symlink()
