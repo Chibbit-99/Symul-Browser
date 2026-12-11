@@ -217,7 +217,7 @@ import sys
 
 surface, version = sys.argv.pop(), sys.argv.pop()
 xid, expected_width = map(int, sys.argv[1:3])
-if expected_width not in (320, 431, 432, 559, 560, 631, 632, 715, 716) or not 0 < xid < 2**32:
+if expected_width not in (320, 431, 432, 559, 560, 631, 632, 715, 716, 827, 828) or not 0 < xid < 2**32:
     raise SystemExit("invalid isolated window probe")
 if surface not in ("solid-primary", "offline-start") or (
     surface == "offline-start" and expected_width != 432
@@ -405,12 +405,13 @@ try:
         raise SystemExit("missing exact client geometry")
     if (width.value, height.value, depth.value) != (expected_width, 620, 24):
         raise SystemExit(f"invalid client geometry: {width.value}x{height.value}x{depth.value}")
-    sample = pixels(4, 608, 8, 8)
+    deck_left = 256 if expected_width in (827, 828) else 4
+    sample = pixels(deck_left, 608, 8, 8)
     color = sample[0][0]
     if surface == "solid-primary":
         allowed_colors = (0x1D7358,)
         right = expected_width-12, 8
-        witness = ((4, 8), (expected_width//2-4, 8), right)
+        witness = ((deck_left, 8), (expected_width//2-4, 8), right)
     else:
         allowed_colors = (0xFFFFFF, 0x202124)
         # Unlike the flat HTTP fixture, the exact offline Start page is a
@@ -422,7 +423,7 @@ try:
         witness = ((4, 8), right)
     if color not in allowed_colors:
         raise SystemExit(f"unexpected {surface} viewport canvas {color:#x}")
-    stripes = [pixels(left, 0, wide, 260) for left, wide in ((4, 8), right)]
+    stripes = [pixels(left, 0, wide, 260) for left, wide in ((deck_left, 8), right)]
     edges = [start(stripe, color) for stripe in stripes]
     if edges[0] is None or edges[0] != edges[1]:
         row = edges[0] if edges[0] is not None else 86
@@ -436,6 +437,12 @@ try:
             f"{colors(stripes[1][row:row+10])}, outer-right={colors(outer)}"
         )
     edge = edges[0]
+    if deck_left == 256:
+        for top in (edge+12, 608):
+            seam = pixels(248, top, 8, 8)
+            if not all(all(p != color for p in row[:4]) and all(p == color for p in row[4:])
+                       for row in seam):
+                raise SystemExit("exact 252px vertical rail/deck seam did not paint")
     for left, wide in witness:
         for top in (edge+8, 608):
             raster = pixels(left, top, wide, 8)
@@ -451,8 +458,8 @@ try:
         print(edge)
     else:
         base, mode = int(sys.argv[3]), sys.argv[4]
-        if base not in (86, 87):
-            raise SystemExit("invalid exact compact baseline")
+        if base not in ((83,) if expected_width in (827, 828) else (86, 87)):
+            raise SystemExit("invalid exact timer viewport baseline")
         if mode in ("entry", "no-entry", "about-button", "about-open"):
             if mode == "about-open":
                 if not 132 <= edge-base <= 136 or expected_width not in (320, 431):
@@ -479,7 +486,7 @@ try:
             else:
                 about_caption(pixels(8, edge-31, 304, 28))
         else:
-            if expected_width not in (432, 559, 560, 631, 632, 715, 716) or edge != base+38:
+            if expected_width not in (432, 559, 560, 631, 632, 715, 716, 827, 828) or edge != base+38:
                 raise SystemExit(f"timer panel did not paint its 38px owned height: {edge-base}")
             top = edge-33
             if mode in ("ready", "parked-ready"):
@@ -487,10 +494,11 @@ try:
                     raise SystemExit("pointer not at the exact inert point in the owned page")
                 expect_label(9, top, 186, 28, "focustimer2500ready")
             elif mode in ("short", "medium", "long", "focused-start", "focused-done",
-                          "short-focused", "medium-focused", "rounds-focused"):
-                if expected_width not in (560, 631, 632, 716):
-                    raise SystemExit("preset label requires an exact wide test width")
-                has_medium = expected_width in (632, 716)
+                          "short-focused", "medium-focused", "rounds-focused",
+                          "short-rounds-focused"):
+                if expected_width not in (560, 631, 632, 716, 827, 828):
+                    raise SystemExit("preset label requires an exact eligible test width")
+                has_medium = expected_width in (632, 716, 827, 828)
                 long_left = 550 if has_medium else 480
                 if mode in ("short", "medium", "long"):
                     if mode == "medium" and not has_medium:
@@ -500,16 +508,18 @@ try:
                     print(*expect_label(left+2, top, 60, 28, label))
                 else:
                     if local_pointer() != (48, 420):
-                        raise SystemExit("focus witness requires a parked pointer in the owned page")
+                        raise SystemExit("focus witness requires a parked pointer in the owned client")
                     slots = [("start", 202, 65), ("done", 339, 65), ("5min", 410, 64)]
                     if has_medium:
                         slots.append(("15min", 480, 64))
                     slots.append(("50min", long_left, 64))
-                    if expected_width == 716:
+                    if expected_width in (716, 827, 828):
                         slots.append(("rounds", 620, 86))
+                    if expected_width == 828:
+                        slots.append(("155rounds", 712, 106))
                     wanted = {"focused-start": "start", "focused-done": "done",
                               "short-focused": "5min", "medium-focused": "15min",
-                              "rounds-focused": "rounds"}[mode]
+                              "rounds-focused": "rounds", "short-rounds-focused": "155rounds"}[mode]
                     if not any(name == wanted for name, _, _ in slots):
                         raise SystemExit("requested focus target is not visible at this width")
                     origin, padding = slots[0][1]-4, 4
@@ -539,9 +549,18 @@ try:
                        for row, ref in zip(pixels(620, top, expected_width-8-620, 28), reference)
                        for pixel in row):
                     raise SystemExit("a round action occupied its hidden slot at 715px")
+            elif mode == "short-rounds-blank":
+                if expected_width != 827:
+                    raise SystemExit("short round absence requires the exact lower width")
+                expect_label(622, top, 82, 28, "rounds")
+                reference = pixels(expected_width-8, top, 4, 28)
+                if any(pixel != ref[0] or len(set(ref)) != 1
+                       for row, ref in zip(pixels(712, top, expected_width-8-712, 28), reference)
+                       for pixel in row):
+                    raise SystemExit("a short round action occupied its hidden slot at 827px")
             elif mode in ("round-end", "round-break-ready", "round-next-ready",
-                          "round-focus-clock", "round-break-clock"):
-                if expected_width != 716:
+                          "round-focus-clock", "round-short-focus-clock", "round-break-clock"):
+                if expected_width not in (716, 828):
                     raise SystemExit("round action requires the exact eligible width")
                 if mode == "round-end":
                     print(*expect_label(412, top, 82, 28, "endearly"))
@@ -551,14 +570,15 @@ try:
                     expect_label(9, top, 186, 28, finished)
                     print(*expect_label(412, top, 82, 28, button))
                 else:
-                    period = "focus" if mode == "round-focus-clock" else "break"
+                    period = "break" if mode == "round-break-clock" else "focus"
                     actual, _ = caption(pixels(9, top, 115, 28), 9, top)
                     token = re.fullmatch(r"([0-9]{2})([0-9]{2})" + period, actual)
                     expect_label(132, top, 63, 28, "pause")
                     if not token:
                         raise SystemExit(f"expected the actual {period} countdown, saw {actual}")
                     minutes, seconds = map(int, token.groups())
-                    limit = 1500 if period == "focus" else 300
+                    limit = {"round-focus-clock": 1500, "round-short-focus-clock": 900,
+                             "round-break-clock": 300}[mode]
                     if not 0 <= seconds <= 59 or not limit - 30 <= 60*minutes + seconds <= limit:
                         raise SystemExit(f"invalid real {period} clock {minutes:02}:{seconds:02}")
             elif mode in ("restart", "restart-focused"):
@@ -1220,6 +1240,44 @@ front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &
   title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
   fail 'Rounds transferred owner, restarted on reopen, or changed the ordinary timer/ledger.'
 
+phase='short rounds need the exact 828px slot and independently painted keyboard focus'
+wait_for 8 hit_label "$primary" 716 done && point "$primary" "$target_x" "$target_y" &&
+  open_timer "$primary" 716 &&
+  xdo windowsize "$primary" 827 620 && park_pointer "$primary" ||
+  fail 'Could not establish the existing Ready timer before widening.'
+base=83
+wait_for 8 probe "$primary" 827 "$base" short-rounds-blank &&
+  xdo windowsize "$primary" 828 620 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 828 "$base" focused-start ||
+  fail 'Short rounds occupied the lower slot or changed the standard Ready focus.'
+for _ in {1..6}; do key "$primary" Tab || fail 'Lost the exact ordinary timer owner.'; done
+wait_for 8 probe "$primary" 828 "$base" short-rounds-focused &&
+  hold_return "$primary" && wait_for 8 probe "$primary" 828 "$base" round-short-focus-clock &&
+  title "$primary" 'Primary Focus' && requests_are '/primary' ||
+  fail 'The focused short cadence did not start exactly one 15-minute period.'
+
+phase='short cadence stays with its window when the second owner is active and the first narrows'
+front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
+  front "$primary" && xdo windowsize "$primary" 716 620 &&
+  open_timer "$primary" 716 && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-short-focus-clock &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Short rounds transferred to the peer, stopped, reset on narrowing, or fetched.'
+
+phase='short cadence still requires a separate five-minute break and next 15-minute focus'
+wait_for 8 hit_label "$primary" 716 round-end && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 hit_label "$primary" 716 round-break-ready &&
+  point "$primary" "$target_x" "$target_y" && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-break-clock &&
+  wait_for 8 hit_label "$primary" 716 round-end && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 hit_label "$primary" 716 round-next-ready &&
+  point "$primary" "$target_x" "$target_y" && park_pointer "$primary" &&
+  wait_for 8 probe "$primary" 716 "$base" round-short-focus-clock &&
+  wait_for 8 hit_label "$primary" 716 stop && point "$primary" "$target_x" "$target_y" &&
+  park_pointer "$primary" && wait_for 8 probe "$primary" 716 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Short rounds changed cadence, auto-advanced, or altered the exact owner/ledger.'
+
 phase='close the two exact ordinary windows normally'
 front "$secondary" && key "$secondary" alt+F4 && wait_for 8 gone "$secondary" &&
   front "$primary" && key "$primary" alt+F4 && wait_for 12 browser_gone ||
@@ -1230,3 +1288,4 @@ requests_are '/primary' || fail 'A timer action changed the one-request ledger.'
 echo 'Native Focus timer preserved compact behavior and verified all three wide one-shot presets, calibrated held Enter, resize/focus, window isolation, and the unchanged one-request ledger.'
 echo 'Paused wide Restart restored the original short-break period, did not repeat or leak, and preserved the 25-minute default.'
 echo 'Window-local 25/5 rounds: exact compact fit, held-key opt-in, deliberate early boundaries, two native phase switches, separate window, Stop, and unchanged requests; natural expiry is not tested here.'
+echo 'Window-local 15/5 rounds: exact wide fit, owned keyboard focus, unaffected second window, deliberate break and next focus, Stop and unchanged requests.'

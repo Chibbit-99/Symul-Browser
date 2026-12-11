@@ -9,7 +9,8 @@ use std::{
 
 use cef::*;
 use symul_portable::focus_timer::{
-    FocusTimer, Observation, Preset, Receipt, Round, RoundEnd, RoundPhase, State, View as TimerView,
+    FocusTimer, Observation, Preset, Receipt, Round, RoundCadence, RoundEnd, RoundPhase, State,
+    View as TimerView,
 };
 
 use super::{
@@ -28,6 +29,9 @@ const ALL_PRESETS_CLIENT_MIN: i32 = 632;
 // The 622px Ready row with all three presets, plus an 86px slot and a 6px gap.
 const ROUNDS_CLIENT_MIN: i32 = 716;
 const ROUND_WIDTH: i32 = 86;
+const SHORT_ROUND_WIDTH: i32 = 106;
+// The standard Ready row is unchanged; append one short-cadence slot.
+const SHORT_ROUNDS_CLIENT_MIN: i32 = ROUNDS_CLIENT_MIN + 6 + SHORT_ROUND_WIDTH;
 const PRESETS: [Preset; 3] = [Preset::ShortBreak, Preset::Focus15, Preset::DeepFocus];
 const MENU_BUTTON: i32 = 9020;
 const PANEL: i32 = 9021;
@@ -44,6 +48,7 @@ const ROUNDS_START: i32 = 9031;
 const ROUNDS_END: i32 = 9032;
 const ROUNDS_BREAK: i32 = 9033;
 const ROUNDS_FOCUS: i32 = 9034;
+const SHORT_ROUNDS_START: i32 = 9035;
 const STATUS_WIDTH: i32 = 188;
 const ACTIVE_STATUS_WIDTH: i32 = 117;
 const ROW_HEIGHT: i32 = 30;
@@ -312,6 +317,13 @@ impl FocusPanel {
                 "Next focus",
                 "Start the next 25-minute focus period",
             )?,
+            round_control(
+                &tabs,
+                RoundAction::StartShort,
+                SHORT_ROUNDS_START,
+                "15/5 rounds",
+                "Start a 15-minute focus and 5-minute break cycle",
+            )?,
         ];
         for button in &rounds {
             button.set_enabled(0);
@@ -498,8 +510,12 @@ impl FocusPanel {
                         }
                         Action::Round(action) => {
                             window.is_active() != 0
-                                && round_action(self.preset_width(window), current.state, round)
-                                    == Some(action)
+                                && round_control_available(
+                                    self.preset_width(window),
+                                    current.state,
+                                    round,
+                                    action,
+                                )
                         }
                         _ => false,
                     }
@@ -536,6 +552,9 @@ impl FocusPanel {
                 Action::Resume => timer.resume(receipt, now),
                 Action::Restart => timer.restart_paused(receipt, now),
                 Action::Round(RoundAction::Start) => timer.start_rounds(receipt, now),
+                Action::Round(RoundAction::StartShort) => {
+                    timer.start_rounds_with_cadence(receipt, now, RoundCadence::Short)
+                }
                 Action::Round(RoundAction::End) => timer.end_round_early(receipt, now),
                 Action::Round(RoundAction::Break) => {
                     timer.advance_round(receipt, now, RoundPhase::Break)
@@ -656,6 +675,18 @@ impl FocusPanel {
             self.resume.set_visible(i32::from(active_layout));
         }
         self.paint_status(view.state, active_layout, round);
+        if let Some(round) = round {
+            let name = CefString::from(
+                format!(
+                    "Start the next {}-minute focus period",
+                    round.cadence.focus_minutes()
+                )
+                .as_str(),
+            );
+            let next = &self.rounds[RoundAction::Focus.index()];
+            next.set_accessible_name(Some(&name));
+            next.set_tooltip_text(Some(&name));
+        }
         self.start
             .set_enabled(i32::from(!active_layout && round.is_none()));
         self.stop.set_enabled(i32::from(view.state != State::Ready));
@@ -732,15 +763,15 @@ impl FocusPanel {
             (model.view(), model.round())
         };
         let restart = restart_fits(width, view.state);
-        let round = round_action(width, view.state, round);
         self.presets
             .iter()
             .zip(self.preset_visibility(width))
             .chain(std::iter::once((&self.restart, restart)))
             .chain(
-                self.rounds
-                    .iter()
-                    .zip(ROUND_ACTIONS.map(|action| round == Some(action))),
+                self.rounds.iter().zip(
+                    ROUND_ACTIONS
+                        .map(|action| round_control_available(width, view.state, round, action)),
+                ),
             )
     }
 
@@ -925,6 +956,7 @@ fn round_action(width: i32, state: State, round: Option<Round>) -> Option<RoundA
             Some(Round {
                 phase,
                 ended: Some(_),
+                ..
             }),
         ) => Some(match phase {
             RoundPhase::Focus => RoundAction::Break,
@@ -934,19 +966,36 @@ fn round_action(width: i32, state: State, round: Option<Round>) -> Option<RoundA
     }
 }
 
+fn round_control_available(
+    width: i32,
+    state: State,
+    round: Option<Round>,
+    action: RoundAction,
+) -> bool {
+    let standard = round_action(width, state, round);
+    match action {
+        RoundAction::StartShort => {
+            width >= SHORT_ROUNDS_CLIENT_MIN && standard == Some(RoundAction::Start)
+        }
+        _ => standard == Some(action),
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RoundAction {
     Start,
     End,
     Break,
     Focus,
+    StartShort,
 }
 
-const ROUND_ACTIONS: [RoundAction; 4] = [
+const ROUND_ACTIONS: [RoundAction; 5] = [
     RoundAction::Start,
     RoundAction::End,
     RoundAction::Break,
     RoundAction::Focus,
+    RoundAction::StartShort,
 ];
 
 impl RoundAction {
@@ -956,6 +1005,7 @@ impl RoundAction {
             Self::End => 1,
             Self::Break => 2,
             Self::Focus => 3,
+            Self::StartShort => 4,
         }
     }
 }
@@ -967,7 +1017,12 @@ fn round_control(
     caption: &str,
     name: &str,
 ) -> Option<LabelButton> {
-    control(tabs, Action::Round(action), id, caption, name, ROUND_WIDTH)
+    let width = if action == RoundAction::StartShort {
+        SHORT_ROUND_WIDTH
+    } else {
+        ROUND_WIDTH
+    };
+    control(tabs, Action::Round(action), id, caption, name, width)
 }
 
 fn clock_caption(seconds: u64, state: &str) -> String {
@@ -1208,9 +1263,50 @@ mod tests {
     }
 
     #[test]
+    fn short_ready_control_preserves_standard_fit_and_is_not_a_running_action() {
+        let width = SHORT_ROUNDS_CLIENT_MIN;
+        assert!(!round_control_available(
+            width - 1,
+            State::Ready,
+            None,
+            RoundAction::StartShort,
+        ));
+        assert!(round_control_available(
+            width - 1,
+            State::Ready,
+            None,
+            RoundAction::Start,
+        ));
+        assert!(round_control_available(
+            width,
+            State::Ready,
+            None,
+            RoundAction::StartShort,
+        ));
+        let round = Round {
+            cadence: RoundCadence::Short,
+            phase: RoundPhase::Break,
+            ended: Some(RoundEnd::Early),
+        };
+        assert!(!round_control_available(
+            width,
+            State::Finished,
+            Some(round),
+            RoundAction::StartShort,
+        ));
+        assert!(round_control_available(
+            width,
+            State::Finished,
+            Some(round),
+            RoundAction::Focus,
+        ));
+    }
+
+    #[test]
     fn round_controls_never_share_a_role_or_appear_below_their_fit() {
         let width = ROUNDS_CLIENT_MIN;
         let mut round = Round {
+            cadence: RoundCadence::Standard,
             phase: RoundPhase::Focus,
             ended: None,
         };
