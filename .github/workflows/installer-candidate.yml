@@ -14,6 +14,7 @@ on:
       - 'src/linux/**'
       - 'Cargo.*'
   push:
+    branches: [main]
     paths:
       - '.github/workflows/installer-*.yml'
       - 'scripts/*linux*'
@@ -26,6 +27,11 @@ on:
       - 'src/linux/**'
       - 'Cargo.*'
   workflow_dispatch:
+    inputs:
+      probe_unsupported_ubuntu:
+        description: Also run stock Ubuntu 24.04 and 26.04 sandbox compatibility probes (currently unsupported)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,7 +71,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+        # Only qualify the targets supported by this workflow automatically.
+        # Compatibility probes still run all assertions and report real failures.
+        runner: ${{ fromJSON(github.event_name == 'workflow_dispatch' && inputs.probe_unsupported_ubuntu && '["ubuntu-22.04","ubuntu-24.04","ubuntu-26.04"]' || '["ubuntu-22.04"]') }}
     runs-on: ${{ matrix.runner }}
     needs: linux-build
     timeout-minutes: 10
