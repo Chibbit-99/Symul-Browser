@@ -324,12 +324,22 @@ bottoms = [y for y in range(20, 36)
            if bounded(pixels[y-1], 1, 145) and bounded(pixels[y], 4, 142)]
 if len(tops) == len(bottoms) == 1 and 23 <= bottoms[0]-tops[0] <= 33:
     print("focused")
-elif not any(blue == p for row in pixels for p in row):
+elif not any(p == blue for row in pixels[6:30] for p in row[1:145]):
+    # This negative witness is precisely the 144x24 Case control, not
+    # the extra outset rows reserved for the positive paired-ring proof.
+    # The neighboring editor paints its own blue rails at base+27..29.
     print("unfocused")
 else:
-    runs = [(y-6, sum(p == blue for p in row)) for y, row in enumerate(pixels)
-            if any(p == blue for p in row)]
-    raise SystemExit(f"ambiguous owned Case blue rails: top={tops} bottom={bottoms} runs={runs}")
+    runs = []
+    for y, row in enumerate(pixels, start=-6):
+        start = None
+        for x, pixel in enumerate([*row, -1], start=7):
+            if pixel == blue and start is None:
+                start = x
+            elif pixel != blue and start is not None:
+                runs.append((y, start, x-1))
+                start = None
+    raise SystemExit(f"ambiguous owned Case blue rails: top={tops} bottom={bottoms} x-runs={runs}")
 FOCUS_PROBE
   ) || return 1
   at "$1" && [[ "$actual" == "$3" ]]
@@ -450,9 +460,10 @@ for width in 320 900; do
     fail 'Editor Escape did not clear the real highlights and close both Find rows.'
   phase="explicit Escape from exact focused Case button at ${width}px"
   open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
-    fresh_mask "$first" 7 && wait_for 8 case_label "$first" off &&
-    wait_for 8 case_focus "$first" "$width" unfocused ||
-    fail 'Find query or independent unfocused Case control is missing.'
+    fresh_mask "$first" 7 || fail 'The exact live three-match Find query was not ready.'
+  wait_for 8 case_label "$first" off || fail 'The exact painted Case caption was not ready.'
+  wait_for 8 case_focus "$first" "$width" unfocused ||
+    fail 'The Case control itself was not positively unfocused before Tab traversal.'
   key "$first" shift+Tab && key "$first" shift+Tab &&
     wait_for 8 case_focus "$first" "$width" focused ||
     fail 'Did not positively witness physical keyboard focus on the Case button.'
