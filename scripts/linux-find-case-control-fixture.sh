@@ -107,8 +107,12 @@ if (location.pathname === "/a") {
 }
 if (location.pathname === "/c") {
   addEventListener("keydown", e => {
-    if (e.isTrusted && !e.repeat && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey
-        && e.key === "Escape") document.title = "Case Window C observed Escape";
+    if (!e.isTrusted || e.repeat || e.ctrlKey || e.altKey || e.shiftKey || e.metaKey
+        || !document.hasFocus()) return;
+    if (e.key === "F8") document.title = "Case Window C keyboard ready";
+    if (e.key === "Escape" && document.title === "Case Window C keyboard ready") {
+      document.title = "Case Window C observed Escape";
+    }
   });
 }
 </script>""".replace("FIXTURE_TITLE", pages[route]).encode("ascii")
@@ -481,15 +485,28 @@ for width in 320 900; do
   requests_are "$baseline" || fail 'The case action caused an HTTP document request.'
 done
 
-phase='an independent page receives Escape without touching the focused Find presentation'
+phase='establish the distinct secondary page at an exact supported geometry'
+[[ "$first" != "$other" ]] && owned "$first" && resize "$other" 320 &&
+  wait_for 8 closed "$other" && title "$other" 'Case Window C' && requests_are "$baseline" ||
+  fail 'The independent secondary window did not have its exact 320x620 page and baseline.'
+phase='arm the focused Case presentation in the primary window'
 resize "$first" 320 && open_find "$first" && at "$first" && xdo type --clearmodifiers AMBER &&
   fresh_mask "$first" 7 && key "$first" shift+Tab && key "$first" shift+Tab &&
   wait_for 8 case_focus "$first" 320 focused ||
   fail 'No exact armed Case control before foreground owner changed.'
-page_key "$other" Escape && wait_for 8 title "$other" 'Case Window C observed Escape' &&
-  requests_are "$baseline" && front "$first" &&
-  fresh_mask "$first" 7 && wait_for 8 case_focus "$first" 320 focused ||
-  fail 'Escape in the second page was swallowed or changed the first Find presentation.'
+phase='authenticate independent page keyboard delivery before Escape'
+page_key "$other" F8 && wait_for 8 title "$other" 'Case Window C keyboard ready' &&
+  at "$other" && requests_are "$baseline" ||
+  fail 'The exact other renderer did not receive the trusted ready key.'
+phase='physical Escape reaches the independent renderer'
+key "$other" Escape || fail 'The second owner was not foreground for physical Escape.'
+wait_for 8 title "$other" 'Case Window C observed Escape' &&
+  at "$other" && requests_are "$baseline" ||
+  fail 'Escape did not reach the verified secondary renderer with unchanged requests.'
+phase='the returned primary still owns its live Find presentation'
+front "$first" && fresh_mask "$first" 7 || fail 'Escape in the other window changed the first Find.'
+wait_for 8 case_focus "$first" 320 focused ||
+  fail 'The original exact Case focus did not return with the first window.'
 key "$first" Escape && wait_for 8 reverted "$first" &&
   key "$first" F8 && wait_for 8 title "$first" 'Case Fixture A keyboard restored' &&
   key "$first" F9 && wait_for 8 title "$first" 'Case Fixture A draft ready' &&
