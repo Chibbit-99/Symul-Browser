@@ -34,7 +34,8 @@ impl CustomMinutes {
     pub const DEFAULT: Self = Self(25);
 
     pub fn new(minutes: u8) -> Option<Self> {
-        ((5..=90).contains(&minutes) && minutes.is_multiple_of(5)).then_some(Self(minutes))
+        let is_valid = (5..=90).contains(&minutes) && minutes.checked_rem(5) == Some(0);
+        is_valid.then_some(Self(minutes))
     }
 
     pub fn minutes(self) -> u8 {

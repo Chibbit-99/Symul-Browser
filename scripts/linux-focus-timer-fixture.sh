@@ -1389,21 +1389,51 @@ wait_for 8 probe "$primary" 959 "$base" custom-hidden &&
   wait_for 8 probe "$primary" 960 "$base" ready && requests_are '/primary' ||
   fail 'The custom duration did not remain an exact unsaved draft and cancel cleanly.'
 
-phase='draft-only choices do not cross an owned window deactivation'
+phase='deactivation setup: exact 30-minute draft in the owned 960px primary'
 wait_for 8 click_custom "$primary" custom-entry &&
   wait_for 8 click_custom "$primary" custom-more &&
   wait_for 8 probe "$primary" 960 "$base" custom-draft 30 &&
-  front "$secondary" && open_timer "$secondary" && wait_for 8 ready "$secondary" &&
-  front "$primary" && wait_for 8 closed "$primary" 960 &&
-  xdo windowsize "$primary" 716 620 && open_timer "$primary" 716 &&
-  xdo windowsize "$primary" 960 620 ||
-  fail 'The preview was not retired in its own window without touching the independent timer.'
+  title "$primary" 'Primary Focus' && requests_are '/primary' ||
+  fail 'The primary custom draft was not positively witnessed before switching owners.'
+
+phase='deactivation: the independent owned secondary takes foreground'
+front "$secondary" && ! at "$primary" && title "$secondary" Start ||
+  fail 'Could not establish the independent foreground and keyboard owner.'
+
+phase='deactivation: open the independent secondary through its stock 432px timer entry'
+open_timer "$secondary" ||
+  fail 'The secondary did not reopen its original compact timer from the native Menu.'
+
+phase='deactivation: the secondary remains exact 25-minute Ready'
+wait_for 8 ready "$secondary" && title "$secondary" Start && requests_are '/primary' ||
+  fail 'The independent timer, exact page or one-request ledger changed.'
+
+phase='deactivation: the original primary retakes foreground without a resize'
+front "$primary" && ! at "$secondary" && title "$primary" 'Primary Focus' ||
+  fail 'Could not restore the exact original owned primary.'
+
+phase='deactivation: positively prove the primary timer closed at the exact 960px Concept edge'
+# closed() is the stock classic-width 86/87 witness. At 960px the exact
+# Concept page edge is 83 (a visible timer would instead place it at 121).
+wait_for 8 edge_is "$primary" 960 83 ||
+  fail "The 960px primary timer did not close on deactivation (edge: $(probe "$primary" 960 || true))."
+
+phase='deactivation: use the stock 716px timer entry after proving the wide panel closed'
+xdo windowsize "$primary" 716 620 && open_timer "$primary" 716 ||
+  fail 'Could not reopen the original primary with its exact stock native Menu entry.'
+
+phase='deactivation: the new 960px draft starts from 25, not the retired 30'
+xdo windowsize "$primary" 960 620 || fail 'Could not restore the approved custom width.'
 base=83
 wait_for 8 click_custom "$primary" custom-entry &&
-  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 &&
-  wait_for 8 click_custom "$primary" custom-cancel &&
-  wait_for 8 probe "$primary" 960 "$base" ready && requests_are '/primary' ||
-  fail 'A new draft inherited the canceled 30-minute choice or affected the ledger.'
+  wait_for 8 probe "$primary" 960 "$base" custom-draft 25 ||
+  fail 'A new draft inherited the canceled 30-minute choice.'
+
+phase='deactivation: cancel leaves both exact pages and the one-request ledger unchanged'
+wait_for 8 click_custom "$primary" custom-cancel &&
+  wait_for 8 probe "$primary" 960 "$base" ready &&
+  title "$primary" 'Primary Focus' && title "$secondary" Start && requests_are '/primary' ||
+  fail 'Cancel after returning to the primary changed the timer, either page, or network.'
 
 hold_custom_key() {
   at "$1" && [[ "$2" == Return || "$2" == space ]] || return 1
@@ -1417,7 +1447,7 @@ hold_custom_key() {
 
 phase='physical keyboard opens Custom and keeps Enter/Space confined to the focused role'
 wait_for 8 hit_label "$primary" 960 done && point "$primary" "$target_x" "$target_y" &&
-  wait_for 8 closed "$primary" 960 &&
+  wait_for 8 edge_is "$primary" 960 83 &&
   xdo windowsize "$primary" 716 620 && open_timer "$primary" 716 &&
   xdo windowsize "$primary" 960 620 && park_pointer "$primary" ||
   fail 'Could not restore the exact stock opening focus before the keyboard flow.'
