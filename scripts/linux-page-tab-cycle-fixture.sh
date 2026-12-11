@@ -91,7 +91,7 @@ from threading import Lock
 import sys
 
 root = Path(sys.argv[1])
-routes = {"/a": "A", "/b": "B", "/c": "C", "/remote": "Remote"}
+routes = {"/a": "A", "/b": "B", "/c": "C", "/remote": "Remote", "/remote-peer": "Peer"}
 lock = Lock()
 
 class Fixture(BaseHTTPRequestHandler):
@@ -125,6 +125,10 @@ editor.addEventListener("input", e => {
 document.addEventListener("keydown", e => {
   if (!e.isTrusted || e.repeat || e.ctrlKey || e.shiftKey || e.altKey || e.metaKey) return;
   const ownFocus = e.target === document.activeElement;
+  if (ownFocus && document.hasFocus() && e.key === "F8" && ("ROLE" !== "A" || editor.value === draft)) {
+    e.preventDefault();
+    mark("Toolbar keyboard arrived");
+  }
   const editing = ownFocus && e.target === editor;
   const pageKey = ownFocus && (e.target === page || e.target === document.body);
   if (pageKey && e.key === "j") {
@@ -306,6 +310,131 @@ title "$other" 'Cycle Remote Ready' && front "$other" &&
   title "$first" 'Cycle B Empty editor in this tab' && requests_are "$baseline" ||
   fail 'A chord changed the independent window or targeted another client.'
 
+# A title alone cannot establish that the focused Views control is a
+# navigation button. Calibrate the known Home slot (not the editor) and
+# insist on paired full native focus rails in the exact owned window.
+toolbar_native() {
+  at "$1" || return 1
+  timeout -k 1s 5s python3 -IB - "$here" "$1" "$2" "$3" <<'TOOLBAR'
+import runpy
+from pathlib import Path
+import sys
+
+here = Path(sys.argv[1])
+window, width = map(int, sys.argv[2:4])
+mode = sys.argv[4]
+if width not in (320, 900):
+    raise SystemExit("unsupported native toolbar sample")
+frame = runpy.run_path(str(here / "linux-omnibox-surface-fixture.py"))["NativeFrame"]()
+try:
+    if frame.bounds(window) != (width, 620, 24):
+        raise SystemExit("wrong client size")
+    if mode == "draft":
+        assert width == 900 and frame.draft(window)
+    elif mode == "wide-deck":
+        assert width == 900
+        for left in (256, width-12):
+            assert all(p == 0x1d7358 for row in
+                       frame.capture(window, width, left, 83, 8, 525) for p in row)
+    elif mode == "focus":
+        # The stock native toolbar has 8px insets; Home is fourth.
+        left, span, top, height = (140, 38, 0, 47) if width == 320 else (116, 32, 37, 45)
+        pixels = frame.capture(window, width, left-1, top, span+2, height)
+        blue = 0x0b57d0
+
+        def run(row, a, b):
+            return (all(p == blue for p in row[a:b])
+                    and row[a-1] != blue and row[b] != blue)
+
+        uppers = [y for y in range(15)
+                  if run(pixels[y], 4, span-2) and run(pixels[y+1], 1, span+1)]
+        lowers = [y for y in range(29, height)
+                  if run(pixels[y-1], 1, span+1) and run(pixels[y], 4, span-2)]
+        if not (len(uppers) == len(lowers) == 1 and 30 <= lowers[0]-uppers[0] <= 42):
+            bands = []
+            for row_y, row in enumerate(pixels, start=top):
+                start = None
+                for x, color in enumerate([*row, -1], start=left-1):
+                    if color == blue and start is None:
+                        start = x
+                    elif color != blue and start is not None:
+                        bands.append((row_y, start, x-1))
+                        start = None
+            raise SystemExit(f"exact Home focus not painted: {width}px blue rails {bands}")
+    else:
+        raise SystemExit("unknown native toolbar sample")
+finally:
+    frame.close()
+TOOLBAR
+}
+surface_closed() {
+  if [[ "$2" == 320 ]]; then closed "$1"; else toolbar_native "$1" 900 wide-deck; fi
+}
+home_focus() {
+  wait_for 8 surface_closed "$1" "$2" && key "$1" ctrl+l && key "$1" shift+Tab &&
+    wait_for 8 toolbar_native "$1" "$2" focus && at "$1"
+}
+toolbar_step() {
+  local window=$1 width=$2 chord=$3 expected=$4
+  home_focus "$window" "$width" && key "$window" "$chord" &&
+    wait_for 8 has_role "$window" "$expected" && wait_for 8 surface_closed "$window" "$width" &&
+    key "$window" F8 && expect_title "$window" "Cycle $expected Toolbar keyboard arrived" &&
+    requests_are "$baseline" ||
+    fail "Exact $width toolbar $chord did not reach the expected owned $expected page and focus."
+}
+find_visible() { deck "$1" && (( top >= $2 + 43 && top <= $2 + 70 )); }
+
+# The earlier Shift move made B/A/C; the new route must use precisely
+# that same logical order and settle actual focus in the selected page.
+for width in 320 900; do
+  enter_phase "native toolbar cycling and untouched modifiers at $width pixels"
+  front "$first" && xdo windowsize "$first" "$width" 620 &&
+    wait_for 8 has_role "$first" B && home_focus "$first" "$width" ||
+    fail 'Missing the owned Home button focus before the modifier checks.'
+  key "$first" Next && key "$first" ctrl+shift+Next &&
+    wait_for 8 toolbar_native "$first" "$width" focus && has_role "$first" B &&
+    requests_are "$baseline" ||
+    fail 'Bare or modified Page key disturbed the native Home control or page.'
+  toolbar_step "$first" "$width" ctrl+Next A
+  toolbar_step "$first" "$width" ctrl+Prior B
+  toolbar_step "$first" "$width" ctrl+Prior C
+  toolbar_step "$first" "$width" ctrl+Next B
+done
+
+enter_phase 'focused native address keeps its draft and does not switch tabs'
+key "$first" ctrl+l && key "$first" ctrl+a && fill "$first" 'Paint Draft' &&
+  wait_for 8 toolbar_native "$first" 900 draft &&
+  key "$first" ctrl+Next && key "$first" ctrl+Prior &&
+  wait_for 8 toolbar_native "$first" 900 draft && has_role "$first" B &&
+  requests_are "$baseline" && key "$first" Escape ||
+  fail 'A native address draft was lost, submitted, or used to switch tabs.'
+
+enter_phase 'Find and Menu keep their own keyboard scopes'
+xdo windowsize "$first" 320 620 && wait_for 8 closed "$first" || fail 'Missing the narrow document.'
+menu_base=$top
+key "$first" alt+f && wait_for 8 edge "$first" "$((menu_base + 102))" &&
+  key "$first" ctrl+Next && wait_for 8 edge "$first" "$((menu_base + 102))" &&
+  has_role "$first" B && key "$first" Escape && wait_for 8 closed "$first" ||
+  fail 'The new route switched tabs or dismissed the existing Menu.'
+find_base=$top
+key "$first" ctrl+f && wait_for 8 find_visible "$first" "$find_base" ||
+  fail 'The existing Find panel did not appear.'
+find_edge=$top
+key "$first" ctrl+Prior && wait_for 8 edge "$first" "$find_edge" &&
+  has_role "$first" B && key "$first" Escape && wait_for 8 closed "$first" &&
+  requests_are "$baseline" || fail 'The new route changed existing Find or made a request.'
+
+enter_phase 'the second owned toolbar cycles only its own two tabs'
+front "$other" && wait_for 8 closed "$other" && open_tab "$other" remote-peer &&
+  expect_title "$other" 'Cycle Peer Ready' || fail 'Could not establish the exact second-window peer.'
+baseline+=$'\n/remote-peer'
+requests_are "$baseline" && title "$first" 'Cycle B Toolbar keyboard arrived' ||
+  fail 'The independent setup changed the primary document or requests.'
+toolbar_step "$other" 320 ctrl+Next Remote
+title "$first" 'Cycle B Toolbar keyboard arrived' || fail 'Other Next changed the primary tab.'
+toolbar_step "$other" 320 ctrl+Prior Peer
+title "$first" 'Cycle B Toolbar keyboard arrived' || fail 'Other Previous changed the primary tab.'
+
 enter_phase 'normally close both owned windows'
 front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
   front "$first" && key "$first" alt+F4 && wait_for 12 browser_gone ||
@@ -313,4 +442,4 @@ front "$other" && key "$other" alt+F4 && wait_for 8 gone "$other" &&
 wait "$browser"
 browser=''
 requests_are "$baseline" || fail 'Closing changed the exact request ledger.'
-echo 'Native Ctrl+Page Up and Down cycled the focused window at 320px, wrapped both ways, kept editor drafts and window isolation, and made no new requests.'
+echo 'Native Ctrl+Page Up and Down cycled from owned pages and 320/900 navigation buttons; directions, wrap, editable drafts, Find, Menu, two windows and exact requests retained.'
