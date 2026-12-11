@@ -158,18 +158,25 @@ def exercise(binary, lib, root, frame, server):
         observed = read_hit(frame.capture(win, width, *rect), label)
         return (x+observed[0], y+observed[1]) if observed else None
 
-    def group_hit(win, base, label):
-        return hit(win, 900, (572, base+10, 223, 22), label)
+    def group_hit(win, base, label, width=900):
+        return hit(win, width, (width-328, base+10, 223, 22), label)
+
+    def move_hit(win, base, label, second):
+        # The exact 160px slot starts at 318 with Merge or 514 without:
+        # right inset 8; Name 92; Switch 218; optional Merge 192; gaps 4.
+        # Keep the OCR crop strictly within that slot, not the heading.
+        left = 320 if second else 516
+        return hit(win, 1000, (left, base+10, 156, 22), label)
 
     def merge_hit(win, base, label):
         # The new sibling sits to the left of the unchanged Switch/Name controls.
         return hit(win, 900, (369, base+10, 203, 22), label)
 
-    def heading(win, base, label):
-        return hit(win, 900, (12, base+10, 348, 22), label)
+    def heading(win, base, label, width=900, heading_right=360):
+        return hit(win, width, (12, base+10, heading_right-12, 22), label)
 
-    def work_row(win, base, ordinal, label):
-        return hit(win, 900, (12, base+10+33*ordinal, 852, 22), label)
+    def work_row(win, base, ordinal, label, width=900):
+        return hit(win, width, (12, base+10+33*ordinal, width-48, 22), label)
 
     def observe(label, predicate):
         try:
@@ -177,12 +184,14 @@ def exercise(binary, lib, root, frame, server):
         except RuntimeError as err:
             raise RuntimeError(f"{label}: {err}") from err
 
-    def verify_work(win, base, current, rows, page):
+    def verify_work(win, base, current, rows, page, width=900, heading_right=360):
         assert traffic()
-        wait(lambda: edge(win, 900) == base+110+33*len(rows)
-             and title(win, page) and heading(win, base, current))
+        observe(f"owned exact {width}px deck and link-free Work heading {current!r}",
+                lambda: edge(win, width) == base+110+33*len(rows)
+                and title(win, page) and heading(win, base, current, width, heading_right))
         for ordinal, item in enumerate(rows, 3):
-            wait(lambda: work_row(win, base, ordinal, item))
+            observe(f"exact {width}px Work row {ordinal}: {item}",
+                    lambda: work_row(win, base, ordinal, item, width))
         assert traffic()
 
     def arm_merge(win, base):
@@ -190,19 +199,29 @@ def exercise(binary, lib, root, frame, server):
         verify_work(win, base, "remove second grouping and name", ["tab 2 beta report"], "Alpha Report")
         return wait(lambda: merge_hit(win, base, "keep tabs open and merge"))
 
-    def open_work(win, count):
-        base = observe("base deck at 900px before opening Work",
-                       lambda: 83 if edge(win, 900) == 83 else None)
+    def open_work(win, count, width=900):
+        base = observe(f"base deck at {width}px before opening Work",
+                       lambda: 83 if edge(win, width) == 83 else None)
         key(win, "ctrl+shift+a")
-        observe(f"stock Search deck with {count} row(s)", lambda: edge(win, 900) == base+44+32*count)
+        observe(f"stock Search deck with {count} row(s)", lambda: edge(win, width) == base+44+32*count)
         control = observe("real Work tabs trigger in stock Search",
-                          lambda: hit(win, 900, (599, base+7, 114, 27), "work tabs"))
+                          lambda: hit(win, width, (width-301, base+7, 114, 27), "work tabs"))
         click(win, control)
         return base
 
-    def rename(win, base, name):
-        click(win, wait(lambda: hit(win, 900, (800, base+10, 84, 22), "name")))
-        apply = wait(lambda: hit(win, 900, (704, base+10, 84, 22), "apply"))
+    def arm_move(win, base, destination, rows, second):
+        click(win, observe("exact visible Move current tab",
+                           lambda: move_hit(win, base, "move current tab", second)))
+        # Only the new review hides Merge, so even a long destination fits.
+        # Confirm consequently occupies the same slot in either direction.
+        verify_work(win, base, f"move tab to {destination}", rows, "Alpha Report",
+                    width=1000, heading_right=508)
+        return observe("exact Confirm move alongside the named destination",
+                       lambda: move_hit(win, base, "confirm move", second=False))
+
+    def rename(win, base, name, width=900):
+        click(win, wait(lambda: hit(win, width, (width-100, base+10, 84, 22), "name")))
+        apply = wait(lambda: hit(win, width, (width-196, base+10, 84, 22), "apply"))
         key(win, "ctrl+a")
         write(win, name)
         click(win, apply)
@@ -409,6 +428,114 @@ def exercise(binary, lib, root, frame, server):
                 lambda: focused(other, proc.pid) and edge(other, 900) == second_base
                 and title(other, "Other Report"))
         xdo("windowactivate", "--sync", win)
+
+        PHASE = "exact 1000px transfer preview names Writing without moving Alpha"
+        resize(win, 1000)
+        base = open_work(win, 2, width=1000)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report",
+                    width=1000, heading_right=508)
+        confirm_move = arm_move(win, base, "writing", ["tab 1 alpha report"], second=False)
+
+        PHASE = "held transfer confirmation is retired at 999px, even after restoring 1000px"
+        move(win, confirm_move)
+        assert held(win, False) == confirm_move
+        deliver(win, proc.pid, "mousedown", 1)
+        try:
+            assert held(win, True) == confirm_move
+            resize(win, 999)
+            wait(lambda: edge(win, 999) == base+44+32*2)
+            assert held(win, True) == confirm_move and traffic()
+            resize(win, 1000)
+            wait(lambda: edge(win, 1000) == base+44+32*2)
+            assert held(win, True) == confirm_move and traffic()
+        finally:
+            deliver(win, proc.pid, "mouseup", 1)
+        assert held(win, False) == confirm_move and traffic()
+        key(win, "Escape")
+        base = open_work(win, 2, width=1000)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report",
+                    width=1000, heading_right=508)
+
+        PHASE = "Escape cancels the exact transfer without changing either live Work set"
+        arm_move(win, base, "writing", ["tab 1 alpha report"], second=False)
+        key(win, "Escape")
+        wait(lambda: edge(win, 1000) == base and title(win, "Alpha Report"))
+        base = open_work(win, 2, width=1000)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report",
+                    width=1000, heading_right=508)
+
+        PHASE = "the independent foreground window retires a physical held transfer"
+        confirm_move = arm_move(win, base, "writing", ["tab 1 alpha report"], second=False)
+        move(win, confirm_move)
+        assert held(win, False) == confirm_move
+        deliver(win, proc.pid, "mousedown", 1)
+        try:
+            assert held(win, True) == confirm_move
+            xdo("windowactivate", "--sync", other)
+            wait(lambda: focused(other, proc.pid) and not focused(win, proc.pid)
+                 and edge(other, 900) == second_base and title(other, "Other Report"))
+            assert title(win, "Alpha Report") and traffic()
+            xdo("windowactivate", "--sync", win)
+            wait(lambda: edge(win, 1000) == base and title(win, "Alpha Report"))
+            assert held(win, True) == confirm_move
+        finally:
+            if not focused(win, proc.pid):
+                xdo("windowactivate", "--sync", win)
+            deliver(win, proc.pid, "mouseup", 1)
+        assert held(win, False) == confirm_move and traffic()
+        base = open_work(win, 2, width=1000)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report",
+                    width=1000, heading_right=508)
+        click(win, wait(lambda: group_hit(win, base, "switch to writing", width=1000)))
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report",
+                    width=1000, heading_right=476)
+        click(win, wait(lambda: group_hit(win, base, "switch to research", width=1000)))
+
+        PHASE = "one fresh confirmation transfers only Alpha while Research and Alpha stay current"
+        click(win, arm_move(win, base, "writing", ["tab 1 alpha report"], second=False))
+        verify_work(win, base, "work tabs research", [], "Alpha Report",
+                    width=1000, heading_right=672)
+        click(win, wait(lambda: group_hit(win, base, "switch to writing", width=1000)))
+        verify_work(win, base, "work tabs writing", ["tab 1 alpha report", "tab 2 beta report"],
+                    "Alpha Report", width=1000, heading_right=312)
+        assert title(other, "Other Report") and traffic()
+        key(win, "Escape")
+        wait(lambda: edge(win, 1000) == base and title(win, "Alpha Report"))
+        click(win, (380, 361))
+        key(win, "F2")
+        wait(lambda: title(win, "Draft Retained"))
+        key(win, "F4")
+        wait(lambda: title(win, "Alpha Report"))
+        assert traffic()
+
+        PHASE = "the reverse review visibly fits an exact maximum-length destination"
+        base = open_work(win, 2, width=1000)
+        click(win, wait(lambda: group_hit(win, base, "switch to research", width=1000)))
+        verify_work(win, base, "work tabs research", [], "Alpha Report",
+                    width=1000, heading_right=672)
+        long_destination = "Research Group Level"
+        assert len(long_destination.encode("ascii")) == 20
+        rename(win, base, long_destination, width=1000)
+        verify_work(win, base, "work tabs research group level", [], "Alpha Report",
+                    width=1000, heading_right=672)
+        click(win, wait(lambda: group_hit(win, base, "switch to writing", width=1000)))
+        confirm_move = arm_move(
+            win, base, long_destination.lower(), ["tab 1 alpha report", "tab 2 beta report"],
+            second=True,
+        )
+
+        PHASE = "explicit reverse confirmation restores membership without disturbing sibling Beta"
+        click(win, confirm_move)
+        verify_work(win, base, "work tabs writing", ["tab 2 beta report"], "Alpha Report",
+                    width=1000, heading_right=476)
+        click(win, wait(lambda: group_hit(win, base, "switch to research group level", width=1000)))
+        verify_work(win, base, "work tabs research group level", ["tab 1 alpha report"],
+                    "Alpha Report", width=1000, heading_right=508)
+        rename(win, base, "Research", width=1000)
+        verify_work(win, base, "work tabs research", ["tab 1 alpha report"], "Alpha Report",
+                    width=1000, heading_right=508)
+        key(win, "Escape")
+        resize(win, 900)
 
         PHASE = "review second-set merge without closing, activating or requesting a tab"
         base = open_work(win, 2)

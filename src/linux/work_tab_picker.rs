@@ -9,7 +9,7 @@ use std::{
 use cef::*;
 use symul_chrome::{
     TabId,
-    work_tab_set::{LiveTabs, WorkSetSlot, WorkSets, WorkSetsView},
+    work_tab_set::{LiveTabs, WorkSetMove, WorkSetSlot, WorkSets, WorkSetsView},
 };
 
 use super::super::{appearance::ChromeAppearance, tabs::Tabs};
@@ -20,9 +20,15 @@ use work_tab_name::NameRow;
 pub(in crate::linux) const MIN_WIDTH: i32 = 456;
 const CONTROL_HEIGHT: i32 = 30;
 const GROUP_MIN_WIDTH: i32 = 900;
+const MOVE_MIN_WIDTH: i32 = 1000;
+const MOVE_WIDTH: i32 = 160;
 
 fn group_fits(window: &Window) -> bool {
     window.client_area_bounds_in_screen().width >= GROUP_MIN_WIDTH
+}
+
+fn move_fits(window: &Window) -> bool {
+    window.client_area_bounds_in_screen().width >= MOVE_MIN_WIDTH
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -53,15 +59,32 @@ enum Action {
     Switch(WorkSetSlot),
     ReviewMerge,
     ConfirmMerge,
+    ReviewMove,
+    ConfirmMove,
 }
 
 impl Action {
     fn is_group(self) -> bool {
         matches!(
             self,
-            Self::CreateSecond | Self::Switch(_) | Self::ReviewMerge | Self::ConfirmMerge
+            Self::CreateSecond
+                | Self::Switch(_)
+                | Self::ReviewMerge
+                | Self::ConfirmMerge
+                | Self::ReviewMove
+                | Self::ConfirmMove
         )
     }
+
+    fn is_move(self) -> bool {
+        matches!(self, Self::ReviewMove | Self::ConfirmMove)
+    }
+}
+
+enum Review {
+    None,
+    Merge,
+    Move(WorkSetMove),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -84,6 +107,8 @@ struct Presentation {
     serial: NonZeroU64,
     source: Context,
     snapshot: WorkSetsView,
+    review: Review,
+    move_eligible: bool,
     panel: Panel,
     commands: Vec<Command>,
     name: Rc<NameRow>,
@@ -174,6 +199,8 @@ impl WorkPicker {
             Some(&item.source) != context
                 || item.commands.iter().any(|row| row.intent.action.is_group())
                     != self.host.window().as_ref().is_some_and(group_fits)
+                || item.commands.iter().any(|row| row.intent.action.is_move())
+                    != (item.move_eligible && self.host.window().as_ref().is_some_and(move_fits))
         }) {
             self.retire_presentation();
         }
@@ -392,13 +419,13 @@ impl WorkPicker {
         context: &Context,
         labels: &[(TabId, String)],
         appearance: ChromeAppearance,
-        review_merge: bool,
+        review: Review,
     ) -> Option<()> {
         let _changing = self.begin_mutation()?;
         let serial = self.next()?;
         let ids = context.ids();
         let live = context.live(serial, &ids)?;
-        let (snapshot, action, can_merge) = {
+        let (snapshot, action, can_merge, move_plan) = {
             let mut shared = self.model.borrow_mut();
             let model = shared.get_or_insert_with(|| {
                 self.owner.set(Some(context.owner));
@@ -412,18 +439,47 @@ impl WorkPicker {
             });
             let snapshot = model.observe(live)?;
             let can_merge = action.is_some() && model.can_merge_second(&snapshot, live);
-            (snapshot, action, can_merge)
+            let move_plan = if matches!(review, Review::Merge) {
+                None
+            } else {
+                model.move_plan(&snapshot, live)
+            };
+            (snapshot, action, can_merge, move_plan)
         };
-        if review_merge && !can_merge {
-            return None;
-        }
+        let review_heading = match &review {
+            Review::None => None,
+            Review::Merge if can_merge => Some("Remove second grouping and name?".to_owned()),
+            Review::Move(plan) if move_fits(window) && move_plan.as_ref() == Some(plan) => {
+                Some(format!("Move tab to {}?", plan.destination_label()))
+            }
+            _ => return None,
+        };
+        let move_eligible = move_plan.is_some();
+        let move_control = if let Some(plan) = move_plan.filter(|_| move_fits(window)) {
+            let (action, label) = if matches!(review, Review::Move(_)) {
+                (Action::ConfirmMove, "Confirm move")
+            } else {
+                (Action::ReviewMove, "Move current tab")
+            };
+            let control = self.command(serial, action, label, MOVE_WIDTH)?;
+            let hint = CefString::from(
+                format!("{label} to {}. Keep the tab open.", plan.destination_label()).as_str(),
+            );
+            control.button.set_accessible_name(Some(&hint));
+            control.button.set_tooltip_text(Some(&hint));
+            Some(control)
+        } else {
+            None
+        };
         let group = if let Some((action, label)) = action {
             Some(self.command(serial, action, &label, 218)?)
         } else {
             None
         };
-        let merge = if can_merge {
-            let (action, label) = if review_merge {
+        // The new move review needs room for the complete destination label.
+        // Temporarily omit only Merge; the stock Switch/Name anchors stay fixed.
+        let merge = if can_merge && !matches!(review, Review::Move(_)) {
+            let (action, label) = if matches!(review, Review::Merge) {
                 (Action::ConfirmMerge, "Keep tabs open and merge")
             } else {
                 (Action::ReviewMerge, "Merge into first")
@@ -456,7 +512,8 @@ impl WorkPicker {
             snapshot.rows().is_empty(),
             group.as_ref().map(|action| action.button.clone()),
             merge.as_ref().map(|action| action.button.clone()),
-            review_merge,
+            move_control.as_ref().map(|action| action.button.clone()),
+            review_heading,
         )?);
         let caption = self.caption();
         name.sync(Some(window), &panel, appearance, caption.as_deref());
@@ -488,7 +545,7 @@ impl WorkPicker {
             appearance.apply_tab(&control.button, false);
             panel.add_child_view(Some(&mut View::from(&control.button)));
         }
-        commands.extend(group.into_iter().chain(merge));
+        commands.extend(group.into_iter().chain(merge).chain(move_control));
         let previous = self.retired_panel.borrow_mut().take();
         if let Some(previous) = previous {
             self.host
@@ -500,6 +557,8 @@ impl WorkPicker {
             serial,
             source: context.clone(),
             snapshot,
+            review,
+            move_eligible,
             panel: panel.clone(),
             commands,
             name,
@@ -517,6 +576,7 @@ impl WorkPicker {
             || self.projecting.get()
             || (intent.action == Action::Open && self.shown())
             || (intent.action.is_group() && !group_fits(window))
+            || (intent.action.is_move() && !move_fits(window))
             || window.is_active() == 0
             || self.host.is_drawn() == 0
             || control.is_valid() == 0
@@ -626,7 +686,7 @@ impl WorkPicker {
         }
         if intent.action == Action::Open {
             return if self
-                .mount(window, current, labels, appearance, false)
+                .mount(window, current, labels, appearance, Review::None)
                 .is_some()
             {
                 Outcome::Refresh {
@@ -637,6 +697,11 @@ impl WorkPicker {
             };
         }
         if intent.action.is_group() {
+            let mut review = if intent.action == Action::ReviewMerge {
+                Review::Merge
+            } else {
+                Review::None
+            };
             let changed = {
                 let open = self.open.borrow();
                 let Some(shown) = open.as_ref() else {
@@ -655,6 +720,21 @@ impl WorkPicker {
                     Action::Switch(target) => model.switch(&shown.snapshot, live, target),
                     Action::ReviewMerge => model.can_merge_second(&shown.snapshot, live),
                     Action::ConfirmMerge => model.merge_second(&shown.snapshot, live),
+                    Action::ReviewMove => {
+                        if let Some(plan) = model.move_plan(&shown.snapshot, live) {
+                            review = Review::Move(plan);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    Action::ConfirmMove => {
+                        if let Review::Move(plan) = &shown.review {
+                            model.move_active(&shown.snapshot, live, plan)
+                        } else {
+                            false
+                        }
+                    }
                     _ => false,
                 }
             };
@@ -665,13 +745,7 @@ impl WorkPicker {
                 self.retire_presentation();
             }
             let mounted = self
-                .mount(
-                    window,
-                    current,
-                    labels,
-                    appearance,
-                    intent.action == Action::ReviewMerge,
-                )
+                .mount(window, current, labels, appearance, review)
                 .is_some();
             return Outcome::Refresh {
                 focus_stock_search: !mounted,
@@ -695,7 +769,9 @@ impl WorkPicker {
                 | Action::CreateSecond
                 | Action::Switch(_)
                 | Action::ReviewMerge
-                | Action::ConfirmMerge => Outcome::NoChange,
+                | Action::ConfirmMerge
+                | Action::ReviewMove
+                | Action::ConfirmMove => Outcome::NoChange,
                 Action::Back => Outcome::Refresh {
                     focus_stock_search: true,
                 },

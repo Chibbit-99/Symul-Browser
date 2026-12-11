@@ -211,6 +211,27 @@ impl WorkSetsView {
     }
 }
 
+/// Exact reviewed transfer. The native adapter must still revalidate that
+/// its presentation and browser are current before applying this plan.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct WorkSetMove {
+    owner: NonZeroU64,
+    active: TabId,
+    order: Vec<TabId>,
+    source: WorkSetSlot,
+    destination: WorkSetSlot,
+    destination_label: String,
+    set_revision: u64,
+    source_revision: u64,
+    destination_revision: u64,
+}
+
+impl WorkSetMove {
+    pub fn destination_label(&self) -> &str {
+        &self.destination_label
+    }
+}
+
 #[derive(Debug)]
 pub struct WorkSets {
     first: NamedWorkSet,
@@ -280,6 +301,65 @@ impl WorkSets {
             return false;
         }
         self.current = target;
+        true
+    }
+
+    pub fn move_plan(&self, shown: &WorkSetsView, current: LiveTabs<'_>) -> Option<WorkSetMove> {
+        if !self.is_current(shown, current) || self.revision >= u64::MAX - 1 {
+            return None;
+        }
+        let second = self.second.as_ref()?;
+        let (source, destination, target) = match self.current {
+            WorkSetSlot::First => (&self.first, second, WorkSetSlot::Second),
+            WorkSetSlot::Second => (second, &self.first, WorkSetSlot::First),
+        };
+        if destination.members.owner != current.owner
+            || !source.members.members.contains(&current.active)
+            || destination.members.members.contains(&current.active)
+            || destination.members.members.len() >= CAPACITY
+            || source.members.revision >= u64::MAX - 1
+            || destination.members.revision >= u64::MAX - 1
+        {
+            return None;
+        }
+        Some(WorkSetMove {
+            owner: current.owner,
+            active: current.active,
+            order: current.ordered.to_vec(),
+            source: self.current,
+            destination: target,
+            destination_label: destination.label().to_owned(),
+            set_revision: self.revision,
+            source_revision: source.members.revision,
+            destination_revision: destination.members.revision,
+        })
+    }
+
+    /// Transfer one exact live member without touching current selection,
+    /// native tab order, either name, or any other membership.
+    pub fn move_active(
+        &mut self,
+        shown: &WorkSetsView,
+        current: LiveTabs<'_>,
+        reviewed: &WorkSetMove,
+    ) -> bool {
+        if self.move_plan(shown, current).as_ref() != Some(reviewed) {
+            return false;
+        }
+        let Some(second) = self.second.as_mut() else {
+            return false;
+        };
+        let (source, destination) = match self.current {
+            WorkSetSlot::First => (&mut self.first, second),
+            WorkSetSlot::Second => (second, &mut self.first),
+        };
+        // Every revision and both owners were checked before touching either
+        // list. Unlike two separate actions, this cannot leave a half-move.
+        destination.members.members.push(current.active);
+        source.members.members.retain(|id| *id != current.active);
+        source.members.revision += 1;
+        destination.members.revision += 1;
+        self.revision += 1;
         true
     }
 
@@ -455,6 +535,36 @@ mod tests {
             assert_eq!(sets.observe(live).unwrap().rows(), &[tab]);
             assert!(sets.first.members.members.is_empty());
             assert!(sets.second.is_some());
+        }
+    }
+
+    #[test]
+    fn transfer_overflow_or_full_destination_cannot_partially_remove_source_membership() {
+        let owner = NonZeroU64::MIN;
+        let tab = TabId(1);
+        let order = [tab];
+        let live = LiveTabs::new(owner, NonZeroU64::MIN, tab, &order).unwrap();
+        for guard in 0..4 {
+            let mut sets = WorkSets::new(owner);
+            let initial = sets.observe(live).unwrap();
+            assert!(sets.set_active_member(&initial, live, true));
+            let source = sets.observe(live).unwrap();
+            assert!(sets.create_second(&source, live));
+            let source = sets.observe(live).unwrap();
+            let reviewed = sets.move_plan(&source, live).unwrap();
+            let destination = &mut sets.second.as_mut().unwrap().members;
+            match guard {
+                0 => sets.revision = u64::MAX - 1,
+                1 => sets.first.members.revision = u64::MAX - 1,
+                2 => destination.revision = u64::MAX - 1,
+                _ => destination.members = (2..=7).map(TabId).collect(),
+            }
+            let expected = sets.second.as_ref().unwrap().members.members.clone();
+            let source = sets.observe(live).unwrap();
+            assert!(sets.move_plan(&source, live).is_none());
+            assert!(!sets.move_active(&source, live, &reviewed));
+            assert_eq!(sets.first.members.members, [tab]);
+            assert_eq!(sets.second.as_ref().unwrap().members.members, expected);
         }
     }
 
