@@ -54,8 +54,8 @@ def paths():
     data = data.resolve(strict=True)
     info = data.stat()
     need(data.is_dir() and info.st_uid == os.getuid() and info.st_mode & 0o022 == 0
-         and not any(char.isspace() or char == ":" for char in str(data)),
-         "Expected owned, non-shared XDG data without spaces or colons.")
+         and not any(char.isspace() or char in ":%" for char in str(data)),
+         "Expected owned, non-shared XDG data without spaces, colons or percent signs.")
     root = data / "symul"
     root.mkdir(mode=0o700, exist_ok=True)
     info = root.lstat()
