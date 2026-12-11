@@ -2,6 +2,7 @@
 """Native read-only Page & app info; only disposable loopback data."""
 
 from contextlib import ExitStack
+import ctypes as c
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -16,6 +17,8 @@ HERE = Path(__file__).resolve().parent
 H = runpy.run_path(str(HERE / "linux-omnibox-surface-fixture.py"))
 P = runpy.run_path(str(HERE / "linux-picker-endpoints-fixture.py"))
 GREEN, BLUE = 0x17AC79, 0x0B57D0
+MID_MIN, WIDE_MIN = 560, 734
+MID_SLOT_X, SLOT_WIDTH = 415, 112
 PHASE = "authenticate private display"
 DETAIL = "waiting for isolated native witness"
 
@@ -249,16 +252,19 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             xdo("windowactivate", "--sync", win)
             wait(lambda: focused(win, proc.pid))
 
-        def resize(win):
+        def resize(win, new_width=None):
+            nonlocal width
+            target = width if new_width is None else new_width
             stage("owned native client resize input")
-            use(win, "windowsize", win, width, 620)
+            use(win, "windowsize", win, target, 620)
 
             def resized():
                 actual = frame.bounds(win)
-                stage(f"owned client geometry: {actual}, expected {width}x620 depth 24")
-                return actual == (width, 620, 24) and focused(win, proc.pid)
+                stage(f"owned client geometry: {actual}, expected {target}x620 depth 24")
+                return actual == (target, 620, 24) and focused(win, proc.pid)
 
             wait(resized)
+            width = target
 
         def address(win, port, route, title):
             keys(win, "ctrl+l", "ctrl+a")
@@ -281,7 +287,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             if frame.bounds(win) != (width, 620, 24):
                 stage("offline Start client native geometry changed")
                 return None
-            if width >= 734:
+            if width >= 720:
                 value, detail = wide_start_edge(frame, win, width)
                 stage(detail)
                 return value
@@ -304,6 +310,41 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         def words(win, x, y, w, h):
             return P["text_tokens"](frame.capture(win, width, x, y, w, h), 7, "[a-z0-9]+")
 
+        def mid_slot():
+            return MID_MIN <= width < WIDE_MIN
+
+        def info_box(base, menu):
+            return (MID_SLOT_X, menu-34, SLOT_WIDTH, 28) if mid_slot() else (598, base+39, 112, 30)
+
+        def exact_middle_focus(win, base, menu):
+            # There can be no Return without the exact isolated middle
+            # button's two full paired native blue rails. Require both ends
+            # of the same width; never accept just a line or a neighboring ring.
+            x, w = MID_SLOT_X, SLOT_WIDTH
+            top = menu-42
+            paint = frame.capture(win, width, x-1, top, w+2, 42)
+            def run(row, left, right):
+                return (all(px == BLUE for px in row[left:right])
+                        and row[left-1] != BLUE and row[right] != BLUE)
+
+            tops = [y for y in range(12) if run(paint[y], 4, 110) and run(paint[y+1], 1, 113)]
+            bottoms = [y for y in range(28, 42)
+                       if run(paint[y-1], 1, 113) and run(paint[y], 4, 110)]
+            stage(f"exact middle Page info rails: top {tops}, bottom {bottoms}")
+            return len(tops) == len(bottoms) == 1 and 30 <= bottoms[0]-tops[0] <= 38
+
+        def pointer_state(win):
+            query = frame.x.XQueryPointer
+            ptr, wid, i, u = c.c_void_p, c.c_ulong, c.c_int, c.c_uint
+            query.argtypes = [ptr, wid, c.POINTER(wid), c.POINTER(wid),
+                              *([c.POINTER(i)]*4), c.POINTER(u)]
+            query.restype = i
+            root, child = wid(), wid()
+            root_x, root_y, x, y, mask = i(), i(), i(), i(), u()
+            assert query(frame.display, win, *(c.byref(value) for value in
+                         (root, child, root_x, root_y, x, y, mask)))
+            return x.value, y.value, mask.value
+
         def open_menu(win, title, base=None, *, page_info=True):
             if base is None:
                 base = wait(lambda: edge(win, title))
@@ -325,18 +366,19 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
                 if not (focused(win, proc.pid) and exact_title(win, title)):
                     stage("stock menu existed; exact owner/title lost before slot paint")
                     return False
-                stage("exact stock menu; OCR of the 112px wide action tail")
-                actual = words(win, 603, base+43, 102, 22)
+                x, y, w, h = info_box(base, menu)
+                stage("exact stock menu; OCR of the 112px Page info slot")
+                actual = words(win, x+5, y+4, w-10, h-8)
                 if actual == ["page", "info"]:
-                    stage("exact native Page info caption in the owned action tail")
+                    stage("exact native Page info caption in the owned slot")
                     return True
                 # Whole slot is exact and still inside the owned row. The
                 # alternate readings explain failure only; they approve nothing.
                 if edge(win, title) != menu:
                     stage("stock menu changed before isolated slot re-capture")
                     return False
-                crop = frame.capture(win, width, 598, base+39, 112, 30)
-                inner = [row[5:107] for row in crop[4:26]]
+                crop = frame.capture(win, width, x, y, w, h)
+                inner = [row[5:w-5] for row in crop[4:h-4]]
                 stage(f"slot original={known_info_caption(actual)}, "
                       f"calibrated-inner={calibrated_caption(inner)}, "
                       f"calibrated-112px={calibrated_caption(crop)}; {slot_ink(crop)}")
@@ -345,36 +387,52 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             wait(exact_slot)
             return base, menu
 
-        def click_info(win, base):
+        def info_point(base, menu):
+            x, y, w, h = info_box(base, menu)
+            return x + w//2, y + h//2 - (0 if mid_slot() else 1)
+
+        def click_info(win, base, menu):
             stage("pointer press in verified 112px native Page info slot")
-            use(win, "mousemove", "--window", win, 654, base+53)
+            use(win, "mousemove", "--window", win, *info_point(base, menu))
             use(win, "click", "1")
 
-        def keyboard_info(win, title, base, menu):
+        def new_is_focused(win, title, base, menu):
+            if edge(win, title) != menu:
+                stage("exact owned Menu edge or title lost before proving New focus")
+                return False
+            # The verified New focus paint has paired horizontal rails:
+            # x11..74 at y115/152 and x8..77 at y116/151, relative to
+            # the 83px closed page edge from the calibration run.
+            y = base + 32
+            paint = frame.capture(win, width, 8, y, 70, 38)
+            outer_top, inner_top, inner_bottom, outer_bottom = (
+                paint[0][3:67].count(BLUE), paint[1].count(BLUE),
+                paint[36].count(BLUE), paint[37][3:67].count(BLUE),
+            )
+            stage(f"New focus at x8..77, y{y}..{y+37}: "
+                  f"exact top rails={outer_top}/64,{inner_top}/70; "
+                  f"exact bottom rails={inner_bottom}/70,{outer_bottom}/64")
+            return (outer_top, inner_top, inner_bottom, outer_bottom) == (64, 70, 70, 64)
+
+        def keyboard_info(win, title, base, menu, *, activate=True):
             # Require native focus paint inside the exact Page info slot.
             # Menu opening has already recognized its caption separately.
             diagnostics = []
 
-            def new_is_focused():
-                if edge(win, title) != menu:
-                    stage("exact owned Menu edge or title lost before proving New focus")
-                    return False
-                # The verified New focus paint has paired horizontal rails:
-                # x11..74 at y115/152 and x8..77 at y116/151, relative to
-                # the 83px closed page edge from the calibration run.
-                y = base + 32
-                paint = frame.capture(win, width, 8, y, 70, 38)
-                outer_top, inner_top, inner_bottom, outer_bottom = (
-                    paint[0][3:67].count(BLUE), paint[1].count(BLUE),
-                    paint[36].count(BLUE), paint[37][3:67].count(BLUE),
-                )
-                stage(f"New focus at x8..77, y{y}..{y+37}: "
-                      f"exact top rails={outer_top}/64,{inner_top}/70; "
-                      f"exact bottom rails={inner_bottom}/70,{outer_bottom}/64")
-                return (outer_top, inner_top, inner_bottom, outer_bottom) == (64, 70, 70, 64)
-
-            wait(new_is_focused)
+            wait(lambda: new_is_focused(win, title, base, menu))
             traffic()
+            if mid_slot():
+                for _ in range(16):
+                    if edge(win, title) != menu:
+                        break
+                    keys(win, "Tab")
+                    traffic()
+                    if edge(win, title) == menu and exact_middle_focus(win, base, menu):
+                        if activate:
+                            stage("exact owned middle Page info focus; physical Return")
+                            keys(win, "Return")
+                        return
+                raise AssertionError("the exact middle info button never received stock focus")
             # New is first in the action row. Six actual Tab transitions
             # reach the appended action without changing the stock controls.
             steps = 6
@@ -499,13 +557,9 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         wait(lambda: exact_title(main, "Amber Body"))
         keys(main, "v")
         wait(lambda: exact_title(main, "Amber"))
-        if width < 734:
+        if width < MID_MIN:
             PHASE = f"Page info hidden at {width}px; stock About and focus remain"
             base, menu = open_menu(main, "Amber", page_info=False)
-            if width >= 710:
-                # The action tail is blank, not a focusable clipped disclosure.
-                rows = frame.capture(main, width, 598, base+39, 112, 30)
-                assert all(len(set(row)) == 1 for row in rows)
             use(main, "mousemove", "--window", main, 182, base+17)
             use(main, "click", "1")
             info(main, "Amber", menu)
@@ -517,6 +571,39 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
             assert proc.wait(timeout=12) == 0
             traffic()
             return
+
+        if mid_slot():
+            PHASE = f"held middle Page info action across exact resize and new view at {width}px"
+            stable_width = width
+            nearby = MID_MIN-1 if width == MID_MIN else WIDE_MIN
+            held_base, held_menu = open_menu(main, "Amber")
+            if stable_width == WIDE_MIN-1:
+                # The old wide slot is still blank before the wide breakpoint.
+                rows = frame.capture(main, width, 598, held_base+39, 112, 30)
+                assert all(len(set(row)) == 1 for row in rows)
+            keyboard_info(main, "Amber", held_base, held_menu, activate=False)
+            point = info_point(held_base, held_menu)
+            use(main, "mousemove", "--window", main, *point)
+            assert pointer_state(main) == (*point, 0)
+            use(main, "mousedown", "1")
+            try:
+                assert pointer_state(main) == (*point, 256)
+                assert edge(main, "Amber") == held_menu
+                resize(main, nearby)
+                wait(lambda: new_is_focused(main, "Amber", held_base, held_menu))
+                assert pointer_state(main) == (*point, 256)
+                resize(main, stable_width)
+                wait(lambda: new_is_focused(main, "Amber", held_base, held_menu))
+                assert pointer_state(main) == (*point, 256)
+                use(main, "mouseup", "1")
+            finally:
+                if pointer_state(main)[2] & 256:
+                    xdo("mouseup", "1")
+            assert pointer_state(main) == (*point, 0)
+            wait(lambda: edge(main, "Amber") == held_menu)
+            traffic()
+            keys(main, "Escape")
+            wait(lambda: edge(main, "Amber") == held_base)
 
         PHASE = f"distinct ordinary second XID from trusted primary Body at {width}px"
         stage("physical Ctrl+N to primary with authenticated Body focus")
@@ -544,7 +631,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         base, menu = open_menu(other, "Start", base)
         traffic()
         PHASE = f"offline Start actual pointer disclosure is positively app-only at {width}px"
-        click_info(other, base)
+        click_info(other, base, menu)
         info(other, "Start", menu)
         PHASE = f"offline Start Escape restores native deck and no IO at {width}px"
         keys(other, "Escape")
@@ -564,15 +651,15 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         expected.append("Boreal")
         address(other, boreal.server_port, "/private-path?hidden=secret#fragment", "Boreal")
         second_base, second_menu = open_menu(other, "Boreal")
-        click_info(other, second_base)
+        click_info(other, second_base, second_menu)
         info(other, "Boreal", second_menu, boreal.server_port)
 
         PHASE = f"primary stays app-only after window loss until deliberate fresh reopen at {width}px"
         activate(main)
         info(main, "Amber", menu)
-        click_info(main, base)
+        click_info(main, base, menu)
         wait(lambda: edge(main, "Amber") == menu)
-        click_info(main, base)
+        click_info(main, base, menu)
         info(main, "Amber", menu, amber.server_port)
         keys(main, "Escape")
         wait(lambda: edge(main, "Amber") == base)
@@ -589,7 +676,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         expected.append("Boreal")
         address(main, boreal.server_port, "/private-path?hidden=secret#fragment", "Boreal")
         tab_base, tab_menu = open_menu(main, "Boreal")
-        click_info(main, tab_base)
+        click_info(main, tab_base, tab_menu)
         info(main, "Boreal", tab_menu, boreal.server_port)
         keys(main, "Escape")
         wait(lambda: edge(main, "Boreal") == tab_base)
@@ -600,7 +687,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         keys(main, "v", "ctrl+shift+Tab")
         wait(lambda: exact_title(main, "Amber"))
         base, menu = open_menu(main, "Amber")
-        click_info(main, base)
+        click_info(main, base, menu)
         info(main, "Amber", menu, amber.server_port)
         keys(main, "Escape")
         wait(lambda: edge(main, "Amber") == base)
@@ -609,7 +696,7 @@ def run(binary, lib, version, home, frame, width, amber, boreal):
         expected.append("failed")
         address(main, amber.server_port, "/failed", "Failed")
         base, menu = open_menu(main, "Failed")
-        click_info(main, base)
+        click_info(main, base, menu)
         info(main, "Failed", menu)
         keys(main, "Escape")
         wait(lambda: edge(main, "Failed") == base)
@@ -659,9 +746,10 @@ def main(argv):
             stack.callback(worker.join, 2)
             stack.callback(server.shutdown)
             servers.append(server)
-        for width in (320, 733, 734, 900):
+        for width in (320, 559, 560, 733, 734, 900):
             run(binary, lib, version, home, frame, width, *servers)
-    print("Page & app info: stock 320/733, pointer and keys at 734/900, exact selected HTTP ports, "
+    print("Page & app info: stock 320/559, pointer and keys at 560/733/734/900, "
+          "resize revokes old input, exact selected HTTP ports, "
           "app-only Start/failure/deactivation, exact requests.")
 
 
