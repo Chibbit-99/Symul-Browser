@@ -14,6 +14,7 @@ on:
       - 'src/linux/**'
       - 'Cargo.*'
   push:
+    branches: [main]
     paths:
       - '.github/workflows/installer-*.yml'
       - 'scripts/*linux*'
@@ -77,6 +78,17 @@ jobs:
         with:
           name: linux-x64-installer-test
           path: ${{ runner.temp }}/installer-assets
+      - name: Record the stock managed-Ubuntu sandbox baseline as a standard user
+        if: matrix.runner != 'ubuntu-22.04'
+        env:
+          TARGET: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          distro="${TARGET#ubuntu-}"
+          directory="$(mktemp -d "$HOME/.symul-managed-ci.XXXXXX")"
+          printf 'MANAGED_DIR=%s\n' "$directory" >> "$GITHUB_ENV"
+          python3 -BI scripts/test-ubuntu-managed-install.py baseline --disposable-user-home \
+            --distro "$distro" --output "$directory/stock.json"
       - name: Provision standard desktop and fixture libraries on the disposable runner
         run: |
           cat /etc/os-release
@@ -86,12 +98,87 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libasound2-dev libgbm1 libgtk-3-dev libnss3 libxss1 xauth xdotool x11-utils xvfb
       - name: Verify, install, browse, reopen and uninstall as an ordinary user
+        if: matrix.runner == 'ubuntu-22.04'
         run: |
           assets="$RUNNER_TEMP/installer-assets"
           (cd "$assets" && sha256sum --strict --check SHA256SUMS)
           chmod u+x "$assets/install.sh"
           xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' \
             python3 -BI scripts/test-linux-user-install.py --assets "$assets" --commit "$(git rev-parse HEAD)"
+
+      - name: Provision managed package assembly and audit tooling on the disposable runner
+        if: matrix.runner != 'ubuntu-22.04'
+        run: |
+          sudo apt-get install -y --no-install-recommends apparmor binutils dpkg-dev gcc libc6-dev libglib2.0-bin
+      - name: Build and verify the exact managed Ubuntu package
+        if: matrix.runner != 'ubuntu-22.04'
+        env:
+          TARGET: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          commit="$(git rev-parse HEAD)"
+          [[ "$commit" == "$GITHUB_SHA" && "$commit" =~ ^[a-f0-9]{40}$ ]]
+          distro="${TARGET#ubuntu-}"
+          assets="$RUNNER_TEMP/installer-assets"
+          (cd "$assets" && sha256sum --strict --check SHA256SUMS)
+          archive="$assets/symul-0.1.0-test-linux-x86_64-${commit:0:12}.tar.gz"
+          test -f "$archive" && test ! -L "$archive"
+          archive_digest="$(sha256sum "$archive" | cut -d ' ' -f 1)"
+          grep -Fqx "$archive_digest  $(basename "$archive")" "$assets/SHA256SUMS"
+          python3 -BI scripts/test-build-ubuntu-managed-deb.py
+          gcc -std=c17 -O2 -static -Wall -Wextra -Werror -fstack-protector-strong -Wl,-z,noexecstack \
+            "-DSYMUL_MANAGED_COMMIT=\"$commit\"" packaging/linux/symul-ubuntu-launcher.c -o "$MANAGED_DIR/symul-managed"
+          sed "s/@COMMIT@/$commit/g" packaging/linux/symul-ubuntu-managed.apparmor.in > "$MANAGED_DIR/apparmor.policy"
+          /usr/sbin/apparmor_parser --skip-kernel-load --skip-cache "$MANAGED_DIR/apparmor.policy"
+          python3 -BI scripts/audit-ubuntu-managed-dependencies.py --archive "$archive" --sha256 "$archive_digest" \
+            --source-commit "$commit" --scratch-parent "$MANAGED_DIR" --ubuntu "$distro" \
+            --output "$MANAGED_DIR/dependencies.json"
+          python3 -BI scripts/build-ubuntu-managed-deb.py --archive "$archive" --sha256 "$archive_digest" \
+            --source-commit "$commit" --scratch-parent "$MANAGED_DIR" --ubuntu "$distro" \
+            --launcher "$MANAGED_DIR/symul-managed" \
+            --launcher-sha256 "$(sha256sum "$MANAGED_DIR/symul-managed" | cut -d ' ' -f 1)" \
+            --apparmor-profile "$MANAGED_DIR/apparmor.policy" \
+            --apparmor-sha256 "$(sha256sum "$MANAGED_DIR/apparmor.policy" | cut -d ' ' -f 1)" \
+            --depends-audited "$MANAGED_DIR/dependencies.json" \
+            --depends-sha256 "$(sha256sum "$MANAGED_DIR/dependencies.json" | cut -d ' ' -f 1)" \
+            --output "$MANAGED_DIR/symul-ubuntu-managed.deb"
+          printf 'MANAGED_DEB_SHA256=%s\n' "$(sha256sum "$MANAGED_DIR/symul-ubuntu-managed.deb" | cut -d ' ' -f 1)" >> "$GITHUB_ENV"
+      - name: Install the verified managed package on the disposable runner
+        if: matrix.runner != 'ubuntu-22.04'
+        run: |
+          set -euo pipefail
+          deb="$MANAGED_DIR/symul-ubuntu-managed.deb"
+          printf '%s  %s\n' "$MANAGED_DEB_SHA256" "$deb" | sha256sum --strict --check
+          sudo -- /usr/bin/apt-get install -y --no-install-recommends "$deb"
+      - name: Launch the installed Ubuntu browser twice as the ordinary user
+        if: matrix.runner != 'ubuntu-22.04'
+        env:
+          TARGET: ${{ matrix.runner }}
+        run: |
+          set -euo pipefail
+          distro="${TARGET#ubuntu-}"
+          test ! -e "$HOME/.Xauthority" && test ! -L "$HOME/.Xauthority"
+          (umask 077; set -C; : > "$HOME/.Xauthority")
+          xvfb-run -f "$HOME/.Xauthority" -a -s '-screen 0 1280x800x24 -nolisten tcp' \
+            python3 -BI scripts/test-ubuntu-managed-install.py verify --disposable-user-home \
+            --distro "$distro" --deb "$MANAGED_DIR/symul-ubuntu-managed.deb" \
+            --candidate-receipt "$MANAGED_DIR/symul-ubuntu-managed.receipt.json" \
+            --sha256 "$MANAGED_DEB_SHA256" --commit "$GITHUB_SHA" \
+            --baseline "$MANAGED_DIR/stock.json" --output "$MANAGED_DIR/acceptance.json"
+      - name: Uninstall the managed package and retain the ordinary user's profile
+        if: matrix.runner != 'ubuntu-22.04'
+        run: |
+          set -euo pipefail
+          sudo -- /usr/bin/apt-get remove -y symul-ubuntu-managed
+          test ! -e /usr/bin/symul-managed && test ! -e /etc/apparmor.d/symul-ubuntu-managed
+          test -d "$HOME/.local/share/symul-ubuntu-managed/profile"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: matrix.runner != 'ubuntu-22.04'
+        with:
+          name: managed-sandboxed-native-acceptance-${{ matrix.runner }}
+          path: ${{ env.MANAGED_DIR }}/acceptance.json
+          if-no-files-found: error
+          retention-days: 5
 
   windows-client:
     runs-on: windows-2022

@@ -1,0 +1,76 @@
+# Ubuntu 26.04 managed Symul AppArmor profile template, first-audit candidate.
+# Render @COMMIT@ as exactly 40 lowercase hex digits during package staging.
+# Never load or ship the unrendered template. Exact live proof is required.
+abi <abi/4.0>,
+include <tunables/global>
+
+@{SYMUL_COHORT}=/usr/lib/symul/versions/@COMMIT@
+
+profile symul-managed-@COMMIT@ /usr/lib/symul/versions/@COMMIT@/symul flags=(enforce) {
+  # Chromium creates user/PID/net namespaces then seals the zygote. These
+  # capability checks do not confer host capabilities to an ordinary user.
+  userns,
+  capability sys_admin,
+  capability sys_chroot,
+
+  # Only the same package-owned browser image may re-exec (e.g. CEF subprocess).
+  # Do not add fallback executable paths or an unconfined transition.
+  @{SYMUL_COHORT}/symul rix,
+  @{SYMUL_COHORT}/cef/ r,
+  @{SYMUL_COHORT}/cef/** r,
+  @{SYMUL_COHORT}/cef/*.so{,.*} mr,
+  /usr/lib/x86_64-linux-gnu/ r,
+  /usr/lib/x86_64-linux-gnu/*.so{,.*} mr,
+  /usr/lib/x86_64-linux-gnu/glibc-hwcaps/*/*.so{,.*} mr,
+  /usr/lib/x86_64-linux-gnu/dri/*.so{,.*} mr,
+  /usr/lib/x86_64-linux-gnu/{gio/modules,gtk-3.0}/**.so{,.*} mr,
+  /lib64/ld-linux-x86-64.so.2 mr,
+  /usr/lib64/ld-linux-x86-64.so.2 mr,
+  /etc/ld.so.cache r,
+  /etc/ld.so.conf r,
+  /etc/ld.so.conf.d/* r,
+  /etc/{os-release,machine-id,nsswitch.conf,hosts,resolv.conf,host.conf,gai.conf,localtime} r,
+  /etc/{ssl,fonts,xdg}/** r,
+  /run/systemd/resolve/{resolv,stub-resolv}.conf r,
+  /usr/lib/{os-release,locale/**} r,
+  /usr/share/{X11,ca-certificates,drirc.d,fontconfig,fonts,glib-2.0,icons,locale,mime,themes,zoneinfo}/** r,
+  /var/cache/fontconfig/** r,
+
+  # Enforce the minimum browser process primitives before considering voice,
+  # portals, printing, downloads, WebUSB, external executables or other features.
+  /dev/{null,zero,random,urandom} rw,
+  /dev/shm/ rw,
+  owner /dev/shm/{.org.chromium.Chromium.*,org.chromium.Chromium.*,sem.*} rwk,
+  /proc/{cpuinfo,meminfo,stat,sys/kernel/random/boot_id,sys/kernel/pid_max} r,
+  owner /proc/[0-9]*/{auxv,cgroup,cmdline,environ,limits,maps,mountinfo,oom_score,stat,statm,status} r,
+  owner /proc/[0-9]*/{oom_score_adj,clear_refs} rw,
+  owner /proc/[0-9]*/{gid_map,setgroups,uid_map} rw,
+  owner /proc/[0-9]*/{fd,fdinfo,ns,task}/** r,
+  /sys/devices/system/cpu/** r,
+
+  # Stock network connections of the browser (CEF still constrains renderer).
+  network inet stream,
+  network inet6 stream,
+  network inet dgram,
+  network inet6 dgram,
+  network netlink raw,
+
+  # Private CEF control channels and graphical connection on XWayland.
+  unix (create, getattr, getopt, setopt, shutdown),
+  unix (connect, accept, send, receive) peer=(label=symul-managed-@COMMIT@),
+  unix (connect, send, receive) type=stream peer=(addr="@/tmp/.X11-unix/X[0-9]*"),
+  /tmp/.X11-unix/X[0-9]* rw,
+  owner /run/user/[0-9]*/{gdm/Xauthority,.mutter-Xwaylandauth.*} r,
+  owner @{HOME}/.Xauthority r,
+  signal (send, receive) peer=symul-managed-@COMMIT@,
+
+  # The initial managed support contract uses the standard XDG data location.
+  # Additional locations require their own review, not a blanket home rule.
+  owner @{HOME}/ r,
+  owner @{HOME}/.local/ r,
+  owner @{HOME}/.local/share/ r,
+  owner @{HOME}/.local/share/symul-ubuntu-managed/ rw,
+  owner @{HOME}/.local/share/symul-ubuntu-managed/** rwk,
+  owner /tmp/.org.chromium.Chromium.*/ rw,
+  owner /tmp/.org.chromium.Chromium.*/** rwk,
+}
