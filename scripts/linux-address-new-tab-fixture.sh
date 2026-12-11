@@ -954,13 +954,35 @@ try:
     assert frame.pixel(win, 600, *single) == 0xE54153 and traffic()
 
     print("Native image context: six-tab cap retains the standalone source and hides the action.")
-    for _ in range(4):
+
+    def original_images():
+        return (focused(win, pid) and title(source_title)
+                and frame.pixel(win, 600, *single) == 0xE54153
+                and frame.pixel(win, 600, *linked) == 0x37CBD2
+                and frame.pixel(win, 600, *inline) == 0xB357D7)
+
+    # The fresh window uses the default End placement. Each Ctrl+T must
+    # transition from the original document to a new last Start tab.
+    # The window's Ctrl+Tab accelerator wraps from that tab to the first
+    # regardless of editor focus; Ctrl+1 is a BrowserView shortcut instead.
+    for opened in range(1, 5):
+        assert original_images() and traffic()
         xdo("key", "--clearmodifiers", "ctrl+t")
-        until("could not prove the next new blank tab", lambda: focused(win, pid) and title("Start"))
-        xdo("key", "--clearmodifiers", "ctrl+1")
-        until("could not restore the exact source after a blank tab",
-              lambda: focused(win, pid) and title(source_title))
+        until(f"blank {opened}/4 did not reach the exact owned Start tab",
+              lambda: focused(win, pid) and title("Start"))
         assert traffic()
+        xdo("key", "--clearmodifiers", "ctrl+Tab")
+        try:
+            until(f"blank {opened}/4 did not wrap back to the original HTML image owner",
+                  original_images)
+        except AssertionError as error:
+            observed = xdo("getwindowname", win) if host_is_active() else "not active"
+            raise AssertionError(f"{error}; owned window title: {observed!r}") from error
+        assert traffic()
+        if opened == 3:
+            # Five live tabs are still below the cap: positively witness the
+            # identical command on the same source, without opening it.
+            dismiss(menu(single, 0xE54153, "open image in a new tab"))
     dismiss(menu(single, 0xE54153, "back"))
     # Carry only the verified complete ledger into the normal-close gate.
     verified_ledger.write_text("\n".join(expected) + "\n", encoding="ascii")
