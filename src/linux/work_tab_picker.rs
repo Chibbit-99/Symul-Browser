@@ -463,7 +463,11 @@ impl WorkPicker {
             };
             let control = self.command(serial, action, label, MOVE_WIDTH)?;
             let hint = CefString::from(
-                format!("{label} to {}. Keep the tab open.", plan.destination_label()).as_str(),
+                format!(
+                    "{label} to {}. Keep the tab open.",
+                    plan.destination_label()
+                )
+                .as_str(),
             );
             control.button.set_accessible_name(Some(&hint));
             control.button.set_tooltip_text(Some(&hint));

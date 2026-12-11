@@ -287,14 +287,25 @@ fn reviewed_move_changes_only_exact_membership_and_keeps_order_pins_and_active()
     let order = [a, b, c];
     let active = live(1, 1, a, &order);
     let mut sets = WorkSets::new(number(1));
-    assert!(sets.rename(&sets.observe(active).unwrap(), active, Some("Research".into())));
+    assert!(sets.rename(
+        &sets.observe(active).unwrap(),
+        active,
+        Some("Research".into())
+    ));
     assert!(sets.set_active_member(&sets.observe(active).unwrap(), active, true));
-    assert!(sets.move_plan(&sets.observe(active).unwrap(), active).is_none());
+    assert!(
+        sets.move_plan(&sets.observe(active).unwrap(), active)
+            .is_none()
+    );
     let cedar = live(1, 2, c, &order);
     assert!(sets.set_active_member(&sets.observe(cedar).unwrap(), cedar, true));
     assert!(sets.create_second(&sets.observe(active).unwrap(), active));
     assert!(sets.switch(&sets.observe(active).unwrap(), active, WorkSetSlot::Second));
-    assert!(sets.rename(&sets.observe(active).unwrap(), active, Some("Writing".into())));
+    assert!(sets.rename(
+        &sets.observe(active).unwrap(),
+        active,
+        Some("Writing".into())
+    ));
     let beta = live(1, 3, b, &order);
     assert!(sets.set_active_member(&sets.observe(beta).unwrap(), beta, true));
     assert!(sets.switch(&sets.observe(active).unwrap(), active, WorkSetSlot::First));
@@ -347,8 +358,14 @@ fn destination_changes_or_existing_membership_refuse_the_whole_move() {
     let mut sets = WorkSets::new(number(1));
     assert!(sets.set_active_member(&sets.observe(current).unwrap(), current, true));
     assert!(sets.create_second(&sets.observe(current).unwrap(), current));
-    let plan = sets.move_plan(&sets.observe(current).unwrap(), current).unwrap();
-    assert!(sets.switch(&sets.observe(current).unwrap(), current, WorkSetSlot::Second));
+    let plan = sets
+        .move_plan(&sets.observe(current).unwrap(), current)
+        .unwrap();
+    assert!(sets.switch(
+        &sets.observe(current).unwrap(),
+        current,
+        WorkSetSlot::Second
+    ));
     let longest = "W".repeat(20);
     let shown = sets.observe(current).unwrap();
     assert!(sets.rename(&shown, current, Some(longest.clone())));
@@ -359,9 +376,16 @@ fn destination_changes_or_existing_membership_refuse_the_whole_move() {
     assert_eq!(fresh.destination_label(), longest);
     assert!(!sets.move_active(&shown, current, &plan));
     assert_eq!(sets.observe(current).unwrap().rows(), &[a]);
-    assert!(sets.switch(&sets.observe(current).unwrap(), current, WorkSetSlot::Second));
+    assert!(sets.switch(
+        &sets.observe(current).unwrap(),
+        current,
+        WorkSetSlot::Second
+    ));
     assert!(sets.set_active_member(&sets.observe(current).unwrap(), current, true));
     assert!(sets.switch(&sets.observe(current).unwrap(), current, WorkSetSlot::First));
-    assert!(sets.move_plan(&sets.observe(current).unwrap(), current).is_none());
+    assert!(
+        sets.move_plan(&sets.observe(current).unwrap(), current)
+            .is_none()
+    );
     assert_eq!(sets.observe(current).unwrap().rows(), &[a]);
 }
