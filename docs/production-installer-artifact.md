@@ -1,11 +1,15 @@
 # Build and approve a production installer artifact
 
-The manual publication workflow consumes one Actions artifact named
-`production-installer-candidate`. The candidate workflow currently uploads
+The **historical** signed installer publisher is parked. Its production contract
+consumes one Actions artifact named
+`production-installer-candidate`. **CI: Installer** currently uploads
 test artifacts. Production still needs a protected producer that implements
 the handoff below. The publication workflow rejects a test artifact, a
 missing production artifact, or approval scoped to another run, commit or
-version. [Candidate CI][candidate] · [Publication workflow][publish]
+version. [CI: Installer][candidate] · [Historical signed workflow][publish]
+
+This contract is not part of [Linux universal publication](github-linux-universal-release.md).
+The active Linux workflow does not produce a signed Windows installer.
 
 ## Freeze the build inputs
 
@@ -203,8 +207,8 @@ The versioned filenames must contain the stable version and the first
    approval, Windows signatures, managed catalog and remote asset digests.
    Creating a tag or dispatching publication requires separate owner approval.
 
-[candidate]: ../.github/workflows/installer-candidate.yml
-[publish]: ../.github/workflows/installer-publish.yml
+[candidate]: ../.github/workflows/ci-installer.yml
+[publish]: https://github.com/Chibbit-99/Symul-Browser/blob/641357e628b08d57f35a2fea5024f28d0fce6897/.github/workflows/installer-publish.yml
 [linux-intake]: linux-cef-intake-evidence.md
 [windows]: ../crates/symul-windows-client/README.md
 [ubuntu-proposal]: ubuntu-apparmor-proposal.md

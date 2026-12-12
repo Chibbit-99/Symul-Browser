@@ -1,0 +1,254 @@
+name: 'CI: Release'
+run-name: 'Read-only release verification for v${{ inputs.version }}'
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/debian-installer-candidate.yml'
+      - 'scripts/publish-debian-release.sh'
+      - '.github/workflows/linux-universal-ubuntu.yml'
+      - 'scripts/linux-universal-candidate.py'
+      - 'scripts/test-linux-universal-candidate.py'
+      - 'scripts/prepare-linux-universal-assets.sh'
+      - 'scripts/publish-linux-universal-release.sh'
+      - 'scripts/build-linux-universal-launcher.sh'
+      - 'scripts/build-reviewable-appimage-runtime.sh'
+      - 'scripts/join-tested-appimage-runtime-kit.py'
+      - 'scripts/test-linux-universal-launcher-vm.sh'
+      - 'scripts/test-native-launcher-appimage.py'
+      - 'scripts/symul-universal-launcher.py'
+      - 'scripts/test-linux-universal-launcher.py'
+      - 'scripts/symul-first-use.py'
+      - 'scripts/test-symul-first-use.py'
+      - 'scripts/test-debian-first-launch.py'
+      - 'scripts/test-debian-candidate-vm.sh'
+      - 'scripts/*package-*-preview.py'
+      - 'scripts/*verify-linux-preview.py'
+      - 'scripts/linux-smoke.sh'
+      - 'scripts/linux-start-guide-fixture.sh'
+      - 'scripts/run-linux-preview.sh'
+      - 'scripts/linux-chrome-colors.py'
+      - 'scripts/linux-session-links-text.py'
+      - 'scripts/linux-session-bulk-smoke.sh'
+      - 'scripts/linux-deck-paint.py'
+      - 'scripts/linux-history-text.py'
+      - 'scripts/verify-linux-cef-notices.py'
+      - 'scripts/test-verify-linux-cef-notices.py'
+      - 'scripts/*check-linux-installed-layout.py'
+      - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/deb-envelope-preflight.py'
+      - 'scripts/test-deb-envelope-preflight.py'
+      - 'scripts/test-deb-control-compression-witness.py'
+      - 'scripts/test-linux-deb-channel-paths.py'
+      - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/rust-notice-source-receipt.py'
+      - 'scripts/test-rust-notice-source-receipt.py'
+      - 'scripts/release-candidate-receipt-fixture.py'
+      - 'scripts/test-release-candidate-receipt-fixture.py'
+      - 'docs/*-distribution.md'
+      - '.github/workflows/distribution-staging.yml'
+      - '.github/workflows/ci-release.yml'
+      - '.github/workflows/publish-release.yml'
+      - '.github/workflows/release-qualify-linux.yml'
+      - '.github/workflows/release-ubuntu-managed.yml'
+      - 'scripts/build-debian-candidate.sh'
+      - 'scripts/debian-candidate-receipt.py'
+      - 'scripts/test-debian-candidate-receipt.py'
+      - 'scripts/debian-candidate-notices.py'
+      - 'scripts/test-ubuntu-managed-vm.sh'
+      - 'scripts/test-ubuntu-managed-install.py'
+      - 'scripts/build-ubuntu-managed-deb.py'
+      - 'scripts/test-build-ubuntu-managed-deb.py'
+      - 'scripts/audit-ubuntu-managed-dependencies.py'
+      - 'scripts/stage-linux-user.py'
+      - 'scripts/stage-pinned-linux-cef.sh'
+      - 'packaging/linux/symul-ubuntu-*'
+      - 'docs/github-linux-universal-release.md'
+      - 'docs/github-debian-release-quickstart.md'
+      - 'docs/debian-13-production-candidate.md'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/debian-installer-candidate.yml'
+      - 'scripts/publish-debian-release.sh'
+      - '.github/workflows/linux-universal-ubuntu.yml'
+      - 'scripts/linux-universal-candidate.py'
+      - 'scripts/test-linux-universal-candidate.py'
+      - 'scripts/prepare-linux-universal-assets.sh'
+      - 'scripts/publish-linux-universal-release.sh'
+      - 'scripts/build-linux-universal-launcher.sh'
+      - 'scripts/build-reviewable-appimage-runtime.sh'
+      - 'scripts/join-tested-appimage-runtime-kit.py'
+      - 'scripts/test-linux-universal-launcher-vm.sh'
+      - 'scripts/test-native-launcher-appimage.py'
+      - 'scripts/symul-universal-launcher.py'
+      - 'scripts/test-linux-universal-launcher.py'
+      - 'scripts/symul-first-use.py'
+      - 'scripts/test-symul-first-use.py'
+      - 'scripts/test-debian-first-launch.py'
+      - 'scripts/test-debian-candidate-vm.sh'
+      - 'scripts/*package-*-preview.py'
+      - 'scripts/*verify-linux-preview.py'
+      - 'scripts/linux-smoke.sh'
+      - 'scripts/linux-start-guide-fixture.sh'
+      - 'scripts/run-linux-preview.sh'
+      - 'scripts/linux-chrome-colors.py'
+      - 'scripts/linux-session-links-text.py'
+      - 'scripts/linux-session-bulk-smoke.sh'
+      - 'scripts/linux-deck-paint.py'
+      - 'scripts/linux-history-text.py'
+      - 'scripts/verify-linux-cef-notices.py'
+      - 'scripts/test-verify-linux-cef-notices.py'
+      - 'scripts/*check-linux-installed-layout.py'
+      - 'scripts/test-linux-synthetic-deb.py'
+      - 'scripts/deb-envelope-preflight.py'
+      - 'scripts/test-deb-envelope-preflight.py'
+      - 'scripts/test-deb-control-compression-witness.py'
+      - 'scripts/test-linux-deb-channel-paths.py'
+      - 'scripts/test-synthetic-rust-notice-inventory.py'
+      - 'scripts/rust-notice-source-receipt.py'
+      - 'scripts/test-rust-notice-source-receipt.py'
+      - 'scripts/release-candidate-receipt-fixture.py'
+      - 'scripts/test-release-candidate-receipt-fixture.py'
+      - 'docs/*-distribution.md'
+      - '.github/workflows/distribution-staging.yml'
+      - '.github/workflows/ci-release.yml'
+      - '.github/workflows/publish-release.yml'
+      - '.github/workflows/release-qualify-linux.yml'
+      - '.github/workflows/release-ubuntu-managed.yml'
+      - 'scripts/build-debian-candidate.sh'
+      - 'scripts/debian-candidate-receipt.py'
+      - 'scripts/test-debian-candidate-receipt.py'
+      - 'scripts/debian-candidate-notices.py'
+      - 'scripts/test-ubuntu-managed-vm.sh'
+      - 'scripts/test-ubuntu-managed-install.py'
+      - 'scripts/build-ubuntu-managed-deb.py'
+      - 'scripts/test-build-ubuntu-managed-deb.py'
+      - 'scripts/audit-ubuntu-managed-dependencies.py'
+      - 'scripts/stage-linux-user.py'
+      - 'scripts/stage-pinned-linux-cef.sh'
+      - 'packaging/linux/symul-ubuntu-*'
+      - 'docs/github-linux-universal-release.md'
+      - 'docs/github-debian-release-quickstart.md'
+      - 'docs/debian-13-production-candidate.md'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact X.Y.Z for the Linux test candidate
+        type: string
+        default: '0.1.0'
+      staging_only:
+        description: Only run Linux and Windows staging tests (no Linux release qualification)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-linux-universal-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  staging:
+    if: >-
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.repo.id == github.repository_id && github.event.pull_request.head.repo.id == github.repository_id && github.event.pull_request.head.repo.full_name == github.repository))
+    name: Synthetic staging (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+          - runner: windows-2022
+            platform: windows
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Validate staging against inert inputs
+        run: python -I scripts/test-package-${{ matrix.platform }}-preview.py -v
+      - name: Verify extracted Linux layout with inert inputs
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-verify-linux-preview.py -v
+      - name: Validate the proposed Linux install layout with inert files
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-check-linux-installed-layout.py -v
+      - name: Check inert deb control and data ownership
+        if: matrix.platform == 'linux'
+        run: |
+          /usr/bin/dpkg --version
+          /usr/bin/dpkg-deb --version
+          python --version
+          python -I scripts/test-linux-synthetic-deb.py -v
+      - name: Verify the inert unsigned gzip Debian envelope
+        if: matrix.platform == 'linux'
+        run: python -I -B scripts/test-deb-envelope-preflight.py -v
+      - name: Check the exact synthetic Debian control compression stream
+        run: python -I -B scripts/test-deb-control-compression-witness.py -v
+      - name: Check proposed Debian channel paths with inert manifests
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-linux-deb-channel-paths.py -v
+      - name: Verify inert inventory role and notice examples
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-synthetic-rust-notice-inventory.py -v
+      - name: Verify notice source bytes in invented Rust archives
+        if: matrix.platform == 'linux'
+        run: python -I -B scripts/test-rust-notice-source-receipt.py -v
+      - name: Check offline CEF notice envelope with synthetic inputs
+        if: matrix.platform == 'linux'
+        run: python -I scripts/test-verify-linux-cef-notices.py -v
+      - name: Match synthetic outer artifact receipts against independent pins
+        run: python -I scripts/test-release-candidate-receipt-fixture.py -v
+
+  qualify:
+    if: github.event_name != 'workflow_dispatch' || !inputs.staging_only
+    needs: staging
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-qualify-linux.yml
+    with:
+      version: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '0.1.0' }}
+      mode: test
+      read_only_test: true
+
+  verify-test:
+    needs: [qualify]
+    if: github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.staging_only)
+    name: Verify all Linux candidates without publishing
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Assemble the verified manifest and check all candidate artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ github.event_name == 'workflow_dispatch' && inputs.version || '0.1.0' }}
+          RELEASE_MODE: test
+          ARTIFACT_ID: ${{ needs.qualify.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.qualify.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.qualify.outputs.artifact_name }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            bash scripts/prepare-linux-universal-assets.sh --read-only-main-push
+          else
+            bash scripts/prepare-linux-universal-assets.sh
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-universal-test-manifest-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/linux-universal-release/candidate/assets/linux-universal.json
+          if-no-files-found: error

@@ -19,10 +19,9 @@ jobs:
   ubuntu-common:
     if: >-
       github.repository == 'Chibbit-99/Symul-Browser' &&
-      ((github.event_name == 'pull_request' && inputs.release_mode == 'test') ||
-       (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' &&
-        github.actor == github.repository_owner &&
-        github.triggering_actor == github.repository_owner))
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner) ||
+       ((github.event_name == 'push' && github.ref == 'refs/heads/main') && inputs.release_mode == 'test') ||
+       ((github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.repo.id == github.repository_id && github.event.pull_request.head.repo.id == github.repository_id && github.event.pull_request.head.repo.full_name == github.repository) && inputs.release_mode == 'test'))
     runs-on: ubuntu-22.04
     timeout-minutes: 25
     env:
@@ -173,10 +172,7 @@ jobs:
             "$package.deb" "$package.receipt.json" "$MANAGED_DEB_SHA256" "$GITHUB_SHA"
       - name: Verify the complete native evidence and stage only its exact package and receipts
         if: >-
-          success() && github.event_name == 'workflow_dispatch' &&
-          github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/main' &&
-          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-          (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease')
+          success() && ((github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease' || inputs.release_mode == 'test')) || (github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.release_mode == 'test'))
         run: |
           set -euo pipefail
           umask 077
@@ -203,14 +199,14 @@ jobs:
               os.environ[key] for key in ("GITHUB_SHA", "VERSION", "DISTRO", "RELEASE_MODE",
                                           "MANAGED_DEB_SHA256", "MANAGED_SOURCE_SHA256")
           )
-          need(distro in ("24.04", "26.04") and mode in ("stable", "prerelease"),
+          need(distro in ("24.04", "26.04") and mode in ("stable", "prerelease", "test"),
                "Invalid release matrix target or channel.")
           base = Path(os.environ["MANAGED_DIR"])
           stem = f"symul-{version}-ubuntu-{distro}-amd64"
           deb, produced, native = (base / (stem + ".deb"), base / (stem + ".receipt.json"),
                                    base / "acceptance.json")
           p, a = read_receipt(produced), read_receipt(native)
-          channel = "~test" if mode == "prerelease" else ""
+          channel = "" if mode == "stable" else "~test"
           label = f"symul-managed-{commit}"
           desktop = "org.symul.ManagedBrowser.desktop"
           need(regular(deb) and p.get("schema") == 1 and p.get("status") == "candidate-unverified-install"
@@ -252,13 +248,10 @@ jobs:
           PY
       - name: Upload only the exact verified release package and its two receipts
         if: >-
-          success() && github.event_name == 'workflow_dispatch' &&
-          github.repository == 'Chibbit-99/Symul-Browser' && github.ref == 'refs/heads/main' &&
-          github.actor == github.repository_owner && github.triggering_actor == github.repository_owner &&
-          (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease')
+          success() && ((github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease' || inputs.release_mode == 'test')) || (github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.release_mode == 'test'))
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: linux-universal-ubuntu-${{ matrix.distro }}-${{ github.run_attempt }}
+          name: ${{ github.event_name == 'push' && 'linux-universal-test-ubuntu' || 'linux-universal-ubuntu' }}-${{ matrix.distro }}-${{ github.run_attempt }}
           path: |
             ${{ env.MANAGED_DIR }}/release-artifact/symul-${{ inputs.version }}-ubuntu-${{ matrix.distro }}-amd64.deb
             ${{ env.MANAGED_DIR }}/release-artifact/ubuntu-${{ matrix.distro }}-producer.json

@@ -1,19 +1,525 @@
-name: Windows inert CEF ABI and loader-link audit
+name: 'CI: Windows'
 
-# Run once when the reviewed diagnostic changes on main, never on PR pushes.
-# An explicit main-branch dispatch is available for later rechecks.
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-windows.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'tests/*.rs'
+      - 'packaging/windows/**'
+      - 'scripts/*windows*'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-history-journal/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-local-query/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-update-policy/**'
   push:
     branches: [main]
     paths:
-      - '.github/workflows/windows-loader-abi-audit.yml'
+      - '.github/workflows/ci-windows.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'tests/*.rs'
+      - 'packaging/windows/**'
+      - 'scripts/*windows*'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-history-journal/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-local-query/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-update-policy/**'
   workflow_dispatch:
+    inputs:
+      include_historical_cef_audits:
+        description: Include pinned main-only CEF/link diagnostics (historical eager import may fail)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
-  inspect:
+  core:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - run: cargo +stable fmt --all -- --check
+      - run: cargo +stable clippy --locked --no-default-features --all-targets -- -D warnings
+      - run: cargo +stable test --locked --no-default-features
+      - name: Test the standalone tab model offline
+        run: |
+          cargo +stable fmt --manifest-path crates/symul-chrome/Cargo.toml -- --check
+          cargo +stable generate-lockfile --offline --manifest-path crates/symul-chrome/Cargo.toml
+          cargo +stable test --offline --locked --manifest-path crates/symul-chrome/Cargo.toml
+
+  layout-content:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+        crate: [symul-layout, symul-content-primitives, symul-offline-bundle]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      RUST_TOOLCHAIN: ${{ matrix.crate == 'symul-offline-bundle' && '1.100.1' || 'stable' }}
+    defaults:
+      run:
+        working-directory: crates/${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component rustfmt --component clippy
+      - run: rustc +${{ env.RUST_TOOLCHAIN }} --version
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} generate-lockfile --offline
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} fmt --all -- --check
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} test --locked --offline
+
+  library-model:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-library-model
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Generate the offline lockfile
+        run: cargo +stable generate-lockfile --offline
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the independent library model
+        run: cargo +stable test --locked --offline
+
+  local-query:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-local-query
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Generate the offline lockfile
+        run: cargo +stable generate-lockfile --offline
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the independent local query
+        run: cargo +stable test --locked --offline
+
+  bookmark-store:
+    name: Bookmark store / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/symul-bookmark-store
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+      - name: Fetch locked registry dependencies and verify offline
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-bookmark-cargo
+        run: |
+          git rev-parse HEAD
+          rustc +1.88.0 --version
+          cargo +1.88.0 --version
+          cargo +1.88.0 fetch --locked
+          cargo +1.88.0 fmt --all -- --check
+          cargo +1.88.0 clippy --locked --offline --all-targets -- -D warnings
+          cargo +1.88.0 test --locked --offline
+
+  history-journal:
+    name: History journal / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-history-journal
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+      - name: Verify exact offline lock
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: |
+          git rev-parse HEAD
+          rustc +1.88.0 --version
+          cargo +1.88.0 --version
+          git ls-files --error-unmatch -- Cargo.lock
+          rm -- Cargo.lock
+          cargo +1.88.0 generate-lockfile --offline
+          git cat-file blob HEAD:crates/symul-history-journal/Cargo.lock | cmp - Cargo.lock
+      - name: Check formatting
+        run: cargo +1.88.0 fmt --all -- --check
+      - name: Run strict offline Clippy
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: cargo +1.88.0 clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the standalone history codec
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: cargo +1.88.0 test --locked --offline
+
+  offline-update-policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-update-policy
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint the disconnected policy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Run synthetic policy tests
+        run: cargo +stable test --locked --offline
+
+  synthetic-pe-audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the PE audit against inert synthetic fixtures
+        run: python -I scripts/test-windows-pe-import-audit.py
+
+  historical-release-pe:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
+    name: Inspect exact Windows x64 Release DLL without loading it
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Run only from main on hosted x64 Windows.'
+          }
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          rustc "+$env:RUST_VERSION" --version --verbose
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build only the locked x64 Release client DLL
+        working-directory: win-client/crates/symul-windows-preview
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR) {
+            throw 'Verified SDK or short runner-local build path is missing.'
+          }
+          cargo "+$env:RUST_VERSION" build --lib --target $env:TARGET --release --locked --offline
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Reject eager libcef import in the exact Release output
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Expected x64 Release DLL is missing; no debug fallback.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          python pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  historical-delay-link:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
+    name: Inspect inert Windows x64 delayed link without loading it
+    runs-on: windows-2025
+    timeout-minutes: 35
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      CLIENT_SHA: 5625e73221b45033949e124cd96960c63de5147e
+      AUDIT_SHA: 4254261880b2684ca863d28ac2e1b9aca883fa77
+      SDK_SHA256: 1da0b9fe0e915bd41448939f944003d848f8d9e4d15c7d85d7a17cce656b1a9a
+      RUST_VERSION: '1.100.1'
+      TARGET: x86_64-pc-windows-msvc
+      CEF_DOWNLOAD_URL: 'not-an-archive-url'
+    steps:
+      - name: Require trusted workflow origin and x64 hosted Windows
+        run: |
+          if ($env:GITHUB_REF -cne 'refs/heads/main' -or
+              $env:RUNNER_OS -cne 'Windows' -or $env:RUNNER_ARCH -cne 'X64') {
+            throw 'Run only from main on hosted x64 Windows.'
+          }
+
+      - name: Check out the exact reviewed delay diagnostic
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: probe-source
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-delay-link-probe.py
+            /scripts/test-windows-delay-link-probe.py
+
+      # Reuse #19's exact SDK stager, crate and lock rather than copying them.
+      - name: Check out the exact reviewed #19 build input
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 5625e73221b45033949e124cd96960c63de5147e
+          path: win-client
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /crates/symul-windows-preview/
+            /scripts/stage-windows-cef-sdk.py
+
+      - name: Check out the exact reviewed #105 static auditor
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: 4254261880b2684ca863d28ac2e1b9aca883fa77
+          path: pe-audit
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /scripts/windows-pe-import-audit.py
+            /scripts/test-windows-pe-import-audit.py
+
+      - name: Verify immutable input revisions and important source blobs
+        run: |
+          function Require-GitHash($root, $object, $expected) {
+            $actual = git -C $root rev-parse --verify $object
+            if ($LASTEXITCODE -ne 0 -or $actual -cne $expected) {
+              throw "Pinned input mismatch at $root $object."
+            }
+          }
+
+          Require-GitHash 'win-client' 'HEAD' $env:CLIENT_SHA
+          Require-GitHash 'pe-audit' 'HEAD' $env:AUDIT_SHA
+          Require-GitHash 'win-client' 'HEAD:scripts/stage-windows-cef-sdk.py' 'ed023b99276880ca1491ce1bfc4cca7fb60b0432'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.toml' '7bb5a87b2cbe89241f620aa11abe6ff26c141aff'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/Cargo.lock' '3f52e7b8ad76b6f0ef94df7336e552fc7bd24857'
+          Require-GitHash 'win-client' 'HEAD:crates/symul-windows-preview/src/lib.rs' 'e1479e1e569dc22a6a11f2f981a484b611f40d9e'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/windows-pe-import-audit.py' '6f14d1d6014c39c7a8be0acb4cae829b17c2ef12'
+          Require-GitHash 'pe-audit' 'HEAD:scripts/test-windows-pe-import-audit.py' 'b4f9b238d81306b5f6d022c6de604a84d4f8fd51'
+          git -C win-client diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git -C pe-audit diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Require-GitHash 'probe-source' 'HEAD' $env:GITHUB_SHA
+          Require-GitHash 'probe-source' 'HEAD:scripts/windows-delay-link-probe.py' '904bc194dc2cb174472fe47232fa27d559bb5eba'
+          Require-GitHash 'probe-source' 'HEAD:scripts/test-windows-delay-link-probe.py' 'd035c85923dd97248ea3a17bae64a1fd7efe3e15'
+          git -C probe-source diff --exit-code HEAD --
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Write-Host "Pinned client: $env:CLIENT_SHA; pinned static audit: $env:AUDIT_SHA"
+
+      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+
+      - name: Exercise the auditor with inert synthetic PE bytes
+        run: |
+          python pe-audit/scripts/test-windows-pe-import-audit.py
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Stage the exact official CEF SDK once
+        working-directory: win-client
+        run: |
+          $sdk = Join-Path $env:RUNNER_TEMP 'sw-sdk'
+          $stager = 'scripts/stage-windows-cef-sdk.py'
+          python -c "import runpy,sys; row=runpy.run_path(sys.argv[1]); actual=(row['SHA256'], row['ARCHIVE_BYTES']); expected=(sys.argv[2], 180965986); assert actual==expected, 'Unexpected CEF SDK pin'" $stager $env:SDK_SHA256
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python $stager $sdk
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "CEF_PATH=$sdk" >> $env:GITHUB_ENV
+          "CARGO_TARGET_DIR=$(Join-Path $env:RUNNER_TEMP 'swt')" >> $env:GITHUB_ENV
+          Write-Host "Verified CEF SDK archive SHA-256: $env:SDK_SHA256"
+
+      - name: Verify and stage the isolated refusal-entry overlay
+        run: |
+          $helper = Join-Path $env:GITHUB_WORKSPACE 'probe-source/scripts'
+          $client = Join-Path $env:GITHUB_WORKSPACE 'win-client/crates/symul-windows-preview'
+          $audit = Join-Path $env:GITHUB_WORKSPACE 'pe-audit/scripts'
+          $staged = Join-Path $env:RUNNER_TEMP 'sdlink'
+          python (Join-Path $helper 'test-windows-delay-link-probe.py') $client $audit
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python (Join-Path $helper 'windows-delay-link-probe.py') stage $client $staged
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "DELAY_PROBE_MANIFEST=$(Join-Path $staged 'Cargo.toml')" >> $env:GITHUB_ENV
+
+      - name: Resolve exact Rust toolchain and locked build dependencies
+        run: |
+          rustup toolchain install $env:RUST_VERSION --profile minimal --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo "+$env:RUST_VERSION" fetch --manifest-path $env:DELAY_PROBE_MANIFEST --locked --target $env:TARGET
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Link only the inert x64 Release DLL with final-target delay imports
+        run: |
+          if (-not $env:CEF_PATH -or -not $env:CARGO_TARGET_DIR -or -not $env:DELAY_PROBE_MANIFEST) {
+            throw 'Verified SDK, staged crate or short build path is missing.'
+          }
+          cargo "+$env:RUST_VERSION" rustc --manifest-path $env:DELAY_PROBE_MANIFEST --lib --target $env:TARGET --release --locked --offline -- -C link-arg=/DELAYLOAD:libcef.dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Require an exact delayed import and no eager CEF import without loading DLL
+        run: |
+          $dll = Join-Path $env:CARGO_TARGET_DIR "$env:TARGET/release/symul_windows_preview.dll"
+          if (-not (Test-Path -LiteralPath $dll -PathType Leaf)) {
+            throw 'Expected x64 Release DLL is missing; no debug fallback.'
+          }
+          Get-FileHash -LiteralPath $dll -Algorithm SHA256
+          python probe-source/scripts/windows-delay-link-probe.py check pe-audit/scripts/windows-pe-import-audit.py $dll
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  historical-loader-abi:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
     name: Check official CEF ABI and wrapper linkage without loading code
     runs-on: windows-2025
     timeout-minutes: 35

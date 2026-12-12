@@ -20,7 +20,7 @@ privilege or nondefault namespace policy does not prove a Debian desktop.
 Use the distribution's normal runtime/test dependencies, including the
 locked CEF host libraries, Python 3.10+, GNU coreutils, Xvfb, xauth, Openbox,
 xdotool, and English Tesseract data. The package names in
-[Ubuntu foundation CI](../.github/workflows/foundation.yml) are a starting
+[CI: Linux](../.github/workflows/ci-linux.yml) are a starting
 point, not a Debian dependency declaration. Provision the disposable
 machine separately; this plan does not install host software automatically.
 

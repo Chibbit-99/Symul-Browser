@@ -1,0 +1,612 @@
+name: 'CI: Linux'
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      include_inventory:
+        description: Include the pinned main-only Linux dependency inventory
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: symul-ci-linux-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build and check Ubuntu Foundation
+    runs-on: ubuntu-22.04
+    timeout-minutes: 14
+    outputs:
+      artifact_name: ${{ steps.package.outputs.artifact_name }}
+      archive_sha256: ${{ steps.package.outputs.archive_sha256 }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Validate Rust formatting before compilation
+        run: cargo +stable fmt --all -- --check
+      - name: Test the library-only foundation
+        run: cargo +stable test --locked --no-default-features
+      - name: Test the standalone layout crate offline
+        run: |
+          manifest=crates/symul-layout/Cargo.toml
+          cargo +stable fmt --manifest-path "$manifest" -- --check
+          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
+          cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo +stable test --offline --locked --manifest-path "$manifest"
+      - name: Test the standalone offline bundle crate offline
+        run: |
+          manifest=crates/symul-offline-bundle/Cargo.toml
+          cargo +stable fmt --manifest-path "$manifest" -- --check
+          cargo +stable generate-lockfile --offline --manifest-path "$manifest"
+          cargo +stable clippy --offline --locked --manifest-path "$manifest" --all-targets -- -D warnings
+          cargo +stable test --offline --locked --manifest-path "$manifest"
+          cargo +stable build --offline --locked --manifest-path "$manifest" --example stage_moved_bundle
+      - name: Check cross-origin fixture server
+        run: python3 -m unittest discover -s tests -p test_image_rule_fixture.py -v
+      - name: Check preview launcher validation on synthetic files
+        run: scripts/test-run-linux-preview.sh
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Fetch and verify the pinned Linux CEF archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/foundation-cef.tar.bz2"
+          curl -fLSs --connect-timeout 15 --max-time 120 --retry 2 --proto '=https' --proto-redir '=https' -o "$archive" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$archive" "$CEF_PATH"
+      - name: Build the native executable
+        run: cargo +stable build --locked --bin symul --features desktop
+      - name: Validate lint
+        run: cargo +stable clippy --locked --all-targets --all-features -- -D warnings
+      - name: Run native unit checks and assemble the exact browser and fixture binaries
+        id: package
+        run: |
+          set -euo pipefail
+          payload="$RUNNER_TEMP/foundation-native-build"
+          bash scripts/build-foundation-native-artifact.sh "$payload"
+          archive="$RUNNER_TEMP/foundation-native.tar.gz"
+          tar -czf "$archive" -C "$payload" .
+          sha=$(sha256sum "$archive")
+          printf 'archive_sha256=%s\n' "${sha%% *}" >> "$GITHUB_OUTPUT"
+          printf 'artifact_name=foundation-native-%s\n' "$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+          printf 'Foundation native artifact: %s bytes\n' "$(stat -c %s "$archive")"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ steps.package.outputs.artifact_name }}
+          path: ${{ runner.temp }}/foundation-native.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
+
+  native:
+    name: Ubuntu CEF native shard ${{ matrix.shard }}
+    needs: build
+    runs-on: ubuntu-22.04
+    timeout-minutes: 14
+    strategy:
+      fail-fast: false
+      max-parallel: 8
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: ${{ runner.temp }}/foundation-download
+      - name: Verify and unpack the exact build artifact
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && "$ARCHIVE_SHA256" =~ ^[a-f0-9]{64}$ ]]
+          archive="$RUNNER_TEMP/foundation-download/foundation-native.tar.gz"
+          printf '%s  %s\n' "$ARCHIVE_SHA256" "$archive" | sha256sum --strict --check
+          payload="$RUNNER_TEMP/foundation-native-build"
+          mkdir -m 700 "$payload"
+          python3 - "$archive" <<'PY_ARCHIVE'
+          import sys
+          import tarfile
+
+          expected = {
+              "commit", "version", "symul", "linux-history-fixture",
+              "linux-split-geometry-fixture", "linux-offline-save-fixture",
+              "linux-private-context-fixture", "linux-context-cancel-fixture",
+              "linux-window-lifetime-fixture", "linux-window-fullscreen-fixture",
+          }
+          seen = set()
+          with tarfile.open(sys.argv[1], "r:gz") as source:
+              for entry in source:
+                  if entry.name == "." and entry.isdir():
+                      continue
+                  name = entry.name.removeprefix("./")
+                  if name not in expected or name in seen or not entry.isfile():
+                      raise SystemExit("Unexpected Foundation build archive member")
+                  seen.add(name)
+          if seen != expected:
+              raise SystemExit("Missing Foundation build archive member")
+          PY_ARCHIVE
+          tar -xzf "$archive" --no-same-owner --no-same-permissions -C "$payload"
+          [[ "$(< "$payload/commit")" == "$GITHUB_SHA" ]]
+      - name: Set the runner-local CEF path
+        run: printf 'CEF_PATH=%s/symul-cef\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
+      - name: Install the isolated Linux test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2 libgbm1 libgtk-3-0 libnss3 libxss1 openbox tesseract-ocr tesseract-ocr-eng xauth xdotool x11-utils xvfb
+      - name: Fetch and verify the pinned Linux CEF archive
+        run: |
+          set -euo pipefail
+          archive="$RUNNER_TEMP/foundation-cef.tar.bz2"
+          curl -fLSs --connect-timeout 15 --max-time 120 --retry 2 --proto '=https' --proto-redir '=https' -o "$archive" \
+            'https://cef-builds.spotifycdn.com/cef_binary_158.0.6%2Bg23f1736%2Bchromium-158.0.8127.89_linux64_minimal.tar.bz2'
+          bash scripts/stage-pinned-linux-cef.sh "$archive" "$CEF_PATH"
+      - name: Run this shard of real browser fixtures under Xvfb
+        env:
+          NATIVE_SHARD: ${{ matrix.shard }}
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          bash scripts/run-foundation-native-shard.sh "$NATIVE_SHARD" \
+            "$RUNNER_TEMP/foundation-native-build" "$RUNNER_TEMP/native-shard-$NATIVE_SHARD.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}-shard-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/native-shard-${{ matrix.shard }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  linux:
+    # This is the existing branch-protection check name. A failed, skipped,
+    # or canceled producer/shard must never be mistaken for a green check.
+    name: Ubuntu Rust and CEF launch
+    needs: [build, native]
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Require the build and every native browser shard to pass
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          NATIVE_RESULT: ${{ needs.native.result }}
+        run: |
+          set -euo pipefail
+          printf 'Foundation build: %s; native matrix: %s\n' "$BUILD_RESULT" "$NATIVE_RESULT"
+          [[ "$BUILD_RESULT" == success && "$NATIVE_RESULT" == success ]]
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: ${{ needs.build.outputs.artifact_name }}-shard-*
+          path: ${{ runner.temp }}/foundation-receipts
+      - name: Confirm all eight shards completed their complete fixture lists
+        env:
+          ARCHIVE_SHA256: ${{ needs.build.outputs.archive_sha256 }}
+        run: |
+          python3 - "$RUNNER_TEMP/foundation-receipts" "$GITHUB_SHA" "$ARCHIVE_SHA256" <<'PY'
+          import re
+          import sys
+          from pathlib import Path
+
+          root, sha, archive_digest = sys.argv[1:]
+          if not re.fullmatch("[a-f0-9]{40}", sha) or not re.fullmatch("[a-f0-9]{64}", archive_digest):
+              raise SystemExit("Invalid Foundation build identity")
+          expected = dict(enumerate((1, 7, 9, 10, 10, 10, 10, 10), 1))
+          seen = set()
+          for receipt in Path(root).rglob("*.txt"):
+              match = re.fullmatch(r"native-shard-([1-8])\.txt", receipt.name)
+              if not match or receipt.stat().st_size > 128:
+                  raise SystemExit(f"Invalid Foundation shard receipt: {receipt.name}")
+              shard = int(match.group(1))
+              if receipt.read_text() != f"{sha}\n{archive_digest}\n{shard}\n{expected[shard]}\n":
+                  raise SystemExit(f"Foundation shard {shard} completed a different build or fixture list")
+              seen.add(shard)
+          if seen != set(expected):
+              raise SystemExit(f"Missing Foundation shard receipts: {sorted(set(expected) - seen)}")
+          print(f"Verified {sum(expected.values())} completed fixtures across all {len(seen)} shards.")
+          PY
+
+  chrome-model-msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-chrome
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check the independent chrome model
+        run: |
+          cargo +stable generate-lockfile --offline
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --offline --all-targets -- -D warnings
+          cargo +stable test --locked --offline
+
+  transfer-msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-portable
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check the isolated transfer
+        run: |
+          cargo +stable generate-lockfile --offline
+          cargo +stable fmt --all -- --check
+          cargo +stable clippy --locked --offline --all-targets -- -D warnings
+          cargo +stable test --locked --offline
+
+  layout-content:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        crate: [symul-layout, symul-content-primitives, symul-offline-bundle]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    env:
+      RUST_TOOLCHAIN: ${{ matrix.crate == 'symul-offline-bundle' && '1.100.1' || 'stable' }}
+    defaults:
+      run:
+        working-directory: crates/${{ matrix.crate }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install ${{ env.RUST_TOOLCHAIN }} --profile minimal --component rustfmt --component clippy
+      - run: rustc +${{ env.RUST_TOOLCHAIN }} --version
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} generate-lockfile --offline
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} fmt --all -- --check
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} clippy --locked --offline --all-targets -- -D warnings
+      - run: cargo +${{ env.RUST_TOOLCHAIN }} test --locked --offline
+
+  library-model:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-library-model
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Generate the offline lockfile
+        run: cargo +stable generate-lockfile --offline
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the independent library model
+        run: cargo +stable test --locked --offline
+
+  local-query:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-local-query
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Generate the offline lockfile
+        run: cargo +stable generate-lockfile --offline
+      - name: Check Rust formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Run strict Clippy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the independent local query
+        run: cargo +stable test --locked --offline
+
+  bookmark-store:
+    name: Bookmark store / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: crates/symul-bookmark-store
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+      - name: Fetch locked registry dependencies and verify offline
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-bookmark-cargo
+        run: |
+          git rev-parse HEAD
+          rustc +1.88.0 --version
+          cargo +1.88.0 --version
+          cargo +1.88.0 fetch --locked
+          cargo +1.88.0 fmt --all -- --check
+          cargo +1.88.0 clippy --locked --offline --all-targets -- -D warnings
+          cargo +1.88.0 test --locked --offline
+
+  history-journal:
+    name: History journal / ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-history-journal
+        shell: bash
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Install exact Rust 1.88.0
+        run: rustup toolchain install 1.88.0 --profile minimal --component rustfmt --component clippy
+      - name: Verify exact offline lock
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: |
+          git rev-parse HEAD
+          rustc +1.88.0 --version
+          cargo +1.88.0 --version
+          git ls-files --error-unmatch -- Cargo.lock
+          rm -- Cargo.lock
+          cargo +1.88.0 generate-lockfile --offline
+          git cat-file blob HEAD:crates/symul-history-journal/Cargo.lock | cmp - Cargo.lock
+      - name: Check formatting
+        run: cargo +1.88.0 fmt --all -- --check
+      - name: Run strict offline Clippy
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: cargo +1.88.0 clippy --locked --offline --all-targets -- -D warnings
+      - name: Test the standalone history codec
+        env:
+          CARGO_HOME: ${{ runner.temp }}/symul-history-journal-cargo
+        run: cargo +1.88.0 test --locked --offline
+
+  offline-update-policy:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: crates/symul-update-policy
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Check formatting
+        run: cargo +stable fmt --all -- --check
+      - name: Lint the disconnected policy
+        run: cargo +stable clippy --locked --offline --all-targets -- -D warnings
+      - name: Run synthetic policy tests
+        run: cargo +stable test --locked --offline
+
+  synthetic-pe-audit:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Check the PE audit against inert synthetic fixtures
+        run: python -I scripts/test-windows-pe-import-audit.py
+
+  desktop-dependency-inventory:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_inventory
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - name: Count the locked Linux desktop graph without building it
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          target=x86_64-unknown-linux-gnu
+          checkout="$(cd -- "$GITHUB_WORKSPACE" && pwd -P)"
+          scratch="$(mktemp -d "$RUNNER_TEMP/symul-cargo-graph.XXXXXX")"
+          trap 'rm -rf -- "$scratch"' EXIT
+          mkdir -- "$scratch/cargo-home" "$scratch/neutral"
+          rustup_bin="$(command -v rustup)"
+
+          # No repository or runner Cargo source replacement is allowed.
+          reject_cargo_config() {
+            local parent=$1 path
+            for path in .cargo/config .cargo/config.toml; do
+              if [[ -e "$parent/$path" || -L "$parent/$path" ]]; then
+                echo 'Unexpected Cargo configuration; review registry policy first.' >&2
+                return 1
+              fi
+            done
+          }
+          reject_cargo_config "$checkout"
+          parent="$scratch/neutral"
+          while :; do
+            reject_cargo_config "$parent"
+            [[ "$parent" != / ]] || break
+            parent="$(dirname -- "$parent")"
+          done
+
+          # Generated lock sources must be crates.io or absent (local paths).
+          awk '
+            /^[[:space:]]*source[[:space:]]*=/ {
+              if ($0 != "source = \"registry+https://github.com/rust-lang/crates.io-index\"") bad=1;
+              count++
+            }
+            END { exit(bad || !count) }
+          ' "$checkout/Cargo.lock" || { echo 'Unexpected lockfile source.' >&2; exit 1; }
+          cp -- "$checkout/Cargo.lock" "$scratch/Cargo.lock"
+          manifest="$checkout/Cargo.toml"
+          cd -- "$scratch/neutral"
+
+          # Use the stable toolchain already installed on the existing image.
+          # An absent toolchain fails rather than installing another one.
+          locked_tool() {
+            env -i PATH="$PATH" HOME="$HOME" LC_ALL=C \
+              RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}" CARGO_HOME="$scratch/cargo-home" \
+              "$rustup_bin" run stable "$@"
+          }
+          capture() {
+            local label=$1
+            shift
+            if ! "$@" >"$scratch/$label" 2>"$scratch/$label.stderr"; then
+              printf 'Cargo inventory step failed: %s (no diagnostic files uploaded).\n' "$label" >&2
+              return 1
+            fi
+          }
+          capture rustc-version locked_tool rustc -vV
+          grep -Fxq -- "host: $target" "$scratch/rustc-version"
+          capture cargo-version locked_tool cargo -vV
+
+          # Cargo fetch acquires only the locked Rust crate sources. Neither
+          # this step nor metadata/tree builds anything or runs build.rs.
+          capture fetch locked_tool cargo fetch --locked --manifest-path "$manifest" --target "$target"
+          capture metadata.json locked_tool cargo metadata --locked --offline --format-version 1 \
+            --manifest-path "$manifest" --filter-platform "$target" --no-default-features --features desktop
+          for edges in normal normal,build normal,build,dev; do
+            capture "tree-$edges.txt" locked_tool cargo tree --locked --offline --manifest-path "$manifest" \
+              --target "$target" --no-default-features --features desktop --edges "$edges" --charset ascii
+          done
+          cmp -s -- "$scratch/Cargo.lock" "$checkout/Cargo.lock"
+          git -C "$checkout" diff --quiet -- Cargo.lock Cargo.toml \
+            crates/symul-chrome/Cargo.toml crates/symul-layout/Cargo.toml crates/symul-library-model/Cargo.toml
+
+          /usr/bin/python3 -I - "$checkout" "$scratch" <<'PY'
+          import hashlib
+          import json
+          from pathlib import Path
+          import sys
+
+          checkout, scratch = map(Path, sys.argv[1:])
+          registry = 'registry+https://github.com/rust-lang/crates.io-index'
+          allowed = {'normal', 'build', 'dev'}
+
+          def require(test):
+              if not test:
+                  raise SystemExit('Unexpected locked Cargo metadata shape or source.')
+
+          def small(name, limit=16 * 1024 * 1024):
+              with (scratch / name).open('rb') as f:
+                  raw = f.read(limit + 1)
+              require(0 < len(raw) <= limit)
+              return raw
+
+          def sha(raw):
+              return hashlib.sha256(raw).hexdigest()
+
+          def identity(package):
+              source = package['source']
+              require(source is None or source == registry)
+              if source is None:
+                  manifest = Path(package['manifest_path'])
+                  require(manifest.is_absolute() and manifest.is_relative_to(checkout))
+                  source = 'local:' + manifest.relative_to(checkout).as_posix()
+              return package['name'], package['version'], source
+
+          raw = small('metadata.json')
+          graph = json.loads(raw)
+          require(graph['version'] == 1 and bool(graph['resolve']))
+          packages = {p['id']: identity(p) for p in graph['packages']}
+          require(len(packages) == len(graph['packages']) == len(set(packages.values())))
+          nodes = {n['id']: n for n in graph['resolve']['nodes']}
+          root = graph['resolve']['root']
+          require(root in nodes and packages[root][0] == 'symul' and 'desktop' in nodes[root]['features'])
+          require(len(nodes) == len(graph['resolve']['nodes']) and set(nodes) <= packages.keys())
+
+          edges = {}
+          for ident, node in nodes.items():
+              outgoing = []
+              for edge in node['deps']:
+                  require(edge['pkg'] in nodes and bool(edge['dep_kinds']))
+                  for kind in edge['dep_kinds']:
+                      name = kind['kind'] or 'normal'
+                      require(name in allowed)
+                      outgoing.append((name, kind['target'] or '', edge['pkg'], edge['name']))
+              edges[ident] = outgoing
+
+          def closure(kinds):
+              found = set()
+              queue = [root]
+              while queue:
+                  ident = queue.pop()
+                  if ident not in found:
+                      found.add(ident)
+                      queue.extend(dst for kind, _, dst, _ in edges[ident] if kind in kinds)
+              return found
+
+          reachable = closure(allowed)
+          normalized = sorted(
+              (packages[i], sorted(nodes[i]['features']),
+               sorted((k, cond, packages[dst], dep) for k, cond, dst, dep in edges[i]))
+              for i in reachable
+          )
+          exact = json.dumps(normalized, ensure_ascii=True, separators=(',', ':')).encode('ascii')
+          print('Cargo metadata diagnostics only; not linked contents or license approval.')
+          print('lock_sha256=' + sha(small('Cargo.lock')))
+          print('cargo_version_receipt_sha256=' + sha(small('cargo-version', 4096)))
+          print('rustc_version_receipt_sha256=' + sha(small('rustc-version', 4096)))
+          print('target_resolved_metadata_sha256=' + sha(exact))
+          print('metadata_package_records=' + str(len(packages)))
+          for label, kinds in (('normal', {'normal'}), ('normal_build', {'normal', 'build'}),
+                               ('normal_build_dev', allowed)):
+              # These are edge-reachable package identities, not shipped items.
+              print(f'{label}_reachable_packages_including_root={len(closure(kinds))}')
+              tree = small('tree-' + label.replace('_', ',') + '.txt')
+              stable = tree.replace(str(checkout).encode(), b'<checkout>')
+              print(f'{label}_tree_sha256={sha(stable)}')
+              print(f'{label}_tree_lines={len(stable.splitlines())}')
+          PY

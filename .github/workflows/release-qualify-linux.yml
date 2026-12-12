@@ -1,70 +1,63 @@
-name: Publish Release
-run-name: >-
-  ${{ github.event_name == 'pull_request' &&
-      format('PR #{0} | Linux verification only', github.event.pull_request.number) ||
-      format('Manual Linux {0} | v{1}', inputs.mode, inputs.version) }}
+name: Reusable Linux release qualification
 
 on:
-  pull_request:
-    branches: [main]
-    paths:
-      - '.github/workflows/debian-installer-candidate.yml'
-      - 'scripts/publish-debian-release.sh'
-      - '.github/workflows/linux-universal-ubuntu.yml'
-      - 'scripts/linux-universal-candidate.py'
-      - 'scripts/test-linux-universal-candidate.py'
-      - 'scripts/prepare-linux-universal-assets.sh'
-      - 'scripts/publish-linux-universal-release.sh'
-      - 'scripts/build-linux-universal-launcher.sh'
-      - 'scripts/build-reviewable-appimage-runtime.sh'
-      - 'scripts/join-tested-appimage-runtime-kit.py'
-      - 'scripts/test-linux-universal-launcher-vm.sh'
-      - 'scripts/test-native-launcher-appimage.py'
-      - 'scripts/symul-universal-launcher.py'
-      - 'scripts/test-linux-universal-launcher.py'
-      - 'scripts/symul-first-use.py'
-      - 'scripts/test-symul-first-use.py'
-      - 'scripts/test-debian-first-launch.py'
-      - 'scripts/test-debian-candidate-vm.sh'
-  workflow_dispatch:
+  workflow_call:
     inputs:
       version:
-        description: Linux release version (X.Y.Z)
         required: true
         type: string
       mode:
-        description: Test only, publish a release, or publish a prerelease after verification
-        type: choice
-        options:
-          - test
-          - release
-          - prerelease
-        default: test
+        description: test, release, or prerelease
+        required: true
+        type: string
+      read_only_test:
+        description: 'Permit forced test mode for trusted read-only CI: Release'
+        required: false
+        type: boolean
+        default: false
+    outputs:
+      artifact_id:
+        value: ${{ jobs.candidate.outputs.artifact_id }}
+      artifact_digest:
+        value: ${{ jobs.candidate.outputs.artifact_digest }}
+      artifact_name:
+        value: ${{ jobs.candidate.outputs.artifact_name }}
 
-permissions: {}
-
-concurrency:
-  group: symul-linux-universal-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: false
+permissions:
+  contents: read
 
 jobs:
+  require-trusted-context:
+    name: Require owner dispatch or trusted test-only CI and exact inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 3
+    permissions: {}
+    env:
+      TRUSTED_OWNER_MAIN: ${{ github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner }}
+      TRUSTED_CI_AUTO: ${{ github.repository == 'Chibbit-99/Symul-Browser' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.base.repo.id == github.repository_id && github.event.pull_request.head.repo.id == github.repository_id && github.event.pull_request.head.repo.full_name == github.repository)) }}
+      READ_ONLY_TEST: ${{ inputs.read_only_test }}
+      VERSION: ${{ inputs.version }}
+      MODE: ${{ inputs.mode }}
+    steps:
+      - shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
+          [[ "$TRUSTED_OWNER_MAIN" == true || ( "$TRUSTED_CI_AUTO" == true && "$READ_ONLY_TEST" == true && "$MODE" == test ) ]]
+          [[ "$READ_ONLY_TEST" != true || "$MODE" == test ]]
+          [[ "$VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
+          case "$MODE" in test|release|prerelease) ;; *) exit 2 ;; esac
+
   candidate:
-    if: >-
-      github.repository == 'Chibbit-99/Symul-Browser' &&
-      ((github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main' &&
-        github.actor_id == github.repository_owner_id &&
-        github.triggering_actor == github.repository_owner) ||
-       (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    needs: require-trusted-context
     name: Build and verify Debian 13 x86-64
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
     env:
-      REQUESTED_VERSION: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
-      RELEASE_MODE: ${{ github.event_name == 'pull_request' && 'test' || inputs.mode }}
+      REQUESTED_VERSION: ${{ inputs.version }}
+      RELEASE_MODE: ${{ inputs.mode }}
     outputs:
       artifact_id: ${{ steps.upload.outputs.artifact-id }}
       artifact_digest: ${{ steps.upload.outputs.artifact-digest }}
@@ -76,16 +69,23 @@ jobs:
         run: |
           set -euo pipefail
           [[ "$GITHUB_SHA" =~ ^[a-f0-9]{40}$ ]]
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
-            [[ "$GITHUB_REF" == refs/heads/main ]]
-          else
-            [[ "$GITHUB_EVENT_NAME" == pull_request && "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ && "$RELEASE_MODE" == test ]]
-          fi
+          case "$GITHUB_EVENT_NAME" in
+            workflow_dispatch) [[ "$GITHUB_REF" == refs/heads/main ]] ;;
+            push) [[ "$GITHUB_REF" == refs/heads/main && "$RELEASE_MODE" == test ]] ;;
+            pull_request) [[ "$GITHUB_REF" =~ ^refs/pull/[0-9]+/merge$ && "$RELEASE_MODE" == test ]] ;;
+            *) exit 2 ;;
+          esac
           [[ "$REQUESTED_VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ ]]
           case "$RELEASE_MODE" in test|release|prerelease) ;; *) exit 2 ;; esac
           [[ "$GITHUB_RUN_ATTEMPT" =~ ^[1-9][0-9]*$ ]]
-          artifact=debian13-x86-64-production-candidate
-          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then artifact+="-$GITHUB_RUN_ATTEMPT"; fi
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            artifact=debian13-x86-64-production-candidate
+            if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then artifact+="-$GITHUB_RUN_ATTEMPT"; fi
+          else
+            # The real first-use test needs production-shaped scratch metadata.
+            # An automatic run never produces a publishable artifact name.
+            artifact="debian13-ci-test-candidate-$GITHUB_RUN_ATTEMPT"
+          fi
           printf 'artifact_name=%s\n' "$artifact" >> "$GITHUB_OUTPUT"
           printf 'Debian 13 x86-64 build: `%s` at `%s`.\n' "$REQUESTED_VERSION" "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -121,7 +121,7 @@ jobs:
           python3 -BI scripts/debian-candidate-receipt.py check --work "$RUNNER_TEMP/debian-candidate" \
             --require-approved --commit "$GITHUB_SHA" --producer-run "$GITHUB_RUN_ID" \
             --version "$REQUESTED_VERSION"
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         id: upload
         with:
@@ -131,38 +131,24 @@ jobs:
           compression-level: 0
 
   ubuntu:
-    if: >-
-      github.repository == 'Chibbit-99/Symul-Browser' &&
-      ((github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main' &&
-        github.actor_id == github.repository_owner_id &&
-        github.triggering_actor == github.repository_owner) ||
-       (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
-    uses: ./.github/workflows/linux-universal-ubuntu.yml
+    needs: require-trusted-context
+    uses: ./.github/workflows/release-ubuntu-managed.yml
     permissions:
       contents: read
     with:
-      version: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
-      release_mode: ${{ github.event_name == 'pull_request' && 'test' || (inputs.mode == 'release' && 'stable' || inputs.mode) }}
+      version: ${{ inputs.version }}
+      release_mode: ${{ inputs.mode == 'release' && 'stable' || inputs.mode }}
 
   launcher:
-    if: >-
-      github.repository == 'Chibbit-99/Symul-Browser' &&
-      ((github.event_name == 'workflow_dispatch' &&
-        github.ref == 'refs/heads/main' &&
-        github.actor_id == github.repository_owner_id &&
-        github.triggering_actor == github.repository_owner) ||
-       (github.event_name == 'pull_request' &&
-        github.event.pull_request.head.repo.full_name == github.repository))
+    needs: require-trusted-context
     name: Build and verify the launcher-only x86-64 AppImage
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
       contents: read
     env:
-      VERSION: ${{ github.event_name == 'pull_request' && '0.1.0' || inputs.version }}
-      RELEASE_MODE: ${{ github.event_name == 'pull_request' && 'test' || inputs.mode }}
+      VERSION: ${{ inputs.version }}
+      RELEASE_MODE: ${{ inputs.mode }}
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
@@ -213,7 +199,7 @@ jobs:
           path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="ascii")
           PY
       - name: Require the launcher runtime source kit before distributing the image
-        if: github.event_name == 'workflow_dispatch'
+        if: github.event_name != 'pull_request'
         run: |
           set -euo pipefail
           output="$RUNNER_TEMP/linux-universal-launcher"
@@ -223,10 +209,10 @@ jobs:
               exit 1
             fi
           done
-      - if: github.event_name == 'workflow_dispatch'
+      - if: github.event_name != 'pull_request'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: linux-universal-launcher-${{ github.run_attempt }}
+          name: ${{ github.event_name == 'push' && 'linux-universal-test-launcher' || 'linux-universal-launcher' }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/linux-universal-launcher/Symul-Launcher-x86_64.AppImage
             ${{ runner.temp }}/linux-universal-launcher/launcher-appimage.json
@@ -234,68 +220,3 @@ jobs:
             ${{ runner.temp }}/linux-universal-launcher/AppImage-Runtime-Notices.txt
           if-no-files-found: error
           compression-level: 0
-
-  verify-test:
-    needs: [candidate, ubuntu, launcher]
-    if: >-
-      inputs.mode == 'test' &&
-      github.event_name == 'workflow_dispatch' &&
-      github.repository == 'Chibbit-99/Symul-Browser' &&
-      github.ref == 'refs/heads/main' &&
-      github.actor_id == github.repository_owner_id &&
-      github.triggering_actor == github.repository_owner
-    name: Verify all Linux candidates without publishing
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      actions: read
-      contents: read
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Assemble the verified manifest and check all candidate artifacts
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-          RELEASE_MODE: ${{ inputs.mode }}
-          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
-          ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
-          ARTIFACT_NAME: ${{ needs.candidate.outputs.artifact_name }}
-        run: bash scripts/prepare-linux-universal-assets.sh
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        with:
-          name: linux-universal-test-manifest-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/linux-universal-release/candidate/assets/linux-universal.json
-          if-no-files-found: error
-
-  publish:
-    needs: [candidate, ubuntu, launcher]
-    if: >-
-      (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
-      github.event_name == 'workflow_dispatch' &&
-      github.repository == 'Chibbit-99/Symul-Browser' &&
-      github.ref == 'refs/heads/main' &&
-      github.actor_id == github.repository_owner_id &&
-      github.triggering_actor == github.repository_owner
-    name: Publish only the verified owner-selected Linux release
-    runs-on: ubuntu-24.04
-    timeout-minutes: 25
-    permissions:
-      actions: read
-      contents: write
-    steps:
-      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
-        with:
-          ref: ${{ github.sha }}
-          persist-credentials: false
-      - name: Verify the exact candidates and publish only their verified draft
-        env:
-          GH_TOKEN: ${{ github.token }}
-          VERSION: ${{ inputs.version }}
-          RELEASE_MODE: ${{ inputs.mode }}
-          ARTIFACT_ID: ${{ needs.candidate.outputs.artifact_id }}
-          ARTIFACT_DIGEST: ${{ needs.candidate.outputs.artifact_digest }}
-          ARTIFACT_NAME: ${{ needs.candidate.outputs.artifact_name }}
-        run: bash scripts/publish-linux-universal-release.sh

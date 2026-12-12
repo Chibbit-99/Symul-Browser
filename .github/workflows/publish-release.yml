@@ -1,0 +1,62 @@
+name: Publish release
+run-name: 'Publish Linux ${{ inputs.mode }} | v${{ inputs.version }}'
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Exact Linux release version (X.Y.Z)
+        required: true
+        type: string
+      mode:
+        description: Publish a Linux release or a prerelease after all release guards pass
+        type: choice
+        options: [prerelease, release]
+        default: prerelease
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: symul-linux-universal-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  qualify:
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-qualify-linux.yml
+    with:
+      version: ${{ inputs.version }}
+      mode: ${{ inputs.mode }}
+
+  publish:
+    needs: qualify
+    if: >-
+      (inputs.mode == 'release' || inputs.mode == 'prerelease') &&
+      github.event_name == 'workflow_dispatch' &&
+      github.repository == 'Chibbit-99/Symul-Browser' &&
+      github.ref == 'refs/heads/main' &&
+      github.actor_id == github.repository_owner_id &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    name: Publish only the verified owner-selected Linux release
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify the exact candidates and publish only their verified draft
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          RELEASE_MODE: ${{ inputs.mode }}
+          ARTIFACT_ID: ${{ needs.qualify.outputs.artifact_id }}
+          ARTIFACT_DIGEST: ${{ needs.qualify.outputs.artifact_digest }}
+          ARTIFACT_NAME: ${{ needs.qualify.outputs.artifact_name }}
+        run: bash scripts/publish-linux-universal-release.sh

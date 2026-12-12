@@ -4,7 +4,7 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Linux universal releases
 
-When a `vX.Y.Z-linux-universal` release is available, use its one-line command to install the launcher-only AppImage and its Applications shortcut. The launcher selects a verified browser package for Debian 13, Ubuntu 24.04, or Ubuntu 26.04 on x86-64. See the [Linux release and installation guide](docs/github-linux-universal-release.md) for prerequisites, prerelease testing and the owner-only **Publish Release** workflow.
+When a `vX.Y.Z-linux-universal` release is available, use its one-line command to install the launcher-only AppImage and its Applications shortcut. The launcher selects a verified browser package for Debian 13, Ubuntu 24.04, or Ubuntu 26.04 on x86-64. See the [Linux release and installation guide](docs/github-linux-universal-release.md) for prerequisites, prerelease testing and the owner-only **Publish release** workflow.
 
 The Debian-only quickstart below applies to older `vX.Y.Z-debian13-x64` releases and does not install Ubuntu builds.
 
@@ -20,11 +20,11 @@ Open **Symul Browser** from Applications. A terminal shows the download choices 
 
 First opening requires a matching published [Debian release](https://github.com/Chibbit-99/Symul-Browser/releases), Internet access, and the [Linux runtime libraries](docs/linux-target-acceptance.md). If nothing has been released yet, you can still install the launcher. To test an unpublished browser, use the [unpublished test artifact path](#install-an-unpublished-test-artifact). For removal and profile retention, see [Per-user installer candidates](docs/per-user-installer.md). This command is not for Ubuntu or Windows. If you already uninstalled a native Symul build and kept its profile, use the [same-build recovery path](docs/per-user-installer.md#install-a-reviewed-linux-candidate) instead of trying to replace it with this first-use launcher.
 
-**Maintainers:** [Build a test artifact or publish a Debian release in one GitHub workflow](docs/github-debian-release-quickstart.md).
+**Maintainers:** [Verify a Linux candidate with CI: Release or publish from the owner-only workflow](docs/github-linux-universal-release.md#maintainers-verify-then-publish).
 
 ### Install an unpublished test artifact
 
-This is the maintainer test path, separate from first-use downloads from public Releases. Download the ZIP from a successful **test** run in Actions, extract it into a fresh folder on Debian 13 x86-64, and open a Bash terminal there. Use a disposable account or graphical VM. From the folder containing `build.json`, `SHA256SUMS`, and `install.sh`, paste:
+This is the maintainer test path, separate from first-use downloads from public Releases. Download `debian13-x86-64-production-candidate` (with an attempt suffix on reruns) from a successful full **CI: Release** run, extract it into a fresh folder on Debian 13 x86-64, and open a Bash terminal there. Use a disposable account or graphical VM. From the folder containing `build.json`, `SHA256SUMS`, and `install.sh`, paste:
 
 ```bash
 (
