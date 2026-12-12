@@ -3,22 +3,46 @@
 set -euo pipefail
 umask 077
 
-[[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
-   "${GITHUB_REPOSITORY:-}" == Chibbit-99/Symul-Browser &&
-   "${GITHUB_REF:-}" == refs/heads/main &&
-   "${GITHUB_ACTOR_ID:-}" =~ ^[1-9][0-9]*$ &&
-   "$GITHUB_ACTOR_ID" == "${GITHUB_REPOSITORY_OWNER_ID:-}" &&
-   -n "${GITHUB_REPOSITORY_OWNER:-}" &&
-   "${GITHUB_TRIGGERING_ACTOR:-}" == "$GITHUB_REPOSITORY_OWNER" ]]
+# The publisher invokes this script with no arguments. Keep its original
+# owner-dispatch guard distinct from the forced-Test, read-only main-push path.
+case "$#:${1:-}" in
+  0:)
+    [[ "${GITHUB_EVENT_NAME:-}" == workflow_dispatch &&
+       "${GITHUB_REPOSITORY:-}" == Chibbit-99/Symul-Browser &&
+       "${GITHUB_REF:-}" == refs/heads/main &&
+       "${GITHUB_ACTOR_ID:-}" =~ ^[1-9][0-9]*$ &&
+       "$GITHUB_ACTOR_ID" == "${GITHUB_REPOSITORY_OWNER_ID:-}" &&
+       -n "${GITHUB_REPOSITORY_OWNER:-}" &&
+       "${GITHUB_TRIGGERING_ACTOR:-}" == "$GITHUB_REPOSITORY_OWNER" ]]
+    ;;
+  1:--read-only-main-push)
+    [[ "${GITHUB_EVENT_NAME:-}" == push &&
+       "${GITHUB_REPOSITORY:-}" == Chibbit-99/Symul-Browser &&
+       "${GITHUB_REF:-}" == refs/heads/main &&
+       "${RELEASE_MODE:-}" == test &&
+       -n "${GITHUB_EVENT_PATH:-}" ]]
+    jq -e --arg ref "$GITHUB_REF" --arg commit "$GITHUB_SHA" \
+      --arg repo "$GITHUB_REPOSITORY" '
+        .ref == $ref and .after == $commit and .deleted == false and .repository.full_name == $repo
+      ' "$GITHUB_EVENT_PATH" >/dev/null
+    ;;
+  *) exit 2 ;;
+esac
 [[ "${GITHUB_SHA:-}" =~ ^[a-f0-9]{40}$ &&
    "${GITHUB_RUN_ID:-}" =~ ^[1-9][0-9]{0,19}$ &&
    "${GITHUB_REPOSITORY_ID:-}" =~ ^[1-9][0-9]*$ &&
    "${GITHUB_RUN_ATTEMPT:-}" =~ ^[1-9][0-9]*$ &&
    "$VERSION" =~ ^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$ &&
    "$ARTIFACT_ID" =~ ^[1-9][0-9]*$ &&
-   "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ &&
-   "$ARTIFACT_NAME" =~ ^debian13-x86-64-production-candidate(-[1-9][0-9]*)?$ ]]
+   "$ARTIFACT_DIGEST" =~ ^[a-f0-9]{64}$ ]]
 case "${RELEASE_MODE:-}" in test|release|prerelease) ;; *) exit 2 ;; esac
+if [[ "${1:-}" == --read-only-main-push ]]; then
+  [[ "$ARTIFACT_NAME" == "debian13-ci-test-candidate-$GITHUB_RUN_ATTEMPT" ]]
+  linux_artifact_prefix=linux-universal-test
+else
+  [[ "$ARTIFACT_NAME" =~ ^debian13-x86-64-production-candidate(-[1-9][0-9]*)?$ ]]
+  linux_artifact_prefix=linux-universal
+fi
 [[ "$(git rev-parse HEAD)" == "$GITHUB_SHA" && -n "$GH_TOKEN" ]]
 
 repo="repos/$GITHUB_REPOSITORY"
@@ -54,7 +78,7 @@ grep -Fxq 'first-use-reopen: actual stock GIO entry, retained cookie and selecti
 gh api --paginate "$repo/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" |
   jq -es '[.[] | .artifacts[]]' > "$work/artifacts.json"
 for key in ubuntu-24.04 ubuntu-26.04 launcher; do
-  name="linux-universal-$key-$GITHUB_RUN_ATTEMPT"
+  name="$linux_artifact_prefix-$key-$GITHUB_RUN_ATTEMPT"
   id=$(jq -er --arg name "$name" '
     map(select(.name == $name and .expired == false)) |
     select(length == 1) | .[0].id | tostring | select(test("^[1-9][0-9]*$"))
