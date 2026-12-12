@@ -4,7 +4,7 @@ The current native target is the Ubuntu 22.04 Actions runner. The [foundation sm
 
 ## Reproduce the developer smoke
 
-Use the dependency setup in [foundation.yml](../.github/workflows/foundation.yml) on Ubuntu, including a stable Rust toolchain, system CEF runtime libraries, Xvfb, Openbox and xdotool. Use a fresh CEF_PATH in a directory you control. Build with `cargo +stable build --locked --bin symul --features desktop`. The workflow shows how to locate the exact runtime, verify the resources and invoke [the smoke script](../scripts/linux-smoke.sh). No live browsing data is required.
+Use the dependency setup in [CI: Linux](../.github/workflows/ci-linux.yml) on Ubuntu, including a stable Rust toolchain, system CEF runtime libraries, Xvfb, Openbox and xdotool. Use a fresh CEF_PATH in a directory you control. Build with `cargo +stable build --locked --bin symul --features desktop`. The workflow shows how to locate the exact runtime, verify the resources and invoke [the smoke script](../scripts/linux-smoke.sh). No live browsing data is required.
 
 ## Launch with the verified runtime ordering
 

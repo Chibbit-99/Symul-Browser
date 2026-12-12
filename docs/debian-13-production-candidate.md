@@ -1,22 +1,20 @@
 # Debian 13 x86-64 production candidate
 
-The Debian producer has its own workflow and artifact name
-`debian13-x86-64-production-candidate`. The workflow for multi-platform
-publication keeps its existing input and platform requirements. The Debian
-bootstrap checks Debian 13 on x86-64 before installing. Ubuntu, Windows
-and AppImage are outside this artifact. [Debian workflow][workflow]
+The Debian producer runs inside [CI: Release][ci-release] or [Publish release][publish]
+and retains the artifact name `debian13-x86-64-production-candidate`.
+The Debian bootstrap checks Debian 13 on x86-64 before installing. Ubuntu,
+Windows and the launcher-only AppImage are not part of this Debian artifact.
 
 ## Build and acceptance
 
-The repository owner starts the only Debian workflow manually from `main`.
-Enter the stable-form version `X.Y.Z` (at most nine digits per number, no leading zeros) and select `test` (the default),
-`release`, or `prerelease`. The workflow verifies the checked-out commit
-against the dispatch SHA and records it on the run. No SHA, run ID or tag
-is a workflow input. The build job has read-only repository permission
-and uploads an Actions artifact after the checks pass. Test mode never runs
-the release job. [Maintainer quickstart][quickstart]
+For a read-only candidate, the repository owner runs **CI: Release** on `main`,
+enters `X.Y.Z` (at most nine digits per number, no leading zeros), and leaves
+`staging_only` off. Only the owner uses **Publish release** on `main` for
+the separate `release` or `prerelease` modes. Both paths bind the build to the
+dispatch SHA; neither requires a SHA, run ID or tag as an input. The
+Debian producer has read-only repository permission. [Universal guide][quickstart]
 
-The **Publish Release** workflow checks out the exact commit, builds with Rust
+The shared workflow checks out the exact commit, builds with Rust
 `1.100.1 (20ddd0171 2026-11-25)`, and requires the checked-in SHA-256 of
 the CEF archive and independently pinned CEF license and credits.
 The historical browser baseline is
@@ -76,36 +74,28 @@ python3 -BI scripts/debian-candidate-receipt.py check --work "$WORK_DIRECTORY" \
   --version "$VERSION"
 ```
 
-## Owner-only release
+## Historical Debian-only publication
 
-The owner authorizes publication by choosing `release` or `prerelease`
-in the same workflow and clicking **Run workflow**. The write job
-depends on the successful build/VM job and applies both original-actor
-and triggering-actor owner checks. It downloads the artifact by the ID
-emitted in that run, checks its API-recorded SHA-256 and exact commit,
-and verifies all candidate files and the installed VM receipt again.
+The [historical Debian-only workflow][historical] is no longer active. It
+verified the exact Debian candidate and installed guest receipt before
+staging `v<version>-debian13-x64`. It checked the uploaded names, sizes,
+digests, commit and prerelease status before publishing the same draft.
+It never pushed a tag separately or marked a Debian release as Latest.
 
-The workflow checks for a conflicting Debian tag or release. It stages a
-draft named `v<version>-debian13-x64` at the exact tested commit, uploads
-to that draft’s release ID, and verifies the complete remote list of
-uploaded names, sizes and SHA-256 digests, the target commit, and the
-selected prerelease status. Only then does it publish the same draft ID
-and verify the remote tag and published release. The workflow never
-pushes a tag separately and does not mark the Debian release as Latest.
-GitHub's separate reads and write are not a transaction against another
-administrator; do not edit or publish the draft, alter its assets, or
-create the tag during the run. If a job fails after creating a draft or
-the publish response is uncertain, inspect the exact release before
-retrying. Do not publish an unverified draft.
+For future Linux releases, use [Publish release][publish] and the
+[universal guide][quickstart]. Do not retarget or publish an unverified
+historical draft.
 
 To check downloaded release assets with `sha256sum --strict --check SHA256SUMS`,
 place the three notice files in `notices/` as listed in the manifest.
 Use this repository’s GitHub release as the source of the Debian assets
 and their checksums. Automatic update downloads remain disabled.
 
-[workflow]: ../.github/workflows/debian-installer-candidate.yml
+[ci-release]: ../.github/workflows/ci-release.yml
+[publish]: ../.github/workflows/publish-release.yml
+[historical]: https://github.com/Chibbit-99/Symul-Browser/blob/9017aa8472742b70275e3ae57e198462016cbe65/.github/workflows/debian-installer-candidate.yml
 [build]: ../scripts/build-debian-candidate.sh
 [vm]: ../scripts/test-debian-candidate-vm.sh
 [notices]: ../scripts/debian-candidate-notices.py
 [cef-rs]: https://github.com/tauri-apps/cef-rs/tree/32107920c9e9a4ffcd30a8a9bd7243f40d875122
-[quickstart]: github-debian-release-quickstart.md
+[quickstart]: github-linux-universal-release.md#maintainers-verify-then-publish

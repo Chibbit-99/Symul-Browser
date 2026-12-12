@@ -1,6 +1,48 @@
 name: 'CI: Windows'
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-windows.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'tests/*.rs'
+      - 'packaging/windows/**'
+      - 'scripts/*windows*'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-history-journal/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-local-query/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-update-policy/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-windows.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'tests/*.rs'
+      - 'packaging/windows/**'
+      - 'scripts/*windows*'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-history-journal/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-local-query/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-update-policy/**'
   workflow_dispatch:
     inputs:
       include_historical_cef_audits:
@@ -12,7 +54,7 @@ permissions:
   contents: read
 
 jobs:
-  windows-core:
+  core:
     runs-on: windows-latest
     timeout-minutes: 10
     steps:
@@ -212,7 +254,7 @@ jobs:
         run: python -I scripts/test-windows-pe-import-audit.py
 
   historical-release-pe:
-    if: github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
     name: Inspect exact Windows x64 Release DLL without loading it
     runs-on: windows-2025
     timeout-minutes: 35
@@ -333,7 +375,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   historical-delay-link:
-    if: github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
     name: Inspect inert Windows x64 delayed link without loading it
     runs-on: windows-2025
     timeout-minutes: 35
@@ -477,7 +519,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
   historical-loader-abi:
-    if: github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_historical_cef_audits
     name: Check official CEF ABI and wrapper linkage without loading code
     runs-on: windows-2025
     timeout-minutes: 35

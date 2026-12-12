@@ -1,6 +1,58 @@
 name: 'CI: Installer'
 
 on:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-installer.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'src/linux/**'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-launcher/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-portable/**'
+      - 'crates/symul-windows-client/**'
+      - 'packaging/linux/symul-ubuntu-*'
+      - 'packaging/windows/**'
+      - 'scripts/*linux*'
+      - 'scripts/*release*'
+      - 'scripts/*ubuntu-managed*'
+      - 'scripts/*windows*'
+      - 'scripts/symul_managed_ubuntu_witness.py'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ci-installer.yml'
+      - '.cargo/**'
+      - 'rust-toolchain'
+      - 'rust-toolchain.toml'
+      - 'Cargo.*'
+      - 'src/*.rs'
+      - 'src/linux/**'
+      - 'crates/symul-bookmark-store/**'
+      - 'crates/symul-chrome/**'
+      - 'crates/symul-content-primitives/**'
+      - 'crates/symul-launcher/**'
+      - 'crates/symul-layout/**'
+      - 'crates/symul-library-model/**'
+      - 'crates/symul-offline-bundle/**'
+      - 'crates/symul-portable/**'
+      - 'crates/symul-windows-client/**'
+      - 'packaging/linux/symul-ubuntu-*'
+      - 'packaging/windows/**'
+      - 'scripts/*linux*'
+      - 'scripts/*release*'
+      - 'scripts/*ubuntu-managed*'
+      - 'scripts/*windows*'
+      - 'scripts/symul_managed_ubuntu_witness.py'
   workflow_dispatch:
     inputs:
       include_browser_appimage_inspection:
@@ -324,7 +376,7 @@ jobs:
           }
 
   legacy-browser-appimage-inspection:
-    if: inputs.include_browser_appimage_inspection && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    if: github.event_name == 'workflow_dispatch' && inputs.include_browser_appimage_inspection && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-22.04
     timeout-minutes: 35
     env:

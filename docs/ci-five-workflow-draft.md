@@ -1,11 +1,10 @@
-# Draft: five GitHub Actions entry points
+# GitHub Actions workflow migration
 
-This is an isolated review branch, based on `641357e628b08d57f35a2fea5024f28d0fce6897`.
-Its first commit removes all 22 old Actions definitions on this branch only.
-The next commit proposes five manual entry points and two call-only helpers.
-There are no push, PR, tag, schedule, workflow-run, or repository-dispatch
-triggers. The reusable files cannot be started directly. This is not an
-instruction to merge, run a workflow, or publish.
+The migration started on a review branch at
+`641357e628b08d57f35a2fea5024f28d0fce6897`. Its first commit removed all 22 old
+definitions on the branch only. The next added five manual entry points and two
+call-only helpers. This rollout enables automatic validation while keeping
+publication owner-dispatched. The reusable files cannot be started directly.
 
 ## Where the existing checks went
 
@@ -36,52 +35,41 @@ independent production artifact/review contract, not equivalent to Linux
 universal publication. Do not restore it as a silent second publisher or
 replace its signature checks with the unsigned candidate pipeline. Restore
 it only after a separately reviewed Windows release design, approval and
-signed normal-user browser evidence. The old automatic
-`debian-installer-candidate.yml` pull-request lane is intentionally not
-installed; the full owner/manual test path above is separate.
+signed normal-user browser evidence. The old `debian-installer-candidate.yml`
+PR jobs are no longer directly runnable. Read-only release checks and the full
+owner/manual run belong to **CI: Release**; neither can publish.
 
-## Proposed later trigger and branch-protection changes (not implemented)
+## Triggers and branch protection
 
-- **CI: Linux**: once authorized, restore Foundation’s every-PR-to-main and
-  push-to-main coverage without a restrictive filter. Keep the inventory
-  opt-in, or give its imported Cargo/lock/toolchain paths a separate main
-  change condition. Do not cancel manual release work.
-- **CI: Windows**: proposed PR/push on main for `Cargo.*`, `src/**`,
-  `tests/**`, affected `crates/**`, Windows/PE scripts and packaging, and
-  `ci-windows.yml`; preserve the original single-level source/test paths as
-  a subset. Keep the three historical audits opt-in and main-only.
-- **CI: Installer**: proposed PR/push on main for prior installer and
-  launcher paths: `Cargo.*`, `src/linux.rs`, `src/linux/**`,
-  `crates/symul-launcher/**`, `crates/symul-windows-client/**`,
-  `scripts/*linux*`, `scripts/*windows*`, `scripts/*release*`,
-  `scripts/*ubuntu-managed*`, `scripts/symul_managed_ubuntu_witness.py`,
-  `packaging/linux/symul-ubuntu-*`, `packaging/windows/**`, and
-  `ci-installer.yml`. Keep full-browser inspection manual opt-in.
-- **CI: Release**: proposed automatic, read-only staging on release
-  scripts/packaging, smoke harness, distribution docs, and these release
-  workflow/helper changes. A future same-repository PR qualification must
-  have a deliberate PR-only read-only guard and must never activate the
-  owner/manual artifact assembler or writer. This draft adds neither PR
-  path; prefer the manual path on main until explicitly approved.
-- **Publish release**: stay owner-dispatched on main. Never trigger it by
-  push, PR, tag, schedule, completion of another workflow, or a callback.
+- **CI: Linux** runs on every ordinary pull request targeting `main` and every
+  push to `main` as before. The pinned dependency inventory remains manual
+  opt-in on `main`.
+- **CI: Windows** runs on pull requests to and pushes to `main` when its
+  workflow, Cargo/toolchain inputs, core Rust source/tests, model crates,
+  Windows/PE scripts, or Windows packaging change. Its historical CEF audit
+  jobs remain manual opt-ins on `main`.
+- **CI: Installer** runs on pull requests to and pushes to `main` when its
+  workflow, browser/launcher/client source and build inputs, packaging, or
+  installer/release test scripts change. The full-browser AppImage inspection
+  remains manual opt-in on `main`.
+- **CI: Release** is read-only. Automatic event jobs cannot enter the
+  full owner/manual release-candidate assembly path; see the
+  [release runbook](github-linux-universal-release.md#maintainers-verify-then-publish).
+- **Publish release** stays owner-dispatched on `main`. Nothing in the PR or
+  push workflows can invoke publication.
 
-Before integrating, inspect existing required check contexts and GitHub
-App identities with repository-admin access; the current branch protection
-was not visible here. Do not drop a required security check or make a
-workflow with a path filter a blanket required check that remains pending
-on skipped changes. Keep old names until equivalent new statuses are
-observed and map them deliberately: e.g. native
-`Ubuntu Rust and CEF launch` retains its job label, old Windows `core`
-becomes `windows-core`, and the signed installer publisher has no new
-required publishing status. Migrating branch protection and switching
-to automatic triggers are separate operator actions. Update the published
-entry-point names and URLs in `docs/github-debian-release-quickstart.md`,
-`docs/debian-13-production-candidate.md`, `docs/linux-development.md`,
-`docs/linux-target-acceptance.md`, `docs/feature-claims.md`,
-`docs/per-user-installer.md`, and `docs/production-installer-artifact.md`
-when the manual draft is accepted. Do not rewrite historical workflow/run
-citations into claims that the replacement jobs have already run.
+The migration alters the Linux, Windows, and Installer workflow files so each
+of those checks is selected on the migration PR and the resulting main
+push. The full release verification remains distinct from its staging jobs:
+a staging-only result is not a complete owner dry run or permission to publish.
+
+Confirm required check contexts and GitHub App identities with repository-admin
+access; branch protection was not visible during preparation. A path-filtered
+workflow must not be a blanket required check that remains pending when skipped.
+The Linux aggregate `Ubuntu Rust and CEF launch` and the Windows `core` job
+retain their old labels; Installer keeps its original job identifiers. Check
+the new app/workflow context before retiring an existing required status.
+Historical test/run links keep their original targets.
 
 The default token for each read-only entry point is either read-only or
 empty; no workflow inherits secrets. Only the final `publish` job has
@@ -91,21 +79,17 @@ stable/prerelease integrity checks. Action references remain pinned.
 
 ## Evidence and open gates
 
-- This draft does not run Actions. Static validation checked strict YAML and
-  trigger sets, local reusable calls and outputs, job DAGs and permissions,
-  referenced checkout paths, transferred step bodies, and Bash/Python
-  syntax. PowerShell was inspected as YAML but not compiled. These checks
-  are not native Linux/Windows results, a qualified installer or a release.
-  GitHub also requires a manually dispatched workflow to exist on the
-  default branch before dispatch is available; do not merge just to run it.
+- Static validation is not a native Linux/Windows result, a qualified installer
+  or a release. Confirm exact migration PR jobs and the resulting main jobs,
+  not older branch runs. A manual Workflow button becomes available only once
+  its definition exists on the default branch.
 - Windows guarded compile/link, inert diagnostics, and standard-account
   launcher fixture success do not establish a real Windows browser first
   boot, confinement, signing or release. Linux Server VM proof does not
   guarantee the stock graphical package-handler/authorization route or a
   post-install graphical reboot. No stable proof gate was relaxed.
-- Before taking this branch toward main, bring in [#351's Debian FUSE guest
-  timeout correction](https://github.com/Chibbit-99/Symul-Browser/pull/351)
-  if it has landed. The known v0.0.2 owner run stopped in a normal Debian
+- Integrate only over the landed [#351 Debian FUSE guest timeout correction](https://github.com/Chibbit-99/Symul-Browser/pull/351).
+  Keep that script change intact. The known v0.0.2 owner run stopped in a normal Debian
   initramfs package trigger before AppImage launch. Never accept an
   extract-and-run surrogate, skip a target, or reuse another attempt's
   artifact to get around it. Run an expressly authorized clean verification

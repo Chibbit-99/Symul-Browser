@@ -1,6 +1,6 @@
 # Linux universal release quickstart
 
-One manual **Publish Release** run on `main` builds the Linux x86-64 release for Debian 13, Ubuntu 24.04, and Ubuntu 26.04. The release tag is `vX.Y.Z-linux-universal`. It is one release and launcher, not one identical browser package for every distro.
+One manual **Publish release** run on `main` builds the Linux x86-64 release for Debian 13, Ubuntu 24.04, and Ubuntu 26.04. The release tag is `vX.Y.Z-linux-universal`. It is one release and launcher, not one identical browser package for every distro.
 
 ## Install the launcher
 
@@ -13,11 +13,13 @@ Open **Symul Launcher** from Applications. Choose **Stable** or deliberately opt
 - The Ubuntu builds are for fresh installation. In-place upgrades are not yet supported. Use a disposable VM/profile for evaluation of a prerelease. Standard-user launch and profile-preserving removal are tested in Ubuntu Server VMs; graphical administrator approval and reboot while installed are separate checks.
 - Existing `-debian13-x64` releases and the legacy Debian launcher still work as before. They are not Ubuntu packages or universal launchers.
 
-## Maintainers: test or publish
+## Maintainers: verify, then publish
 
-1. In **Actions → Publish Release**, select `main`, then enter a numeric version such as `0.1.0`.
-2. Select **test** to build and verify assets without a tag or release, or **prerelease** to automatically publish a public preview after verification. Publication also requires the launcher runtime’s checked redistribution source and notices. **release** is stable; it fails until the Ubuntu Desktop and installed-reboot checks are qualified. Do not infer a Desktop pass from the server VM results.
-3. Only the repository owner can trigger a publishing run. The run binds each candidate to one commit, verifies package and AppImage bytes, and publishes only a fully uploaded and verified draft. No second approval or manual SHA input is needed.
-4. In **test** mode, use the launcher and platform-specific test artifacts on that run page. If the AppImage runtime source and notices are not yet qualified, CI can exercise the image but cannot attach a downloadable copy. Test artifacts do not enter the launcher's public stable or prerelease list. To repeat a failed build, rerun all jobs so the artifacts come from the same attempt.
+1. Confirm **CI: Linux**, **CI: Windows**, **CI: Installer**, and **CI: Release** for the intended commit on `main`. A Windows check pass is not a Windows browser or installer release.
+2. For a complete dry run, the repository owner opens [**CI: Release**](https://github.com/Chibbit-99/Symul-Browser/actions/workflows/ci-release.yml) on `main`, enters the exact numeric version `X.Y.Z`, and leaves **staging_only** off. It builds and checks the Debian and Ubuntu packages and launcher without creating a tag, draft, or release. A staging-only result checks the staging scripts, not a complete release candidate.
+3. The owner then opens [**Publish release**](https://github.com/Chibbit-99/Symul-Browser/actions/workflows/publish-release.yml) on `main`, enters that version and selects **prerelease** or **release**. **Prerelease** is a public preview; **release** is stable and requires the Ubuntu Desktop and installed-reboot checks. Server-VM results do not qualify stable. Publication also requires the launcher runtime’s checked redistribution source and notices.
+4. Clicking **Run workflow** in the publisher authorizes publication only if its checks pass. It re-verifies candidates from that dispatch, binds their bytes to the exact commit, and publishes only a fully uploaded, verified draft. No second click or manual SHA input is needed. If publication may have started before a failure, inspect the exact tag and draft before starting another run.
+5. For a full read-only run, test artifacts are on that run’s page and do not enter the launcher's public release list. If the launcher runtime source and notices are not qualified, it must not be distributed. To retry the same source, rerun **all jobs** so artifacts share the attempt; use a fresh dispatch for a corrected commit.
+
 
 There is no Windows or ARM installer in this release, and no automatic updates. The workflow does not publish an Ubuntu package from an earlier inspection run.

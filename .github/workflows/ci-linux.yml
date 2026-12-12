@@ -1,6 +1,10 @@
 name: 'CI: Linux'
 
 on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       include_inventory:
@@ -440,7 +444,7 @@ jobs:
         run: python -I scripts/test-windows-pe-import-audit.py
 
   desktop-dependency-inventory:
-    if: github.ref == 'refs/heads/main' && inputs.include_inventory
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.include_inventory
     runs-on: ubuntu-22.04
     timeout-minutes: 10
     steps:

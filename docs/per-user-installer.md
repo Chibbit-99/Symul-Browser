@@ -59,15 +59,12 @@ signed runtime and app-local files. Final setup signing, the precise
 standard-account acceptance sequence, and a qualified production candidate
 remain release gates. See [Windows first-boot acceptance](windows-first-boot-acceptance.md).
 
-[Installer candidate CI](../.github/workflows/installer-candidate.yml) publishes
+[CI: Installer](../.github/workflows/ci-installer.yml) uploads
 only test artifacts and performs a checksum-and-notice staging dry run.
-[Manual publication](../.github/workflows/installer-publish.yml) requires a
-protected `symul-release` environment with independent reviewers, the
-owner-approved key and fingerprint in repository settings, a successful
-exact-commit production artifact run, signed approval and installed-platform
-receipts, exact reviewed notices, signature checks and an existing tag at the
-approved commit. Its verification gates recheck the selected artifact before
-staging under GitHub Releases. Automatic updates remain disabled. Future
+The [historical signed installer publisher](https://github.com/Chibbit-99/Symul-Browser/blob/641357e628b08d57f35a2fea5024f28d0fce6897/.github/workflows/installer-publish.yml)
+is parked. Its independent production artifact, approval, notices, signatures
+and Windows first-boot gates are not replaced by the Linux universal release.
+See the [production installer artifact runbook](production-installer-artifact.md). Automatic updates remain disabled. Future
 updates must authenticate expiring metadata for the installed channel,
 platform, architecture, version and artifact before any download or trial.
 
