@@ -160,8 +160,25 @@ CONFIG
     if ! timeout 12 "${user[@]}" 'test -x /usr/bin/fusermount3'; then
       phase="provision only the standard FUSE3 application prerequisite from distro APT"
       # The provisioning account never handles or launches the app; the test account has no sudo.
-      timeout 180 "${admin[@]}" 'sudo -n apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 update &&
-        sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove -o DPkg::Lock::Timeout=30 install fuse3' >"$vm/apt.log" 2>&1
+      # On Debian 13 the package's normal dpkg triggers rebuild the initramfs.
+      # Leave those triggers enabled and give the disposable guest finite headroom.
+      apt_budget=180
+      if [[ "$target" == debian-13 ]]; then apt_budget=480; fi
+      apt_started=$SECONDS apt_status=0
+      printf 'Launcher FUSE3 provisioning on %s (budget %ss).\n' "$target" "$apt_budget"
+      timeout "$apt_budget" "${admin[@]}" bash -s >"$vm/apt.log" 2>&1 <<'FUSE3' || apt_status=$?
+set -eu
+SECONDS=0
+printf 'FUSE3 APT update (elapsed %ss).\n' "$SECONDS"
+sudo -n apt-get -o Acquire::Retries=1 -o Acquire::http::Timeout=15 update </dev/null
+printf 'FUSE3 APT install and dpkg triggers (elapsed %ss).\n' "$SECONDS"
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove -o DPkg::Lock::Timeout=30 install fuse3 </dev/null
+printf 'FUSE3 APT ready (elapsed %ss).\n' "$SECONDS"
+FUSE3
+      grep -E '^FUSE3 APT (update|install and dpkg triggers|ready) \(elapsed [0-9]+s\)\.$' "$vm/apt.log" || :
+      printf 'Launcher FUSE3 provisioning on %s exited %s after %ss (budget %ss).\n' \
+        "$target" "$apt_status" "$((SECONDS - apt_started))" "$apt_budget"
+      if (( apt_status != 0 )); then exit "$apt_status"; fi
       prereq=apt-fuse3
     fi
   fi
