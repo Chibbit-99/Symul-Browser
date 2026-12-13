@@ -40,6 +40,56 @@ def manifest():
 
 
 class LauncherTests(TestCase):
+    def test_group_writable_launcher_parent_is_named_and_not_modified(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch).resolve()
+            local = home / ".local"
+            local.mkdir()
+            local.chmod(0o775)
+            with self.assertRaisesRegex(ValueError, r"\.local is group- or world-writable \(mode 0775\)"):
+                F.PrivatePaths(home).directories()
+            self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+            self.assertFalse((local / "share").exists())
+            local.chmod(0o755)
+            data, folder = F.PrivatePaths(home).directories()
+            self.assertEqual(data, local / "share")
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
+    def test_prepare_private_folders_only_after_all_remain_eligible(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            local = Path(scratch).resolve() / ".local"
+            data = local / "share"
+            apps = data / "applications"
+            apps.mkdir(parents=True)
+            untouched = data / "unrelated"
+            untouched.mkdir()
+            for path in (local, data, apps, untouched):
+                path.chmod(0o775)
+            with patch.object(F, "ordinary_private_group", return_value=None):
+                with self.assertRaisesRegex(ValueError, "not an ordinary private-group folder"):
+                    F.prepare_launcher_folders(local.parent)
+            with patch.object(F, "ordinary_private_group", return_value=os.getgid()):
+                apps.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, "applications has mode 0777"):
+                    F.prepare_launcher_folders(local.parent)
+                self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+                apps.rmdir()
+                apps.symlink_to(untouched, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, "not a symlink"):
+                    F.prepare_launcher_folders(local.parent)
+                apps.unlink()
+                apps.mkdir()
+                apps.chmod(0o775)
+                with patch.object(F.os, "getxattr", return_value=b"custom rules"):
+                    with self.assertRaisesRegex(ValueError, "custom access rules"):
+                        F.prepare_launcher_folders(local.parent)
+                self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+                with redirect_stdout(StringIO()):
+                    F.prepare_launcher_folders(local.parent)
+                    F.prepare_launcher_folders(local.parent)
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o755 for path in (local, data, apps)))
+            self.assertEqual(untouched.stat().st_mode & 0o777, 0o775)
+
     def test_manifest_rejects_tampered_mapping_and_identity(self):
         data = manifest()
         self.assertEqual(F.validate_manifest(json.dumps(data).encode(), TAG, VERSION, False), data)
@@ -86,7 +136,7 @@ class LauncherTests(TestCase):
 
 
     def run_ubuntu_first_open(self, distro, prerelease, metadata_version, deb_version,
-                              expected_error=None, fetch_package=True):
+                              expected_error=None, fetch_package=True, cached=None):
         # Exercise the no-argument launcher path. Fake only published GitHub
         # transport, absence of a system install, and the graphical handoff.
         # Download hashing, real dpkg-deb checks and ordinary private staging
@@ -165,6 +215,13 @@ class LauncherTests(TestCase):
 
             retained = (home / ".local/share/symul-universal" /
                         (package_info["sha256"][:16] + "-" + package))
+            if cached is not None:
+                retained.parent.mkdir(parents=True, mode=0o700)
+                if cached == "symlink":
+                    retained.symlink_to(deb)
+                else:
+                    retained.write_bytes(package_bytes if cached == "valid" else package_bytes[:-1] + bytes([package_bytes[-1] ^ 1]))
+                    retained.chmod(0o600)
             real_run = subprocess.run
             dpkg_fields, graphical = [], []
 
@@ -214,9 +271,13 @@ class LauncherTests(TestCase):
                 *([asset_url + package] if fetch_package else []),
             ])
             self.assertCountEqual(dpkg_fields, ["Package", "Version", "Architecture"]
-                                  if fetch_package else [])
+                                  if fetch_package or cached == "valid" else [])
             self.assertEqual(len(graphical), int(expected_error is None))
-            self.assertEqual(retained.exists(), expected_error is None)
+            self.assertEqual(retained.exists(), expected_error is None or cached is not None)
+            if cached == "symlink":
+                self.assertTrue(retained.is_symlink())
+            elif cached == "tampered":
+                self.assertNotEqual(retained.read_bytes(), package_bytes)
 
     def test_first_open_verifies_real_deb_on_both_ubuntu_targets_and_channels(self):
         for distro in ("24.04", "26.04"):
@@ -233,6 +294,14 @@ class LauncherTests(TestCase):
                 wrong_version = f"{VERSION}{wrong_suffix}-1~ubuntu26.04"
                 self.run_ubuntu_first_open("26.04", prerelease, wrong_version, wrong_version,
                                            "Unexpected Ubuntu candidate metadata", fetch_package=False)
+
+    def test_ubuntu_reopen_reuses_only_exact_previously_downloaded_deb(self):
+        version = f"{VERSION}~test-17~ubuntu26.04"
+        self.run_ubuntu_first_open("26.04", True, version, version, fetch_package=False, cached="valid")
+        self.run_ubuntu_first_open("26.04", True, version, version,
+                                   "saved Ubuntu installer does not match", fetch_package=False, cached="tampered")
+        self.run_ubuntu_first_open("26.04", True, version, version,
+                                   "Unexpected file", fetch_package=False, cached="symlink")
 
     def test_first_open_never_hands_off_deb_with_wrong_actual_identity(self):
         self.run_ubuntu_first_open("24.04", True, f"{VERSION}~test-1~ubuntu24.04",
@@ -252,7 +321,7 @@ def cancel_appimage(image):
         output = bytearray()
         process = None
         try:
-            process = subprocess.Popen([str(image)], env=env, start_new_session=True,
+            process = subprocess.Popen([str(image), "--terminal-session"], env=env, start_new_session=True,
                                        stdin=slave, stdout=slave, stderr=slave)
             os.close(slave)
             slave = None

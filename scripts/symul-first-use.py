@@ -12,7 +12,9 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from contextlib import contextmanager
+from email.utils import parsedate_to_datetime
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -187,9 +189,80 @@ def decode(raw):
     return json.loads(raw, object_pairs_hook=unique)
 
 
+def release_api_stage(path):
+    if path.startswith("/releases?"):
+        return "release-list-api"
+    if path.startswith("/releases/tags/"):
+        return "release-tag-api"
+    if path.startswith("/git/ref/tags/"):
+        return "release-tag-ref-api"
+    return "release-other-api"
+
+
+def release_asset_stage(name):
+    if name == "linux-universal.json":
+        return "release-manifest-asset"
+    if re.fullmatch(r"ubuntu-2[46]\.04-producer\.json", name):
+        return "release-producer-asset"
+    if re.fullmatch(r"ubuntu-2[46]\.04-acceptance\.json", name):
+        return "release-acceptance-asset"
+    if re.fullmatch(r"symul-[0-9.]+-ubuntu-2[46]\.04-amd64\.deb", name):
+        return "release-package-asset"
+    return "release-other-asset"
+
+
+def release_http_error(stage, error, *, now=None):
+    """Report selected, bounded HTTP facts, never an error URL or raw headers."""
+    if stage not in {"release-list-api", "release-tag-api", "release-tag-ref-api", "release-other-api",
+                     "release-manifest-asset", "release-producer-asset", "release-acceptance-asset",
+                     "release-package-asset", "release-other-asset"}:
+        stage = "release-request"
+    headers = error.headers or {}
+    status = error.code if type(error.code) is int and 100 <= error.code <= 599 else 500
+    now = int(time.time() if now is None else now)
+    limit = 24 * 60 * 60
+
+    def seconds(value):
+        return int(value) if isinstance(value, str) and re.fullmatch(r"[0-9]{1,10}", value) else None
+
+    retry = headers.get("Retry-After")
+    wait = seconds(retry)
+    if wait is None and isinstance(retry, str) and len(retry) <= 64:
+        try:
+            date = parsedate_to_datetime(retry)
+            if date.tzinfo is not None:
+                wait = int(date.timestamp()) - now
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    wait = wait if wait is not None and 0 <= wait <= limit else None
+
+    if status in (403, 429) and stage.endswith("-api") and headers.get("X-RateLimit-Remaining") == "0":
+        classification = "rate-limit-primary"
+        if wait is None:
+            reset = seconds(headers.get("X-RateLimit-Reset"))
+            if reset is not None and 0 <= reset - now <= limit:
+                wait = reset - now
+    elif status == 429:
+        classification = "rate-limited"
+    elif status in (403, 503) and wait is not None:
+        classification = "retry-after-requested"
+    elif status == 403:
+        classification = "forbidden-unclassified"
+    else:
+        classification = "http-failure"
+
+    message = f"HTTP Error {status}: {stage} ({classification})."
+    if classification in ("rate-limit-primary", "rate-limited", "retry-after-requested"):
+        message += " Try again later." if wait is None else f" Wait {max(1, wait)} seconds before trying again."
+    return ValueError(message)
+
+
 def api(path):
-    with get(API + path) as response:
-        raw = response.read(1024 * 1024 + 1)
+    try:
+        with get(API + path) as response:
+            raw = response.read(1024 * 1024 + 1)
+    except HTTPError as error:
+        raise release_http_error(release_api_stage(path), error) from None
     need(len(raw) <= 1024 * 1024, "Oversized GitHub response.")
     return decode(raw)
 
@@ -246,12 +319,15 @@ def download(info, target):
     url, size, digest = info
     print(f"Downloading {target.name} ({(size + 1023) // 1024:,} KiB)…", flush=True)
     sha, total = hashlib.sha256(), 0
-    with get(url) as response, target.open("xb") as stream:
-        while block := response.read(1024 * 1024):
-            total += len(block)
-            need(total <= size, f"Download exceeded declared size: {target.name}.")
-            sha.update(block)
-            stream.write(block)
+    try:
+        with get(url) as response, target.open("xb") as stream:
+            while block := response.read(1024 * 1024):
+                total += len(block)
+                need(total <= size, f"Download exceeded declared size: {target.name}.")
+                sha.update(block)
+                stream.write(block)
+    except HTTPError as error:
+        raise release_http_error(release_asset_stage(target.name), error) from None
     need(total == size and "sha256:" + sha.hexdigest() == digest,
          f"Size or SHA-256 mismatch: {target.name}.")
 

@@ -109,7 +109,7 @@ def cancel(image, env):
     output = bytearray()
     process = None
     try:
-        process = subprocess.Popen([str(image)], env=env, start_new_session=True,
+        process = subprocess.Popen([str(image), "--terminal-session"], env=env, start_new_session=True,
                                    stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         slave = None
@@ -140,6 +140,33 @@ def cancel(image, env):
         if slave is not None:
             os.close(slave)
         os.close(master)
+
+
+def prepare_and_register(image, home, want):
+    home.mkdir(mode=0o700)
+    local = home / ".local"
+    data = local / "share"
+    apps = data / "applications"
+    apps.mkdir(parents=True)
+    for folder in (local, data, apps):
+        folder.chmod(0o775)
+    for _ in range(2):
+        result = subprocess.run([str(image), "--install-launcher"], env=environment(home),
+                                stdin=subprocess.DEVNULL, capture_output=True, timeout=12, check=False)
+        require(result.returncode == 0 and b"Launcher installed." in result.stdout,
+                f"Native launcher setup failed: {result.stderr[:2000]!r}")
+    require(all(stat.S_IMODE(path.stat().st_mode) == 0o755 for path in (local, data, apps)),
+            "Setup didn't tighten the standard user folders.")
+    folder = data / "symul-universal"
+    installed = folder / FILENAME
+    entry = apps / "org.symul.Launcher.desktop"
+    require(stat.S_IMODE(folder.stat().st_mode) == 0o700 and identity(installed) == want
+            and stat.S_IMODE(installed.stat().st_mode) == 0o700
+            and f'Exec="{installed}"' in entry.read_text(encoding="utf-8")
+            and f'Exec="{installed}" --uninstall' in entry.read_text(encoding="utf-8"),
+            "Setup did not register the exact launcher and its Applications shortcut.")
+    require(not (data / "symul").exists() and not (folder / "profiles").exists(),
+            "Launcher setup unexpectedly created browser state.")
 
 
 def package():
@@ -213,6 +240,7 @@ def main():
                 and all(not (root / name).exists()
                         for root in (base / "data/symul", base / ".local/share/symul") for name in existing),
                 "First-use cancellation left behind installation or profile state.")
+        prepare_and_register(image, base / "setup", want)
     require(identity(image) == want and host_state(args.target) == state and package() == fuse3,
             "Candidate bytes or stock FUSE/security state changed after launch.")
     print(json.dumps({**state, "target": args.target, "architecture": "x86_64", "filename": FILENAME,

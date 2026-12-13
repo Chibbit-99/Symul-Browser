@@ -4,7 +4,13 @@ Symul is a new desktop browser being built in Rust with Chromium Embedded Framew
 
 ## Linux universal releases
 
-When a `vX.Y.Z-linux-universal` release is available, use its one-line command to install the launcher-only AppImage and its Applications shortcut. The launcher selects a verified browser package for Debian 13, Ubuntu 24.04, or Ubuntu 26.04 on x86-64. See the [Linux release and installation guide](docs/github-linux-universal-release.md) for prerequisites, prerelease testing and the owner-only **Publish release** workflow.
+On a Debian 13, Ubuntu 24.04, or Ubuntu 26.04 x86-64 desktop with curl, Python 3.11+ and working AppImage/FUSE support, paste this command as your normal user to install the **0.0.2 prerelease launcher** and its Applications shortcut. It does not install the browser:
+
+```bash
+bash -c 'set -euo pipefail; umask 077; d=$(mktemp -d); trap "rm -rf -- \"\$d\"" EXIT; app="$d/Symul-Launcher-x86_64.AppImage"; curl -fsSL --proto "=https" --proto-redir "=https" -o "$app" "$1"; printf "%s  %s\n" "$2" "$app" | sha256sum --strict --check; chmod 700 "$app"; "$app" --install-launcher' install-symul https://github.com/Chibbit-99/Symul-Browser/releases/download/v0.0.2-linux-universal/Symul-Launcher-x86_64.AppImage 9f99422c616b933ae287f44d1486a96376289adc7d6ce6522f318e310fed461d
+```
+
+Open **Symul Launcher** from Applications, choose **Prerelease** (2), and type `PRERELEASE` to download the verified package for your system. On Ubuntu, approve the initial package installation; normal browser launches are unprivileged. See the [Linux release and installation guide](docs/github-linux-universal-release.md) and [published release](https://github.com/Chibbit-99/Symul-Browser/releases/tag/v0.0.2-linux-universal).
 
 The Debian-only quickstart below applies to older `vX.Y.Z-debian13-x64` releases and does not install Ubuntu builds.
 

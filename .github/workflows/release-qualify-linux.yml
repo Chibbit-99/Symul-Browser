@@ -143,7 +143,7 @@ jobs:
     needs: require-trusted-context
     name: Build and verify the launcher-only x86-64 AppImage
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: ${{ inputs.read_only_test && github.event_name == 'pull_request' && github.head_ref == 'dot/symul-graphical-launcher-preview' && 100 || 45 }}
     permissions:
       contents: read
     env:
@@ -163,7 +163,13 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends squashfs-tools fuse3 gcc make binutils \
             meson ninja-build patch autoconf automake libtool pkgconf zlib1g-dev xz-utils gzip \
-            qemu-system-x86 qemu-utils seabios genisoimage openssh-client ubuntu-keyring gpgv
+            qemu-system-x86 qemu-utils seabios genisoimage openssh-client ubuntu-keyring gpgv python3-gi
+      - name: Verify launcher UI, package and removal decisions without system changes
+        run: |
+          /usr/bin/python3 -BI scripts/test-symul-launcher-ui.py
+          /usr/bin/python3 -BI scripts/test-symul-ubuntu-packagekit.py
+          /usr/bin/python3 -BI scripts/test-symul-launcher-uninstall.py
+          /usr/bin/python3 -BI scripts/test-symul-graphical-entry.py
       - name: Rebuild and bind the launcher AppImage and corresponding runtime sources
         run: |
           set -euo pipefail
@@ -197,6 +203,28 @@ jobs:
                   raise SystemExit("Wrong same-byte launcher target receipt")
           proof["target_witnesses"] = rows
           path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="ascii")
+          PY
+      - name: Exercise stock Ubuntu 26.04 graphical install, launch and uninstall
+        if: inputs.read_only_test && github.event_name == 'pull_request' && github.head_ref == 'dot/symul-graphical-launcher-preview'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          app="$RUNNER_TEMP/linux-universal-launcher/Symul-Launcher-x86_64.AppImage"
+          read -r sha _ < <(sha256sum -- "$app")
+          bash scripts/test-ubuntu-2604-graphical-seat.sh "$GITHUB_SHA" "$app" "$sha" \
+            "$RUNNER_TEMP/ubuntu-2604-graphical-packagekit.json" --packagekit --with-uninstall
+          python3 -BI - "$RUNNER_TEMP/ubuntu-2604-graphical-packagekit.json" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          proof = json.loads(Path(sys.argv[1]).read_bytes())
+          assert proof["package_authorization_tested"] is True
+          assert proof["browser_installed_or_launched"] is True
+          assert proof["disposable_guest_egress_probe_blocked_before_and_after"] is True
+          witness = proof["package_desktop_witness"]
+          assert witness["removal_tested"] is True
+          assert witness["removal"]["profile_bytes_preserved"] is True
+          print("Exact native 26.04 graphical install, ordinary browser launch and profile-preserving removal verified.")
           PY
       - name: Require the launcher runtime source kit before distributing the image
         if: github.event_name != 'pull_request'
