@@ -1,0 +1,417 @@
+#!/usr/bin/env bash
+# Disposable pinned Ubuntu 26.04 graphical guest. By default proves only the
+# real local LightDM/Xorg seat, native GTK, and stock PackageKit capability.
+# With --packagekit, additionally denies and then approves the one pinned
+# public prerelease in this guest and verifies the resulting native browser.
+set -euo pipefail
+[[ $- != *x* ]] || { echo 'Do not run the guest credential fixture with shell tracing.' >&2; exit 2; }
+umask 077
+fail() { printf '%s\n' "$*" >&2; exit 1; }
+[[ ( $# == 4 || $# == 5 ) && "$1" =~ ^[a-f0-9]{40}$ && "$3" =~ ^[a-f0-9]{64}$ ]] ||
+  fail "usage: $0 EXACT_COMMIT APPIMAGE SHA256 /fresh/receipt.json [--packagekit]"
+commit=$1 image=$(realpath -e -- "$2") digest=$3 out=$4
+package=false
+if [[ $# == 5 ]]; then
+  [[ "$5" == --packagekit ]] || fail "Unsupported extra option."
+  package=true
+fi
+[[ "$out" == /* && ! -e "$out" && ! -L "$out" ]] || fail "Use a fresh absolute receipt path."
+[[ -f "$image" && "$(basename -- "$image")" == Symul-Launcher-x86_64.AppImage ]] ||
+  fail "Pass the exact built launcher AppImage."
+printf '%s  %s\n' "$digest" "$image" | sha256sum --strict --check
+python3 -BI - "$image" "$commit" "$digest" <<'IMAGE_RECEIPT'
+import json, pathlib, sys
+image, commit, sha = pathlib.Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+r = image.with_name("launcher-appimage.json")
+assert not r.is_symlink() and 0 < r.stat().st_size < 16 * 1024, "Use the exact launcher producer receipt."
+d = json.loads(r.read_bytes())
+assert d["schema"] == 1 and d["commit"] == commit and d["sha256"] == sha
+assert d["filename"] == image.name and d["size"] == image.stat().st_size
+assert d["native_fuse_launch"] is True
+IMAGE_RECEIPT
+repo=$(git -C "$(dirname -- "$0")" rev-parse --show-toplevel)
+[[ "$(git -C "$repo" rev-parse HEAD)" == "$commit" ]] || fail "The fixture must run from the exact reviewed checkout."
+fixtures=(test-native-launcher-gtk.py symul-ubuntu-packagekit.py)
+if "$package"; then
+  fixtures+=(test-ubuntu-2604-graphical-packagekit.py test-ubuntu-managed-install.py
+            symul_managed_ubuntu_witness.py test-linux-user-install.py)
+fi
+for file in "${fixtures[@]}"; do
+  git -C "$repo" diff --quiet HEAD -- "scripts/$file" || fail "Unreviewed local witness changes."
+  git -C "$repo" cat-file -e "$commit:scripts/$file" || fail "Missing exact witness source."
+done
+for cmd in qemu-img qemu-system-x86_64 genisoimage ssh scp ssh-keygen gpgv python3 curl; do
+  command -v "$cmd" >/dev/null || fail "Missing noninteractive host prerequisite: $cmd"
+done
+cloud_keyring=/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg
+[[ -r "$cloud_keyring" ]] || fail "Missing trusted Ubuntu cloud-image keyring."
+work=$(mktemp -d "${TMPDIR:-/tmp}/symul-xorg-seat.XXXXXXXX")
+vm=
+phase=preflight
+admin=()
+cleanup() {
+  code=$?
+  if (( code != 0 )); then
+    printf '26.04 graphical phase one stopped during %s (exit %s).\n' "$phase" "$code" >&2
+    tail -n 40 "$work/qemu.log" "$work/serial.log" 2>/dev/null || :
+    if [[ -n "$vm" && "${#admin[@]}" -gt 0 ]]; then
+      timeout 12 "${admin[@]}" \
+        'sudo -n journalctl -b -u lightdm -u polkit --no-pager -n 30; sudo -n cat /home/symul-test/witness/error.log 2>/dev/null || :' \
+        || :
+    fi
+  fi
+  if [[ -n "$vm" ]]; then kill "$vm" 2>/dev/null || :; wait "$vm" 2>/dev/null || :; fi
+  rm -rf -- "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+free=$(df -PB1 "$work" | awk 'NR==2 {print $4}')
+[[ "$free" =~ ^[0-9]+$ ]] && (( free >= 7 * 1024**3 )) || fail "Require 7 GiB free in a dedicated VM-only job."
+
+phase=signed-cloud-image
+base=https://cloud-images.ubuntu.com/releases/resolute/release-20261129
+name=ubuntu-26.04-server-cloudimg-amd64.img
+cloud_sha=28e6cfe70a195c262710462f8047639f7948b48adcb4a3f1417fe1a53850ab6d
+cloud_signer=D2EB44626FDDC30B513D5BB71A5D6C4C7DB87C81
+download=(curl --fail --silent --show-error --location --proto '=https' --proto-redir '=https'
+          --retry 2 --max-time 420)
+"${download[@]}" -o "$work/SHA256SUMS" "$base/SHA256SUMS"
+"${download[@]}" -o "$work/SHA256SUMS.gpg" "$base/SHA256SUMS.gpg"
+mkdir -m 0700 "$work/gpgv"
+gpgv --homedir "$work/gpgv" --keyring "$cloud_keyring" --status-fd 1 \
+  "$work/SHA256SUMS.gpg" "$work/SHA256SUMS" > "$work/verified"
+awk -v signer="$cloud_signer" '$1=="[GNUPG:]" && $2=="VALIDSIG" && ($3==signer || $12==signer) {++n}
+  END {exit n!=1}' "$work/verified"
+awk -v name="*$name" -v sha="$cloud_sha" '$2==name {++n; if ($1==sha) ++ok}
+  END {exit n!=1 || ok!=1}' "$work/SHA256SUMS"
+"${download[@]}" -o "$work/cloud.img" "$base/$name"
+printf '%s  %s\n' "$cloud_sha" "$work/cloud.img" | sha256sum --strict --check
+qemu-img create -f qcow2 -F qcow2 -b "$work/cloud.img" "$work/guest.qcow2" 12G
+ssh-keygen -q -t ed25519 -N '' -f "$work/ssh"
+key=$(cat "$work/ssh.pub")
+cat >"$work/meta-data" <<'META'
+instance-id: symul-resolute-local-seat
+local-hostname: symul-graphical-fixture
+META
+cat >"$work/user-data" <<DATA
+#cloud-config
+users:
+  - default
+  - name: symul-test
+    shell: /bin/bash
+    groups: []
+    lock_passwd: true
+    ssh_authorized_keys:
+      - $key
+ssh_authorized_keys:
+  - $key
+ssh_pwauth: false
+DATA
+genisoimage -quiet -output "$work/seed.iso" -volid CIDATA -joliet -rock "$work/meta-data" "$work/user-data"
+port=$(python3 -BI -c 'import socket; x=socket.socket(); x.bind(("127.0.0.1",0)); print(x.getsockname()[1])')
+cat > "$work/ssh.conf" <<CFG
+Host fixture
+  HostName 127.0.0.1
+  Port $port
+  UserKnownHostsFile "$work/known"
+  GlobalKnownHostsFile /dev/null
+  IdentityFile "$work/ssh"
+  StrictHostKeyChecking accept-new
+  IdentitiesOnly yes
+  BatchMode yes
+  ConnectTimeout 3
+CFG
+phase=boot
+accel=(-accel tcg -cpu max)
+accel_label=tcg
+if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=(-accel kvm -cpu host); accel_label=kvm; fi
+qemu-system-x86_64 "${accel[@]}" -machine pc -smp 2 -m 4096 -vga virtio \
+  -display none -qmp "unix:$work/qmp,server=on,wait=off" -monitor none -serial "file:$work/serial.log" \
+  -drive "if=virtio,format=qcow2,file=$work/guest.qcow2,discard=unmap" \
+  -drive "if=virtio,format=raw,file=$work/seed.iso,readonly=on" \
+  -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
+  > "$work/qemu.log" 2>&1 &
+vm=$!
+admin=(ssh -F "$work/ssh.conf" ubuntu@fixture)
+user=(ssh -F "$work/ssh.conf" symul-test@fixture)
+until timeout 7 "${admin[@]}" 'test -e /var/lib/cloud/instance/boot-finished' >"$work/connect" 2>&1; do
+  kill -0 "$vm"; (( SECONDS < 800 )) || fail "Disposable guest did not boot."; sleep 2
+done
+
+phase=stock-graphical-prerequisites
+timeout 1200 "${admin[@]}" bash -se <<'APT'
+set -euo pipefail
+. /etc/os-release
+[[ "$ID" == ubuntu && "$VERSION_ID" == 26.04 ]]
+baseline() {
+  cat /sys/module/apparmor/parameters/enabled \
+    /proc/sys/kernel/apparmor_restrict_unprivileged_userns \
+    /proc/sys/kernel/unprivileged_userns_clone
+}
+[[ "$(baseline)" == $'Y\n1\n1' ]]
+# Run no GUI program as this provisioning account. No policy edit or browser install.
+sudo -n apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
+sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove \
+  -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool \
+  lightdm lightdm-gtk-greeter xfce4-session xfwm4 xfce4-panel xfdesktop4 \
+  xfce-polkit dbus-user-session packagekit fuse3 python3-gi gir1.2-gtk-3.0 \
+  gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation
+[[ "$(baseline)" == $'Y\n1\n1' ]]
+# A cloud kernel can omit DRM. Fail explicitly; do not emulate with Xvfb/dummy Xorg.
+modinfo virtio_gpu >/dev/null 2>&1 || { echo "Missing matching cloud kernel virtio_gpu module." >&2; exit 1; }
+sudo -n modprobe virtio_gpu
+compgen -G '/dev/dri/card*' >/dev/null || { echo 'No real guest DRM seat.' >&2; exit 1; }
+test -f /usr/share/xsessions/xfce.desktop
+# Greeter presentation/session choice only. No autologin or authorization grant.
+sudo -n install -d -m 0755 /etc/lightdm/lightdm.conf.d
+printf '%s\n' '[Seat:*]' 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
+  'greeter-hide-users=true' 'greeter-show-manual-login=true' | \
+  sudo -n tee /etc/lightdm/lightdm.conf.d/70-symul-disposable-seat.conf >/dev/null
+APT
+
+phase=stage-private-witness
+timeout 15 "${user[@]}" 'umask 077; mkdir -p "$HOME/witness" "$HOME/.config/autostart"'
+stage=("$image")
+for fixture in "${fixtures[@]}"; do stage+=("$repo/scripts/$fixture"); done
+if "$package"; then
+  producer=ubuntu-26.04-producer.json
+  "${download[@]}" --max-filesize 65536 -o "$work/$producer" \
+    "https://github.com/Chibbit-99/Symul-Browser/releases/download/v0.0.2-linux-universal/$producer"
+  printf '%s  %s\n' 735fee76a6db84b678e82ee3d765ab8816c026d5af4e742c902f9876c3a7b4bf \
+    "$work/$producer" | sha256sum --strict --check
+  stage+=("$work/$producer")
+fi
+timeout 60 scp -q -F "$work/ssh.conf" "${stage[@]}" symul-test@fixture:witness/
+timeout 20 "${user[@]}" bash -se -- "$commit" "$digest" "$package" <<'GUEST'
+set -euo pipefail
+umask 077
+cd "$HOME/witness"
+chmod 0700 Symul-Launcher-x86_64.AppImage
+if [[ -r /etc/xdg/xfce4/panel/default.xml ]]; then
+  dest="$HOME/.config/xfce4/xfconf/xfce-perchannel-xml"
+  mkdir -p -- "$dest"
+  cp -- /etc/xdg/xfce4/panel/default.xml "$dest/xfce4-panel.xml"
+fi
+printf '%s\n%s\n%s\n' "$1" "$2" "$3" > input
+cat > "$HOME/.config/autostart/symul-seat-witness.desktop" <<'ENTRY'
+[Desktop Entry]
+Type=Application
+Name=Disposable Symul Seat Witness
+Exec=/usr/bin/python3 -BI /home/symul-test/witness/seat.py
+Terminal=false
+ENTRY
+cat > seat.py <<'PY'
+import json
+import os
+from pathlib import Path
+import runpy
+import stat
+import subprocess
+import time
+
+root = Path(__file__).parent
+result, error = root / "seat.json", root / "error.log"
+if result.exists() or error.exists():
+    raise SystemExit(0)
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+try:
+    commit, want, test_packages = (root / "input").read_text().splitlines()
+    aid = os.environ.get("XDG_SESSION_ID", "")
+    require(aid and os.environ.get("DISPLAY", "").startswith(":") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
+            "The witness did not inherit a real local graphical session.")
+    seat = dict(line.split("=", 1) for line in subprocess.check_output(
+        ["loginctl", "show-session", aid, "-p", "Active", "-p", "Remote", "-p", "Class",
+         "-p", "Type", "-p", "Seat", "-p", "Name", "-p", "Service", "-p", "Leader"],
+        text=True, timeout=6).splitlines())
+    identity = {"Active":"yes", "Remote":"no", "Class":"user", "Type":"x11",
+                "Seat":"seat0", "Name":"symul-test", "Service":"lightdm"}
+    require(all(seat.get(k) == v for k, v in identity.items()), f"Not the active LightDM Xorg user: {seat}")
+    require(os.getuid() >= 1000 and os.geteuid() == os.getuid(), "The launcher witness must not be privileged.")
+    groups = set(subprocess.check_output(["id", "-Gn"], text=True, timeout=4).split())
+    require(not groups.intersection({"adm", "admin", "sudo", "root", "wheel"}), "Unexpected privileged account.")
+    for exe in ("Xorg", "xfwm4", "xfce-polkit"):
+        selector = [] if exe == "Xorg" else ["-u", str(os.getuid())]
+        deadline = time.monotonic() + 25
+        while subprocess.run(["pgrep", *selector, "-x", exe], stdout=subprocess.DEVNULL,
+                             check=False).returncode != 0:
+            require(time.monotonic() < deadline, f"Missing real Xorg seat prerequisite: {exe}")
+            time.sleep(0.25)
+    require(subprocess.run(["pgrep", "-x", "Xvfb"], stdout=subprocess.DEVNULL, check=False).returncode == 1,
+            "Xvfb is not a native local Xorg session.")
+    policy_paths = (Path("/sys/module/apparmor/parameters/enabled"),
+                    Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns"),
+                    Path("/proc/sys/kernel/unprivileged_userns_clone"))
+    policy = tuple(path.read_text().strip() for path in policy_paths)
+    require(policy == ("Y", "1", "1"), "Ubuntu stock policy was not observed.")
+    helper = runpy.run_path(str(root / "test-native-launcher-gtk.py"))
+    helper["clean_guest"]()
+    packagekit = runpy.run_path(str(root / "symul-ubuntu-packagekit.py"))
+    packagekit["check_available"]()  # Capability read; does not start a package transaction.
+    image = root / "Symul-Launcher-x86_64.AppImage"
+    require(image.resolve() == image and stat.S_IMODE(image.stat().st_mode) == 0o700
+            and helper["sha256"](image) == want, "AppImage digest/mode mismatch.")
+    proof = subprocess.check_output([str(image), "--launcher-fuse-proof"], stdin=subprocess.DEVNULL,
+                                    text=True, timeout=20).strip()
+    require(proof == "SYMUL_LAUNCHER_NATIVE_FUSE_OK", "AppImage is not ordinarily FUSE mounted.")
+    # Activate no install/remove control and verify no installer/browser files appear.
+    home = Path.home().resolve()
+    before = helper["watched_files"](home)
+    require(helper["Atspi"].init() in (0, 1), "AT-SPI was unavailable in the real desktop session.")
+    helper["verify_install_choices"](image, home)
+    require(helper["watched_files"](home) == before, "GTK cancellation unexpectedly created installer/browser files.")
+    helper["clean_guest"]()
+    require(tuple(path.read_text().strip() for path in policy_paths) == policy
+            and helper["sha256"](image) == want, "Global security setting or launcher bytes changed.")
+    with result.open("x", encoding="utf-8") as f:
+        json.dump({"schema":1, "tested_commit":commit, "launcher_sha256":want, "seat":seat,
+                   "uid":os.getuid(), "stock_apparmor_enabled":True, "native_fuse":True,
+                   "native_gtk_no_stdin":True, "stable_default":True, "invalid_prerelease_refused":True,
+                   "stock_packagekit_installfiles_role":True, "package_authorization_tested":False,
+                   "browser_installed_or_launched":False}, f, sort_keys=True)
+    if test_packages == "true":
+        result = subprocess.run(["/usr/bin/python3", "-BI", str(root / "test-ubuntu-2604-graphical-packagekit.py"),
+                                 str(root), want], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, check=False, timeout=1310)
+        require(result.returncode == 0, "Active-seat package test failed: " + result.stdout[-2000:])
+except Exception as e:
+    error.write_text(f"{type(e).__name__}: {e}\n", encoding="utf-8")
+    raise
+PY
+GUEST
+
+phase=local-pam-greeter
+# Synthetic password generated in the host process, never printed, passed in argv,
+# or logged. This changes only the disposable normal user's local PAM password.
+secret=$(python3 -BI -c 'import secrets; print(secrets.token_hex(12))')
+printf 'symul-test:%s\n' "$secret" | timeout 20 "${admin[@]}" 'sudo -n chpasswd'
+if "$package"; then
+  # Distinct local guest admin: stock group membership and PAM, no policy edit.
+  administrator=$(python3 -BI -c 'import secrets; print(secrets.token_hex(12))')
+  printf 'ubuntu:%s\n' "$administrator" | timeout 20 "${admin[@]}" 'sudo -n chpasswd'
+  printf '%s' "$administrator" | timeout 12 "${user[@]}" 'umask 077; cat > "$HOME/witness/guest-admin"'
+  unset administrator
+  timeout 35 "${admin[@]}" bash -se <<'BUS_WITNESS'
+set -euo pipefail
+test "$(id -gn symul-test)" = symul-test
+getent group sudo | grep -Eq '[:,]ubuntu(,|$)'
+base=/run/symul-graphical-witness
+sudo -n install -o root -g symul-test -m 0750 -d "$base"
+sudo -n install -o root -g symul-test -m 0640 /dev/null "$base/packagekit.jsonl"
+sudo -n systemd-run --quiet --unit=symul-fixture-package-observer \
+  -p "StandardOutput=append:$base/packagekit.jsonl" -p "RuntimeMaxSec=35min" \
+  /usr/bin/stdbuf -oL /usr/bin/busctl --system --json=short \
+  "--match=interface='org.freedesktop.PackageKit.Transaction'" monitor
+sudo -n systemctl is-active --quiet symul-fixture-package-observer
+BUS_WITNESS
+fi
+timeout 30 "${admin[@]}" 'sudo -n systemctl restart lightdm'
+until timeout 12 "${admin[@]}" bash -se <<'READY'
+set -eu
+id=$(/usr/bin/pgrep -u lightdm -f '(^|/)lightdm-gtk-greeter( |$)' | head -n 1)
+test -n "$id"
+sudo -n test -f /run/lightdm/root/:0
+sudo -n env DISPLAY=:0 XAUTHORITY=/run/lightdm/root/:0 /usr/bin/xdotool \
+  search --onlyvisible --pid "$id" | grep -Eq '^[0-9]+$'
+READY
+do
+  kill -0 "$vm"; [[ -S "$work/qmp" ]]; (( tries=${tries:-0}+1, tries<60 )) || fail "No real LightDM greeter window."
+  sleep 2
+done
+# QMP is private to this job, uses the real emulated virtual keyboard, and
+# must not expose a network listener. No xtrace (also refused at entry).
+printf '%s\n' "$secret" | python3 -BI -c '
+import json,socket,sys,time
+path=sys.argv[1]
+password=sys.stdin.readline().strip()
+with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
+    sock.settimeout(8)
+    sock.connect(path)
+    with sock.makefile("rwb") as io:
+        assert "QMP" in json.loads(io.readline())
+        def execute(name,params=None):
+            data={"execute":name}
+            if params is not None: data["arguments"]=params
+            io.write((json.dumps(data)+"\n").encode())
+            io.flush()
+            while True:
+                line=io.readline()
+                if not line: raise SystemExit("QMP closed before input was witnessed.")
+                reply=json.loads(line)
+                if "return" in reply: return
+                if "error" in reply: raise SystemExit("QMP refused the private console input.")
+        execute("qmp_capabilities")
+        def key(name):
+            execute("send-key",{"keys":[{"type":"qcode","data":name}],"hold-time":70})
+            time.sleep(0.13)
+        for letter in "symul-test":
+            key("minus" if letter == "-" else letter)
+        key("ret")
+        time.sleep(2)
+        for letter in password: key(letter)
+        key("ret")
+' "$work/qmp"
+unset secret
+
+phase=active-xorg-and-native-gtk
+limit=$((SECONDS + 210))
+until timeout 8 "${user[@]}" 'test -s "$HOME/witness/seat.json"' 2>/dev/null; do
+  if timeout 8 "${user[@]}" 'test -s "$HOME/witness/error.log"' 2>/dev/null; then
+    fail "The graphical autostart witness reported failure."
+  fi
+  kill -0 "$vm"; (( SECONDS < limit )) || fail "No active local authenticated session/GTK receipt."; sleep 2
+done
+timeout 25 scp -q -F "$work/ssh.conf" symul-test@fixture:witness/seat.json "$work/seat.json"
+if "$package"; then
+  phase=real-native-packagekit-and-normal-browser
+  deadline=$((SECONDS + 1340))
+  until timeout 8 "${user[@]}" 'test -s "$HOME/witness/package.json"' 2>/dev/null; do
+    if timeout 8 "${user[@]}" 'test -s "$HOME/witness/error.log"' 2>/dev/null; then
+      fail "Active-seat package witness reported failure."
+    fi
+    kill -0 "$vm"; (( SECONDS < deadline )) || fail "No complete real package/browser receipt."
+    sleep 2
+  done
+  timeout 25 scp -q -F "$work/ssh.conf" symul-test@fixture:witness/package.json "$work/package.json"
+fi
+python3 -BI - "$work/seat.json" "$out" "$commit" "$digest" "$cloud_sha" "$accel_label" "$package" <<'CHECK'
+import json, pathlib, sys
+src, dst, source, sha, cloud_sha, acceleration, package = sys.argv[1:]
+raw = pathlib.Path(src).read_bytes()
+assert len(raw) < 4096
+d = json.loads(raw)
+assert d["schema"] == 1 and d["tested_commit"] == source and d["launcher_sha256"] == sha
+for flag in ("stock_apparmor_enabled", "native_fuse", "native_gtk_no_stdin", "stable_default",
+             "invalid_prerelease_refused", "stock_packagekit_installfiles_role"):
+    assert d[flag] is True
+assert d["package_authorization_tested"] is False and d["browser_installed_or_launched"] is False
+d["pinned_guest_sha256"], d["vm_acceleration"] = cloud_sha, acceleration
+if package == "true":
+    raw = pathlib.Path(src).with_name("package.json").read_bytes()
+    assert len(raw) < 32 * 1024
+    r = json.loads(raw)
+    assert r["schema"] == 1 and r["previous_phase"] == source and r["launcher_sha256"] == sha
+    assert r["native_stock_polkit_decline_then_approve"] is True and r["native_browser_window"] is True
+    assert r["retry_same_inode_receipt"] is True and 0 <= r["retry_guest_rx_bytes"] < 64 * 1024**2
+    assert r["published_tag"] == "v0.0.2-linux-universal"
+    assert r["package_source_commit"] == "bd242921136aff98cea286c950a6112916cb8f48"
+    assert r["package_version"] == "0.0.2~test-1~ubuntu26.04"
+    assert r["deb_sha256"] == "c22166560bbf3c4bce0e5ee49939fb8fec9b3fda782c661e9ff643be0ff8c49a"
+    assert len(set(r["transactions"])) == 2 and r["terminal_results"][0][0] in (2, 3, 8)
+    assert r["terminal_results"][1] == [1, []] and r["removal_tested"] is False
+    assert isinstance(r["sandbox"], dict) and r["sandbox"]
+    d["package_desktop_witness"] = r
+    d["package_authorization_tested"] = True
+    d["browser_installed_or_launched"] = True
+with pathlib.Path(dst).open("x", encoding="utf-8") as f:
+    json.dump(d, f, sort_keys=True)
+    f.write("\n")
+CHECK
+if "$package"; then
+  printf 'Ubuntu 26.04 native LightDM/Xorg Polkit denied/retry/approved exact package; ordinary CEF window verified. No removal tested.\n'
+else
+  printf 'Ubuntu 26.04 local LightDM/Xorg, ordinary AppImage/GTK and PackageKit capability witnessed. No package authorization tested.\n'
+fi
