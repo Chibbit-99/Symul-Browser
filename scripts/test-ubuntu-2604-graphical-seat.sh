@@ -164,11 +164,13 @@ baseline() {
 # Run no GUI program as this provisioning account. No policy edit or browser install.
 sudo -n apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove \
-  -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool libxres1 \
+  -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool x11-utils libxres1 \
   lightdm lightdm-gtk-greeter accountsservice xfce4-session xfwm4 xfce4-panel xfdesktop4 \
   xfce-polkit dbus-user-session packagekit fuse3 python3-gi gir1.2-gtk-3.0 \
   gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation "${addons[@]}"
 [[ "$(baseline)" == $'Y\n1\n1' ]]
+# Native close checks WM_DELETE_WINDOW with xprop, provided by x11-utils.
+[[ -x /usr/bin/xprop ]] || { echo 'Missing stock xprop for the exact owned X11 browser close.' >&2; exit 1; }
 # A cloud kernel can omit DRM. Fail explicitly; do not emulate with Xvfb/dummy Xorg.
 modinfo virtio_gpu >/dev/null 2>&1 || { echo "Missing matching cloud kernel virtio_gpu module." >&2; exit 1; }
 sudo -n modprobe virtio_gpu

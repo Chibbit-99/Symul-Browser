@@ -438,16 +438,55 @@ class BusWitness:
                               timeout=480 if allowed else 20)
 
 
-def witness_local_window(managed, root, retained, path):
+def known_missing_browser_component(error, root, retained, profile):
+    """Disclose only fixed fixture member identifiers, never filename text."""
+    if error.filename is None:
+        return "unknown"
+    path = os.fsdecode(error.filename)
+    programs = ("xprop", "xdotool", "dpkg-deb", "dpkg-query")
+    known = {entry: name for name in programs for entry in (name, "/usr/bin/" + name)}
+    cohort = "/usr/lib/symul/versions/" + SOURCE
+    known.update({
+        str(root / "test-linux-user-install.py"): "browser-witness-helper",
+        str(root / "symul_managed_ubuntu_witness.py"): "sandbox-witness-helper",
+        str(root / "ubuntu-26.04-producer.json"): "producer-receipt",
+        str(retained): "retained-candidate",
+        "/usr/bin/symul-managed": "managed-launcher",
+        "/usr/share/applications/org.symul.ManagedBrowser.desktop": "managed-desktop-entry",
+        "/etc/apparmor.d/symul-ubuntu-managed": "managed-active-policy",
+        "/usr/share/symul-ubuntu-managed/apparmor.policy": "managed-package-policy",
+        cohort: "managed-cohort",
+        cohort + "/symul": "managed-browser",
+        cohort + "/cef/libcef.so": "managed-cef",
+        str(profile): "managed-profile",
+        str(profile / "Default"): "default-profile",
+        str(profile / "Default/Cookies"): "profile-cookie-store",
+        str(profile / "Default/Network/Cookies"): "profile-cookie-store",
+    })
+    if path in known:
+        return known[path]
+    field = re.fullmatch(
+        r"/proc/[0-9]+(?:/task(?:/[0-9]+)?)?(?:/(comm|stat|status|maps|cmdline|exe|attr/current|ns/user|ns/pid|children))?",
+        path)
+    if field is not None:
+        return "browser-process-" + (field[1] or "task").replace("/", "-")
+    return "unknown"
+
+
+def witness_local_window(managed, root, retained, path, report_stage):
     """Witness the already-open browser, never start a substitute browser."""
+    report_stage("approved-browser-witness-helpers")
     helper = runpy.run_path(str(root / "test-linux-user-install.py"))
     sandbox = runpy.run_path(str(root / "symul_managed_ubuntu_witness.py"))
+    report_stage("approved-browser-producer-receipt")
     producer = root / "ubuntu-26.04-producer.json"
     require(quiet_digest(producer) == PRODUCER_SHA, "Public producer receipt digest mismatch.")
+    report_stage("approved-browser-exact-installed-package")
     app, cef, metadata, _, receipt = managed["verify_package"](
         SimpleNamespace(distro="26.04", commit=SOURCE, sha256=DEB_SHA, deb=retained, candidate_receipt=producer))
     require(metadata["Version"] == VERSION and receipt == PRODUCER_SHA, "Not the exact published Ubuntu package.")
     env = {**os.environ, "PATH": "/usr/bin:/bin"}
+    report_stage("approved-browser-owned-window")
     pid, window = managed["wait_owned_window"](app, helper, env)
     token = secrets.token_hex(12)
     url_path = f"/{token}/first"
@@ -484,6 +523,7 @@ def witness_local_window(managed, root, retained, path):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
+            report_stage("approved-browser-owned-loopback-javascript")
             command(x + ["windowactivate", "--sync", window])
             require(int(command(x + ["getwindowpid", window])) == pid
                     and command(x + ["getactivewindow"]) == window, "Refusing input to any other browser window.")
@@ -493,16 +533,20 @@ def witness_local_window(managed, root, retained, path):
             require(receipts.get(timeout=22) == (url_path, None)
                     and receipts.get(timeout=22) == ("/js" + url_path, cookie),
                     "The owned browser did not run the synthetic loopback JavaScript.")
+            report_stage("approved-browser-live-cef-sandbox")
             witness = sandbox["capture_process_witness"](
                 pid, app, cef, f"symul-managed-{SOURCE}", lambda stage, count: challenge.drive("first", stage, count))
             challenge.complete("first")
+            report_stage("approved-browser-owned-profile")
             managed["owned_profile"](path)
             children = {child for child, _ in helper["descendants"](pid)}
+            report_stage("approved-browser-normal-close")
             helper["close_window"](window, env | {"SYMUL_X11_NATIVE_CLOSE": "1"})
             helper["wait_for"](lambda: all(not Path(f"/proc/{p}").exists() for p in children | {pid}),
                                "normal close of the exact GUI-launched browser")
         finally:
             server.shutdown()
+    report_stage("approved-browser-retained-cookie")
     cookie_paths = [path / "Default/Cookies", path / "Default/Network/Cookies"]
     choices = [candidate for candidate in cookie_paths if candidate.is_file() and not candidate.is_symlink()]
     require(len(choices) == 1 and choices[0].stat().st_uid == os.getuid(), "Expected exact retained fixture cookie data.")
@@ -598,7 +642,9 @@ def run(root, launcher_sha, *, removal=False):
             require(installed_version() == VERSION and len(bus.requests(retained)) == 2,
                     "Approved PackageKit transaction did not install the exact browser.")
             observation.stage = "approved-browser-window-and-sandbox"
-            sandbox, cookie_file, cookie_sha = witness_local_window(managed, root, retained, profile)
+            sandbox, cookie_file, cookie_sha = witness_local_window(
+                managed, root, retained, profile, lambda stage: setattr(observation, "stage", stage))
+            observation.stage = "approved-original-launcher-normal-close"
             app_pid = frame.get_application().get_process_id()
             matches = helper["x"]("search", "--all", "--onlyvisible", "--pid", str(app_pid),
                                   "--name", "^Symul Launcher$").splitlines()
@@ -610,6 +656,8 @@ def run(root, launcher_sha, *, removal=False):
             require(process.wait(timeout=12) == 0, "The original launcher did not close normally.")
         except Exception as e:
             state = observation.snapshot() if observation is not None else {"stage": "owned-launcher-window"}
+            if isinstance(e, FileNotFoundError):
+                state["missing_component"] = known_missing_browser_component(e, root, retained, profile)
             print("Launcher/package witness: " + json.dumps(state, sort_keys=True), flush=True)
             # Preserve our fixed assertion messages, never a raw native error,
             # arbitrary worker output, or D-Bus/PAM payload.
