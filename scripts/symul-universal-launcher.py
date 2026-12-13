@@ -1,11 +1,15 @@
 #!/usr/bin/python3 -I
 """Launcher-only entry point for Symul's x86-64 universal Linux release."""
 import argparse
+from contextlib import ExitStack
+import errno
+import grp
 import hashlib
 import json
 import os
 from pathlib import Path
 import platform
+import pwd
 import re
 import runpy
 import shutil
@@ -340,17 +344,82 @@ class PrivatePaths:
         return data, owned_dir(data / "symul-universal", private=True)
 
 
+def ordinary_private_group():
+    uid, gid = os.getuid(), os.getgid()
+    if uid == 0 or uid != os.geteuid() or gid != os.getegid():
+        return None
+    account = pwd.getpwuid(uid)
+    group = grp.getgrgid(gid)
+    if (account.pw_gid != gid or account.pw_name != group.gr_name
+            or any(name != account.pw_name for name in group.gr_mem)
+            or any(other.pw_gid == gid and other.pw_uid != uid for other in pwd.getpwall())):
+        return None
+    return gid
+
+
+def prepare_launcher_folders(home):
+    # A common Ubuntu user-private umask leaves these directories at 0775.
+    # Preflight all existing components before tightening any of them. Work
+    # with directory descriptors so symlinks cannot redirect a permission change.
+    uid = os.getuid()
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as cleanup:
+        def opened(path, parent=None):
+            fd = os.open(path, flags, dir_fd=parent)
+            cleanup.callback(os.close, fd)
+            return fd
+
+        parent = opened(home)
+        info = os.fstat(parent)
+        need(info.st_uid == uid and not (info.st_mode & 0o022),
+             "Expected an owned, non-shared home directory.")
+        pending = []
+        path = home
+        for name in (".local", "share", "applications"):
+            path /= name
+            try:
+                parent = opened(name, parent)
+            except FileNotFoundError:
+                break  # The normal setup creates missing folders with mode 0700.
+            except OSError as error:
+                if error.errno not in (errno.ELOOP, errno.ENOTDIR):
+                    raise
+                raise ValueError(f"Launcher folder {path} must be a directory, not a symlink.") from None
+            info = os.fstat(parent)
+            need(info.st_uid == uid, f"Launcher folder {path} must be owned by your user.")
+            mode = stat.S_IMODE(info.st_mode)
+            if not mode & 0o022:
+                continue
+            need(mode == 0o775 and info.st_gid == ordinary_private_group(),
+                 f"Launcher folder {path} has mode {mode:04o} and is not an ordinary private-group folder. "
+                 "The launcher did not change permissions.")
+            for attribute in ("system.posix_acl_access", "system.posix_acl_default"):
+                try:
+                    os.getxattr(parent, attribute)
+                except OSError as error:
+                    if error.errno not in (errno.ENODATA, errno.ENOTSUP):
+                        raise
+                else:
+                    raise ValueError(f"Launcher folder {path} has custom access rules; "
+                                     "the launcher did not change permissions.") from None
+            pending.append((parent, path, mode))
+        for fd, path, mode in pending:
+            os.fchmod(fd, mode & ~0o020)
+            print(f"Removed group write permission from {path} for launcher setup.")
+
+
 def install_launcher():
     home = protected_home()
     src = Path(os.environ["APPIMAGE"]).resolve(strict=True)
     need(BASE["regular"](src) is not None and os.access(src, os.X_OK)
          and src.stat().st_size <= 20 * 1024**2, "Expected the launcher AppImage you just opened.")
+    need(first_mount(), "Run the normal launcher AppImage; this is not an extraction command.")
+    raw = str(home / ".local/share/symul-universal" / FILENAME)
+    need(not any(ord(char) < 32 or ord(char) == 127 for char in raw), "Unsafe launcher path.")
+    prepare_launcher_folders(home)
     data, folder = PrivatePaths(home).directories()
     apps = owned_dir(data / "applications")
     exe, desktop = folder / FILENAME, apps / DESKTOP
-    raw = str(exe)
-    need(first_mount() and not any(ord(char) < 32 or ord(char) == 127 for char in raw),
-         "Run the normal launcher AppImage; this is not an extraction command.")
     command = raw.replace("\\", "\\\\\\\\").replace("%", "%%")
     for char in ('"', '$', chr(96)):
         command = command.replace(char, "\\\\" + char)

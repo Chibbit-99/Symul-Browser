@@ -55,6 +55,41 @@ class LauncherTests(TestCase):
             self.assertEqual(data, local / "share")
             self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
 
+    def test_prepare_private_folders_only_after_all_remain_eligible(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            local = Path(scratch).resolve() / ".local"
+            data = local / "share"
+            apps = data / "applications"
+            apps.mkdir(parents=True)
+            untouched = data / "unrelated"
+            untouched.mkdir()
+            for path in (local, data, apps, untouched):
+                path.chmod(0o775)
+            with patch.object(F, "ordinary_private_group", return_value=None):
+                with self.assertRaisesRegex(ValueError, "not an ordinary private-group folder"):
+                    F.prepare_launcher_folders(local.parent)
+            with patch.object(F, "ordinary_private_group", return_value=os.getgid()):
+                apps.chmod(0o777)
+                with self.assertRaisesRegex(ValueError, "applications has mode 0777"):
+                    F.prepare_launcher_folders(local.parent)
+                self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+                apps.rmdir()
+                apps.symlink_to(untouched, target_is_directory=True)
+                with self.assertRaisesRegex(ValueError, "not a symlink"):
+                    F.prepare_launcher_folders(local.parent)
+                apps.unlink()
+                apps.mkdir()
+                apps.chmod(0o775)
+                with patch.object(F.os, "getxattr", return_value=b"custom rules"):
+                    with self.assertRaisesRegex(ValueError, "custom access rules"):
+                        F.prepare_launcher_folders(local.parent)
+                self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+                with redirect_stdout(StringIO()):
+                    F.prepare_launcher_folders(local.parent)
+                    F.prepare_launcher_folders(local.parent)
+            self.assertTrue(all(path.stat().st_mode & 0o777 == 0o755 for path in (local, data, apps)))
+            self.assertEqual(untouched.stat().st_mode & 0o777, 0o775)
+
     def test_manifest_rejects_tampered_mapping_and_identity(self):
         data = manifest()
         self.assertEqual(F.validate_manifest(json.dumps(data).encode(), TAG, VERSION, False), data)

@@ -30,6 +30,8 @@ Install only the launcher and its Applications shortcut with this one Bash comma
 $launcher_install
 \`\`\`
 
+Setup can remove group-write permission from your own standard launcher folders if they use a private group. It does not change shared folders, symlinks, custom access rules, or system settings.
+
 Then open Symul Launcher from Applications. The launcher contains no browser engine; select the release channel and it picks the tested package for your operating system. Ubuntu's managed package asks for installation approval once; browser launch remains unprivileged.
 
 Ubuntu packages are for fresh installation only. In-place upgrades are not supported. Prerelease builds are intended for testing, preferably with a disposable profile or VM.

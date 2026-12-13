@@ -6,6 +6,8 @@ One manual **Publish release** run on `main` builds the Linux x86-64 release for
 
 Open a published Linux-universal release and copy its one-line Bash command. It downloads the launcher-only AppImage, verifies its SHA-256, and registers **Symul Launcher** in Applications as your normal user. It does not install Chromium or a browser package. This path requires x86-64, Python 3.11+, a graphical desktop terminal, and an AppImage-capable FUSE setup. Do not change operating-system security settings to make it work.
 
+For releases with automatic folder preparation, setup can remove group-write permission from the standard per-user folders when they use a private group. No sudo is needed. Shared folders, symlinks and custom access rules are left alone. The already-published 0.0.2 launcher does not prepare those folders; if setup refuses a folder, check its ownership and permissions before retrying.
+
 Open **Symul Launcher** from Applications. Choose **Stable** or deliberately opt in to **Prerelease** after its warning. The launcher verifies the release and downloads only the matching browser package.
 
 - Debian 13 uses the per-user package without sudo.
