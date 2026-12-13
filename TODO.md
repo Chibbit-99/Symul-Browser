@@ -4,6 +4,11 @@ This is the product backlog, organized by browser behavior rather than source fi
 
 A checked box means only the named scope is complete. Unless otherwise noted, verified desktop behavior below is native Ubuntu CEF/X11 with disposable profiles. A portable test, fixture, staging check, or Windows build is not a shipped browser feature.
 
+## P0-plus · User-owned Linux installation
+
+- [ ] Ship a per-user Linux launcher and browser. Keep the launcher, browser binaries and bundled runtime, desktop shortcut, cache, and profile in user-owned locations. On supported hosts with the required OS components already present, install, update, and uninstall from a normal account without sudo, an administrator password, or a privileged helper. Keep the profile on uninstall unless the user explicitly removes it.
+- [ ] Prove the installed browser opens from Applications on Ubuntu 26.04 KDE Wayland, with the CEF renderer sandbox and host security policy intact. Keep native X11 checks and verify each added distro, architecture, and desktop session before advertising support. A launcher that opens or a package that downloads is not browser launch evidence. Keep system-wide packages separate and managed by the OS.
+
 ## P0 · Finish the current UI preview
 
 - [x] Wide vertical tabs provide native selection, hover, and Close. Keep the compact picker available below 720 px.
