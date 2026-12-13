@@ -269,8 +269,13 @@ sudo -n grep -Fxq -- "symul-managed-$1 (enforce)" /sys/kernel/security/apparmor/
   die "exact managed policy was not enforced after refusal"
 echo "Live removal refused; package, cohort, and policy are intact."
 printf '%s\n' "$request" > "$HOME/removal-refused"
-sudo -n install -o root -g root -m 0644 "$HOME/removal-refused" \
-  /var/cache/symul-managed-native-witness/removal-refused
+# The ordinary witness treats a visible receipt as complete. Stage the copy
+# first; publish it atomically without replacing any existing receipt.
+receipt_dir=/var/cache/symul-managed-native-witness
+receipt_tmp=$(sudo -n mktemp -- "$receipt_dir/.removal-refused.XXXXXX")
+trap 'sudo -n rm -f -- "$receipt_tmp"' EXIT
+sudo -n install -o root -g root -m 0644 "$HOME/removal-refused" "$receipt_tmp"
+sudo -n ln -T -- "$receipt_tmp" "$receipt_dir/removal-refused"
 ADMIN
 phase="verify same browser remains protected and closes normally"
 wait "$ordinary_pid" || fail "The ordinary fixture failed after the APT refusal."
