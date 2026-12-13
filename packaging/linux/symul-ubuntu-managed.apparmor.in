@@ -60,6 +60,11 @@ profile symul-managed-@COMMIT@ /usr/lib/symul/versions/@COMMIT@/symul flags=(enf
   network inet6 dgram,
   network netlink raw,
 
+  # Native Wayland: allow only the same user's conventional compositor socket.
+  # The finite numeric suffix covers KWin's automatic 1–32 sockets and the
+  # conventional wayland-0; do not grant access to its lock or other XDG files.
+  owner /run/user/[0-9]*/wayland-{[0-9],[12][0-9],3[0-2]} rw,
+
   # Private CEF control channels and graphical connection on XWayland.
   unix (create, getattr, getopt, setopt, shutdown),
   unix (connect, accept, send, receive) peer=(label=symul-managed-@COMMIT@),
