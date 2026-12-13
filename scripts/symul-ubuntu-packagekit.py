@@ -28,6 +28,16 @@ _VERSION = re.compile(
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 
 
+# Ubuntu PackageKit 1.2.7–1.3.4 wire enums (packagekit-glib2/pk-enum.h).
+_PK_EXIT_SUCCESS = 1
+_PK_EXIT_FAILED = 2
+_PK_EXIT_CANCELLED = 3
+_PK_EXIT_CANCELLED_PRIORITY = 9
+_PK_ERROR_NO_SPACE_ON_DEVICE = 46
+_PK_ERROR_NOT_AUTHORIZED = 48
+_PK_INFO_INSTALLED = 1
+
+
 class PackageInstallError(ValueError):
     """No confirmed successful browser install."""
 
@@ -74,10 +84,14 @@ class _Receipt:
         if self.invalid or self.exit_code is None:
             raise PackageInstallUnconfirmed(
                 "Couldn’t confirm the Ubuntu package operation. Check whether it finished before retrying.")
-        if self.exit_code in (3, 8) or self.error_code == 46:
+        if self.error_code == _PK_ERROR_NO_SPACE_ON_DEVICE:
+            raise PackageInstallError("Ubuntu ran out of disk space during the package operation.")
+        if self.exit_code == _PK_EXIT_FAILED and self.error_code == _PK_ERROR_NOT_AUTHORIZED:
             raise PackageInstallCancelled(
                 "Ubuntu didn’t approve the package operation. Approve its desktop prompt to continue.")
-        if self.exit_code != 1 or self.error_code is not None:
+        if self.exit_code in (_PK_EXIT_CANCELLED, _PK_EXIT_CANCELLED_PRIORITY):
+            raise PackageInstallCancelled("Ubuntu cancelled the package operation.")
+        if self.exit_code != _PK_EXIT_SUCCESS or self.error_code is not None:
             suffix = f", error {self.error_code}" if self.error_code is not None else ""
             raise PackageInstallError(
                 f"Ubuntu’s package service reported a package operation failure (exit {self.exit_code}{suffix}).")
@@ -336,7 +350,7 @@ def remove_ubuntu(expected_version, *, on_status=lambda message: None, may_start
     candidates = set()
     for info, package_id in choices:
         parts = package_id.split(";")
-        if (info == 2 and len(parts) == 4 and parts[:3] == [_PACKAGE, expected_version, "amd64"]
+        if (info == _PK_INFO_INSTALLED and len(parts) == 4 and parts[:3] == [_PACKAGE, expected_version, "amd64"]
                 and len(parts[3]) <= 120 and re.fullmatch(r"[A-Za-z0-9_.:+~-]+", parts[3], re.ASCII)):
             candidates.add(package_id)
     if len(candidates) != 1:

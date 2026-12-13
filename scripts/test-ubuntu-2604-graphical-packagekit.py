@@ -36,6 +36,11 @@ BUS = "org.freedesktop.DBus"
 MONITOR = Path("/run/symul-graphical-witness/packagekit.jsonl")
 BINARY = "Symul-Launcher-x86_64.AppImage"
 SYSTEM_PACKAGE = "symul-ubuntu-managed"
+# Independent expected readings of the stock PackageKit wire enums.
+PK_EXIT_SUCCESS = 1
+PK_EXIT_FAILED = 2
+PK_ERROR_NOT_AUTHORIZED = 48
+PK_INFO_INSTALLED = 1
 
 
 def require(condition, message):
@@ -170,6 +175,8 @@ _LAUNCHER_ERRORS = (
     ("Ubuntu’s package service does not support", "packagekit-role-unavailable"),
     ("Ubuntu’s package service does not have", "packagekit-owner-mismatch"),
     ("Ubuntu didn’t approve", "package-auth-refused"),
+    ("Ubuntu cancelled the package operation", "package-operation-cancelled"),
+    ("Ubuntu ran out of disk space", "package-disk-full"),
     ("Ubuntu’s package service reported a package operation failure", "packagekit-transaction-failed"),
     ("Lost contact with Ubuntu", "packagekit-transaction-unconfirmed"),
     ("HTTP Error ", "http-error"),
@@ -401,7 +408,7 @@ class BusWitness:
             package_rows = [e for e in self.events() if e.get("type") == "signal" and e.get("interface") == TRANS
                             and e.get("sender") == self.owner and e.get("path") == resolve[0]["path"]
                             and e.get("member") == "Package" and e.get("payload", {}).get("type") == "uss"]
-            require(any(row["payload"]["data"][:2] == [2, body[1][0]] for row in package_rows),
+            require(any(row["payload"]["data"][:2] == [PK_INFO_INSTALLED, body[1][0]] for row in package_rows),
                     "That package ID was not witnessed as installed by the stock package service.")
             pid = self.lookup("GetConnectionUnixProcessID", event["sender"], "(u)")
             require(os.getsid(pid) == launched.pid and Path(f"/proc/{pid}").stat().st_uid == os.getuid(),
@@ -422,7 +429,8 @@ class BusWitness:
                 return None
             code, _ = finished[0]
             errors = [item["payload"]["data"][0] for item in signals if item["member"] == "ErrorCode"]
-            require((code == 1 and not errors) if allowed else (code in (2, 3, 8) and (46 in errors or code in (3, 8))),
+            expected = (PK_EXIT_SUCCESS, []) if allowed else (PK_EXIT_FAILED, [PK_ERROR_NOT_AUTHORIZED])
+            require((code, errors) == expected,
                     f"Unexpected real PackageKit terminal state: exit={code}, errors={errors}.")
             return (code, errors)
 

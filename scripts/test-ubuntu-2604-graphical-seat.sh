@@ -682,7 +682,8 @@ if package == "true":
     assert r["package_source_commit"] == "bd242921136aff98cea286c950a6112916cb8f48"
     assert r["package_version"] == "0.0.2~test-1~ubuntu26.04"
     assert r["deb_sha256"] == "c22166560bbf3c4bce0e5ee49939fb8fec9b3fda782c661e9ff643be0ff8c49a"
-    assert len(set(r["transactions"])) == 2 and r["terminal_results"][0][0] in (2, 3, 8)
+    # Exact native Ubuntu 26.04 receipt from clicking the system Deny button.
+    assert len(set(r["transactions"])) == 2 and r["terminal_results"][0] == [2, [48]]
     assert r["terminal_results"][1] == [1, []] and r["removal_tested"] is (uninstall == "true")
     assert isinstance(r["sandbox"], dict) and r["sandbox"]
     if uninstall == "true":

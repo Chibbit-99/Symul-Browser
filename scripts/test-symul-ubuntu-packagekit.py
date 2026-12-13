@@ -70,7 +70,7 @@ class FakeBus:
                 self._emit(F._BUS, F._BUS_PATH, "NameOwnerChanged", "(sss)", (F._SERVICE, self.owner, ""))
             else:
                 if method == "Resolve":
-                    self._emit(self.owner, self.path, "Package", "(uss)", (2, ID, "Inert fixture"))
+                    self._emit(self.owner, self.path, "Package", "(uss)", (1, ID, "Inert fixture"))
                 if self.error is not None:
                     self._emit(self.owner, self.path, "ErrorCode", "(us)", (self.error, "Synthetic error"))
                 self._emit(self.owner, self.path, "Finished", "(uu)", (self.result, 10))
@@ -116,14 +116,34 @@ class UbuntuPackageKitTests(TestCase):
         with self.assertRaises(F.PackageInstallUnconfirmed):
             self.transact(FakeBus(wrong_signal_only=True))
 
-    def test_not_authorized_or_cancelled_is_not_success(self):
-        for bus in (FakeBus(result=3), FakeBus(result=2, error=46), FakeBus(result=1, error=46)):
-            with self.subTest(result=bus.result), self.assertRaises(F.PackageInstallCancelled):
-                self.transact(bus)
+    def test_native_ubuntu_denial_is_a_retryable_cancellation(self):
+        # Exact stock Ubuntu 26.04 reply after clicking the real Deny button.
+        with self.assertRaisesRegex(F.PackageInstallCancelled, "didn’t approve"):
+            self.transact(FakeBus(result=2, error=48))
+
+    def test_backend_and_priority_cancellations_do_not_claim_user_denial(self):
+        for exit_code in (3, 9):
+            with self.subTest(exit_code=exit_code), self.assertRaisesRegex(
+                    F.PackageInstallCancelled, "Ubuntu cancelled the package operation"):
+                self.transact(FakeBus(result=exit_code))
+
+    def test_disk_full_is_never_an_authorization_outcome(self):
+        for exit_code in (2, 3, 1):
+            with self.subTest(exit_code=exit_code), self.assertRaisesRegex(F.PackageInstallError, "disk space") as cm:
+                self.transact(FakeBus(result=exit_code, error=46))
+            self.assertIs(type(cm.exception), F.PackageInstallError)
+
+    def test_need_untrusted_and_other_failures_are_not_cancellation(self):
+        for exit_code, error in ((8, None), (2, 56)):
+            with self.subTest(exit_code=exit_code, error=error), self.assertRaises(F.PackageInstallError) as cm:
+                self.transact(FakeBus(result=exit_code, error=error))
+            self.assertIs(type(cm.exception), F.PackageInstallError)
 
     def test_error_and_success_cannot_be_accepted_together(self):
-        with self.assertRaises(F.PackageInstallError):
-            self.transact(FakeBus(error=56))
+        for error in (48, 56):
+            with self.subTest(error=error), self.assertRaises(F.PackageInstallError) as cm:
+                self.transact(FakeBus(error=error))
+            self.assertIs(type(cm.exception), F.PackageInstallError)
 
     def test_cancel_before_submission_does_not_call_installfiles(self):
         bus = FakeBus()
@@ -147,6 +167,7 @@ class UbuntuPackageKitTests(TestCase):
 
     def test_post_install_wrong_version_and_failed_approval_never_resolve_launcher(self):
         for bus, dpkg in ((FakeBus(), [None, VERSION.replace("0.0.2", "0.0.3")]),
+                          (FakeBus(error=48, result=2), [None]),
                           (FakeBus(error=46, result=2), [None])):
             launcher = Mock(return_value=LAUNCHER)
             with self.assertRaises(F.PackageInstallError):
@@ -162,7 +183,7 @@ class UbuntuPackageKitTests(TestCase):
 
     def test_dpkg_query_alone_cannot_authorize_uninstall(self):
         with (patch.object(F, "_installed_version", return_value=VERSION),
-              patch.object(F, "_packagekit", return_value=[(1, ID), (2, ID.replace("0.0.2", "0.0.3"))]) as call):
+              patch.object(F, "_packagekit", return_value=[(2, ID), (1, ID.replace("0.0.2", "0.0.3"))]) as call):
             with self.assertRaises(F.PackageInstallError):
                 F.remove_ubuntu(VERSION)
             self.assertEqual([args.args[0] for args in call.call_args_list], ["lookup"])
