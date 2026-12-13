@@ -7,13 +7,17 @@ set -euo pipefail
 [[ $- != *x* ]] || { echo 'Do not run the guest credential fixture with shell tracing.' >&2; exit 2; }
 umask 077
 fail() { printf '%s\n' "$*" >&2; exit 1; }
-[[ ( $# == 4 || $# == 5 ) && "$1" =~ ^[a-f0-9]{40}$ && "$3" =~ ^[a-f0-9]{64}$ ]] ||
-  fail "usage: $0 EXACT_COMMIT APPIMAGE SHA256 /fresh/receipt.json [--packagekit]"
+[[ ( $# == 4 || $# == 5 || $# == 6 ) && "$1" =~ ^[a-f0-9]{40}$ && "$3" =~ ^[a-f0-9]{64}$ ]] ||
+  fail "usage: $0 EXACT_COMMIT APPIMAGE SHA256 /fresh/receipt.json [--packagekit [--with-uninstall]]"
 commit=$1 image=$(realpath -e -- "$2") digest=$3 out=$4
-package=false
-if [[ $# == 5 ]]; then
+package=false uninstall=false
+if (( $# >= 5 )); then
   [[ "$5" == --packagekit ]] || fail "Unsupported extra option."
   package=true
+fi
+if [[ $# == 6 ]]; then
+  [[ "$6" == --with-uninstall ]] || fail "Unsupported extra option."
+  uninstall=true
 fi
 [[ "$out" == /* && ! -e "$out" && ! -L "$out" ]] || fail "Use a fresh absolute receipt path."
 [[ -f "$image" && "$(basename -- "$image")" == Symul-Launcher-x86_64.AppImage ]] ||
@@ -36,6 +40,7 @@ if "$package"; then
   fixtures+=(test-ubuntu-2604-graphical-packagekit.py test-ubuntu-managed-install.py
             symul_managed_ubuntu_witness.py test-linux-user-install.py)
 fi
+if "$uninstall"; then fixtures+=(test-ubuntu-2604-graphical-uninstall.py); fi
 for file in "${fixtures[@]}"; do
   git -C "$repo" diff --quiet HEAD -- "scripts/$file" || fail "Unreviewed local witness changes."
   git -C "$repo" cat-file -e "$commit:scripts/$file" || fail "Missing exact witness source."
@@ -144,8 +149,10 @@ until timeout 7 "${admin[@]}" 'test -e /var/lib/cloud/instance/boot-finished' >"
 done
 
 phase=stock-graphical-prerequisites
-timeout 1200 "${admin[@]}" bash -se <<'APT'
+timeout 1200 "${admin[@]}" bash -se -- "$uninstall" <<'APT'
 set -euo pipefail
+addons=()
+if [[ "$1" == true ]]; then addons+=(nftables); fi
 . /etc/os-release
 [[ "$ID" == ubuntu && "$VERSION_ID" == 26.04 ]]
 baseline() {
@@ -160,7 +167,7 @@ sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --
   -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool \
   lightdm lightdm-gtk-greeter accountsservice xfce4-session xfwm4 xfce4-panel xfdesktop4 \
   xfce-polkit dbus-user-session packagekit fuse3 python3-gi gir1.2-gtk-3.0 \
-  gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation
+  gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation "${addons[@]}"
 [[ "$(baseline)" == $'Y\n1\n1' ]]
 # A cloud kernel can omit DRM. Fail explicitly; do not emulate with Xvfb/dummy Xorg.
 modinfo virtio_gpu >/dev/null 2>&1 || { echo "Missing matching cloud kernel virtio_gpu module." >&2; exit 1; }
@@ -187,7 +194,7 @@ if "$package"; then
   stage+=("$work/$producer")
 fi
 timeout 60 scp -q -F "$work/ssh.conf" "${stage[@]}" symul-test@fixture:witness/
-timeout 20 "${user[@]}" bash -se -- "$commit" "$digest" "$package" <<'GUEST'
+timeout 20 "${user[@]}" bash -se -- "$commit" "$digest" "$package" "$uninstall" <<'GUEST'
 set -euo pipefail
 umask 077
 cd "$HOME/witness"
@@ -197,7 +204,7 @@ if [[ -r /etc/xdg/xfce4/panel/default.xml ]]; then
   mkdir -p -- "$dest"
   cp -- /etc/xdg/xfce4/panel/default.xml "$dest/xfce4-panel.xml"
 fi
-printf '%s\n%s\n%s\n' "$1" "$2" "$3" > input
+printf '%s\n%s\n%s\n%s\n' "$1" "$2" "$3" "$4" > input
 cat > "$HOME/.config/autostart/symul-seat-witness.desktop" <<'ENTRY'
 [Desktop Entry]
 Type=Application
@@ -223,7 +230,7 @@ def require(ok, message):
         raise RuntimeError(message)
 
 try:
-    commit, want, test_packages = (root / "input").read_text().splitlines()
+    commit, want, test_packages, test_removal = (root / "input").read_text().splitlines()
     aid = os.environ.get("XDG_SESSION_ID", "")
     require(aid and os.environ.get("DISPLAY", "").startswith(":") and os.environ.get("DBUS_SESSION_BUS_ADDRESS"),
             "The witness did not inherit a real local graphical session.")
@@ -277,9 +284,10 @@ try:
                    "stock_packagekit_installfiles_role":True, "package_authorization_tested":False,
                    "browser_installed_or_launched":False}, f, sort_keys=True)
     if test_packages == "true":
+        continuation = ["--with-uninstall"] if test_removal == "true" else []
         result = subprocess.run(["/usr/bin/python3", "-BI", str(root / "test-ubuntu-2604-graphical-packagekit.py"),
-                                 str(root), want], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, text=True, check=False, timeout=1310)
+                                 str(root), want, *continuation], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True, check=False, timeout=2110 if continuation else 1310)
         require(result.returncode == 0, "Active-seat package test failed: " + result.stdout[-2000:])
 except Exception as e:
     error.write_text(f"{type(e).__name__}: {e}\n", encoding="utf-8")
@@ -306,7 +314,7 @@ base=/run/symul-graphical-witness
 sudo -n install -o root -g symul-test -m 0750 -d "$base"
 sudo -n install -o root -g symul-test -m 0640 /dev/null "$base/packagekit.jsonl"
 sudo -n systemd-run --quiet --unit=symul-fixture-package-observer \
-  -p "StandardOutput=append:$base/packagekit.jsonl" -p "RuntimeMaxSec=35min" \
+  -p "StandardOutput=append:$base/packagekit.jsonl" -p "RuntimeMaxSec=45min" \
   /usr/bin/stdbuf -oL /usr/bin/busctl --system --json=short \
   "--match=interface='org.freedesktop.PackageKit.Transaction'" monitor
 sudo -n systemctl is-active --quiet symul-fixture-package-observer
@@ -318,13 +326,24 @@ until timeout 12 "${admin[@]}" sudo -n bash -se >"$work/greeter-probe.log" 2>&1 
 set -euo pipefail
 # Follow LightDM's actual GTK process instead of assuming X display :0 or
 # relying on optional window manager metadata before a window manager exists.
-candidate=$(/usr/bin/pgrep -u lightdm -f '(^|/)lightdm-gtk-greeter( |$)') ||
-  { echo 'Packaged LightDM GTK greeter not running.'; exit 1; }
-[[ "$candidate" =~ ^[0-9]+$ ]] ||
-  { echo 'Expected exactly one LightDM GTK greeter.'; exit 1; }
-exe=$(readlink -e "/proc/$candidate/exe")
-[[ "${exe##*/}" == lightdm-gtk-greeter && "$(stat -c %u "$exe")" == 0 ]] ||
-  { echo 'Unexpected executable for the LightDM GTK greeter.'; exit 1; }
+packaged=/usr/sbin/lightdm-gtk-greeter
+package_files=$(dpkg-query -L lightdm-gtk-greeter)
+expected=$(readlink -e -- "$packaged")
+grep -Fxq "$packaged" <<<"$package_files" &&
+  [[ -x "$expected" && "$(stat -c %u -- "$expected")" == 0 ]] ||
+  { echo 'Expected the packaged LightDM GTK executable.'; exit 1; }
+# The stock lightdm-greeter-session wrapper includes this path in its
+# arguments. Resolve actual executables before enforcing uniqueness.
+processes=$(/usr/bin/pgrep -u lightdm -f '(^|/)lightdm-gtk-greeter( |$)') || processes=
+candidates=()
+while IFS= read -r pid; do
+  [[ "$pid" =~ ^[0-9]+$ ]] || continue
+  actual=$(readlink -e -- "/proc/$pid/exe") || continue
+  [[ "$actual" != "$expected" ]] || candidates+=("$pid")
+done <<<"$processes"
+(( ${#candidates[@]} == 1 )) ||
+  { echo "Expected exactly one packaged LightDM GTK greeter; found ${#candidates[@]}."; exit 1; }
+candidate=${candidates[0]}
 display= authority=
 while IFS= read -r -d '' var; do
   case "$var" in
@@ -423,18 +442,78 @@ timeout 25 scp -q -F "$work/ssh.conf" symul-test@fixture:witness/seat.json "$wor
 if "$package"; then
   phase=real-native-packagekit-and-normal-browser
   deadline=$((SECONDS + 1340))
-  until timeout 8 "${user[@]}" 'test -s "$HOME/witness/package.json"' 2>/dev/null; do
+  if "$uninstall"; then deadline=$((SECONDS + 2140)); fi
+  fenced=false
+  while ! timeout 8 "${user[@]}" 'test -s "$HOME/witness/package.json"' 2>/dev/null; do
     if timeout 8 "${user[@]}" 'test -s "$HOME/witness/error.log"' 2>/dev/null; then
       fail "Active-seat package witness reported failure."
     fi
     kill -0 "$vm"; (( SECONDS < deadline )) || fail "No complete real package/browser receipt."
+    if "$uninstall" && ! "$fenced" && timeout 8 "${user[@]}" 'test -f "$HOME/witness/uninstall-ready"'; then
+      phase=post-install-guest-egress-fence
+      timeout 15 "${admin[@]}" 'sudo -n /usr/sbin/nft -f -' <<'NFT'
+add table inet symul_uninstall_witness
+add counter inet symul_uninstall_witness blocked_probe
+add chain inet symul_uninstall_witness egress { type filter hook output priority 0; policy drop; }
+add rule inet symul_uninstall_witness egress oifname "lo" accept
+add rule inet symul_uninstall_witness egress ip protocol tcp tcp sport 22 ct direction reply accept
+add rule inet symul_uninstall_witness egress ip daddr 10.0.2.2 udp dport 50941 counter name blocked_probe drop
+NFT
+      fence_rules() {
+        timeout 10 "${admin[@]}" 'sudo -n /usr/sbin/nft --stateless -n list table inet symul_uninstall_witness'
+      }
+      probe_packets() {
+        timeout 10 "${admin[@]}" 'sudo -n /usr/sbin/nft -j list counter inet symul_uninstall_witness blocked_probe' |
+          python3 -BI -c 'import json,sys; print(next(x["counter"]["packets"] for x in json.load(sys.stdin)["nftables"] if "counter" in x))'
+      }
+      probe_fence() {
+        local before after response
+        before=$(probe_packets)
+        # Fresh ordinary SSH also proves receipt transport. Probe only the built-in QEMU gateway.
+        response=$(timeout 10 "${user[@]}" /usr/bin/python3 -BI - <<'PROBE'
+import socket
+with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+    probe.sendto(bytes(1), ("10.0.2.2", 50941))
+print("OK")
+PROBE
+)
+        after=$(probe_packets)
+        [[ "$response" == OK && "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ && "$after" -eq $((before + 1)) ]] ||
+          fail "The ordinary VirtIO probe was not positively dropped with a fresh SSH response."
+      }
+      fence_rules > "$work/uninstall-fence.rules"
+      grep -Fq 'policy drop;' "$work/uninstall-fence.rules" || fail "Guest egress is not default-deny."
+      probe_fence
+      timeout 10 "${admin[@]}" 'sudo -n /usr/bin/python3 -BI -' <<'FENCE'
+import hashlib, json, os
+from pathlib import Path
+base = Path("/run/symul-graphical-witness")
+stage = base / "uninstall-fence.tmp"
+body = {"schema": 1, "boot_digest": hashlib.sha256(Path("/proc/sys/kernel/random/boot_id").read_bytes()).hexdigest(),
+        "probe_blocked": True, "transport": "loopback-and-host-forwarded-ssh-replies-only"}
+with stage.open("x", encoding="utf-8") as out:
+    os.fchmod(out.fileno(), 0o644)
+    json.dump(body, out, sort_keys=True)
+result = base / "uninstall-fence.json"
+if result.exists() or result.is_symlink():
+    raise RuntimeError("The disposable guest already has an egress receipt.")
+stage.rename(result)
+FENCE
+      fenced=true
+      phase=confirmed-native-packagekit-uninstall
+    fi
     sleep 2
   done
   timeout 25 scp -q -F "$work/ssh.conf" symul-test@fixture:witness/package.json "$work/package.json"
+  if "$uninstall"; then
+    "$fenced" || fail "No graphically witnessed removal egress fence."
+    fence_rules | cmp -s -- "$work/uninstall-fence.rules" - || fail "The guest egress rules changed during removal."
+    probe_fence
+  fi
 fi
-python3 -BI - "$work/seat.json" "$out" "$commit" "$digest" "$cloud_sha" "$accel_label" "$package" <<'CHECK'
+python3 -BI - "$work/seat.json" "$out" "$commit" "$digest" "$cloud_sha" "$accel_label" "$package" "$uninstall" <<'CHECK'
 import json, pathlib, sys
-src, dst, source, sha, cloud_sha, acceleration, package = sys.argv[1:]
+src, dst, source, sha, cloud_sha, acceleration, package, uninstall = sys.argv[1:]
 raw = pathlib.Path(src).read_bytes()
 assert len(raw) < 4096
 d = json.loads(raw)
@@ -456,8 +535,23 @@ if package == "true":
     assert r["package_version"] == "0.0.2~test-1~ubuntu26.04"
     assert r["deb_sha256"] == "c22166560bbf3c4bce0e5ee49939fb8fec9b3fda782c661e9ff643be0ff8c49a"
     assert len(set(r["transactions"])) == 2 and r["terminal_results"][0][0] in (2, 3, 8)
-    assert r["terminal_results"][1] == [1, []] and r["removal_tested"] is False
+    assert r["terminal_results"][1] == [1, []] and r["removal_tested"] is (uninstall == "true")
     assert isinstance(r["sandbox"], dict) and r["sandbox"]
+    if uninstall == "true":
+        removed = r["removal"]
+        assert removed["schema"] == "symul-ubuntu-2604-graphical-uninstall/1"
+        assert removed["launcher_sha256"] == sha and removed["removed_package_version"] == r["package_version"]
+        assert removed["retained_synthetic_profile_sha256"] == r["profile_cookie_sha256"]
+        assert removed["transaction"] not in r["transactions"] and removed["terminal_result"] == [1, []]
+        assert removed["fixture_egress_witness"] == "ssh-replies-only"
+        for flag in ("real_window_review_and_confirmation", "real_polkit_authorization",
+                     "package_present_until_authorization", "dpkg_and_managed_entrypoints_removed",
+                     "launcher_shortcut_and_cache_removed", "profile_bytes_preserved", "stock_policy_unchanged",
+                     "reboot_notice_observed", "normal_launcher_exit"):
+            assert removed[flag] is True
+        d["disposable_guest_egress_probe_blocked_before_and_after"] = True
+    else:
+        assert "removal" not in r
     d["package_desktop_witness"] = r
     d["package_authorization_tested"] = True
     d["browser_installed_or_launched"] = True
@@ -465,7 +559,9 @@ with pathlib.Path(dst).open("x", encoding="utf-8") as f:
     json.dump(d, f, sort_keys=True)
     f.write("\n")
 CHECK
-if "$package"; then
+if "$uninstall"; then
+  printf 'Ubuntu 26.04 native graphical install and approved removal; profile bytes, reboot notice and fenced receipt transport verified.\n'
+elif "$package"; then
   printf 'Ubuntu 26.04 native LightDM/Xorg Polkit denied/retry/approved exact package; ordinary CEF window verified. No removal tested.\n'
 else
   printf 'Ubuntu 26.04 local LightDM/Xorg, ordinary AppImage/GTK and PackageKit capability witnessed. No package authorization tested.\n'

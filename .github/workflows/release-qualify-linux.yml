@@ -204,7 +204,7 @@ jobs:
           proof["target_witnesses"] = rows
           path.write_text(json.dumps(proof, indent=2, sort_keys=True) + "\n", encoding="ascii")
           PY
-      - name: Exercise stock Ubuntu 26.04 graphical approval and browser launch
+      - name: Exercise stock Ubuntu 26.04 graphical install, launch and uninstall
         if: inputs.read_only_test && github.event_name == 'pull_request' && github.head_ref == 'dot/symul-graphical-launcher-preview'
         run: |
           set -euo pipefail
@@ -212,7 +212,7 @@ jobs:
           app="$RUNNER_TEMP/linux-universal-launcher/Symul-Launcher-x86_64.AppImage"
           read -r sha _ < <(sha256sum -- "$app")
           bash scripts/test-ubuntu-2604-graphical-seat.sh "$GITHUB_SHA" "$app" "$sha" \
-            "$RUNNER_TEMP/ubuntu-2604-graphical-packagekit.json" --packagekit
+            "$RUNNER_TEMP/ubuntu-2604-graphical-packagekit.json" --packagekit --with-uninstall
           python3 -BI - "$RUNNER_TEMP/ubuntu-2604-graphical-packagekit.json" <<'PY'
           import json
           from pathlib import Path
@@ -220,7 +220,11 @@ jobs:
           proof = json.loads(Path(sys.argv[1]).read_bytes())
           assert proof["package_authorization_tested"] is True
           assert proof["browser_installed_or_launched"] is True
-          print("Exact native 26.04 graphical approval and ordinary browser launch verified; removal is separate.")
+          assert proof["disposable_guest_egress_probe_blocked_before_and_after"] is True
+          witness = proof["package_desktop_witness"]
+          assert witness["removal_tested"] is True
+          assert witness["removal"]["profile_bytes_preserved"] is True
+          print("Exact native 26.04 graphical install, ordinary browser launch and profile-preserving removal verified.")
           PY
       - name: Require the launcher runtime source kit before distributing the image
         if: github.event_name != 'pull_request'

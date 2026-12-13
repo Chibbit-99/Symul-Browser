@@ -50,9 +50,8 @@ def check_guest(root, helper):
     session_info = dict(line.split("=", 1) for line in result.stdout.splitlines())
     need(all(session_info.get(key) == value for key, value in {
         "Name": "symul-test", "User": str(os.getuid()), "Active": "yes", "Remote": "no",
-        "Seat": "seat0", "Type": "x11", "Class": "user", "Service": "lightdm-autologin",
-    }.items()), "No authority to send test input outside the active LightDM guest.")
-    helper["offline"]()
+        "Seat": "seat0", "Type": "x11", "Class": "user", "Service": "lightdm",
+    }.items()), "No authority to send test input outside the manually authenticated LightDM guest.")
     return home
 
 
@@ -88,16 +87,20 @@ def exact_file(path, parent, expected_sha, maximum):
         need(hashlib.file_digest(stream, "sha256").hexdigest() == expected_sha, "Witness bytes changed.")
 
 
-def run_uninstall(root, helper, state, *, authorize, read_policy):
+def run_uninstall(root, helper, state, *, authorize, read_policy, network_fence=None):
     """Return a receipt only after genuine screen authorization and verified removal.
 
-    authorize(pre_authorization_check) must wait for the exact real Polkit
-    dialog, call the supplied check while it still awaits approval, then
-    authorize on screen using the throwaway guest administrator credential.
+    authorize(process, pre_authorization_check) must witness the owning
+    RemovePackages transaction and real Polkit dialog, call the check
+    before approval, and return the exact successful transaction receipt.
     read_policy is the same stock-policy witness used before the install.
+    By default all guest links are down. The continuation may instead verify
+    a fixture-owned root receipt for the egress fence and its SSH-only exception.
     """
     home = check_guest(root, helper)
     before = read_policy()
+    verify_network = network_fence or helper["offline"]
+    verify_network()
     need(before["ubuntu"] == "26.04" and before["uid"] == os.getuid()
          and before["apparmor"] == "Y" and before["restrict_unprivileged_userns"] == "1"
          and before["unprivileged_userns_clone"] == "1" and before["unrelated_namespace_restricted"] is True,
@@ -143,8 +146,10 @@ def run_uninstall(root, helper, state, *, authorize, read_policy):
                        "The uninstall review must initially focus Back, not Confirm.")
         need(package_version() == version, "Opening the review removed the package.")
         helper["click"](process, helper["button"](frame, "Remove browser and launcher"))
-        authorize(pre_authorization_check)
-        need(checked, "No on-screen package authorization was independently witnessed.")
+        remove = authorize(process, pre_authorization_check)
+        need(checked and isinstance(remove, dict) and remove.get("finished") == [1, []]
+             and re.fullmatch(r"/[a-zA-Z0-9_/]+", remove.get("transaction", "")),
+             "No exact approved removal transaction was independently witnessed.")
         helper["wait"](lambda: helper["identify"](frame, FINISHED),
                        "The launcher did not report successful removal and the reboot requirement.", timeout=150)
         need(package_version() is None, "The package is still present after the launcher reported removal.")
@@ -152,7 +157,7 @@ def run_uninstall(root, helper, state, *, authorize, read_policy):
              "The per-user launcher shortcut or controlled cache survived removal.")
         exact_file(profile, home / PROFILE, state["profile_sha256"], 32 * 1024**2)
         need(read_policy() == before, "Stock Ubuntu AppArmor, namespace or boot settings changed.")
-        helper["offline"]()
+        verify_network()
         helper["click"](process, helper["button"](frame, "Close"))
 
     return {
@@ -169,4 +174,7 @@ def run_uninstall(root, helper, state, *, authorize, read_policy):
         "stock_policy_unchanged": True,
         "reboot_notice_observed": True,
         "normal_launcher_exit": True,
+        "transaction": remove["transaction"],
+        "terminal_result": remove["finished"],
+        "fixture_egress_witness": "ssh-replies-only" if network_fence is not None else "no-network-link",
     }

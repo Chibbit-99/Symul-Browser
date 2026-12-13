@@ -181,6 +181,47 @@ class BusWitness:
 
         return helper["wait"](select, f"No exact request for user click {ordinal}.", timeout=15)
 
+    def removal_request(self, helper, launched, version):
+        def select():
+            events = [e for e in self.events() if e.get("type") == "method_call"
+                      and e.get("interface") == TRANS and e.get("member") == "RemovePackages"
+                      and e.get("destination") in (SERVICE, self.owner)]
+            require(len(events) <= 1, "More than one removal request was issued.")
+            if not events:
+                return None
+            event = events[0]
+            payload = event.get("payload", {})
+            body = payload.get("data")
+            require(payload.get("type") == "tasbb" and isinstance(body, list) and len(body) == 4
+                    and body[0] == 0 and body[2] is False and body[3] is False
+                    and isinstance(body[1], list) and len(body[1]) == 1
+                    and isinstance(body[1][0], str),
+                    "The submitted removal request could remove more than the reviewed package.")
+            package_id = body[1][0].split(";")
+            require(len(package_id) == 4 and package_id[:3] == [SYSTEM_PACKAGE, version, "amd64"]
+                    and re.fullmatch(r"[A-Za-z0-9_.:+~-]{1,120}", package_id[-1]),
+                    "The removal request differs from the exact installed package.")
+            resolve = [e for e in self.events() if e.get("type") == "method_call"
+                       and e.get("interface") == TRANS and e.get("member") == "Resolve"
+                       and e.get("destination") in (SERVICE, self.owner)
+                       and e.get("payload") == {"type": "tas", "data": [1 << 2, [SYSTEM_PACKAGE]]}]
+            # Lookup and removal use separate private bus connections. Resolve
+            # finishes before RemovePackages; only the latter sender can be
+            # identified live. The observed installed ID still must match.
+            require(len(resolve) == 1, "No unique installed-only Symul package resolution.")
+            package_rows = [e for e in self.events() if e.get("type") == "signal" and e.get("interface") == TRANS
+                            and e.get("sender") == self.owner and e.get("path") == resolve[0]["path"]
+                            and e.get("member") == "Package" and e.get("payload", {}).get("type") == "uss"]
+            require(any(row["payload"]["data"][:2] == [2, body[1][0]] for row in package_rows),
+                    "That package ID was not witnessed as installed by the stock package service.")
+            pid = self.lookup("GetConnectionUnixProcessID", event["sender"], "(u)")
+            require(os.getsid(pid) == launched.pid and Path(f"/proc/{pid}").stat().st_uid == os.getuid(),
+                    "RemovePackages was not requested by the ordinary launcher.")
+            require(re.fullmatch(r"/[a-zA-Z0-9_/]+", event.get("path", "")), "Wrong removal transaction path.")
+            return event["path"]
+
+        return helper["wait"](select, "No exact owned native RemovePackages request.", timeout=15)
+
     def result(self, helper, path, *, allowed):
         def select():
             signals = [item for item in self.events() if item.get("type") == "signal"
@@ -373,13 +414,41 @@ def run(root, launcher_sha, *, removal=False):
               "sandbox": sandbox, "profile_cookie_sha256": cookie_sha, "removal_tested": False}
     if removal:
         after = runpy.run_path(str(root / "test-ubuntu-2604-graphical-uninstall.py"))
-        def authorize(pre_authorization_check):
+        fence = MONITOR.parent / "uninstall-fence.json"
+
+        def read_fence():
+            try:
+                fd = os.open(fence, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            except FileNotFoundError:
+                return False
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1
+                        and not info.st_mode & 0o022 and 0 < info.st_size < 2048, "Unsafe guest egress fence receipt.")
+                data = json.load(stream)
+            require(data == {"schema": 1, "boot_digest": baseline["boot_digest"], "probe_blocked": True,
+                          "transport": "loopback-and-host-forwarded-ssh-replies-only"},
+                 "Guest egress fence is not bound to this boot and probe.")
+            return True
+
+        (root / "uninstall-ready").touch(mode=0o600, exist_ok=False)
+        helper["wait"](read_fence, "No root-owned egress fence was positively qualified.", timeout=90)
+
+        def authorize(launched, pre_authorization_check):
             dialog = wait_agent(helper, agent)
+            path = bus.removal_request(helper, launched, VERSION)
             pre_authorization_check()
             reply_agent(helper, dialog, agent, allow=True, password=password)
+            code, errors = bus.result(helper, path, allowed=True)
+            return {"transaction": path, "finished": [code, errors]}
+
+        def network_fence():
+            require(read_fence(), "Guest egress fence receipt is absent.")
+
         state = {"installed_image":image, "image_sha256":launcher_sha, "package_version":VERSION,
                  "profile_file":cookie_file, "profile_sha256":cookie_sha}
-        result["removal"] = after["run_uninstall"](root, helper, state, authorize=authorize, read_policy=read_policy)
+        result["removal"] = after["run_uninstall"](root, helper, state, authorize=authorize,
+                                                  read_policy=read_policy, network_fence=network_fence)
         result["removal_tested"] = True
     return result
 
