@@ -193,6 +193,24 @@ _LAUNCHER_ERRORS = (
 )
 
 
+_RELEASE_HTTP_LABEL = re.compile(
+    r"HTTP Error ([1-5][0-9]{2}): "
+    r"(release-(?:list-api|tag-api|tag-ref-api|other-api|manifest-asset|producer-asset|"
+    r"acceptance-asset|package-asset|other-asset|request)) "
+    r"\((rate-limit-primary|rate-limited|retry-after-requested|forbidden-unclassified|http-failure)\)\."
+    r"(?: Try again later\.| Wait ([0-9]{1,5}) seconds before trying again\.)?")
+
+
+def launcher_http_observation(labels):
+    reports = [match for label in labels if (match := _RELEASE_HTTP_LABEL.fullmatch(label))]
+    if len(reports) == 1:
+        code, stage, classification, wait = reports[0].groups()
+        return int(code), stage, classification, int(wait) if wait is not None and 1 <= int(wait) <= 86400 else None
+    # Keep older build diagnostics useful without echoing any label/URL text.
+    status = [int(match[1]) for label in labels if (match := re.match(r"HTTP Error ([1-5][0-9]{2})(?::|$)", label))]
+    return status[0] if len(status) == 1 else None, None, None, None
+
+
 def package_cache_progress(cache, retained):
     def safe_size(path, parent):
         try:
@@ -220,7 +238,7 @@ class InstallObservation:
         self.high_water = 0
         self.seen_stage = "none"
         self.error = "none"
-        self.http_status = None
+        self.http_status = self.http_stage = self.http_classification = self.http_retry_after_seconds = None
         self.controls = []
         self.stage = "before-click"
         self.agent_surface = None
@@ -245,14 +263,13 @@ class InstallObservation:
             if label in labels:
                 self.seen_stage = stage
         self.error = "none"
-        self.http_status = None
+        self.http_status = self.http_stage = self.http_classification = self.http_retry_after_seconds = None
         if any(label == "Try again" for label, _ in controls):
             self.error = next((code for prefix, code in _LAUNCHER_ERRORS
                                if any(label.startswith(prefix) for label in labels)), "unclassified-ui-failure")
             if self.error == "http-error":
-                codes = [int(match[1]) for label in labels
-                         if (match := re.match(r"HTTP Error ([1-5][0-9]{2})(?::|$)", label))]
-                self.http_status = codes[0] if len(codes) == 1 else None
+                (self.http_status, self.http_stage, self.http_classification,
+                 self.http_retry_after_seconds) = launcher_http_observation(labels)
         self.controls = sorted(controls)[:6]
         progress = package_cache_progress(self.cache, self.retained)
         self.high_water = max(self.high_water, progress["staged_bytes"])
@@ -264,7 +281,9 @@ class InstallObservation:
         except (OSError, RuntimeError, self.h["GLib"].Error):
             current = {"staged_bytes": None, "retained_bytes": None}
         return {"stage": self.stage, "launcher_stage": self.seen_stage, "ui_error": self.error,
-                "http_status": self.http_status, "controls": self.controls, "staged_high_water": self.high_water, **current,
+                "http_status": self.http_status, "http_stage": self.http_stage,
+                "http_classification": self.http_classification, "http_retry_after_seconds": self.http_retry_after_seconds,
+                "controls": self.controls, "staged_high_water": self.high_water, **current,
                 "launcher_exit": self.process.poll(), "agent": self.agent_surface, "bus": self.tx_counts,
                 "browser_close": self.browser_close}
 

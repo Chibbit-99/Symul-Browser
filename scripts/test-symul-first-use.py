@@ -2,6 +2,8 @@
 """Synthetic tests: no GitHub, real installation, or system changes."""
 from contextlib import nullcontext, contextmanager, redirect_stdout
 from copy import deepcopy
+from email.message import Message
+from email.utils import formatdate
 from hashlib import sha256
 import fcntl
 import io
@@ -16,6 +18,7 @@ import sys
 from types import SimpleNamespace as NS
 import unittest
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.request import Request
 
 SOURCE = Path(sys.argv.pop(1)) if len(sys.argv) > 1 else Path(__file__).with_name("symul-first-use.py")
@@ -424,6 +427,68 @@ class Delivery(unittest.TestCase):
                 handler.redirect_request(request, None, 302, "", {}, bad)
         with self.assertRaisesRegex(ValueError, "redirect"):
             handler.redirect_request(Request(M["API"]), None, 302, "", {}, target)
+
+
+class ReleaseHttpDiagnostics(unittest.TestCase):
+    def response(self, status, **headers):
+        h = Message()
+        for name, value in headers.items():
+            h[name.replace("_", "-")] = value
+        return HTTPError("https://example.invalid/private-redirect?secret=never", status,
+                         "arbitrary origin reason", h, io.BytesIO(b"Do not read or show this error body."))
+
+    def diagnostic(self, stage, status, **headers):
+        response = self.response(status, **headers)
+        error = M["release_http_error"](stage, response, now=1000)
+        self.assertEqual(response.fp.tell(), 0)
+        self.assertNotRegex(str(error), r"example\.invalid|secret|arbitrary|error body")
+        return str(error)
+
+    def test_known_rate_limit_and_bounded_reset(self):
+        self.assertEqual(self.diagnostic("release-list-api", 403, X_RateLimit_Remaining="0", X_RateLimit_Reset="1065"),
+                         "HTTP Error 403: release-list-api (rate-limit-primary). Wait 65 seconds before trying again.")
+        self.assertEqual(self.diagnostic("release-tag-ref-api", 403, X_RateLimit_Remaining="0", X_RateLimit_Reset="9999999999"),
+                         "HTTP Error 403: release-tag-ref-api (rate-limit-primary). Try again later.")
+
+    def test_plain_forbidden_does_not_claim_rate_limit(self):
+        for message in (
+                self.diagnostic("release-tag-api", 403),
+                self.diagnostic("release-tag-api", 403, X_RateLimit_Remaining="9", Retry_After="not a date?secret!")):
+            self.assertEqual(message, "HTTP Error 403: release-tag-api (forbidden-unclassified).")
+        self.assertEqual(self.diagnostic("release-manifest-asset", 403, X_RateLimit_Remaining="0"),
+                         "HTTP Error 403: release-manifest-asset (forbidden-unclassified).")
+
+    def test_retry_after_signal_from_throttling_or_maintenance(self):
+        self.assertEqual(self.diagnostic("release-list-api", 403, Retry_After="12"),
+                         "HTTP Error 403: release-list-api (retry-after-requested). Wait 12 seconds before trying again.")
+        self.assertEqual(self.diagnostic("release-tag-api", 429),
+                         "HTTP Error 429: release-tag-api (rate-limited). Try again later.")
+        self.assertEqual(self.diagnostic("release-manifest-asset", 503, Retry_After=formatdate(1013, usegmt=True)),
+                         "HTTP Error 503: release-manifest-asset (retry-after-requested). Wait 13 seconds before trying again.")
+        self.assertEqual(self.diagnostic("release-package-asset", 403, Retry_After="9999999999"),
+                         "HTTP Error 403: release-package-asset (forbidden-unclassified).")
+
+    def test_error_stops_after_original_request_and_reports_only_fixed_stages(self):
+        for path, category in (
+                ("/releases?per_page=100&page=1", "release-list-api"),
+                ("/releases/tags/v0.0.2-linux-universal", "release-tag-api"),
+                ("/git/ref/tags/v0.0.2-linux-universal", "release-tag-ref-api")):
+            get = Mock(side_effect=self.response(403))
+            with self.subTest(path=path), patch.dict(M, {"get": get}), self.assertRaisesRegex(ValueError, category):
+                M["api"](path)
+            get.assert_called_once_with(M["API"] + path)
+        for name, category in (
+                ("linux-universal.json", "release-manifest-asset"),
+                ("ubuntu-26.04-producer.json", "release-producer-asset"),
+                ("ubuntu-26.04-acceptance.json", "release-acceptance-asset"),
+                ("symul-0.0.2-ubuntu-26.04-amd64.deb", "release-package-asset")):
+            get = Mock(side_effect=self.response(403))
+            target = File("/opaque/" + name, {})
+            with (self.subTest(asset=name), patch.dict(M, {"get": get}), redirect_stdout(io.StringIO()),
+                  self.assertRaisesRegex(ValueError, category)):
+                M["download"](("https://example.invalid/private", 1, "sha256:" + "a" * 64), target)
+            get.assert_called_once_with("https://example.invalid/private")
+            self.assertFalse(target.store)
 
 
 if __name__ == "__main__":
