@@ -109,7 +109,7 @@ def cancel(image, env):
     output = bytearray()
     process = None
     try:
-        process = subprocess.Popen([str(image)], env=env, start_new_session=True,
+        process = subprocess.Popen([str(image), "--terminal-session"], env=env, start_new_session=True,
                                    stdin=slave, stdout=slave, stderr=slave)
         os.close(slave)
         slave = None
@@ -162,7 +162,8 @@ def prepare_and_register(image, home, want):
     entry = apps / "org.symul.Launcher.desktop"
     require(stat.S_IMODE(folder.stat().st_mode) == 0o700 and identity(installed) == want
             and stat.S_IMODE(installed.stat().st_mode) == 0o700
-            and f'Exec="{installed}"' in entry.read_text(encoding="utf-8"),
+            and f'Exec="{installed}"' in entry.read_text(encoding="utf-8")
+            and f'Exec="{installed}" --uninstall' in entry.read_text(encoding="utf-8"),
             "Setup did not register the exact launcher and its Applications shortcut.")
     require(not (data / "symul").exists() and not (folder / "profiles").exists(),
             "Launcher setup unexpectedly created browser state.")

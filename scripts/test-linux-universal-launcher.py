@@ -136,7 +136,7 @@ class LauncherTests(TestCase):
 
 
     def run_ubuntu_first_open(self, distro, prerelease, metadata_version, deb_version,
-                              expected_error=None, fetch_package=True):
+                              expected_error=None, fetch_package=True, cached=None):
         # Exercise the no-argument launcher path. Fake only published GitHub
         # transport, absence of a system install, and the graphical handoff.
         # Download hashing, real dpkg-deb checks and ordinary private staging
@@ -215,6 +215,13 @@ class LauncherTests(TestCase):
 
             retained = (home / ".local/share/symul-universal" /
                         (package_info["sha256"][:16] + "-" + package))
+            if cached is not None:
+                retained.parent.mkdir(parents=True, mode=0o700)
+                if cached == "symlink":
+                    retained.symlink_to(deb)
+                else:
+                    retained.write_bytes(package_bytes if cached == "valid" else package_bytes[:-1] + bytes([package_bytes[-1] ^ 1]))
+                    retained.chmod(0o600)
             real_run = subprocess.run
             dpkg_fields, graphical = [], []
 
@@ -264,9 +271,13 @@ class LauncherTests(TestCase):
                 *([asset_url + package] if fetch_package else []),
             ])
             self.assertCountEqual(dpkg_fields, ["Package", "Version", "Architecture"]
-                                  if fetch_package else [])
+                                  if fetch_package or cached == "valid" else [])
             self.assertEqual(len(graphical), int(expected_error is None))
-            self.assertEqual(retained.exists(), expected_error is None)
+            self.assertEqual(retained.exists(), expected_error is None or cached is not None)
+            if cached == "symlink":
+                self.assertTrue(retained.is_symlink())
+            elif cached == "tampered":
+                self.assertNotEqual(retained.read_bytes(), package_bytes)
 
     def test_first_open_verifies_real_deb_on_both_ubuntu_targets_and_channels(self):
         for distro in ("24.04", "26.04"):
@@ -283,6 +294,14 @@ class LauncherTests(TestCase):
                 wrong_version = f"{VERSION}{wrong_suffix}-1~ubuntu26.04"
                 self.run_ubuntu_first_open("26.04", prerelease, wrong_version, wrong_version,
                                            "Unexpected Ubuntu candidate metadata", fetch_package=False)
+
+    def test_ubuntu_reopen_reuses_only_exact_previously_downloaded_deb(self):
+        version = f"{VERSION}~test-17~ubuntu26.04"
+        self.run_ubuntu_first_open("26.04", True, version, version, fetch_package=False, cached="valid")
+        self.run_ubuntu_first_open("26.04", True, version, version,
+                                   "saved Ubuntu installer does not match", fetch_package=False, cached="tampered")
+        self.run_ubuntu_first_open("26.04", True, version, version,
+                                   "Unexpected file", fetch_package=False, cached="symlink")
 
     def test_first_open_never_hands_off_deb_with_wrong_actual_identity(self):
         self.run_ubuntu_first_open("24.04", True, f"{VERSION}~test-1~ubuntu24.04",
@@ -302,7 +321,7 @@ def cancel_appimage(image):
         output = bytearray()
         process = None
         try:
-            process = subprocess.Popen([str(image)], env=env, start_new_session=True,
+            process = subprocess.Popen([str(image), "--terminal-session"], env=env, start_new_session=True,
                                        stdin=slave, stdout=slave, stderr=slave)
             os.close(slave)
             slave = None

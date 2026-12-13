@@ -216,7 +216,7 @@ def owned_dir(path, private=False):
     return path
 
 
-def ubuntu_payload(release, manifest, target, directory):
+def ubuntu_payload(release, manifest, target, directory, retained):
     distro = target.removeprefix("ubuntu-")
     path = manifest["platforms"][target]["package"]
     producer_file = fetch(release, manifest, f"ubuntu-{distro}-producer.json", directory)
@@ -243,27 +243,40 @@ def ubuntu_payload(release, manifest, target, directory):
          and re.fullmatch(expected_version, meta["Version"])
          and a.get("shared_ordinary_profile") is True and a.get("cookie_reopen") is True,
          "Unexpected Ubuntu candidate metadata or native profile witness.")
-    package = fetch(release, manifest, path, directory)
+    if os.path.lexists(retained):
+        info = BASE["regular"](retained)
+        need(info is not None and info.st_size == manifest["assets"][path]["size"] and digest(retained) == package_hash,
+             "The saved Ubuntu installer does not match the published package; it was not opened or replaced.")
+        asset_in_release(release, manifest, path)
+        package = retained
+    else:
+        package = fetch(release, manifest, path, directory)
     actual = {field: subprocess.check_output(
         ["/usr/bin/dpkg-deb", "--field", str(package), field], text=True, timeout=20).strip()
         for field in meta}
     need(actual == meta, "The downloaded .deb identity does not match its acceptance receipt.")
-    return package
+    return package, meta["Version"]
 
 
-def offer_ubuntu(release, m, target, work):
-    package = ubuntu_payload(release, m, target, work)
-    # GIO can return before the package UI finishes; retain a private copy at
-    # the exact verified digest instead of unlinking it as the window starts.
-    home = protected_home()
-    _, data = PrivatePaths(home).directories()
-    dest = data / (m["assets"][package.name]["sha256"][:16] + "-" + package.name)
-    if not os.path.lexists(dest):
+def retain_ubuntu(release, m, target, work):
+    # Retain the verified package for the system installer, and reuse it only
+    # after independently verifying the current release, receipts and local bytes.
+    _, data = PrivatePaths(protected_home()).directories()
+    name = m["platforms"][target]["package"]
+    dest = data / (m["assets"][name]["sha256"][:16] + "-" + name)
+    package, version = ubuntu_payload(release, m, target, work, dest)
+    if package != dest:
         os.link(package, dest, follow_symlinks=False)
         package.unlink()
     info = BASE["regular"](dest)
-    need(info is not None and digest(dest) == m["assets"][package.name]["sha256"],
+    need(info is not None and digest(dest) == m["assets"][name]["sha256"],
          "A different or unsafe package is already present.")
+    return dest, version
+
+
+def offer_ubuntu(release, m, target, work):
+    # Explicit diagnostic terminal path only, not a desktop install success.
+    dest, _ = retain_ubuntu(release, m, target, work)
     print(f"Verified package file: {dest}")
     print("Open this file in Ubuntu's package installer and follow its approval prompt. "
           "If an archive viewer appears, close it and choose Open With → your system package installer. "
@@ -420,11 +433,8 @@ def install_launcher():
     data, folder = PrivatePaths(home).directories()
     apps = owned_dir(data / "applications")
     exe, desktop = folder / FILENAME, apps / DESKTOP
-    command = raw.replace("\\", "\\\\\\\\").replace("%", "%%")
-    for char in ('"', '$', chr(96)):
-        command = command.replace(char, "\\\\" + char)
-    entry = ("[Desktop Entry]\nType=Application\nName=Symul Launcher\n"
-             f'Exec="{command}"\nIcon=web-browser\nTerminal=false\nCategories=Network;WebBrowser;\n').encode()
+    uninstall = runpy.run_path(str(HERE / "symul-launcher-uninstall.py"))
+    entry = uninstall["desktop_entry"](exe, uninstall_action=True)
     with BASE["first_use_lock"](folder):
         present, existing_entry = BASE["regular"](exe), BASE["read_small"](desktop)
         need((present is None or digest(exe) == digest(src)) and existing_entry in (None, entry),
@@ -459,10 +469,108 @@ def first_mount():
     return False
 
 
+def gui_browser(target, *, manage=False):
+    ui = runpy.run_path(str(HERE / "symul-launcher-ui.py"))
+    packagekit = runpy.run_path(str(HERE / "symul-ubuntu-packagekit.py"))
+    removal = runpy.run_path(str(HERE / "symul-launcher-uninstall.py"))
+
+    def locate():
+        if target == "debian-13":
+            _, root, _ = BASE["paths"]()
+            return BASE["existing"](root)
+        return installed_ubuntu(target)
+
+    def start(prerelease, report, cancelled):
+        def checkpoint():
+            if cancelled.is_set():
+                raise ui["Cancelled"]()
+
+        checkpoint()
+        launcher = locate()
+        installed_now = launcher is None
+        if launcher is None:
+            if target != "debian-13":
+                report("Checking Ubuntu’s desktop installer…")
+                packagekit["check_available"]()
+            checkpoint()
+            home = protected_home()
+            if target == "debian-13":
+                _, root, _ = BASE["paths"]()
+            else:
+                _, root = PrivatePaths(home).directories()
+            with BASE["first_use_lock"](root):
+                # Another launcher may have completed before this lock was acquired.
+                launcher = locate()
+                if launcher is None:
+                    with tempfile.TemporaryDirectory(prefix=".symul-universal-", dir=home if target == "debian-13" else root) as tmp:
+                        work = Path(tmp)
+                        report("Checking the selected Symul release…")
+                        release, manifest = published_release(prerelease, work)
+                        checkpoint()
+                        report("Checking or downloading the verified browser package…")
+                        if target == "debian-13":
+                            launcher = install_debian(release, manifest, root, work)
+                        else:
+                            path, version = retain_ubuntu(release, manifest, target, work)
+                            checkpoint()
+                            info = manifest["assets"][manifest["platforms"][target]["package"]]
+                            try:
+                                launcher = packagekit["install_ubuntu"](
+                                    path, version, expected_sha256=info["sha256"], expected_size=info["size"],
+                                    installed_launcher=locate, on_status=report,
+                                    may_start=lambda: not cancelled.is_set())
+                            except packagekit["PackageInstallCancelled"] as error:
+                                if cancelled.is_set():
+                                    raise ui["Cancelled"]() from error
+                                raise
+        if cancelled.is_set():
+            if installed_now:
+                return "Symul is installed. Browser launch was cancelled; you can open it from Applications."
+            raise ui["Cancelled"]()
+        report("Starting Symul…")
+        args = [str(launcher)] + (["--installed"] if target == "debian-13" else [])
+        env = {name: value for name, value in os.environ.items()
+               if not name.startswith("APPIMAGE") and name not in {"APPDIR", "NO_CLEANUP"}}
+        with open(os.devnull, "rb") as unused_input:
+            process = subprocess.Popen(args, env=env, stdin=unused_input, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            code = process.wait(timeout=0.75)
+        except subprocess.TimeoutExpired:
+            pass
+        else:
+            need(code == 0, "Symul could not start. The launcher did not change your profile.")
+        return "Browser start requested. Close this window when Symul opens."
+
+    def uninstall(remove_browser, report, cancelled):
+        try:
+            return removal["uninstall"](
+                target, remove_browser=remove_browser, running_image=image,
+                remove_ubuntu=packagekit["remove_ubuntu"], report=report,
+                may_start=lambda: not cancelled.is_set())
+        except (removal["UninstallCancelled"], packagekit["PackageInstallCancelled"]) as error:
+            if cancelled.is_set():
+                raise ui["Cancelled"]() from error
+            raise
+
+    try:
+        need(first_mount(), "Open this launcher as an ordinary AppImage.")
+        image = Path(os.environ["APPIMAGE"]).resolve(strict=True)
+        installed_image = protected_home() / ".local/share/symul-universal" / FILENAME
+        can_remove = image == installed_image and BASE["regular"](image) is not None
+        need(not manage or can_remove, "Open the installed Symul Launcher from Applications to manage it.")
+        ui["run"](start, installed=locate() is not None, uninstall=uninstall if can_remove else None, manage=manage)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
+        ui["show_error"](str(error))
+        raise SystemExit(1)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--install-launcher", action="store_true")
+    mode.add_argument("--gui", action="store_true", help=argparse.SUPPRESS)
+    mode.add_argument("--manage", "--uninstall", dest="manage", action="store_true")
     mode.add_argument("--launcher-fuse-proof", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     os.umask(0o077)
@@ -473,6 +581,8 @@ def main():
         target = target_system()
         if args.install_launcher:
             install_launcher()
+        elif args.gui or args.manage:
+            gui_browser(target, manage=args.manage)
         else:
             open_browser(target)
 

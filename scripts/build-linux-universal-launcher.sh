@@ -22,6 +22,10 @@ DIR="$scratch/SymulLauncher.AppDir"
 mkdir -m 0700 -p "$DIR/usr/lib/symul" "$DIR/usr/share/licenses/symul-launcher"
 install -m 0644 "$here/symul-first-use.py" "$DIR/usr/lib/symul/symul-first-use.py"
 install -m 0644 "$here/symul-universal-launcher.py" "$DIR/usr/lib/symul/symul-universal-launcher.py"
+install -m 0644 "$here/symul-launcher-ui.py" "$DIR/usr/lib/symul/symul-launcher-ui.py"
+install -m 0644 "$here/symul-ubuntu-packagekit.py" "$DIR/usr/lib/symul/symul-ubuntu-packagekit.py"
+install -m 0644 "$here/symul-launcher-uninstall.py" "$DIR/usr/lib/symul/symul-launcher-uninstall.py"
+python3 -BI "$here/build-linux-installer.py" --debian13 "$DIR/usr/lib/symul/symul-debian-offline-installer.sh"
 install -m 0644 "$repo/LICENSE" "$DIR/usr/share/licenses/symul-launcher/LICENSE"
 
 cat >"$DIR/AppRun" <<'APP_RUN'
@@ -32,36 +36,13 @@ export PATH
 here=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 run="$here/usr/lib/symul/symul-universal-launcher.py"
 if [ "$#" -eq 1 ] && [ "$1" = --terminal-session ]; then
+    # Explicit diagnostic/PTY qualification only. Desktop opens never enter here.
+    [ -t 0 ] || exit 1
     shift
+elif [ "$#" -eq 0 ]; then
+    set -- --gui
 fi
-if [ "$#" -gt 0 ] || [ -t 0 ]; then
-    exec /usr/bin/python3 -BI "$run" "$@"
-fi
-# A graphical launch has no stdin. Start a *second* ordinary AppImage
-# invocation in the terminal so the current FUSE mount's lifetime is
-# not inherited by a desktop terminal daemon; never evaluate a shell string.
-image=${APPIMAGE:?An ordinary AppImage invocation is required.}
-case "$image" in /*) ;; *) exit 1;; esac
-[ -f "$image" ] && [ -x "$image" ] || exit 1
-unset APPDIR APPIMAGE APPIMAGE_EXTRACT_AND_RUN NO_CLEANUP
-if [ -x /usr/bin/xdg-terminal-exec ]; then
-    exec /usr/bin/xdg-terminal-exec "$image" --terminal-session
-elif [ -x /usr/bin/konsole ]; then
-    exec /usr/bin/konsole --nofork -e "$image" --terminal-session
-elif [ -x /usr/bin/gnome-terminal ]; then
-    exec /usr/bin/gnome-terminal --wait -- "$image" --terminal-session
-elif [ -x /usr/bin/kgx ]; then
-    exec /usr/bin/kgx -- "$image" --terminal-session
-elif [ -x /usr/bin/xfce4-terminal ]; then
-    exec /usr/bin/xfce4-terminal --disable-server -x "$image" --terminal-session
-elif [ -x /usr/bin/xterm ]; then
-    exec /usr/bin/xterm -e "$image" --terminal-session
-fi
-if [ -x /usr/bin/zenity ]; then
-    /usr/bin/zenity --error --text='No desktop terminal was found for the Symul Launcher.' || :
-fi
-echo 'No desktop terminal was found. Open this launcher from a terminal.' >&2
-exit 1
+exec /usr/bin/python3 -BI "$run" "$@"
 APP_RUN
 chmod 0755 "$DIR/AppRun"
 cat >"$DIR/org.symul.Launcher.desktop" <<'DESKTOP'
@@ -164,7 +145,11 @@ p = set(line.removeprefix("squashfs-root/") for line in Path(sys.argv[1]).read_t
         if line.startswith("squashfs-root/"))
 expected = {".DirIcon", "AppRun", "org.symul.Launcher.desktop", "org.symul.Launcher.svg",
              "usr", "usr/lib", "usr/lib/symul", "usr/lib/symul/symul-first-use.py",
-             "usr/lib/symul/symul-universal-launcher.py", "usr/share", "usr/share/licenses",
+             "usr/lib/symul/symul-universal-launcher.py",
+             "usr/lib/symul/symul-launcher-ui.py",
+             "usr/lib/symul/symul-ubuntu-packagekit.py",
+             "usr/lib/symul/symul-launcher-uninstall.py",
+             "usr/lib/symul/symul-debian-offline-installer.sh", "usr/share", "usr/share/licenses",
              "usr/share/licenses/symul-launcher", "usr/share/licenses/symul-launcher/LICENSE",
              "usr/share/licenses/symul-launcher/AppImage-runtime-MIT",
              "usr/share/licenses/symul-launcher/AppImage-runtime-SOURCE"}
@@ -187,7 +172,7 @@ runtime_size=$(stat -c %s "$scratch/runtime")
 # No extraction or permission/kernel change may turn this proof green.
 [[ "$(env -u APPDIR -u APPIMAGE -u APPIMAGE_EXTRACT_AND_RUN -u NO_CLEANUP \
   timeout -k 3s 18s "$image" --launcher-fuse-proof)" == SYMUL_LAUNCHER_NATIVE_FUSE_OK ]]
-# Also drive the actual first-use prompt through the public default entrypoint.
+# Keep the independent PTY cancellation diagnostic; it is not graphical proof.
 python3 -BI "$here/test-linux-universal-launcher.py" --cancel-appimage "$image"
 printf '%s  %s\n' "$sha" "$image" | sha256sum --strict --check -
 mkdir -m 0700 -- "$output"
