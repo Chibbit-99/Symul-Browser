@@ -164,7 +164,7 @@ baseline() {
 # Run no GUI program as this provisioning account. No policy edit or browser install.
 sudo -n apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove \
-  -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool \
+  -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool libxres1 \
   lightdm lightdm-gtk-greeter accountsservice xfce4-session xfwm4 xfce4-panel xfdesktop4 \
   xfce-polkit dbus-user-session packagekit fuse3 python3-gi gir1.2-gtk-3.0 \
   gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation "${addons[@]}"
@@ -174,11 +174,18 @@ modinfo virtio_gpu >/dev/null 2>&1 || { echo "Missing matching cloud kernel virt
 sudo -n modprobe virtio_gpu
 compgen -G '/dev/dri/card*' >/dev/null || { echo 'No real guest DRM seat.' >&2; exit 1; }
 test -f /usr/share/xsessions/xfce.desktop
-# Greeter presentation/session choice only. No autologin or authorization grant.
-sudo -n install -d -m 0755 /etc/lightdm/lightdm.conf.d
-printf '%s\n' '[Seat:*]' 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
+# This VM only: use the last-read main config and an exact seat override.
+# The distro-selected account otherwise starts a password prompt for ubuntu.
+# Presentation/session selection only: do not set autologin or PAM rules.
+printf '%s\n' '[Seat:seat0]' 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
   'greeter-hide-users=true' 'greeter-show-manual-login=true' 'greeter-allow-guest=false' | \
-  sudo -n tee /etc/lightdm/lightdm.conf.d/70-symul-disposable-seat.conf >/dev/null
+  sudo -n tee /etc/lightdm/lightdm.conf >/dev/null
+config=$(sudo -n lightdm --show-config)
+seat_config=$(sed -n '/^\[Seat:seat0\]$/,/^\[/p' <<<"$config")
+for setting in 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
+  'greeter-hide-users=true' 'greeter-show-manual-login=true' 'greeter-allow-guest=false'; do
+  grep -Fq "$setting" <<<"$seat_config" || { echo "Missing effective LightDM seat setting: $setting."; exit 1; }
+done
 APT
 
 phase=stage-private-witness
@@ -322,7 +329,8 @@ BUS_WITNESS
 fi
 timeout 30 "${admin[@]}" 'sudo -n systemctl restart lightdm'
 greeter_limit=$((SECONDS + 180))
-until timeout 12 "${admin[@]}" sudo -n bash -se >"$work/greeter-probe.log" 2>&1 <<'READY'
+probe_greeter() {
+  timeout 12 "${admin[@]}" sudo -n bash -se >"$work/greeter-probe.log" 2>&1 <<'READY'
 set -euo pipefail
 # Follow LightDM's actual GTK process instead of assuming X display :0 or
 # relying on optional window manager metadata before a window manager exists.
@@ -353,38 +361,159 @@ while IFS= read -r -d '' var; do
 done < "/proc/$candidate/environ"
 [[ "$display" =~ ^:[0-9]+(\.[0-9]+)?$ && "$authority" == /* && -f "$authority" ]] ||
   { echo 'Greeter has no usable local X display/authority.'; exit 1; }
-x() { DISPLAY="$display" XAUTHORITY="$authority" /usr/bin/xdotool "$@"; }
-focus=$(x getwindowfocus) || { echo 'Could not query focus on the greeter X display.'; exit 1; }
-[[ "$focus" =~ ^[0-9]+$ && "$focus" -gt 1 ]] ||
-  { echo 'Waiting for a non-root window to get X keyboard focus.'; exit 1; }
-# Require the focused ordinary X window to be viewable and belong to the
-# greeter: exact pid when advertised, exact GTK resource name otherwise.
-owned=$(x search --all --onlyvisible --pid "$candidate") || owned=
-if ! grep -Fxq "$focus" <<<"$owned"; then
-  owner=$(x getwindowpid "$focus" 2>/dev/null) || owner=
-  [[ -z "$owner" || "$owner" == 0 || "$owner" == "$candidate" ]] ||
-    { echo 'Focused X window belongs to another process.'; exit 1; }
-  greeter_windows=$(x search --all --onlyvisible --classname '^lightdm-gtk-greeter$') || greeter_windows=
-  grep -Fxq "$focus" <<<"$greeter_windows" ||
-    { echo 'Focused X window is not the visible LightDM GTK greeter.'; exit 1; }
-fi
+# Independently bind the X test to the active stock greeter session.
+session=$(loginctl show-seat seat0 -p ActiveSession --value)
+[[ "$session" =~ ^[a-zA-Z0-9]+$ ]] || { echo 'No active seat0 greeter session.'; exit 1; }
+facts=$(loginctl show-session "$session" -p Active -p Remote -p Type -p Class -p Seat -p Name -p Service -p Display)
+for fact in Active=yes Remote=no Type=x11 Class=greeter Seat=seat0 Name=lightdm Service=lightdm-greeter; do
+  grep -Fxq "$fact" <<<"$facts" || { echo "Active seat0 greeter is missing $fact."; exit 1; }
+done
+reported_display=$(sed -n 's/^Display=//p' <<<"$facts")
+[[ -z "$reported_display" || "$reported_display" == "${display%%.*}" ]] ||
+  { echo 'The active greeter and authenticated X socket disagree.'; exit 1; }
+DISPLAY="$display" XAUTHORITY="$authority" /usr/bin/python3 -BI - "$candidate" <<'XOWNER'
+import ctypes as C
+import sys
+
+# Xlib Window/XID is unsigned long, native Status/Bool and pid_t are int.
+Display, Window, Int, Long = C.c_void_p, C.c_ulong, C.c_int, C.c_long
+P = C.POINTER
+
+
+class Attributes(C.Structure):
+    _fields_ = ([(k, Int) for k in ("x", "y", "width", "height", "border_width", "depth")]
+                + [("visual", C.c_void_p), ("root", Window)]
+                + [(k, Int) for k in ("class_", "bit_gravity", "win_gravity", "backing_store")]
+                + [("backing_planes", C.c_ulong), ("backing_pixel", C.c_ulong),
+                   ("save_under", Int), ("colormap", C.c_ulong), ("map_installed", Int), ("map_state", Int),
+                   ("all_event_masks", Long), ("your_event_mask", Long),
+                   ("do_not_propagate_mask", Long), ("override_redirect", Int), ("screen", C.c_void_p)])
+
+
+class ClientSpec(C.Structure):
+    _fields_ = [("client", Window), ("mask", C.c_uint)]
+
+
+class ClientValue(C.Structure):
+    _fields_ = [("spec", ClientSpec), ("length", Long), ("value", C.c_void_p)]
+
+
+def bind(lib, name, restype, *argtypes):
+    f = getattr(lib, name)
+    f.restype, f.argtypes = restype, argtypes
+    return f
+
+
+def owned_viewable(get_focus, describe, expected):
+    """Check the raw focus and its XQueryTree ancestry, not optional WM hints."""
+    current = get_focus()
+    if current <= 1:
+        raise RuntimeError("X returned None/PointerRoot for input focus.")
+    trail = []
+    for _ in range(24):
+        parent, root, pid, viewable, input_output = describe(current)
+        trail.append((hex(current), pid, viewable))
+        # Foreign focus is never accepted merely because a parent is ours.
+        if len(trail) == 1 and (pid != expected or not viewable):
+            raise RuntimeError(f"Raw focused X window is not owned and viewable: {trail}.")
+        if pid != expected:
+            raise RuntimeError(f"Focused X ancestry changed owner before a visible greeter surface: {trail}.")
+        if viewable and input_output:
+            return trail
+        if parent == root or parent == current or parent <= 1:
+            break
+        current = parent
+    raise RuntimeError(f"No greeter-owned visible X surface in the raw focus chain: {trail}.")
+
+
+def run(expected):
+    x11, xres = C.CDLL("libX11.so.6"), C.CDLL("libXRes.so.1")
+    open_display = bind(x11, "XOpenDisplay", Display, C.c_char_p)
+    close = bind(x11, "XCloseDisplay", Int, Display)
+    focus = bind(x11, "XGetInputFocus", Int, Display, P(Window), P(Int))
+    attrs = bind(x11, "XGetWindowAttributes", Int, Display, Window, P(Attributes))
+    tree = bind(x11, "XQueryTree", Int, Display, Window, P(Window), P(Window), P(P(Window)), P(C.c_uint))
+    free = bind(x11, "XFree", Int, C.c_void_p)
+    extension = bind(xres, "XResQueryExtension", Int, Display, P(Int), P(Int))
+    version = bind(xres, "XResQueryVersion", Int, Display, P(Int), P(Int))
+    query = bind(xres, "XResQueryClientIds", Int, Display, Long, P(ClientSpec), P(Long), P(P(ClientValue)))
+    owner = bind(xres, "XResGetClientPid", Int, P(ClientValue))
+    destroy = bind(xres, "XResClientIdsDestroy", None, Long, P(ClientValue))
+    connection = open_display(None)
+    if not connection:
+        raise RuntimeError("Could not open the local greeter X display.")
+    try:
+        a, b = Int(), Int()
+        if not extension(connection, C.byref(a), C.byref(b)) \
+                or not version(connection, C.byref(a), C.byref(b)) or (a.value, b.value) < (1, 2):
+            raise RuntimeError("The X server cannot attest local X client PIDs through XRes 1.2.")
+
+        def get_focus():
+            xid, revert = Window(), Int()
+            focus(connection, C.byref(xid), C.byref(revert))
+            return xid.value
+
+        def describe(xid):
+            info, root, parent, count, children = Attributes(), Window(), Window(), C.c_uint(), P(Window)()
+            if not attrs(connection, xid, C.byref(info)) or not tree(
+                    connection, xid, C.byref(root), C.byref(parent), C.byref(children), C.byref(count)):
+                raise RuntimeError(f"Focused X resource {xid:#x} disappeared.")
+            if children:
+                free(children)
+            n, values = Long(), P(ClientValue)()
+            spec = ClientSpec(xid, 2)  # XRES_CLIENT_ID_PID_MASK / LocalClientPid.
+            if query(connection, 1, C.byref(spec), C.byref(n), C.byref(values)) != 0:  # X11 Success.
+                raise RuntimeError(f"Cannot attest focused X resource {xid:#x}.")
+            try:
+                pids = {owner(C.byref(values[i])) for i in range(n.value)}
+            finally:
+                if values:
+                    destroy(n, values)
+            pid = pids.pop() if len(pids) == 1 else -1
+            return parent.value, root.value, pid, info.map_state == 2, info.class_ == 1  # IsViewable, InputOutput.
+
+        print(f"Active seat0 greeter has a viewable X focus chain: {owned_viewable(get_focus, describe, expected)}")
+    finally:
+        close(connection)
+
+
+if __name__ == "__main__":
+    try:
+        run(int(sys.argv[1]))
+    except RuntimeError as e:
+        raise SystemExit(str(e)) from None
+XOWNER
 READY
-do
+}
+until probe_greeter; do
   kill -0 "$vm"; [[ -S "$work/qmp" ]]
   (( SECONDS < greeter_limit )) || fail "No real focused LightDM greeter window."
   sleep 2
 done
 # Wait for the greeter's real LightDM PAM prompt, not an arbitrary sleep.
 # The stock daemon emits counts only (not prompts, replies, or passwords).
-pam_prompt_count() {
-  timeout 8 "${admin[@]}" "sudo -n grep -cF 'Prompt greeter with ' /var/log/lightdm/lightdm.log"
+pam_prompt_after() {
+  # The track changes only when LightDM starts an anonymous or the exact named
+  # authentication attempt, not when GTK redraws or an unrelated session opens.
+  timeout 8 "${admin[@]}" sudo -n bash -se -- "$1" "$2" <<'PAM_STATE'
+set -euo pipefail
+awk -v expected="$1" -v after="$2" '
+  /DEBUG: Greeter start authentication$/ { flow="anonymous"; prompt=0 }
+  /DEBUG: Greeter start authentication for / {
+    flow=($0 ~ /Greeter start authentication for symul-test$/) ? "symul-test" : "other"; prompt=0
+  }
+  /DEBUG: Prompt greeter with [1-9][0-9]* message/ { count++; prompt=count }
+  END { if (flow==expected && prompt>after) print prompt; else exit 1 }
+' /var/log/lightdm/lightdm.log
+PAM_STATE
 }
 phase=local-pam-username
 pam_limit=$((SECONDS + 30))
-until before_prompt=$(pam_prompt_count) && [[ "$before_prompt" =~ ^[1-9][0-9]*$ ]]; do
+until before_prompt=$(pam_prompt_after anonymous 0) && [[ "$before_prompt" =~ ^[1-9][0-9]*$ ]]; do
   (( SECONDS < pam_limit )) || fail "LightDM did not send the greeter a username prompt."
   sleep 1
 done
+probe_greeter || fail "Active greeter focus changed before username input."
 # QMP is private to this job, uses the real emulated virtual keyboard, and
 # must not expose a network listener. No xtrace (also refused at entry).
 send_greeter_field() {
@@ -422,11 +551,12 @@ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
 send_greeter_field username </dev/null
 phase=local-pam-password
 pam_limit=$((SECONDS + 45))
-until after_prompt=$(pam_prompt_count) && [[ "$after_prompt" =~ ^[1-9][0-9]*$ ]] &&
+until after_prompt=$(pam_prompt_after symul-test "$before_prompt") && [[ "$after_prompt" =~ ^[1-9][0-9]*$ ]] &&
       (( after_prompt > before_prompt )); do
   (( SECONDS < pam_limit )) || fail "The manual username did not advance to a new LightDM PAM prompt."
   sleep 1
 done
+probe_greeter || fail "Active greeter focus changed before password input."
 printf '%s\n' "$secret" | send_greeter_field password
 unset secret
 
