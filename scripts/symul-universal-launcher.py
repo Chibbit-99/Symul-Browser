@@ -157,13 +157,24 @@ def asset_in_release(release, m, name):
     return uploaded
 
 
-def fetch(release, m, name, directory):
+def fetch(release, m, name, directory, *, on_bytes=None):
     info = asset_in_release(release, m, name)
     if name.endswith(".json"):
         need(info[1] <= SMALL, "Release descriptor exceeds its size cap.")
     path = directory / name
-    download(info, path)
+    download(info, path, on_bytes=on_bytes)
     return path
+
+
+def transfer_status(report, checkpoint):
+    if report is None:
+        return None
+
+    def progress(received, total):
+        checkpoint()
+        report("Downloading the browser package…", received=received, total=total)
+
+    return progress
 
 
 def digest(path):
@@ -219,7 +230,7 @@ def owned_dir(path, private=False):
     return path
 
 
-def ubuntu_payload(release, manifest, target, directory, retained):
+def ubuntu_payload(release, manifest, target, directory, retained, *, report=None, checkpoint=lambda: None):
     distro = target.removeprefix("ubuntu-")
     path = manifest["platforms"][target]["package"]
     producer_file = fetch(release, manifest, f"ubuntu-{distro}-producer.json", directory)
@@ -246,14 +257,20 @@ def ubuntu_payload(release, manifest, target, directory, retained):
          and re.fullmatch(expected_version, meta["Version"])
          and a.get("shared_ordinary_profile") is True and a.get("cookie_reopen") is True,
          "Unexpected Ubuntu candidate metadata or native profile witness.")
+    checkpoint()
     if os.path.lexists(retained):
+        if report is not None:
+            report("Checking the saved browser package…")
         info = BASE["regular"](retained)
         need(info is not None and info.st_size == manifest["assets"][path]["size"] and digest(retained) == package_hash,
              "The saved Ubuntu installer does not match the published package; it was not opened or replaced.")
         asset_in_release(release, manifest, path)
         package = retained
     else:
-        package = fetch(release, manifest, path, directory)
+        package = fetch(release, manifest, path, directory, on_bytes=transfer_status(report, checkpoint))
+    checkpoint()
+    if report is not None:
+        report("Verifying the browser package…")
     actual = {field: subprocess.check_output(
         ["/usr/bin/dpkg-deb", "--field", str(package), field], text=True, timeout=20).strip()
         for field in meta}
@@ -261,13 +278,13 @@ def ubuntu_payload(release, manifest, target, directory, retained):
     return package, meta["Version"]
 
 
-def retain_ubuntu(release, m, target, work):
+def retain_ubuntu(release, m, target, work, *, report=None, checkpoint=lambda: None):
     # Retain the verified package for the system installer, and reuse it only
     # after independently verifying the current release, receipts and local bytes.
     _, data = PrivatePaths(protected_home()).directories()
     name = m["platforms"][target]["package"]
     dest = data / (m["assets"][name]["sha256"][:16] + "-" + name)
-    package, version = ubuntu_payload(release, m, target, work, dest)
+    package, version = ubuntu_payload(release, m, target, work, dest, report=report, checkpoint=checkpoint)
     if package != dest:
         os.link(package, dest, follow_symlinks=False)
         package.unlink()
@@ -290,7 +307,7 @@ def offer_ubuntu(release, m, target, work):
         raise ValueError(f"No graphical package handler opened the verified file: {dest}") from error
 
 
-def install_debian(release, m, root, work):
+def install_debian(release, m, root, work, *, report=None, checkpoint=lambda: None):
     old_pending = root / BASE["PENDING"]
     need(not os.path.lexists(old_pending), "Finish the existing Debian launcher setup before replacing it.")
     need(not any(os.path.lexists(root / name) for name in ("symul-launcher", "versions", "profiles")),
@@ -301,8 +318,11 @@ def install_debian(release, m, root, work):
               build.get("commit")) == (m["version"], "debian-13", "x86_64", "manual", m["commit"]),
          "Wrong Debian build metadata for the selected release.")
     archive_name = f"symul-{m['version']}-linux-x86_64-{m['commit'][:12]}.tar.gz"
-    bootstrap, launcher, archive = (fetch(release, m, name, work)
-                                    for name in ("install.sh", "symul-launcher", archive_name))
+    bootstrap, launcher = (fetch(release, m, name, work) for name in ("install.sh", "symul-launcher"))
+    archive = fetch(release, m, archive_name, work, on_bytes=transfer_status(report, checkpoint))
+    checkpoint()
+    if report is not None:
+        report("Installing the verified browser…")
     ready = BASE["existing"](root)
     if ready:
         return ready
@@ -510,11 +530,12 @@ def gui_browser(target, *, manage=False):
                         report("Checking the selected Symul release…")
                         release, manifest = published_release(prerelease, work)
                         checkpoint()
-                        report("Checking or downloading the verified browser package…")
+                        report("Checking the browser package information…")
                         if target == "debian-13":
-                            launcher = install_debian(release, manifest, root, work)
+                            launcher = install_debian(release, manifest, root, work, report=report, checkpoint=checkpoint)
                         else:
-                            path, version = retain_ubuntu(release, manifest, target, work)
+                            path, version = retain_ubuntu(release, manifest, target, work, report=report,
+                                                          checkpoint=checkpoint)
                             checkpoint()
                             info = manifest["assets"][manifest["platforms"][target]["package"]]
                             try:
@@ -562,7 +583,8 @@ def gui_browser(target, *, manage=False):
         installed_image = protected_home() / ".local/share/symul-universal" / FILENAME
         can_remove = image == installed_image and BASE["regular"](image) is not None
         need(not manage or can_remove, "Open the installed Symul Launcher from Applications to manage it.")
-        ui["run"](start, installed=locate() is not None, uninstall=uninstall if can_remove else None, manage=manage)
+        ui["run"](start, installed=locate() is not None, uninstall=uninstall if can_remove else None,
+                  manage=manage, managed=target.startswith("ubuntu-"))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         ui["show_error"](str(error))
         raise SystemExit(1)

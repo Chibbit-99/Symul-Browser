@@ -315,9 +315,12 @@ def asset(release, tag, name, limit):
     return url, size, digest
 
 
-def download(info, target):
+def download(info, target, *, on_bytes=None):
     url, size, digest = info
-    print(f"Downloading {target.name} ({(size + 1023) // 1024:,} KiB)…", flush=True)
+    if on_bytes is None:
+        print(f"Downloading {target.name} ({(size + 1023) // 1024:,} KiB)…", flush=True)
+    else:
+        on_bytes(0, size)
     sha, total = hashlib.sha256(), 0
     try:
         with get(url) as response, target.open("xb") as stream:
@@ -326,6 +329,8 @@ def download(info, target):
                 need(total <= size, f"Download exceeded declared size: {target.name}.")
                 sha.update(block)
                 stream.write(block)
+                if on_bytes is not None:
+                    on_bytes(total, size)
     except HTTPError as error:
         raise release_http_error(release_asset_stage(target.name), error) from None
     need(total == size and "sha256:" + sha.hexdigest() == digest,

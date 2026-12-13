@@ -57,6 +57,40 @@ class LauncherControllerTests(unittest.TestCase):
         self.assertNotEqual(calls[0][1], threading.get_ident())
         self.assertEqual(model.state, "done")
 
+    def test_worker_transfer_counts_are_exact_and_reset_for_install(self):
+        writing, next_phase, installing, finish = (threading.Event() for _ in range(4))
+
+        def install(preview, report, cancelled):
+            report("Downloading", received=5 * 1024**2, total=20 * 1024**2)
+            writing.set()
+            if not next_phase.wait(2):
+                raise RuntimeError("test deadline")
+            report("Verifying")
+            installing.set()
+            if not finish.wait(2):
+                raise RuntimeError("test deadline")
+            return "Browser start requested."
+
+        model = Controller(install)
+        try:
+            self.assertTrue(model.begin(False))
+            self.assertTrue(writing.wait(2))
+            self.assertIsNone(model.transfer)  # The worker cannot paint or mutate visible state.
+            self.assertTrue(model.poll())
+            self.assertEqual(model.transfer, (5 * 1024**2, 20 * 1024**2))
+            self.assertEqual(UI["progress_text"](*model.transfer), "5.0 / 20.0 MiB · 25%")
+            self.assertEqual(UI["progress_text"](1023, 1024), "1.0 / 1.0 KiB · 99%")
+            next_phase.set()
+            self.assertTrue(installing.wait(2))
+            self.assertTrue(model.poll())
+            self.assertEqual(model.status, "Verifying")
+            self.assertIsNone(model.transfer)
+        finally:
+            next_phase.set()
+            finish.set()
+        self.settle(model)
+        self.assertEqual((model.state, model.transfer), ("done", None))
+
     def test_cancel_waits_for_backend_then_retry_gets_fresh_signal(self):
         tokens = []
 

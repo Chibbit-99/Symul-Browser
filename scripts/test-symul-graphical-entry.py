@@ -28,7 +28,11 @@ class PackageCancelled(ValueError):
 
 class GraphicalEntryTests(TestCase):
     def run_flow(self, *, fail_install=False, installed=False):
-        events = []
+        events, notifications = [], []
+
+        def report(message, **measurement):
+            notifications.append((message, measurement))
+
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
             root = home / ".local/share/symul-universal"
@@ -42,16 +46,17 @@ class GraphicalEntryTests(TestCase):
             manifest = {"platforms": {TARGET: {"package": name}}, "assets": {name: {"sha256": digest, "size": size}}}
             state = [NATIVE if installed else None]
 
-            def run_ui(start, *, installed, uninstall, manage):
+            def run_ui(start, *, installed, uninstall, manage, managed):
                 self.assertFalse(manage)
+                self.assertTrue(managed)
                 self.assertEqual(installed, state[0] is not None)
                 self.assertIsNotNone(uninstall)
                 cancel = threading.Event()
                 if fail_install:
                     with self.assertRaisesRegex(ValueError, "Not approved"):
-                        start(True, lambda _message: None, cancel)
+                        start(True, report, cancel)
                 else:
-                    self.assertEqual(start(not installed, lambda _message: None, cancel),
+                    self.assertEqual(start(not installed, report, cancel),
                                      "Browser start requested. Close this window when Symul opens.")
 
             def verify_service():
@@ -62,8 +67,13 @@ class GraphicalEntryTests(TestCase):
                 events.append("verify-release")
                 return {}, manifest
 
-            def retain(release, metadata, target, work):
+            def retain(release, metadata, target, work, *, report, checkpoint):
                 self.assertEqual((target, metadata), (TARGET, manifest))
+                progress = F.transfer_status(report, checkpoint)
+                progress(0, size)
+                progress(31, size)
+                progress(size, size)
+                report("Verifying the browser package…")
                 events.append("use-package")
                 return local, VERSION
 
@@ -104,6 +114,8 @@ class GraphicalEntryTests(TestCase):
                   patch.dict(os.environ, {"APPIMAGE": str(image)})):
                 # Current opener loads the removal callback only when the user selects it.
                 F.gui_browser(TARGET)
+        counts = [(values["received"], values["total"]) for _, values in notifications if values]
+        self.assertEqual(counts, [] if installed else [(0, 100), (31, 100), (100, 100)])
         return events
 
     def test_config_only_after_removal_is_absent_but_orphaned_files_still_fail(self):
