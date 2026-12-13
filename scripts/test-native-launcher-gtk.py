@@ -223,8 +223,10 @@ def verify_install_choices(image, home):
         click(process, entries[0])
         wait(lambda: active_owned(process), "Refusing to type into an unrelated window.")
         x("type", "--clearmodifiers", "NOT A CONFIRMATION")
-        text = entries[0].get_text_iface()
-        wait(lambda: text.get_text(0, -1) == "NOT A CONFIRMATION", "Typed text did not reach the intended entry.")
+        # PyGI's Accessible.get_text() shadows the Text interface's range reader.
+        entry = entries[0]
+        wait(lambda: Atspi.Text.get_text(entry, 0, Atspi.Text.get_character_count(entry)) == "NOT A CONFIRMATION",
+             "Typed text did not reach the intended entry.")
         require(not eligible(install), "Incorrect phrase allowed a prerelease install.")
         # Never enter the valid phrase or activate the install action.
         key(process, "Escape")
