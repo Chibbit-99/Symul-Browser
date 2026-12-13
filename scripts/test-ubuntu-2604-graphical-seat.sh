@@ -54,10 +54,14 @@ cleanup() {
   if (( code != 0 )); then
     printf '26.04 graphical phase one stopped during %s (exit %s).\n' "$phase" "$code" >&2
     tail -n 40 "$work/qemu.log" "$work/serial.log" 2>/dev/null || :
+    if [[ "$phase" == local-pam-* ]]; then tail -n 15 "$work/greeter-probe.log" 2>/dev/null || :; fi
     if [[ -n "$vm" && "${#admin[@]}" -gt 0 ]]; then
       timeout 12 "${admin[@]}" \
         'sudo -n journalctl -b -u lightdm -u polkit --no-pager -n 30; sudo -n cat /home/symul-test/witness/error.log 2>/dev/null || :' \
         || :
+      if [[ "$phase" == local-pam-* ]]; then
+        timeout 12 "${admin[@]}" 'loginctl list-sessions --no-legend; sudo -n tail -n 35 /var/log/lightdm/seat0-greeter.log /var/log/lightdm/x-0.log /var/log/lightdm/lightdm.log' || :
+      fi
     fi
   fi
   if [[ -n "$vm" ]]; then kill "$vm" 2>/dev/null || :; wait "$vm" 2>/dev/null || :; fi
@@ -154,7 +158,7 @@ baseline() {
 sudo -n apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 update
 sudo -n env DEBIAN_FRONTEND=noninteractive apt-get -y --no-install-recommends --no-remove \
   -o DPkg::Lock::Timeout=180 install xserver-xorg xserver-xorg-input-libinput xauth xdotool \
-  lightdm lightdm-gtk-greeter xfce4-session xfwm4 xfce4-panel xfdesktop4 \
+  lightdm lightdm-gtk-greeter accountsservice xfce4-session xfwm4 xfce4-panel xfdesktop4 \
   xfce-polkit dbus-user-session packagekit fuse3 python3-gi gir1.2-gtk-3.0 \
   gir1.2-atspi-2.0 at-spi2-core libgl1-mesa-dri fonts-liberation
 [[ "$(baseline)" == $'Y\n1\n1' ]]
@@ -166,7 +170,7 @@ test -f /usr/share/xsessions/xfce.desktop
 # Greeter presentation/session choice only. No autologin or authorization grant.
 sudo -n install -d -m 0755 /etc/lightdm/lightdm.conf.d
 printf '%s\n' '[Seat:*]' 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
-  'greeter-hide-users=true' 'greeter-show-manual-login=true' | \
+  'greeter-hide-users=true' 'greeter-show-manual-login=true' 'greeter-allow-guest=false' | \
   sudo -n tee /etc/lightdm/lightdm.conf.d/70-symul-disposable-seat.conf >/dev/null
 APT
 
@@ -309,24 +313,68 @@ sudo -n systemctl is-active --quiet symul-fixture-package-observer
 BUS_WITNESS
 fi
 timeout 30 "${admin[@]}" 'sudo -n systemctl restart lightdm'
-until timeout 12 "${admin[@]}" bash -se <<'READY'
-set -eu
-id=$(/usr/bin/pgrep -u lightdm -f '(^|/)lightdm-gtk-greeter( |$)' | head -n 1)
-test -n "$id"
-sudo -n test -f /run/lightdm/root/:0
-sudo -n env DISPLAY=:0 XAUTHORITY=/run/lightdm/root/:0 /usr/bin/xdotool \
-  search --onlyvisible --pid "$id" | grep -Eq '^[0-9]+$'
+greeter_limit=$((SECONDS + 180))
+until timeout 12 "${admin[@]}" sudo -n bash -se >"$work/greeter-probe.log" 2>&1 <<'READY'
+set -euo pipefail
+# Follow LightDM's actual GTK process instead of assuming X display :0 or
+# relying on optional window manager metadata before a window manager exists.
+candidate=$(/usr/bin/pgrep -u lightdm -f '(^|/)lightdm-gtk-greeter( |$)') ||
+  { echo 'Packaged LightDM GTK greeter not running.'; exit 1; }
+[[ "$candidate" =~ ^[0-9]+$ ]] ||
+  { echo 'Expected exactly one LightDM GTK greeter.'; exit 1; }
+exe=$(readlink -e "/proc/$candidate/exe")
+[[ "${exe##*/}" == lightdm-gtk-greeter && "$(stat -c %u "$exe")" == 0 ]] ||
+  { echo 'Unexpected executable for the LightDM GTK greeter.'; exit 1; }
+display= authority=
+while IFS= read -r -d '' var; do
+  case "$var" in
+    DISPLAY=*) display=${var#DISPLAY=} ;;
+    XAUTHORITY=*) authority=${var#XAUTHORITY=} ;;
+  esac
+done < "/proc/$candidate/environ"
+[[ "$display" =~ ^:[0-9]+(\.[0-9]+)?$ && "$authority" == /* && -f "$authority" ]] ||
+  { echo 'Greeter has no usable local X display/authority.'; exit 1; }
+x() { DISPLAY="$display" XAUTHORITY="$authority" /usr/bin/xdotool "$@"; }
+focus=$(x getwindowfocus) || { echo 'Could not query focus on the greeter X display.'; exit 1; }
+[[ "$focus" =~ ^[0-9]+$ && "$focus" -gt 1 ]] ||
+  { echo 'Waiting for a non-root window to get X keyboard focus.'; exit 1; }
+# Require the focused ordinary X window to be viewable and belong to the
+# greeter: exact pid when advertised, exact GTK resource name otherwise.
+owned=$(x search --all --onlyvisible --pid "$candidate") || owned=
+if ! grep -Fxq "$focus" <<<"$owned"; then
+  owner=$(x getwindowpid "$focus" 2>/dev/null) || owner=
+  [[ -z "$owner" || "$owner" == 0 || "$owner" == "$candidate" ]] ||
+    { echo 'Focused X window belongs to another process.'; exit 1; }
+  greeter_windows=$(x search --all --onlyvisible --classname '^lightdm-gtk-greeter$') || greeter_windows=
+  grep -Fxq "$focus" <<<"$greeter_windows" ||
+    { echo 'Focused X window is not the visible LightDM GTK greeter.'; exit 1; }
+fi
 READY
 do
-  kill -0 "$vm"; [[ -S "$work/qmp" ]]; (( tries=${tries:-0}+1, tries<60 )) || fail "No real LightDM greeter window."
+  kill -0 "$vm"; [[ -S "$work/qmp" ]]
+  (( SECONDS < greeter_limit )) || fail "No real focused LightDM greeter window."
   sleep 2
+done
+# Wait for the greeter's real LightDM PAM prompt, not an arbitrary sleep.
+# The stock daemon emits counts only (not prompts, replies, or passwords).
+pam_prompt_count() {
+  timeout 8 "${admin[@]}" "sudo -n grep -cF 'Prompt greeter with ' /var/log/lightdm/lightdm.log"
+}
+phase=local-pam-username
+pam_limit=$((SECONDS + 30))
+until before_prompt=$(pam_prompt_count) && [[ "$before_prompt" =~ ^[1-9][0-9]*$ ]]; do
+  (( SECONDS < pam_limit )) || fail "LightDM did not send the greeter a username prompt."
+  sleep 1
 done
 # QMP is private to this job, uses the real emulated virtual keyboard, and
 # must not expose a network listener. No xtrace (also refused at entry).
-printf '%s\n' "$secret" | python3 -BI -c '
-import json,socket,sys,time
-path=sys.argv[1]
-password=sys.stdin.readline().strip()
+send_greeter_field() {
+python3 -BI -c '
+import json,re,socket,sys,time
+path,kind=sys.argv[1:]
+field="symul-test" if kind=="username" else sys.stdin.readline().strip()
+if kind not in ("username", "password") or (kind=="password" and not re.fullmatch("[a-f0-9]{24}",field)):
+    raise SystemExit("Invalid synthetic login input.")
 with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
     sock.settimeout(8)
     sock.connect(path)
@@ -347,13 +395,20 @@ with socket.socket(socket.AF_UNIX,socket.SOCK_STREAM) as sock:
         def key(name):
             execute("send-key",{"keys":[{"type":"qcode","data":name}],"hold-time":70})
             time.sleep(0.13)
-        for letter in "symul-test":
+        for letter in field:
             key("minus" if letter == "-" else letter)
         key("ret")
-        time.sleep(2)
-        for letter in password: key(letter)
-        key("ret")
-' "$work/qmp"
+' "$work/qmp" "$1"
+}
+send_greeter_field username </dev/null
+phase=local-pam-password
+pam_limit=$((SECONDS + 45))
+until after_prompt=$(pam_prompt_count) && [[ "$after_prompt" =~ ^[1-9][0-9]*$ ]] &&
+      (( after_prompt > before_prompt )); do
+  (( SECONDS < pam_limit )) || fail "The manual username did not advance to a new LightDM PAM prompt."
+  sleep 1
+done
+printf '%s\n' "$secret" | send_greeter_field password
 unset secret
 
 phase=active-xorg-and-native-gtk
