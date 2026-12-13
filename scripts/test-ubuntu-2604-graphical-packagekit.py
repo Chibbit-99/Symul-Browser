@@ -9,6 +9,7 @@ import argparse
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
+from itertools import islice
 import os
 from pathlib import Path
 from queue import Queue
@@ -76,20 +77,31 @@ def agent_pid():
     return pids[0]
 
 
-def wait_agent(helper, pid):
+def wait_agent(helper, pid, *, observation=None, bus=None, path=None, timeout=540):
     roles = helper["Atspi"].Role
 
     def find():
-        frames = []
+        frames, visible, own_apps = [], 0, 0
         for app in helper["tree_applications"]():
             if app.get_process_id() != pid:
                 continue
-            frames.extend(w for w in helper["tree"](app) if w.get_name() == "Authentication required"
-                          and w.get_role() in (roles.DIALOG, roles.FRAME) and helper["showing"](w))
+            own_apps += 1
+            for w in helper["tree"](app):
+                if w.get_role() not in (roles.DIALOG, roles.FRAME, roles.WINDOW) or not helper["showing"](w):
+                    continue
+                visible += 1
+                if w.get_name() == "Authentication required":
+                    frames.append(w)
+        if observation is not None:
+            observation.agent_surface = {"owned_atspi_apps": own_apps, "visible_surfaces": visible,
+                                         "recognized_dialogs": len(frames)}
         require(len(frames) <= 1, "Ambiguous native authentication dialogs.")
+        if not frames and bus is not None:
+            observation.check_dialog_wait(bus, path)
         return frames[0] if frames else None
 
-    return helper["wait"](find, "Stock visible Polkit authentication dialog did not appear.", timeout=540)
+    return helper["wait"](find, "Stock visible Polkit dialog did not appear after the owned package request.",
+                          timeout=timeout)
 
 
 def reply_agent(helper, dialog, pid, *, allow, password=None):
@@ -140,6 +152,161 @@ def rx_bytes():
     return int((adapters[0] / "statistics/rx_bytes").read_text())
 
 
+
+# Store only fixed tags and numeric metadata. Never include raw GTK text,
+# release URLs, an auth entry's contents, or even arbitrary exception text.
+_LAUNCHER_LABELS = {
+    "Checking for a matching build…": "starting",
+    "Checking Ubuntu’s desktop installer…": "packagekit-capability",
+    "Checking the selected Symul release…": "release-metadata",
+    "Checking or downloading the verified browser package…": "verified-payload",
+    "Starting Symul…": "browser-start",
+}
+_LAUNCHER_ERRORS = (
+    ("Couldn’t connect to Ubuntu", "desktop-package-service-unavailable"),
+    ("Ubuntu’s desktop package service is unavailable", "desktop-package-service-unavailable"),
+    ("Ubuntu’s local system package bus is unavailable", "desktop-package-bus-unavailable"),
+    ("Ubuntu’s desktop package interface", "python-gio-unavailable"),
+    ("Ubuntu’s package service does not support", "packagekit-role-unavailable"),
+    ("Ubuntu’s package service does not have", "packagekit-owner-mismatch"),
+    ("Ubuntu didn’t approve", "package-auth-refused"),
+    ("Ubuntu’s package service reported a package operation failure", "packagekit-transaction-failed"),
+    ("Lost contact with Ubuntu", "packagekit-transaction-unconfirmed"),
+    ("HTTP Error ", "http-error"),
+    ("<urlopen error", "network-error"),
+    ("No published universal Linux release", "no-selected-release"),
+    ("GitHub release changed", "release-changed"),
+    ("The exact lightweight GitHub release tag", "release-tag-mismatch"),
+    ("GitHub and the manifest disagree", "release-inventory-mismatch"),
+    ("The Ubuntu native acceptance descriptor", "release-native-receipt-mismatch"),
+    ("Unexpected Ubuntu candidate metadata", "release-candidate-mismatch"),
+    ("Size or SHA-256 mismatch", "asset-integrity-failed"),
+    ("The retained Ubuntu package", "cache-file-mismatch"),
+    ("An unexpected launcher error", "launcher-unexpected-error"),
+)
+
+
+def package_cache_progress(cache, retained):
+    def safe_size(path, parent):
+        try:
+            d, f = parent.lstat(), path.lstat()
+            if (stat.S_ISDIR(d.st_mode) and d.st_uid == os.getuid() and stat.S_IMODE(d.st_mode) == 0o700
+                    and stat.S_ISREG(f.st_mode) and f.st_uid == os.getuid() and not f.st_mode & 0o077
+                    and 0 <= f.st_size <= DEB_SIZE):
+                return f.st_size
+        except FileNotFoundError:
+            pass
+        return None
+
+    # This is only progress. The exact retained inode, mode, size and SHA-256
+    # are still verified by cache_stat at the owned package request.
+    temporary = list(islice(cache.glob(".symul-universal-*"), 8))
+    staged = [safe_size(folder / DEB_NAME, folder) for folder in temporary]
+    return {"staged_bytes": max((size for size in staged if size is not None), default=0),
+            "retained_bytes": safe_size(retained, cache)}
+
+
+class InstallObservation:
+    def __init__(self, helper, frame, process, cache, retained):
+        self.h, self.frame, self.process = helper, frame, process
+        self.cache, self.retained = cache, retained
+        self.high_water = 0
+        self.seen_stage = "none"
+        self.error = "none"
+        self.http_status = None
+        self.controls = []
+        self.stage = "before-click"
+        self.agent_surface = None
+        self.tx_counts = None
+        self.next_observation = 0.0
+
+    def observe(self):
+        labels = set()
+        controls = []
+        atspi = self.h["Atspi"]
+        for node in self.h["tree"](self.frame):
+            role = node.get_role()
+            if role not in (atspi.Role.PUSH_BUTTON, atspi.Role.LABEL) or not self.h["showing"](node):
+                continue
+            name = node.get_name()
+            if role == atspi.Role.LABEL and isinstance(name, str):
+                labels.add(name)
+            if role == atspi.Role.PUSH_BUTTON and name in ("Install Symul", "Try again", "Cancel", "Close"):
+                controls.append((name, bool(self.h["eligible"](node))))
+        for label, stage in _LAUNCHER_LABELS.items():
+            if label in labels:
+                self.seen_stage = stage
+        self.error = "none"
+        self.http_status = None
+        if any(label == "Try again" for label, _ in controls):
+            self.error = next((code for prefix, code in _LAUNCHER_ERRORS
+                               if any(label.startswith(prefix) for label in labels)), "unclassified-ui-failure")
+            if self.error == "http-error":
+                codes = [int(match[1]) for label in labels
+                         if (match := re.match(r"HTTP Error ([1-5][0-9]{2})(?::|$)", label))]
+                self.http_status = codes[0] if len(codes) == 1 else None
+        self.controls = sorted(controls)[:6]
+        progress = package_cache_progress(self.cache, self.retained)
+        self.high_water = max(self.high_water, progress["staged_bytes"])
+        return progress
+
+    def snapshot(self):
+        try:
+            current = self.observe()
+        except (OSError, RuntimeError, self.h["GLib"].Error):
+            current = {"staged_bytes": None, "retained_bytes": None}
+        return {"stage": self.stage, "launcher_stage": self.seen_stage, "ui_error": self.error,
+                "http_status": self.http_status, "controls": self.controls, "staged_high_water": self.high_water, **current,
+                "launcher_exit": self.process.poll(), "agent": self.agent_surface, "bus": self.tx_counts}
+
+    def check_request_wait(self, bus, path=None):
+        if time.monotonic() < self.next_observation:
+            return
+        self.next_observation = time.monotonic() + 0.8
+        try:
+            self.observe()
+        except self.h["GLib"].Error:
+            pass
+        self.tx_counts = bus.counts(path)
+        require(self.process.poll() is None, "Owned launcher exited during the package request stage.")
+        require(self.error == "none", "Owned launcher displayed failure while waiting for PackageKit.")
+
+    def check_dialog_wait(self, bus, path):
+        self.check_request_wait(bus, path)
+        require(not self.tx_counts["finished"], "Exact PackageKit request finished without a visible approval dialog.")
+
+    def wait_for_dispatch(self):
+        def busy():
+            self.observe()
+            require(self.error == "none", "Owned launcher displayed failure on the install click.")
+            return any(name == "Cancel" and enabled for name, enabled in self.controls)
+        self.h["wait"](busy, "Install click did not enter the owned launcher’s working state.", timeout=20)
+
+
+def acknowledge_prerelease(helper, process, frame, button_label):
+    atspi = helper["Atspi"]
+    states, roles = atspi.StateType, atspi.Role
+    preview = helper["button"](frame, "Prerelease", roles.RADIO_BUTTON)
+    require(helper["has"](preview, states.CHECKED), "Prerelease consent is not selected.")
+    entries = [node for node in helper["tree"](frame) if node.get_role() in (roles.TEXT, roles.ENTRY)
+               and helper["showing"](node) and helper["has"](node, states.EDITABLE)]
+    require(len(entries) == 1, "Missing exact explicit prerelease acknowledgement.")
+    entry = entries[0]
+
+    def entry_text():
+        return atspi.Text.get_text(entry, 0, atspi.Text.get_character_count(entry))
+
+    control = helper["button"](frame, button_label)
+    helper["wait"](lambda: entry_text() == "" and not helper["eligible"](control),
+                   "Prerelease action was not independently disabled before consent.")
+    helper["click"](process, entry)
+    require(helper["active_owned"](process), "Launcher lost focus before prerelease acknowledgement.")
+    helper["x"]("type", "--clearmodifiers", "PRERELEASE")
+    helper["wait"](lambda: entry_text() == "PRERELEASE" and helper["eligible"](control),
+                   "Exact prerelease acknowledgement did not enable the owned action.")
+    helper["click"](process, control)
+
+
 class BusWitness:
     def __init__(self):
         from gi.repository import Gio, GLib
@@ -161,25 +328,47 @@ class BusWitness:
         # Ignore only a partial live final line, never an invalid complete object.
         return [json.loads(line) for line in raw.split(b"\n")[:-1] if line.strip()]
 
+    def counts(self, path=None):
+        events = [e for e in self.events() if e.get("interface") == TRANS]
+        requests = [e for e in events if e.get("type") == "method_call" and e.get("member") == "InstallFiles"]
+        signals = [e for e in events if e.get("type") == "signal" and e.get("sender") == self.owner
+                   and (path is None or e.get("path") == path)]
+
+        def codes(name):
+            found = []
+            for item in signals:
+                body = item.get("payload", {}).get("data")
+                if item.get("member") == name and isinstance(body, list) and body and type(body[0]) is int:
+                    found.append(body[0])
+            return found[-6:]
+
+        return {"install_calls": len(requests), "calls_to_expected_owner":
+                sum(e.get("destination") in (SERVICE, self.owner) for e in requests),
+                "finished": codes("Finished"), "errors": codes("ErrorCode"), "statuses": codes("StatusChanged")}
+
     def requests(self, retained):
         return [e for e in self.events() if e.get("interface") == TRANS and e.get("member") == "InstallFiles"
                 and e.get("type") == "method_call" and e.get("destination") in (SERVICE, self.owner)
                 and e.get("payload") == {"type": "tas", "data": [0, [str(retained)]]}]
 
-    def request(self, helper, launched, retained, ordinal):
+    def request(self, helper, launched, retained, ordinal, observation, *, timeout):
         def select():
+            observation.check_request_wait(self)
             requests = self.requests(retained)
             require(len(requests) <= ordinal, "More candidate package requests than explicit clicks.")
             if len(requests) != ordinal:
                 return None
             current = requests[-1]
+            observation.tx_counts = self.counts(current.get("path"))
+            if observation.tx_counts["finished"]:
+                raise RuntimeError("The package transaction finished before a live launcher sender could be witnessed.")
             pid = self.lookup("GetConnectionUnixProcessID", current["sender"], "(u)")
             require(os.getsid(pid) == launched.pid and Path(f"/proc/{pid}").stat().st_uid == os.getuid(),
                     "PackageKit request does not belong to the real ordinary launcher.")
             require(re.fullmatch(r"/[a-zA-Z0-9_/]+", current["path"]), "Invalid PackageKit transaction path.")
             return current["path"]
 
-        return helper["wait"](select, f"No exact request for user click {ordinal}.", timeout=15)
+        return helper["wait"](select, f"No exact owned PackageKit request for user click {ordinal}.", timeout=timeout)
 
     def removal_request(self, helper, launched, version):
         def select():
@@ -358,38 +547,49 @@ def run(root, launcher_sha, *, removal=False):
     with tempfile.TemporaryFile() as trace:
         process = subprocess.Popen([str(image)], stdin=subprocess.DEVNULL, stdout=trace, stderr=subprocess.STDOUT,
                                    start_new_session=True)
+        observation = None
         try:
             frame = helper["wait"](lambda: helper["owned_window"](process), "No owned GUI launcher with closed stdin.")
+            observation = InstallObservation(helper, frame, process, cache, retained)
             roles, states = helper["Atspi"].Role, helper["Atspi"].StateType
             stable = helper["button"](frame, "Stable (recommended)", roles.RADIO_BUTTON)
             require(helper["has"](stable, states.CHECKED), "Unexpected default release channel.")
             helper["click"](process, helper["button"](frame, "Prerelease", roles.RADIO_BUTTON))
-            entries = [node for node in helper["tree"](frame) if node.get_role() in (roles.TEXT, roles.ENTRY)
-                       and helper["showing"](node) and helper["has"](node, states.EDITABLE)]
-            require(len(entries) == 1, "Missing explicit prerelease acknowledgement.")
-            helper["click"](process, entries[0])
-            require(helper["active_owned"](process), "Launcher lost focus before prerelease acknowledgement.")
-            helper["x"]("type", "--clearmodifiers", "PRERELEASE")
-            helper["click"](process, helper["button"](frame, "Install Symul"))
-            first = wait_agent(helper, agent)
-            first_path = bus.request(helper, process, retained, 1)
+            observation.stage = "first-explicit-consent"
+            acknowledge_prerelease(helper, process, frame, "Install Symul")
+            observation.wait_for_dispatch()
+            observation.stage = "first-owned-package-request"
+            first_path = bus.request(helper, process, retained, 1, observation, timeout=450)
+            observation.stage = "first-verified-cache"
             first_file = cache_stat(retained)
+            observation.stage = "first-visible-system-approval"
+            first = wait_agent(helper, agent, observation=observation, bus=bus, path=first_path, timeout=90)
             reply_agent(helper, first, agent, allow=False)
+            observation.stage = "first-system-denial-receipt"
             first_result = bus.result(helper, first_path, allowed=False)
+            observation.tx_counts = bus.counts(first_path)
             require(installed_version() is None and not profile.exists(),
                     "Declining graphical authorization installed or launched Symul.")
             before_rx = rx_bytes()
-            helper["click"](process, helper["button"](frame, "Try again"))
-            second = wait_agent(helper, agent)
-            second_path = bus.request(helper, process, retained, 2)
+            observation.stage = "second-explicit-consent"
+            acknowledge_prerelease(helper, process, frame, "Try again")
+            observation.wait_for_dispatch()
+            observation.stage = "second-owned-package-request"
+            second_path = bus.request(helper, process, retained, 2, observation, timeout=100)
             received = rx_bytes() - before_rx
+            observation.stage = "second-verified-cache"
             require(second_path != first_path and 0 <= received < 64 * 1024**2
                     and cache_stat(retained) == first_file and installed_version() is None,
                     "The retry did not reuse the same verified package before new approval.")
+            observation.stage = "second-visible-system-approval"
+            second = wait_agent(helper, agent, observation=observation, bus=bus, path=second_path, timeout=90)
             reply_agent(helper, second, agent, allow=True, password=password)
+            observation.stage = "second-system-approval-receipt"
             second_result = bus.result(helper, second_path, allowed=True)
+            observation.tx_counts = bus.counts(second_path)
             require(installed_version() == VERSION and len(bus.requests(retained)) == 2,
                     "Approved PackageKit transaction did not install the exact browser.")
+            observation.stage = "approved-browser-window-and-sandbox"
             sandbox, cookie_file, cookie_sha = witness_local_window(managed, root, retained, profile)
             app_pid = frame.get_application().get_process_id()
             matches = helper["x"]("search", "--all", "--onlyvisible", "--pid", str(app_pid),
@@ -401,8 +601,13 @@ def run(root, launcher_sha, *, removal=False):
             helper["key"](process, "Escape")
             require(process.wait(timeout=12) == 0, "The original launcher did not close normally.")
         except Exception as e:
-            trace.seek(0)
-            raise RuntimeError(f"{e} Launcher status: {trace.read(1500).decode('utf-8','replace').strip()}") from e
+            state = observation.snapshot() if observation is not None else {"stage": "owned-launcher-window"}
+            print("Launcher/package witness: " + json.dumps(state, sort_keys=True), flush=True)
+            # Preserve our fixed assertion messages, never a raw native error,
+            # arbitrary worker output, or D-Bus/PAM payload.
+            if type(e) is RuntimeError and re.fullmatch(r"[ A-Za-z0-9.,:;()_’=\[\]-]{1,200}", str(e)):
+                raise RuntimeError(str(e)) from None
+            raise RuntimeError("Native witness failed: " + type(e).__name__) from None
 
     require(read_policy() == baseline and quiet_digest(retained) == DEB_SHA,
             "Ubuntu stock policy or exact cached package changed.")
