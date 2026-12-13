@@ -103,18 +103,51 @@ def identify(window, name, role=None, visible=True):
             and (not visible or showing(child))]
 
 
-def owned_window(process):
+def owned_window(process, observation=None):
     if process.poll() is not None:
         return None
+    if observation is not None:
+        observation.update(atspi_owned_apps=0, atspi_owned_title_frames=0)
     for app in tree_applications():
-        if os.getsid(app.get_process_id()) != process.pid:
+        try:
+            same_session = os.getsid(app.get_process_id()) == process.pid
+        except (ProcessLookupError, GLib.Error):
+            # A transient, unrelated app must not abort this entire scan.
+            if observation is not None:
+                observation["atspi_unavailable_ids"] += 1
             continue
-        windows = [node for node in tree(app)
-                   if node.get_role() == Atspi.Role.FRAME and node.get_name() == "Symul Launcher" and showing(node)]
+        if not same_session:
+            continue
+        frames = [node for node in tree(app)
+                  if node.get_role() == Atspi.Role.FRAME and node.get_name() == "Symul Launcher"]
+        if observation is not None:
+            observation["atspi_owned_apps"] += 1
+            observation["atspi_owned_title_frames"] += len(frames)
+        windows = [node for node in frames if showing(node)]
         require(len(windows) <= 1, "More than one owned launcher window is visible.")
         if windows:
             return windows[0]
     return None
+
+
+def x11_startup_evidence(process):
+    # Diagnostic only: an owned X11 window alone never satisfies the GTK check.
+    try:
+        matches = x("search", "--all", "--onlyvisible", "--name", "^Symul Launcher$").splitlines()
+    except subprocess.CalledProcessError as error:
+        return {"x11_query_exit": error.returncode, "x11_owned_visible": 0}
+    except (OSError, subprocess.TimeoutExpired):
+        return {"x11_query_unavailable": True}
+    owned = unknown = 0
+    for window in matches[:4]:
+        try:
+            pid = int(x("getwindowpid", window))
+            if pid > 0 and os.getsid(pid) == process.pid:
+                owned += 1
+        except (OSError, ValueError, subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            unknown += 1
+    return {"x11_named_visible": len(matches), "x11_owned_visible": owned, "x11_unknown_pid": unknown,
+            "x11_partial_sample": len(matches) > 4}
 
 
 def tree_applications():
@@ -170,8 +203,20 @@ def opened(image, home, *args):
     with tempfile.TemporaryFile() as trace:
         process = subprocess.Popen([str(image), *args], env=env, stdin=subprocess.DEVNULL,
                                    stdout=trace, stderr=subprocess.STDOUT, start_new_session=True)
+        observation = {"atspi_unavailable_ids": 0}
+
+        def ready():
+            code = process.poll()
+            if code is not None:
+                raise RuntimeError(f"Launcher exited before its first native frame (status {code}).")
+            return owned_window(process, observation)
+
         try:
-            frame = wait(lambda: owned_window(process), "No native Symul Launcher frame with stdin closed.")
+            try:
+                frame = wait(ready, "No native Symul Launcher frame with stdin closed.", timeout=35)
+            except RuntimeError as error:
+                observation.update(process_exit=process.poll(), **x11_startup_evidence(process))
+                raise RuntimeError(f"{error} Startup evidence: {json.dumps(observation, sort_keys=True)}.") from error
             yield process, frame
             require(process.wait(timeout=8) == 0, "Dismissed launcher did not exit normally.")
         except Exception as error:

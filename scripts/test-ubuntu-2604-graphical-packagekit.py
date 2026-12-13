@@ -224,6 +224,7 @@ class InstallObservation:
         self.controls = []
         self.stage = "before-click"
         self.agent_surface = None
+        self.browser_close = None
         self.tx_counts = None
         self.next_observation = 0.0
 
@@ -264,7 +265,8 @@ class InstallObservation:
             current = {"staged_bytes": None, "retained_bytes": None}
         return {"stage": self.stage, "launcher_stage": self.seen_stage, "ui_error": self.error,
                 "http_status": self.http_status, "controls": self.controls, "staged_high_water": self.high_water, **current,
-                "launcher_exit": self.process.poll(), "agent": self.agent_surface, "bus": self.tx_counts}
+                "launcher_exit": self.process.poll(), "agent": self.agent_surface, "bus": self.tx_counts,
+                "browser_close": self.browser_close}
 
     def check_request_wait(self, bus, path=None):
         if time.monotonic() < self.next_observation:
@@ -473,20 +475,95 @@ def known_missing_browser_component(error, root, retained, profile):
     return "unknown"
 
 
-def witness_local_window(managed, root, retained, path, report_stage):
+def browser_process_state(pid):
+    """Read identity/state of one PID without logging its argv or proc path."""
+    try:
+        fields = (Path("/proc") / str(pid) / "stat").read_text().rsplit(")", 1)[1].split()
+    except (FileNotFoundError, ProcessLookupError):
+        return None
+    require(len(fields) > 19 and len(fields[0]) == 1 and fields[19].isdecimal(),
+            "A tracked browser process returned malformed kernel status.")
+    return int(fields[19]), fields[0]
+
+
+def exact_browser_close_counts(tracked, read_state=browser_process_state):
+    result = {"running": 0, "exited_unreaped": 0, "gone": 0, "pid_reused": 0}
+    for pid, start in tracked:
+        current = read_state(pid)
+        if current is None:
+            result["gone"] += 1
+        elif current[0] != start:
+            result["pid_reused"] += 1
+        elif current[1] in ("Z", "X"):
+            result["exited_unreaped"] += 1
+        else:
+            result["running"] += 1
+    return result
+
+
+def owned_xwindow_gone(window, env):
+    # A vanished exact XID yields BadWindow. A generic xprop/display failure
+    # or an existing window with no protocols is not a close receipt.
+    result = subprocess.run(["/usr/bin/xprop", "-id", window, "WM_PROTOCOLS"], env=env | {"LC_ALL": "C"},
+                            capture_output=True, text=True, timeout=6)
+    if result.returncode == 0:
+        return False
+    require(re.search(r"\bBadWindow\b", result.stderr) is not None,
+            "Could not inspect exact X11 window destruction.")
+    return True
+
+
+def send_owned_browser_close(helper, window, env):
+    try:
+        helper["close_window"](window, env | {"SYMUL_X11_NATIVE_CLOSE": "1"})
+    except AssertionError as error:
+        reason = str(error)
+        if reason.startswith("xprop failed:"):
+            tag = "ICCCM protocol query failed"
+        elif reason == "Could not connect to the test X11 display":
+            tag = "ICCCM close could not connect"
+        elif reason == "Window close request was not sent":
+            tag = "ICCCM close was not dispatched"
+        else:
+            tag = "owned window did not advertise WM_DELETE_WINDOW"
+        raise RuntimeError("Normal browser close failed: " + tag + ".") from None
+
+
+def await_exact_browser_reap(observation, tracked, helper, profile):
+    observation.stage = "approved-browser-reaped-after-launcher-close"
+
+    def reaped():
+        sample = exact_browser_close_counts(tracked)
+        observation.browser_close = sample
+        # A fresh kernel start tick proves a PID's old process is gone. Do
+        # not inspect, wait on, or ever signal that new unrelated process.
+        return not (sample["running"] or sample["exited_unreaped"])
+
+    try:
+        helper["wait_for"](reaped, "reaping the exact browser and CEF process identities after launcher close")
+    except AssertionError:
+        raise RuntimeError("Some old browser or CEF processes remained after normal launcher close.") from None
+    observation.stage = "approved-browser-retained-cookie"
+    cookie_paths = [profile / "Default/Cookies", profile / "Default/Network/Cookies"]
+    choices = [candidate for candidate in cookie_paths if candidate.is_file() and not candidate.is_symlink()]
+    require(len(choices) == 1 and choices[0].stat().st_uid == os.getuid(), "Expected exact retained fixture cookie data.")
+    return choices[0], quiet_digest(choices[0])
+
+
+def witness_local_window(managed, root, retained, path, observation):
     """Witness the already-open browser, never start a substitute browser."""
-    report_stage("approved-browser-witness-helpers")
+    observation.stage = "approved-browser-witness-helpers"
     helper = runpy.run_path(str(root / "test-linux-user-install.py"))
     sandbox = runpy.run_path(str(root / "symul_managed_ubuntu_witness.py"))
-    report_stage("approved-browser-producer-receipt")
+    observation.stage = "approved-browser-producer-receipt"
     producer = root / "ubuntu-26.04-producer.json"
     require(quiet_digest(producer) == PRODUCER_SHA, "Public producer receipt digest mismatch.")
-    report_stage("approved-browser-exact-installed-package")
+    observation.stage = "approved-browser-exact-installed-package"
     app, cef, metadata, _, receipt = managed["verify_package"](
         SimpleNamespace(distro="26.04", commit=SOURCE, sha256=DEB_SHA, deb=retained, candidate_receipt=producer))
     require(metadata["Version"] == VERSION and receipt == PRODUCER_SHA, "Not the exact published Ubuntu package.")
     env = {**os.environ, "PATH": "/usr/bin:/bin"}
-    report_stage("approved-browser-owned-window")
+    observation.stage = "approved-browser-owned-window"
     pid, window = managed["wait_owned_window"](app, helper, env)
     token = secrets.token_hex(12)
     url_path = f"/{token}/first"
@@ -523,7 +600,7 @@ def witness_local_window(managed, root, retained, path, report_stage):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         try:
-            report_stage("approved-browser-owned-loopback-javascript")
+            observation.stage = "approved-browser-owned-loopback-javascript"
             command(x + ["windowactivate", "--sync", window])
             require(int(command(x + ["getwindowpid", window])) == pid
                     and command(x + ["getactivewindow"]) == window, "Refusing input to any other browser window.")
@@ -533,24 +610,47 @@ def witness_local_window(managed, root, retained, path, report_stage):
             require(receipts.get(timeout=22) == (url_path, None)
                     and receipts.get(timeout=22) == ("/js" + url_path, cookie),
                     "The owned browser did not run the synthetic loopback JavaScript.")
-            report_stage("approved-browser-live-cef-sandbox")
+            observation.stage = "approved-browser-live-cef-sandbox"
             witness = sandbox["capture_process_witness"](
                 pid, app, cef, f"symul-managed-{SOURCE}", lambda stage, count: challenge.drive("first", stage, count))
             challenge.complete("first")
-            report_stage("approved-browser-owned-profile")
+            observation.stage = "approved-browser-owned-profile"
             managed["owned_profile"](path)
-            children = {child for child, _ in helper["descendants"](pid)}
-            report_stage("approved-browser-normal-close")
-            helper["close_window"](window, env | {"SYMUL_X11_NATIVE_CLOSE": "1"})
-            helper["wait_for"](lambda: all(not Path(f"/proc/{p}").exists() for p in children | {pid}),
-                               "normal close of the exact GUI-launched browser")
+            tracked = {(witness[name]["pid"], witness[name]["start_tick"])
+                       for name in ("browser", "zygote", "renderer")}
+            browser_start = witness["browser"]["start_tick"]
+            require(witness["browser"]["pid"] == pid and len({child for child, _ in tracked}) == 3,
+                    "The owned browser close must retain its exact sandbox process identities.")
+            for child, _ in helper["descendants"](pid):
+                current = browser_process_state(child)
+                if current is not None:
+                    tracked.add((child, current[0]))
+            observation.stage = "approved-browser-normal-close-request"
+            current = browser_process_state(pid)
+            require(current is not None and current[0] == browser_start and current[1] not in ("Z", "X")
+                    and int(command(x + ["getwindowpid", window])) == pid,
+                    "Exact browser process or window changed before normal close.")
+            send_owned_browser_close(helper, window, env)
+            observation.stage = "approved-browser-normal-window-and-exit"
+
+            def exited():
+                sample = exact_browser_close_counts(tracked)
+                observation.browser_close = sample
+                main = browser_process_state(pid)
+                original_exited = main is None or main[0] != browser_start or main[1] in ("Z", "X")
+                return original_exited and owned_xwindow_gone(window, env)
+
+            # The GTK launcher retains the Python Popen for this exec'ed
+            # direct child. A normally exited child can remain a zombie until
+            # the original launcher also closes. This first receipt proves
+            # browser exit/window destruction, not reaping.
+            try:
+                helper["wait_for"](exited, "normal exit and destruction of the exact GUI-launched browser window")
+            except AssertionError:
+                raise RuntimeError("The owned browser window or live process did not exit normally.") from None
         finally:
             server.shutdown()
-    report_stage("approved-browser-retained-cookie")
-    cookie_paths = [path / "Default/Cookies", path / "Default/Network/Cookies"]
-    choices = [candidate for candidate in cookie_paths if candidate.is_file() and not candidate.is_symlink()]
-    require(len(choices) == 1 and choices[0].stat().st_uid == os.getuid(), "Expected exact retained fixture cookie data.")
-    return witness, choices[0], quiet_digest(choices[0])
+    return witness, tracked, helper
 
 
 def run(root, launcher_sha, *, removal=False):
@@ -642,8 +742,7 @@ def run(root, launcher_sha, *, removal=False):
             require(installed_version() == VERSION and len(bus.requests(retained)) == 2,
                     "Approved PackageKit transaction did not install the exact browser.")
             observation.stage = "approved-browser-window-and-sandbox"
-            sandbox, cookie_file, cookie_sha = witness_local_window(
-                managed, root, retained, profile, lambda stage: setattr(observation, "stage", stage))
+            sandbox, tracked, browser_helper = witness_local_window(managed, root, retained, profile, observation)
             observation.stage = "approved-original-launcher-normal-close"
             app_pid = frame.get_application().get_process_id()
             matches = helper["x"]("search", "--all", "--onlyvisible", "--pid", str(app_pid),
@@ -654,6 +753,7 @@ def run(root, launcher_sha, *, removal=False):
             helper["x"]("windowactivate", "--sync", matches[0])
             helper["key"](process, "Escape")
             require(process.wait(timeout=12) == 0, "The original launcher did not close normally.")
+            cookie_file, cookie_sha = await_exact_browser_reap(observation, tracked, browser_helper, profile)
         except Exception as e:
             state = observation.snapshot() if observation is not None else {"stage": "owned-launcher-window"}
             if isinstance(e, FileNotFoundError):
@@ -672,7 +772,9 @@ def run(root, launcher_sha, *, removal=False):
               "deb_sha256": DEB_SHA, "native_stock_polkit_decline_then_approve": True,
               "transactions": [first_path, second_path], "terminal_results": [first_result, second_result],
               "retry_same_inode_receipt": True, "retry_guest_rx_bytes": received, "native_browser_window": True,
-              "sandbox": sandbox, "profile_cookie_sha256": cookie_sha, "removal_tested": False}
+              "sandbox": sandbox, "profile_cookie_sha256": cookie_sha,
+              "normal_browser_close": {"exact_xwindow_destroyed": True, "launcher_normal_exit": True,
+                                       "tracked_processes": observation.browser_close}, "removal_tested": False}
     if removal:
         after = runpy.run_path(str(root / "test-ubuntu-2604-graphical-uninstall.py"))
         fence = MONITOR.parent / "uninstall-fence.json"
