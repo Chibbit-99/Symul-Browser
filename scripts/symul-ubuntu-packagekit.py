@@ -296,7 +296,7 @@ def install_ubuntu(package, expected_version, *, expected_sha256, expected_size,
     _normal_user()
     if not _VERSION.fullmatch(expected_version):
         raise PackageInstallError("Invalid verified Ubuntu version.")
-    current = _installed_version()
+    current = _installed_version(allow_config_only=True)
     if current is not None and current != expected_version:
         raise PackageInstallError("Another Symul Ubuntu build is installed. In-place upgrades aren’t supported.")
     if current is None:

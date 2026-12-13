@@ -177,10 +177,13 @@ def installed_ubuntu(target):
                           capture_output=True, text=True, timeout=15)
     paths = (Path("/usr/bin/symul-managed"),
              Path("/usr/share/applications/org.symul.ManagedBrowser.desktop"))
-    if dpkg.returncode == 1 and not any(os.path.lexists(path) for path in paths):
-        return None
     uploaded = dpkg.stdout.splitlines()
     distro = re.escape(target.removeprefix("ubuntu-"))
+    config_only = (dpkg.returncode == 0 and len(uploaded) == 3
+                   and uploaded[:2] == ["deinstall ok config-files", "amd64"]
+                   and re.fullmatch(rf"{VERSION}(?:~test)?-[1-9][0-9]*~ubuntu{distro}", uploaded[2]))
+    if (dpkg.returncode == 1 or config_only) and not any(os.path.lexists(path) for path in paths):
+        return None
     need(dpkg.returncode == 0 and len(uploaded) == 3 and
          uploaded[:2] == ["install ok installed", "amd64"]
          and re.fullmatch(rf"{VERSION}(?:~test)?-[1-9][0-9]*~ubuntu{distro}", uploaded[2]),

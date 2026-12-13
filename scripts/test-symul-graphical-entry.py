@@ -106,6 +106,15 @@ class GraphicalEntryTests(TestCase):
                 F.gui_browser(TARGET)
         return events
 
+    def test_config_only_after_removal_is_absent_but_orphaned_files_still_fail(self):
+        receipt = F.subprocess.CompletedProcess([], 0, stdout="deinstall ok config-files\namd64\n" + VERSION + "\n")
+        with patch.object(F.subprocess, "run", return_value=receipt):
+            with patch.object(F.os.path, "lexists", return_value=False):
+                self.assertIsNone(F.installed_ubuntu(TARGET))
+            with patch.object(F.os.path, "lexists", return_value=True):
+                with self.assertRaisesRegex(ValueError, "matching Ubuntu package"):
+                    F.installed_ubuntu(TARGET)
+
     def test_verified_install_precedes_browser_start(self):
         self.assertEqual(self.run_flow(), ["check-service", "verify-release", "use-package",
                                           "authorize-install", "start-normal-browser"])
