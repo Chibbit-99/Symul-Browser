@@ -40,6 +40,21 @@ def manifest():
 
 
 class LauncherTests(TestCase):
+    def test_group_writable_launcher_parent_is_named_and_not_modified(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            home = Path(scratch).resolve()
+            local = home / ".local"
+            local.mkdir()
+            local.chmod(0o775)
+            with self.assertRaisesRegex(ValueError, r"\.local is group- or world-writable \(mode 0775\)"):
+                F.PrivatePaths(home).directories()
+            self.assertEqual(local.stat().st_mode & 0o777, 0o775)
+            self.assertFalse((local / "share").exists())
+            local.chmod(0o755)
+            data, folder = F.PrivatePaths(home).directories()
+            self.assertEqual(data, local / "share")
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
     def test_manifest_rejects_tampered_mapping_and_identity(self):
         data = manifest()
         self.assertEqual(F.validate_manifest(json.dumps(data).encode(), TAG, VERSION, False), data)

@@ -18,7 +18,7 @@ read -r launcher_hash _ < <(sha256sum -- "$assets/$launcher_name")
 [[ "$launcher_hash" =~ ^[a-f0-9]{64}$ ]]
 launcher_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag/$launcher_name"
 read -r -d '' launcher_install <<'COMMAND' || :
-bash -c 'set -euo pipefail; d=$(mktemp -d); trap "rm -rf -- \"\$d\"" EXIT; app="$d/Symul-Launcher-x86_64.AppImage"; curl -fsSL --proto "=https" --proto-redir "=https" -o "$app" "$1"; printf "%s  %s\n" "$2" "$app" | sha256sum --strict --check; chmod u+x "$app"; "$app" --install-launcher' install-symul
+bash -c 'set -euo pipefail; umask 077; d=$(mktemp -d); trap "rm -rf -- \"\$d\"" EXIT; app="$d/Symul-Launcher-x86_64.AppImage"; curl -fsSL --proto "=https" --proto-redir "=https" -o "$app" "$1"; printf "%s  %s\n" "$2" "$app" | sha256sum --strict --check; chmod 700 "$app"; "$app" --install-launcher' install-symul
 COMMAND
 launcher_install=$(printf '%s %q %q' "$launcher_install" "$launcher_url" "$launcher_hash")
 release_notes=$(cat <<NOTES

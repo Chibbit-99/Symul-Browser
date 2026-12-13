@@ -202,10 +202,13 @@ def protected_home():
 def owned_dir(path, private=False):
     path.mkdir(exist_ok=True, mode=0o700)
     info = path.lstat()
-    need(path.resolve() == path and stat.S_ISDIR(info.st_mode)
-         and info.st_uid == os.getuid() and not (info.st_mode & 0o022)
-         and (not private or stat.S_IMODE(info.st_mode) == 0o700),
-         "Launcher needs an ordinary-user-owned private location with no symlinks.")
+    need(path.resolve() == path and stat.S_ISDIR(info.st_mode),
+         f"Launcher folder {path} must be a directory, not a symlink.")
+    need(info.st_uid == os.getuid(), f"Launcher folder {path} must be owned by your user.")
+    mode = stat.S_IMODE(info.st_mode)
+    need(not (mode & 0o022), f"Launcher folder {path} is group- or world-writable (mode {mode:04o}). "
+         "Use a private location; the launcher did not change permissions.")
+    need(not private or mode == 0o700, f"Launcher folder {path} needs mode 0700; found {mode:04o}.")
     return path
 
 
