@@ -651,14 +651,27 @@ NFT
         before=$(fence_counter blocked_probe)
         # Fresh ordinary SSH also proves receipt transport. Probe only the built-in QEMU gateway.
         response=$(timeout 10 "${fence_user[@]}" /usr/bin/python3 -BI - <<'PROBE'
+import errno
 import socket
+
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-    probe.sendto(bytes(1), ("10.0.2.2", 50941))
-print("OK")
+    try:
+        sent = probe.sendto(bytes(1), ("10.0.2.2", 50941))
+    except OSError as error:
+        if error.errno != errno.EPERM:
+            raise
+        print("NETFILTER_EPERM")
+    else:
+        if sent != 1:
+            raise RuntimeError("Short guest UDP probe.")
+        print("SENDTO_RETURNED")
 PROBE
 )
         after=$(fence_counter blocked_probe)
-        [[ "$response" == OK && "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ && "$after" -eq $((before + 1)) ]] ||
+        # EPERM can be returned by the local OUTPUT hook. The exact named
+        # drop counter must advance once regardless of sendto's return.
+        [[ ( "$response" == NETFILTER_EPERM || "$response" == SENDTO_RETURNED ) &&
+           "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ && "$after" -eq $((before + 1)) ]] ||
           fail "The ordinary VirtIO probe was not positively dropped with a fresh SSH response."
       }
       phase=post-install-guest-egress-snapshot
