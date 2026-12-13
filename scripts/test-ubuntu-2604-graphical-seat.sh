@@ -180,11 +180,29 @@ test -f /usr/share/xsessions/xfce.desktop
 printf '%s\n' '[Seat:seat0]' 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
   'greeter-hide-users=true' 'greeter-show-manual-login=true' 'greeter-allow-guest=false' | \
   sudo -n tee /etc/lightdm/lightdm.conf >/dev/null
-config=$(sudo -n lightdm --show-config)
-seat_config=$(sed -n '/^\[Seat:seat0\]$/,/^\[/p' <<<"$config")
+# --show-config writes its listing to stderr in this Ubuntu build. Each
+# indented section is followed by source-prefixed key=value rows.
+config=$(sudo -n lightdm --show-config 2>&1)
 for setting in 'user-session=xfce' 'greeter-session=lightdm-gtk-greeter' \
   'greeter-hide-users=true' 'greeter-show-manual-login=true' 'greeter-allow-guest=false'; do
-  grep -Fq "$setting" <<<"$seat_config" || { echo "Missing effective LightDM seat setting: $setting."; exit 1; }
+  awk -v wanted="$setting" '
+    /^[[:space:]]*\[[^][]+\][[:space:]]*$/ {
+      seat=($0 ~ /^[[:space:]]*\[Seat:seat0\][[:space:]]*$/)
+      sections+=seat
+      next
+    }
+    /^[[:space:]]*Sources:[[:space:]]*$/ { seat=0; next }
+    seat && /^[[:space:]]*[[:upper:]][[:space:]]+[a-z-]+=/ {
+      line=$0
+      sub(/^[[:space:]]*[[:upper:]][[:space:]]+/, "", line)
+      sub(/[[:space:]]+$/, "", line)
+      if (substr(line, 1, index(line, "=")) == substr(wanted, 1, index(wanted, "="))) {
+        rows++
+        correct += (line == wanted)
+      }
+    }
+    END { exit !(sections==1 && rows==1 && correct==1) }
+  ' <<<"$config" || { echo "Missing or conflicting effective LightDM seat setting: $setting."; exit 1; }
 done
 APT
 
