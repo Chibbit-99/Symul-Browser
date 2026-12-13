@@ -600,41 +600,76 @@ if "$package"; then
     fi
     kill -0 "$vm"; (( SECONDS < deadline )) || fail "No complete real package/browser receipt."
     if "$uninstall" && ! "$fenced" && timeout 8 "${user[@]}" 'test -f "$HOME/witness/uninstall-ready"'; then
-      phase=post-install-guest-egress-fence
-      timeout 15 "${admin[@]}" 'sudo -n /usr/sbin/nft -f -' <<'NFT'
+      # A connection opened before conntrack exists can be first seen in the
+      # outgoing direction. Do not introduce reply-only filtering on that very
+      # connection. Enable tracking without changing packet verdicts, then use
+      # an independent SSH handshake for the atomic default-deny transition.
+      phase=post-install-guest-conntrack-prime
+      fence_admin=(ssh -o ControlMaster=no -o ControlPath=none -F "$work/ssh.conf" ubuntu@fixture)
+      fence_user=(ssh -o ControlMaster=no -o ControlPath=none -F "$work/ssh.conf" symul-test@fixture)
+      timeout 15 "${fence_admin[@]}" 'sudo -n /usr/sbin/nft -f -' <<'TRACK'
 add table inet symul_uninstall_witness
+add counter inet symul_uninstall_witness incoming_ssh_syn
+add chain inet symul_uninstall_witness track_input { type filter hook input priority 0; policy accept; }
+add rule inet symul_uninstall_witness track_input ip protocol tcp tcp dport 22 tcp flags & (syn | ack) == syn ct state new ct direction original counter name incoming_ssh_syn
+TRACK
+      fence_counter() {
+        case "$1" in incoming_ssh_syn|blocked_probe) ;; *) fail "Unexpected guest counter." ;; esac
+        timeout 10 "${fence_admin[@]}" "/usr/bin/sudo -n /usr/sbin/nft -j list counter inet symul_uninstall_witness $1" |
+          python3 -BI -c '
+import json,sys
+counters = [x["counter"] for x in json.load(sys.stdin)["nftables"] if "counter" in x]
+if len(counters) != 1 or counters[0]["name"] != sys.argv[1] or not isinstance(counters[0]["packets"], int):
+    raise SystemExit("Wrong guest nftables counter.")
+print(counters[0]["packets"])
+' "$1"
+      }
+      phase=post-install-guest-conntrack-fresh-ssh
+      before_syn=$(fence_counter incoming_ssh_syn)
+      after_syn=$(fence_counter incoming_ssh_syn)
+      [[ "$before_syn" =~ ^[0-9]+$ && "$after_syn" =~ ^[0-9]+$ && "$after_syn" -gt "$before_syn" ]] ||
+        fail "A fresh host-forwarded SSH connection was not tracked from its incoming SYN."
+      printf 'Disposable guest conntrack observed a fresh host-forwarded SSH SYN before egress filtering.\n'
+
+      phase=post-install-guest-egress-arm
+      timeout 15 "${fence_admin[@]}" 'sudo -n /usr/sbin/nft -f -' <<'NFT'
 add counter inet symul_uninstall_witness blocked_probe
 add chain inet symul_uninstall_witness egress { type filter hook output priority 0; policy drop; }
 add rule inet symul_uninstall_witness egress oifname "lo" accept
 add rule inet symul_uninstall_witness egress ip protocol tcp tcp sport 22 ct direction reply accept
 add rule inet symul_uninstall_witness egress ip daddr 10.0.2.2 udp dport 50941 counter name blocked_probe drop
 NFT
+      printf 'Default-deny egress returned over the tracked enabling SSH connection.\n'
+      phase=post-install-guest-egress-fresh-ssh
+      [[ "$(timeout 10 "${fence_user[@]}" '/usr/bin/id -un')" == symul-test ]] ||
+        fail "An independent ordinary SSH session did not survive the default-deny transition."
       fence_rules() {
-        timeout 10 "${admin[@]}" 'sudo -n /usr/sbin/nft --stateless -n list table inet symul_uninstall_witness'
-      }
-      probe_packets() {
-        timeout 10 "${admin[@]}" 'sudo -n /usr/sbin/nft -j list counter inet symul_uninstall_witness blocked_probe' |
-          python3 -BI -c 'import json,sys; print(next(x["counter"]["packets"] for x in json.load(sys.stdin)["nftables"] if "counter" in x))'
+        timeout 10 "${fence_admin[@]}" 'sudo -n /usr/sbin/nft --stateless -n list table inet symul_uninstall_witness'
       }
       probe_fence() {
         local before after response
-        before=$(probe_packets)
+        before=$(fence_counter blocked_probe)
         # Fresh ordinary SSH also proves receipt transport. Probe only the built-in QEMU gateway.
-        response=$(timeout 10 "${user[@]}" /usr/bin/python3 -BI - <<'PROBE'
+        response=$(timeout 10 "${fence_user[@]}" /usr/bin/python3 -BI - <<'PROBE'
 import socket
 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
     probe.sendto(bytes(1), ("10.0.2.2", 50941))
 print("OK")
 PROBE
 )
-        after=$(probe_packets)
+        after=$(fence_counter blocked_probe)
         [[ "$response" == OK && "$before" =~ ^[0-9]+$ && "$after" =~ ^[0-9]+$ && "$after" -eq $((before + 1)) ]] ||
           fail "The ordinary VirtIO probe was not positively dropped with a fresh SSH response."
       }
+      phase=post-install-guest-egress-snapshot
       fence_rules > "$work/uninstall-fence.rules"
-      grep -Fq 'policy drop;' "$work/uninstall-fence.rules" || fail "Guest egress is not default-deny."
+      grep -Eq 'hook output priority (filter|0);[[:space:]]+policy drop;' "$work/uninstall-fence.rules" ||
+        fail "Guest egress is not default-deny."
+      phase=pre-uninstall-guest-egress-positive-drop
       probe_fence
-      timeout 10 "${admin[@]}" 'sudo -n /usr/bin/python3 -BI -' <<'FENCE'
+      printf 'Guest egress probe was dropped and independent ordinary SSH still works.\n'
+      phase=pre-uninstall-guest-egress-receipt
+      timeout 10 "${fence_admin[@]}" 'sudo -n /usr/bin/python3 -BI -' <<'FENCE'
 import hashlib, json, os
 from pathlib import Path
 base = Path("/run/symul-graphical-witness")
@@ -657,8 +692,11 @@ FENCE
   timeout 25 scp -q -F "$work/ssh.conf" symul-test@fixture:witness/package.json "$work/package.json"
   if "$uninstall"; then
     "$fenced" || fail "No graphically witnessed removal egress fence."
+    phase=post-uninstall-guest-egress-snapshot
     fence_rules | cmp -s -- "$work/uninstall-fence.rules" - || fail "The guest egress rules changed during removal."
+    phase=post-uninstall-guest-egress-positive-drop
     probe_fence
+    printf 'Guest egress still drops probes after removal; independent ordinary SSH still works.\n'
   fi
 fi
 python3 -BI - "$work/seat.json" "$out" "$commit" "$digest" "$cloud_sha" "$accel_label" "$package" "$uninstall" <<'CHECK'
