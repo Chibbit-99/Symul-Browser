@@ -41,18 +41,58 @@ stop_child() {
   wait "$pid" 2>/dev/null || true
 }
 
+browser_failure_receipt() {
+  local child_status browser_log
+  if [[ -n "$browser_pid" ]]; then
+    if kill -0 "$browser_pid" 2>/dev/null; then
+      printf 'Owned browser %s is still alive before fixture cleanup.\n' "$browser_pid" >&2
+    else
+      if wait "$browser_pid"; then child_status=0; else child_status=$?; fi
+      printf 'Owned browser %s wait status at fixture failure: %s\n' \
+        "$browser_pid" "$child_status" >&2
+    fi
+  fi
+  case "$order" in primary|secondary) ;; *) return 0 ;; esac
+  browser_log="$scratch/$order/browser.log"
+  [[ -f "$browser_log" && ! -L "$browser_log" ]] || return 0
+  python3 -I - "$browser_log" >&2 <<'FATAL_RECEIPT'
+import re
+import sys
+
+severity = re.compile(
+    r"Symul native lifetime invariant:|FATAL:|Check failed:|panicked at|"
+    r"panic in a function that cannot unwind|thread caused non-unwinding panic|"
+    r"BorrowMutError|BorrowError|already borrowed|SIGABRT|SIGSEGV|"
+    r"free\(\):|malloc\(\):|double free|corrupted |invalid pointer|"
+    r"AddressSanitizer|UndefinedBehaviorSanitizer|MemorySanitizer",
+    re.IGNORECASE,
+)
+with open(sys.argv[1], "rb") as stream:
+    end = stream.seek(0, 2)
+    stream.seek(max(0, end - 16_384))
+    lines = stream.read(16_384).decode("utf-8", errors="replace").splitlines()
+matches = [line for line in lines if severity.search(line)]
+for line in matches[-20:]:
+    line = re.sub(r"[\x00-\x1f\x7f-\x9f]", "?", line)
+    print(f"Owned synthetic browser: {line[:400]}")
+if not matches:
+    print("Owned synthetic browser: no classified fatal signature in the final 16 KiB.")
+FATAL_RECEIPT
+}
+
 cleanup() {
   local status=$?
   trap - EXIT
-  stop_child "$browser_pid"
-  stop_child "$fixture_pid"
-  stop_child "$wm_pid"
   if (( status != 0 )); then
     printf 'Multiwindow fixture stopped: first=%s stage=%s\n' "${order:-none}" "$phase" >&2
+    browser_failure_receipt || true
     if [[ -n "$order" && -f "$scratch/$order/requests" ]]; then
       cat "$scratch/$order/requests" >&2
     fi
   fi
+  stop_child "$browser_pid"
+  stop_child "$fixture_pid"
+  stop_child "$wm_pid"
   rm -rf -- "$scratch"
   exit "$status"
 }
@@ -363,10 +403,13 @@ PY
     if exists "$first_window"; then return 1; fi
     owned_visible_count 1 && visible_owned "$survivor_window" "Product window $survivor_name Armed"
   }
-  wait_until 12 first_drained && requests_are $'primary\nsecondary' &&
-    input_on_page "$survivor_window" k &&
+  phase='observe first host detach and the exact armed survivor still live'
+  wait_until 12 first_drained && requests_are $'primary\nsecondary' ||
+    fail 'First host detach or survival of the exact armed native document was not observed.'
+  phase='verify the original survivor accepts the retained-document key'
+  input_on_page "$survivor_window" k &&
     wait_until 8 visible_owned "$survivor_window" "Product window $survivor_name Retained" ||
-    fail 'The original live document and app process did not survive the first close without reload.'
+    fail 'The original live document did not accept its retained-document key after first close.'
 
   phase='navigate and physically close exact survivor'
   navigate "$survivor_window" survivor &&
