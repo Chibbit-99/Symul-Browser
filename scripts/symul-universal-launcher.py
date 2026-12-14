@@ -157,12 +157,12 @@ def asset_in_release(release, m, name):
     return uploaded
 
 
-def fetch(release, m, name, directory, *, on_bytes=None):
+def fetch(release, m, name, directory, *, on_bytes=None, cancelled=None):
     info = asset_in_release(release, m, name)
     if name.endswith(".json"):
         need(info[1] <= SMALL, "Release descriptor exceeds its size cap.")
     path = directory / name
-    download(info, path, on_bytes=on_bytes)
+    download(info, path, on_bytes=on_bytes, cancelled=cancelled)
     return path
 
 
@@ -230,7 +230,8 @@ def owned_dir(path, private=False):
     return path
 
 
-def ubuntu_payload(release, manifest, target, directory, retained, *, report=None, checkpoint=lambda: None):
+def ubuntu_payload(release, manifest, target, directory, retained, *,
+                   report=None, checkpoint=lambda: None, cancelled=None):
     distro = target.removeprefix("ubuntu-")
     path = manifest["platforms"][target]["package"]
     producer_file = fetch(release, manifest, f"ubuntu-{distro}-producer.json", directory)
@@ -267,7 +268,8 @@ def ubuntu_payload(release, manifest, target, directory, retained, *, report=Non
         asset_in_release(release, manifest, path)
         package = retained
     else:
-        package = fetch(release, manifest, path, directory, on_bytes=transfer_status(report, checkpoint))
+        package = fetch(release, manifest, path, directory, on_bytes=transfer_status(report, checkpoint),
+                        cancelled=cancelled)
     checkpoint()
     if report is not None:
         report("Verifying the browser package…")
@@ -278,13 +280,14 @@ def ubuntu_payload(release, manifest, target, directory, retained, *, report=Non
     return package, meta["Version"]
 
 
-def retain_ubuntu(release, m, target, work, *, report=None, checkpoint=lambda: None):
+def retain_ubuntu(release, m, target, work, *, report=None, checkpoint=lambda: None, cancelled=None):
     # Retain the verified package for the system installer, and reuse it only
     # after independently verifying the current release, receipts and local bytes.
     _, data = PrivatePaths(protected_home()).directories()
     name = m["platforms"][target]["package"]
     dest = data / (m["assets"][name]["sha256"][:16] + "-" + name)
-    package, version = ubuntu_payload(release, m, target, work, dest, report=report, checkpoint=checkpoint)
+    package, version = ubuntu_payload(release, m, target, work, dest, report=report, checkpoint=checkpoint,
+                                      cancelled=cancelled)
     if package != dest:
         os.link(package, dest, follow_symlinks=False)
         package.unlink()
@@ -307,7 +310,7 @@ def offer_ubuntu(release, m, target, work):
         raise ValueError(f"No graphical package handler opened the verified file: {dest}") from error
 
 
-def install_debian(release, m, root, work, *, report=None, checkpoint=lambda: None):
+def install_debian(release, m, root, work, *, report=None, checkpoint=lambda: None, cancelled=None):
     old_pending = root / BASE["PENDING"]
     need(not os.path.lexists(old_pending), "Finish the existing Debian launcher setup before replacing it.")
     need(not any(os.path.lexists(root / name) for name in ("symul-launcher", "versions", "profiles")),
@@ -319,7 +322,8 @@ def install_debian(release, m, root, work, *, report=None, checkpoint=lambda: No
          "Wrong Debian build metadata for the selected release.")
     archive_name = f"symul-{m['version']}-linux-x86_64-{m['commit'][:12]}.tar.gz"
     bootstrap, launcher = (fetch(release, m, name, work) for name in ("install.sh", "symul-launcher"))
-    archive = fetch(release, m, archive_name, work, on_bytes=transfer_status(report, checkpoint))
+    archive = fetch(release, m, archive_name, work, on_bytes=transfer_status(report, checkpoint),
+                    cancelled=cancelled)
     checkpoint()
     if report is not None:
         report("Installing the verified browser…")
@@ -531,11 +535,16 @@ def gui_browser(target, *, manage=False):
                         release, manifest = published_release(prerelease, work)
                         checkpoint()
                         report("Checking the browser package information…")
-                        if target == "debian-13":
-                            launcher = install_debian(release, manifest, root, work, report=report, checkpoint=checkpoint)
-                        else:
-                            path, version = retain_ubuntu(release, manifest, target, work, report=report,
-                                                          checkpoint=checkpoint)
+                        try:
+                            if target == "debian-13":
+                                launcher = install_debian(release, manifest, root, work, report=report,
+                                                          checkpoint=checkpoint, cancelled=cancelled)
+                            else:
+                                path, version = retain_ubuntu(release, manifest, target, work, report=report,
+                                                              checkpoint=checkpoint, cancelled=cancelled)
+                        except BASE["DownloadCancelled"] as error:
+                            raise ui["Cancelled"]() from error
+                        if target != "debian-13":
                             checkpoint()
                             info = manifest["assets"][manifest["platforms"][target]["package"]]
                             try:
