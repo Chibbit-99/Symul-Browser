@@ -164,12 +164,34 @@ wayland=/usr/share/wayland-sessions/plasma.desktop
 [[ -f "$wayland" && ! -L "$wayland" ]]
 dpkg-query -S "$wayland" | grep -Ex 'plasma-session-wayland(:amd64)?: /usr/share/wayland-sessions/plasma[.]desktop'
 grep -Eq '^Exec=(.*[[:space:]/])?startplasma-wayland([[:space:]]|$)' "$wayland"
+# Linux registers the DRM card under the VirtIO device's PCI parent
+# (virtgpu_drv.c passes vdev->dev.parent to drm_dev_alloc). Require
+# the actual character device and a GPU child bound to the VirtIO driver.
 device_ok=false
 for drm in /sys/class/drm/card[0-9]*; do
-  driver=$(readlink -f -- "$drm/device/driver" || :)
-  if [[ $driver == */virtio_gpu && -c "/dev/dri/${drm##*/}" ]]; then device_ok=true; break; fi
+  [[ "${drm##*/}" =~ ^card[0-9]+$ && -c "/dev/dri/${drm##*/}" ]] || continue
+  parent=$(readlink -e -- "$drm/device") || continue
+  for vdev in "$parent"/virtio[0-9]*; do
+    [[ -r "$vdev/device" ]] || continue
+    read -r kind < "$vdev/device" || continue
+    [[ $kind == 0x0010 ]] || continue
+    driver=$(readlink -e -- "$vdev/driver") || continue
+    if [[ $driver == /sys/bus/virtio/drivers/virtio_gpu ]]; then
+      printf 'Guest DRM ready: %s uses %s via %s.\n' "${drm##*/}" "${driver##*/}" "${vdev##*/}"
+      device_ok=true
+      break 2
+    fi
+  done
 done
-"$device_ok" || { echo 'The VM has no real virtio DRM device.' >&2; exit 1; }
+"$device_ok" || {
+  printf 'Guest kernel %s has no DRM card backed by a bound VirtIO GPU.\n' "$(uname -r)" >&2
+  for vdev in /sys/bus/virtio/devices/virtio[0-9]*; do
+    [[ -r "$vdev/device" ]] || continue
+    driver=$(readlink -e -- "$vdev/driver" || :)
+    printf 'Guest %s device=%s driver=%s\n' "${vdev##*/}" "$(cat -- "$vdev/device")" "${driver##*/}" >&2
+  done
+  exit 1
+}
 # Use the package's stock, special PAM service for auto-login. The guest
 # account remains password-locked and ordinary; no PAM or AppArmor edits.
 passwd_status=$(sudo -n passwd -S symul-test)
