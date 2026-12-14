@@ -169,13 +169,34 @@ def transitions(root, first, candidate, env, navigate, verified_update=None):
     original_profile = root / "profiles" / before.splitlines()[0].split()[1]
     marker = original_profile / "fixture-profile-data"
     marker.write_text("earlier profile")
-    log = (root / "transitions.log").open("w+")
+    log_path = root / "transitions.log"
+    log = log_path.open("w+")
 
     def session(command, build, entry=None):
+        # Read phase output through a separate descriptor; seeking the writer
+        # while the child is alive could overwrite its output.
+        offset = log.seek(0, os.SEEK_END)
         proc = subprocess.Popen(entry or launcher + command, env=env, stdout=log, stderr=log)
         try:
-            _, window = wait_for(lambda: browser_window(root / "versions" / build / "symul", env),
-                                 "trial or recovery window", timeout=90 if entry else 30)
+            def alive():
+                result = proc.poll()
+                assert result is None, f"{command} exited with status {result} before starting"
+
+            def verified():
+                alive()
+                with log_path.open("rb") as reader:
+                    reader.seek(offset)
+                    output = reader.read()
+                return b"Symul update: starting the verified browser trial.\n" in output
+
+            def visible():
+                alive()
+                return browser_window(root / "versions" / build / "symul", env)
+
+            if entry:
+                wait_for(verified, "verified update files and native trial handoff", timeout=180)
+                print("Offline update verified candidate files and entered the native trial.", flush=True)
+            _, window = wait_for(visible, "trial or recovery window", timeout=40 if entry else 30)
             wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
             navigate(window, "/" + command[0])
             close_window(window, env)
@@ -186,7 +207,7 @@ def transitions(root, first, candidate, env, navigate, verified_update=None):
                 proc.wait()
             log.flush()
             log.seek(0)
-            print(log.read(), end="")
+            print(log.read(), end="", flush=True)
 
     # The real compiled A browser cannot authenticate a different build ID.
     foreign = "0" * 40

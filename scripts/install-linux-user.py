@@ -77,6 +77,9 @@ def check_update(root, launcher, candidate, launcher_digest):
 
 def check_staged_update(existing, verified):
     """A retry may reuse a staged build only if every byte still matches."""
+    manifest = verified / "MANIFEST.json"
+    digests = {name: item["sha256"] for name, item in load_json(manifest)["files"].items()}
+    digests["MANIFEST.json"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
     for folder, dirs, files in os.walk(verified):
         source = Path(folder)
         target = existing / source.relative_to(verified)
@@ -94,9 +97,9 @@ def check_staged_update(existing, verified):
                     and info.st_size == expected.st_size
                     and stat.S_IMODE(info.st_mode) == stat.S_IMODE(expected.st_mode),
                     "Unsafe staged update file.")
-            with path.open("rb") as current, origin.open("rb") as reference:
-                require(hashlib.file_digest(current, "sha256").digest()
-                        == hashlib.file_digest(reference, "sha256").digest(),
+            with path.open("rb") as current:
+                require(hashlib.file_digest(current, "sha256").hexdigest()
+                        == digests[origin.relative_to(verified).as_posix()],
                         "A staged update file does not match the verified candidate.")
 
 
@@ -123,6 +126,8 @@ def install_user(args):
         return
 
     require(SHA256.fullmatch(args.launcher_sha256), "Supply an independently trusted launcher SHA-256.")
+    if updating:
+        print("Symul update: verifying the downloaded archive and launcher.", flush=True)
     with verified_archive(args) as (bundle, temporary):
         snapshot = temporary / "verified-launcher"
         fd = os.open(args.launcher, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -144,6 +149,7 @@ def install_user(args):
             staged_already = os.path.lexists(candidate)
             if staged_already:
                 if updating:
+                    print("Symul update: checking the retained build files.", flush=True)
                     check_staged_update(candidate, bundle)
                 else:
                     require(load_json(candidate / "MANIFEST.json") == load_json(bundle / "MANIFEST.json"),
@@ -166,6 +172,7 @@ def install_user(args):
     if updating:
         # The native launcher owns the session lock, profile snapshot, trial
         # readiness, activation and rollback. Never write selection here.
+        print("Symul update: starting the verified browser trial.", flush=True)
         os.execv(launcher, [str(launcher), "--installed", "trial", args.source_commit])
 
     if not (root / "installed-selection").exists():
