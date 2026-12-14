@@ -43,7 +43,8 @@ class UserUpdateTest(unittest.TestCase):
         self.supplied_launcher = fixture.root / "trial-launcher"
         self.supplied_launcher.write_text(
             '#!/bin/sh\nset -eu\nprintf "%s\\n" "$*" >> "$HOME/trial-log"\n'
-            'test ! -e "$HOME/fail"\n', encoding="utf-8"
+            'if test -e "$HOME/fail"; then echo "Synthetic trial refused." >&2; exit 1; fi\n',
+            encoding="utf-8"
         )
         self.supplied_launcher.chmod(0o700)
         subprocess.run([sys.executable, "-BI", str(SCRIPTS / "build-linux-installer.py"),
@@ -101,7 +102,7 @@ class UserUpdateTest(unittest.TestCase):
     def test_failure_leaves_selection_and_verified_retry_available(self):
         self.arrange_installed()
         self.fail_marker.touch()
-        self.update("non-zero exit status")
+        self.update("Synthetic trial refused")
         self.verify_unchanged()
         self.fail_marker.unlink()
         self.update()

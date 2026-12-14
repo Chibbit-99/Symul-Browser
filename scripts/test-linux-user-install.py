@@ -162,7 +162,7 @@ def close_window(window, env):
         x11.XCloseDisplay(display)
 
 
-def transitions(root, first, candidate, env, navigate):
+def transitions(root, first, candidate, env, navigate, verified_update=None):
     launcher = [str(root / "symul-launcher"), "--installed"]
     selection = root / "installed-selection"
     before = selection.read_text()
@@ -171,11 +171,11 @@ def transitions(root, first, candidate, env, navigate):
     marker.write_text("earlier profile")
     log = (root / "transitions.log").open("w+")
 
-    def session(command, build):
-        proc = subprocess.Popen(launcher + command, env=env, stdout=log, stderr=log)
+    def session(command, build, entry=None):
+        proc = subprocess.Popen(entry or launcher + command, env=env, stdout=log, stderr=log)
         try:
             _, window = wait_for(lambda: browser_window(root / "versions" / build / "symul", env),
-                                 "trial or recovery window")
+                                 "trial or recovery window", timeout=90 if entry else 30)
             wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
             navigate(window, "/" + command[0])
             close_window(window, env)
@@ -218,7 +218,7 @@ def transitions(root, first, candidate, env, navigate):
         interrupted.wait()
     wait_for(lambda: not installed_pids(target), "interrupted browser termination")
 
-    session(["trial", candidate], candidate)
+    session(["trial", candidate], candidate, verified_update)
     newer_profile = root / "profiles" / selection.read_text().splitlines()[0].split()[1]
     assert newer_profile != original_profile
     assert (newer_profile / marker.name).read_text() == "earlier profile"
@@ -257,21 +257,26 @@ def main():
     parser.add_argument("--scratch-parent", type=Path, default=Path.home())
     parser.add_argument("--candidate-assets", type=Path)
     parser.add_argument("--candidate-commit")
+    parser.add_argument("--exercise-installer-update", action="store_true")
     args = parser.parse_args()
     assert os.getuid() != 0
     assert bool(args.candidate_assets) == bool(args.candidate_commit)
+    assert not args.exercise_installer_update or args.candidate_assets
     source = args.assets.resolve(strict=True)
     requests = Queue()
 
-    def install(assets, commit, env):
+    def installer_command(assets, commit, action, env):
         subprocess.run(["sha256sum", "--strict", "--check", "SHA256SUMS"],
                        cwd=assets, check=True)
         sums = dict(line.split("  ", 1)[::-1] for line in (assets / "SHA256SUMS").read_text().splitlines())
         (archive,) = assets.glob("*.tar.gz")
-        print(run([str(assets / "install.sh"), "install", "--archive", str(archive),
-                   "--sha256", sums[archive.name], "--source-commit", commit,
-                   "--launcher", str(assets / "symul-launcher"), "--launcher-sha256", sums["symul-launcher"],
-                   "--scratch-parent", str(args.scratch_parent.resolve())], env), flush=True)
+        return [str(assets / "install.sh"), action, "--archive", str(archive),
+                "--sha256", sums[archive.name], "--source-commit", commit,
+                "--launcher", str(assets / "symul-launcher"), "--launcher-sha256", sums["symul-launcher"],
+                "--scratch-parent", str(args.scratch_parent.resolve())]
+
+    def install(assets, commit, env):
+        print(run(installer_command(assets, commit, "install", env), env), flush=True)
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -338,8 +343,11 @@ def main():
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
             if args.candidate_assets:
-                install(args.candidate_assets.resolve(), args.candidate_commit, env)
-                transitions(root, args.commit, args.candidate_commit, env, navigate)
+                candidate = args.candidate_assets.resolve()
+                install(candidate, args.candidate_commit, env)
+                update = installer_command(candidate, args.candidate_commit, "update", env) \
+                    if args.exercise_installer_update else None
+                transitions(root, args.commit, args.candidate_commit, env, navigate, update)
             print(run([installer, "uninstall"], env))
             assert not app.exists() and not desktop.exists()
             assert any((root / "profiles").glob("profile-*/Default"))

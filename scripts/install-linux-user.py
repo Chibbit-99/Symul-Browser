@@ -166,8 +166,7 @@ def install_user(args):
     if updating:
         # The native launcher owns the session lock, profile snapshot, trial
         # readiness, activation and rollback. Never write selection here.
-        subprocess.run([str(launcher), "--installed", "trial", args.source_commit], check=True)
-        return
+        os.execv(launcher, [str(launcher), "--installed", "trial", args.source_commit])
 
     if not (root / "installed-selection").exists():
         subprocess.run([str(launcher), "--installed", "initialize", args.source_commit], check=True)

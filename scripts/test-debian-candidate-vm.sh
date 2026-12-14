@@ -119,7 +119,8 @@ xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user
 printf 'fresh-candidate-pass\n'
 printf 'upgrade-start\n'
 xvfb-run -a -s '-screen 0 1280x800x24 -nolisten tcp' python3 -BI test-linux-user-install.py \
-  --assets baseline --commit "$2" --candidate-assets candidate --candidate-commit "$1"
+  --assets baseline --commit "$2" --candidate-assets candidate --candidate-commit "$1" \
+  --exercise-installer-update
 printf 'upgrade-pass\n'
 GUEST
 } 2>&1 | tee "$candidate/debian13-vm.log"
