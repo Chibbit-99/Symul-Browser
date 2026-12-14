@@ -10,12 +10,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-from queue import Queue
+from queue import Empty, Queue
 import re
 import runpy
 import secrets
 import stat
 import subprocess
+import tempfile
 from threading import Thread
 import time
 from types import SimpleNamespace
@@ -121,8 +122,10 @@ class CompositorWindow:
                 + "const receiver = " + json.dumps(self.bus.get_unique_name()) + ";\n"
                 + """function publish() {
  const selected = workspace.windowList().filter(w => w.pid === ownedPid && w.normalWindow);
+ // Qt exposes the QObject class here, not a client-controlled window title.
  const info = selected.length === 1 ? { id: String(selected[0].internalId),
-  caption: selected[0].caption, active: selected[0].active } : { count: selected.length };
+  caption: selected[0].caption, active: selected[0].active,
+  native: selected[0].toString().startsWith("KWin::XdgToplevelWindow(") } : { count: selected.length };
  callDBus(receiver, "/org/symul/WaylandWitness", "org.symul.WaylandWitness", "Window", JSON.stringify(info));
 }
 function connectOwned(w) {
@@ -214,20 +217,20 @@ def main():
         def do_GET(self):
             if challenge.handle(self, "GET"):
                 return
-            if self.path not in (page, "/js" + page, revisit):
+            if self.path not in (page, "/js" + page, revisit, "/js" + revisit):
                 self.send_error(404)
                 return
             receipts.put((self.path, self.headers.get("Cookie")))
-            self.send_response(204 if self.path == "/js" + page else 200)
+            self.send_response(204 if self.path.startswith("/js/") else 200)
             self.send_header("Cache-Control", "no-store")
-            if self.path != "/js" + page:
+            if not self.path.startswith("/js/"):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
             if self.path == page:
                 self.send_header("Set-Cookie", f"{cookie}; Max-Age=3600; HttpOnly; Path=/")
             self.end_headers()
-            if self.path != "/js" + page:
+            if not self.path.startswith("/js/"):
                 self.wfile.write(("<title>" + title + "</title>").encode()
-                                 + (challenge.page_script() if self.path == page else b""))
+                                 + challenge.page_script())
 
         def do_POST(self):
             if not challenge.handle(self, "POST"):
@@ -236,14 +239,27 @@ def main():
         def log_message(self, *args):
             pass
 
-    witness = None
+    witnesses = []
+    profile_id = None
+
+    def receipt(timeout):
+        try:
+            return receipts.get(timeout=timeout)
+        except Empty as error:
+            raise TimeoutError("No exact browser or JavaScript loopback receipt.") from error
+
     seen = set()
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
         for session, path in enumerate((page, revisit), 1):
             # The same desktop entry launched by the normal KDE menu, not an
             # unconfined path or a backend command-line override.
-            command(["/usr/bin/gio", "launch", str(desktop)])
+            # GIO returns after spawn, but its browser child can inherit both
+            # fds. A captured PIPE would block communicate() until it exits.
+            with tempfile.TemporaryFile(dir=args.output) as launch_output:
+                started = subprocess.run(["/usr/bin/gio", "launch", str(desktop)], timeout=12,
+                                         stdout=launch_output, stderr=launch_output)
+            require(started.returncode == 0, "The exact installed Applications entry failed to launch.")
 
             def main_pid():
                 candidates = [p for p, argv in native["installed_pids"](app)
@@ -257,7 +273,7 @@ def main():
             try:
                 def active_window():
                     data = view.state or {}
-                    return data.get("id") if data.get("active") is True else None
+                    return data.get("id") if data.get("active") is True and data.get("native") is True else None
 
                 window = wait_until(active_window, "No exact active KWin top-level for the managed browser.")
                 wait_until(lambda: connected_wayland_peer(command(["ss", "-xHnp"]), pid, socket),
@@ -265,17 +281,21 @@ def main():
                 write_action(args.output, {"sequence": 2 * session - 1, "action": "navigate-active-browser",
                                           "url": f"http://127.0.0.1:{server.server_port}{path}"})
                 expected = (path, None if path == page else cookie)
-                require(receipts.get(timeout=55) == expected, "The owned browser did not witness the expected cookie.")
+                require(receipt(55) == expected, "The owned browser did not witness the expected cookie.")
                 wait_until(lambda: (view.state or {}).get("id") == window
                            and title in (view.state or {}).get("caption", ""),
                            "KWin did not show the exact synthetic browser title.")
-                if path == page:
-                    require(receipts.get(timeout=15) == ("/js" + page, cookie), "Loopback JavaScript did not execute.")
-                    witness = sandbox["capture_process_witness"](
-                        pid, app, cef, f"symul-managed-{args.commit}",
-                        lambda step, count: challenge.drive("first", step, count))
-                    challenge.complete("first")
-                    managed["owned_profile"](profile)
+                require(receipt(15) == ("/js" + path, cookie), "Loopback JavaScript did not execute.")
+                actual_profile_id = managed["owned_profile"](profile)
+                if profile_id is None:
+                    profile_id = actual_profile_id
+                else:
+                    require(profile_id == actual_profile_id, "The ordinary profile identity changed on reopen.")
+                phase = "first" if path == page else "reopen"
+                witnesses.append(sandbox["capture_process_witness"](
+                    pid, app, cef, f"symul-managed-{args.commit}",
+                    lambda step, count: challenge.drive(phase, step, count)))
+                challenge.complete(phase)
                 require(active_window() == window, "The active browser changed before normal close.")
                 targets = {child for child, _ in native["descendants"](pid)} | {pid}
                 write_action(args.output, {"sequence": 2 * session, "action": "close-active-browser-normally"})
@@ -285,14 +305,14 @@ def main():
             finally:
                 view.stop()
     (args.output / "next-action.json").unlink()
-    require(witness is not None and managed["read_policy"]("26.04") == policy,
+    require(len(witnesses) == 2 and managed["read_policy"]("26.04") == policy,
             "Global policy changed or the positive native CEF witness is missing.")
     with (args.output / "kde-wayland.json").open("x", encoding="utf-8") as out:
         json.dump({"schema": 1, "tested_commit": args.commit, "deb_sha256": args.sha256,
                    "producer_sha256": producer, "version": metadata["Version"], "seat": seat,
                    "desktop_entry": True, "kwin_wayland_socket_and_owned_window": True,
                    "loopback_javascript": True, "exact_profile_reopen_cookie": True, "normal_close": True,
-                   "sandbox": witness, "stock_policy_unchanged": True}, out, sort_keys=True)
+                   "sandbox": witnesses, "stock_policy_unchanged": True}, out, sort_keys=True)
         out.write("\n")
 
 
