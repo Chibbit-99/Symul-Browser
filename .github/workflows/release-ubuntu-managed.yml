@@ -105,7 +105,7 @@ jobs:
       matrix:
         distro: ['24.04', '26.04']
     runs-on: ubuntu-${{ matrix.distro }}
-    timeout-minutes: 35
+    timeout-minutes: ${{ (matrix.distro == '26.04' && inputs.release_mode == 'test' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id && github.head_ref == 'dot/symul-ubuntu-kde-wayland') && 75 || 35 }}
     env:
       DISTRO: ${{ matrix.distro }}
       VERSION: ${{ inputs.version }}
@@ -170,6 +170,26 @@ jobs:
           package="$MANAGED_DIR/symul-$VERSION-ubuntu-$DISTRO-amd64"
           bash scripts/test-ubuntu-managed-vm.sh "$DISTRO" "$MANAGED_DIR" \
             "$package.deb" "$package.receipt.json" "$MANAGED_DEB_SHA256" "$GITHUB_SHA"
+      # Scope this qualification experiment to the exact trusted draft branch.
+      # This is in addition to, and does not replace, the native X11 check above.
+      - name: Prove installed Applications entry on real Ubuntu 26.04 KDE Wayland
+        if: >-
+          matrix.distro == '26.04' && inputs.release_mode == 'test' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id && github.head_ref == 'dot/symul-ubuntu-kde-wayland'
+        timeout-minutes: 40
+        run: |
+          set -euo pipefail
+          package="$MANAGED_DIR/symul-$VERSION-ubuntu-$DISTRO-amd64"
+          bash scripts/test-ubuntu-2604-kde-wayland-vm.sh --disposable-kde-guest "$MANAGED_DIR" \
+            "$package.deb" "$package.receipt.json" "$MANAGED_DEB_SHA256" "$GITHUB_SHA"
+      - name: Upload nonpublishing native KDE Wayland receipt
+        if: >-
+          matrix.distro == '26.04' && inputs.release_mode == 'test' && github.event_name == 'pull_request' && github.event.pull_request.head.repo.id == github.repository_id && github.head_ref == 'dot/symul-ubuntu-kde-wayland'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: kde-wayland-26-04-receipt-${{ github.run_attempt }}
+          path: ${{ env.MANAGED_DIR }}/kde-wayland.json
+          if-no-files-found: error
+          retention-days: 3
       - name: Verify the complete native evidence and stage only its exact package and receipts
         if: >-
           success() && ((github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.actor_id == github.repository_owner_id && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && (inputs.release_mode == 'stable' || inputs.release_mode == 'prerelease' || inputs.release_mode == 'test')) || (github.repository == 'Chibbit-99/Symul-Browser' && github.event_name == 'push' && github.ref == 'refs/heads/main' && inputs.release_mode == 'test'))
