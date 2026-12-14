@@ -85,14 +85,24 @@ def read_seat():
     return info, socket
 
 
-def connected_wayland_peer(text, pid, socket):
+def connected_wayland_peer(text, pid, socket, compositor_pid):
+    # UNIX_DIAG_PEER provides an inode, not a name. In iproute2 netlink
+    # output the client peer-address column can therefore be "*". Bind
+    # both ends by their reciprocal positive inode pair and owner PIDs.
+    browser = set()
+    compositor = set()
     for row in text.splitlines():
         fields = row.split(maxsplit=8)
-        if (len(fields) == 9 and fields[:2] == ["u_str", "ESTAB"] and fields[6] == str(socket)
-                and fields[5].isdecimal() and fields[7].isdecimal()
-                and re.search(r"\bpid=" + str(pid) + r",", fields[8])):
-            return True
-    return False
+        if (len(fields) != 9 or fields[:2] != ["u_str", "ESTAB"] or not fields[8].startswith("users:(")
+                or not all(re.fullmatch(r"[1-9][0-9]*", fields[i]) for i in (5, 7))):
+            continue
+        local, peer = (int(fields[i]) for i in (5, 7))
+        owners = {int(owner) for owner in re.findall(r"\bpid=([1-9][0-9]*),", fields[8])}
+        if pid in owners:
+            browser.add((local, peer))
+        if compositor_pid in owners and fields[4] == str(socket):
+            compositor.add((peer, local))
+    return bool(browser & compositor)
 
 
 class CompositorWindow:
@@ -104,6 +114,7 @@ class CompositorWindow:
             "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus")
         self.kwin, = self.call(*owners, "GetNameOwner", "(s)", ("org.kde.KWin",), "(s)")
         actual, = self.call(*owners, "GetConnectionUnixProcessID", "(s)", (self.kwin,), "(u)")
+        self.compositor_pid = actual
         program = Path(f"/proc/{actual}/exe").resolve(strict=True)
         require(program == Path("/usr/bin/kwin_wayland") and program.stat().st_uid == 0
                 and Path(f"/proc/{actual}").stat().st_uid == os.getuid(),
@@ -276,7 +287,7 @@ def main():
                     return data.get("id") if data.get("active") is True and data.get("native") is True else None
 
                 window = wait_until(active_window, "No exact active KWin top-level for the managed browser.")
-                wait_until(lambda: connected_wayland_peer(command(["ss", "-xHnp"]), pid, socket),
+                wait_until(lambda: connected_wayland_peer(command(["ss", "-xHnp"]), pid, socket, view.compositor_pid),
                            "No direct established native Wayland socket for the owned browser.")
                 write_action(args.output, {"sequence": 2 * session - 1, "action": "navigate-active-browser",
                                           "url": f"http://127.0.0.1:{server.server_port}{path}"})
