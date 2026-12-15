@@ -76,15 +76,26 @@ def ssh_ok(config, command):
     return result is not None and result.returncode == 0
 
 
-def wait_for(message, attempt, timeout, config):
+WITNESS_ENDED = r"""set -eu
+if test -f "$HOME/witness/failed"; then exit 0; fi
+if test -f "$HOME/witness/succeeded"; then exit 1; fi
+runtime=/run/user/$(id -u)
+export XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+state=$(systemctl --user show --property=ActiveState --value symul-native-kde-witness.service)
+case "$state" in failed|inactive) exit 0;; *) exit 1;; esac
+"""
+
+
+def wait_for(message, attempt, timeout, config, *, witness_running=False, interval=.4):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        if ssh_ok(config, "test -f witness/failed"):
+        ended_check = WITNESS_ENDED if witness_running else "test -f witness/failed"
+        if ssh_ok(config, ended_check):
             raise RuntimeError("The guest native witness failed; inspect witness/guest-stderr.log over private SSH.")
         value = attempt()
         if value is not None:
             return value
-        time.sleep(0.4)
+        time.sleep(interval)
     raise RuntimeError(message)
 
 
@@ -149,6 +160,12 @@ def main():
              lambda: True if ssh_ok(args.ssh_config, "test -f witness/started") else None,
              30, args.ssh_config)
     print("Native witness started in the genuine Plasma session.", flush=True)
+    # The full package digest, archive stream, installed runtime hashes and
+    # producer check belong to preflight, not the interactive action timer.
+    wait_for("The guest did not finish exact package and loopback preflight.",
+             lambda: True if ssh_ok(args.ssh_config, "test -f wayland-witness/preflight-ready") else None,
+             260, args.ssh_config, witness_running=True, interval=1.5)
+    print("Guest verified package, policy, profile and loopback preflight.", flush=True)
     with connect(args.qmp) as client, client.makefile("rb") as reader:
         if "QMP" not in receive(reader):
             raise RuntimeError("Missing private QMP greeting.")
@@ -156,7 +173,8 @@ def main():
         serial = 0
         for sequence in range(1, 5):
             keys = wait_for(f"Guest's owned browser did not request action {sequence}.",
-                            lambda: read_action(args.ssh_config, sequence), 145, args.ssh_config)
+                            lambda: read_action(args.ssh_config, sequence), 145, args.ssh_config,
+                            witness_running=True)
             if not ssh_ok(args.ssh_config, ACTIVE_SEAT_CHECK):
                 raise RuntimeError("The eligible login seat changed before console input.")
             for chord in keys:
@@ -168,7 +186,7 @@ def main():
             print(f"Private QEMU console performed verified guest request {sequence}.", flush=True)
     wait_for("Guest did not produce exact success receipt after the fourth owned-window action.",
              lambda: True if ssh_ok(args.ssh_config, "test -f witness/succeeded") else None,
-             75, args.ssh_config)
+             75, args.ssh_config, witness_running=True)
 
 
 if __name__ == "__main__":

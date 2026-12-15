@@ -191,6 +191,10 @@ def write_action(out, action):
     os.replace(temp, out / "next-action.json")
 
 
+def phase(name):
+    print(f"KDE witness phase: {name}", flush=True)
+
+
 def main():
     cli = argparse.ArgumentParser(description=__doc__)
     cli.add_argument("--disposable-kde-guest", action="store_true")
@@ -210,12 +214,13 @@ def main():
     managed = runpy.run_path(str(locator / "test-ubuntu-managed-install.py"))
     native = runpy.run_path(str(locator / "test-linux-user-install.py"))
     sandbox = runpy.run_path(str(locator / "symul_managed_ubuntu_witness.py"))
-    print("KDE witness phase: package", flush=True)
-    policy = managed["read_policy"]("26.04")
+    phase("policy-baseline")
+    policy = managed["read_policy"]("26.04", phase=phase)
     app, cef, metadata, installed, producer = managed["verify_package"](
         SimpleNamespace(distro="26.04", commit=args.commit, sha256=args.sha256, deb=args.deb,
-                        candidate_receipt=args.producer))
+                        candidate_receipt=args.producer), phase=phase)
     desktop = managed["DESKTOP"]
+    phase("profile")
     profile = Path.home() / ".local/share/symul-ubuntu-managed/profile"
     require(not profile.exists(), "An installed browser profile already exists in this disposable account.")
     token = secrets.token_hex(12)
@@ -262,8 +267,11 @@ def main():
             raise TimeoutError("No exact browser or JavaScript loopback receipt.") from error
 
     seen = set()
+    phase("loopback")
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         Thread(target=server.serve_forever, daemon=True).start()
+        # Never signal ready before every independent package check and binding.
+        (args.output / "preflight-ready").touch(exist_ok=False)
         for session, path in enumerate((page, revisit), 1):
             # The same desktop entry launched by the normal KDE menu, not an
             # unconfined path or a backend command-line override.
@@ -334,4 +342,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (Exception, SystemExit) as error:
+        print(f"KDE witness failure: {type(error).__name__}", flush=True)
+        raise

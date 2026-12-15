@@ -203,7 +203,8 @@ ADMIN
 if ! python3 -BI "$fixture/drive-ubuntu-managed-kde-qmp.py" "$vm/qmp" "$vm/ssh.conf"; then
   # Stage-specific test errors only; avoid raw desktop logs or environment.
   timeout 12 "${user[@]}" 'test -f witness/guest-stderr.log && cat witness/guest-stderr.log' \
-    | sed -nE '/^KDE witness phase: (seat|package|launch-[12]|browser-pid-[12]|active-window-[12]|socket-[12])$/p;
+    | sed -nE '/^KDE witness phase: (seat|policy-baseline|policy-ordinary-seat|policy-kernel|policy-negative-control|package-identity|package-metadata|package-archive|installed-package-bytes|installed-policy-and-entry|producer-receipt|profile|loopback|launch-[12]|browser-pid-[12]|active-window-[12]|socket-[12])$/p;
+      /^KDE witness failure: [A-Za-z][A-Za-z0-9_]*$/p;
       /^(RuntimeError|TimeoutError|FileNotFoundError|PermissionError|gi[.]repository[.]GLib[.]GError): /p' \
     | tail -n 10 | cut -c 1-200 >&2 || :
   timeout 12 "${admin[@]}" 'sudo -n journalctl -k -b --no-pager -o cat -n 8 \

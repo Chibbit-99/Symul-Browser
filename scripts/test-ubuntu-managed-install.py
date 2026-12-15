@@ -51,12 +51,14 @@ def sha_file(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def read_policy(distro):
+def read_policy(distro, *, phase=lambda name: None):
+    phase("policy-ordinary-seat")
     ordinary_user()
     release = {line.split("=", 1)[0]: line.split("=", 1)[1].strip('"')
                for line in Path("/etc/os-release").read_text().splitlines() if "=" in line}
     need(release.get("ID") == "ubuntu" and release.get("VERSION_ID") == distro,
          f"Wrong guest for the Ubuntu {distro} acceptance case")
+    phase("policy-kernel")
     enabled = Path("/sys/module/apparmor/parameters/enabled").read_text().strip()
     restricted = (SYSCTL / "apparmor_restrict_unprivileged_userns").read_text().strip()
     clone = (SYSCTL / "unprivileged_userns_clone").read_text().strip()
@@ -64,6 +66,7 @@ def read_policy(distro):
          "The Ubuntu default AppArmor/user-namespace controls must be active.")
     profile = Path("/proc/self/attr/current").read_text().strip()
     # Negative control: an ordinary unrelated tool must still be restricted.
+    phase("policy-negative-control")
     probe = subprocess.run(["unshare", "--user", "--map-root-user", "true"],
                            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
                            text=True, capture_output=True, timeout=10)
@@ -109,7 +112,7 @@ def trusted_file(path):
              f"mode={stat.S_IMODE(info.st_mode):04o}")
 
 
-def archive_witness(deb, expected_files, cohort):
+def archive_witness(deb, expected_files, cohort, *, phase=lambda name: None):
     wanted = {str(path).lstrip("/"): path for path in expected_files}
     sealed_path, sealed = str(cohort).lstrip("/"), False
     found = {}
@@ -137,6 +140,7 @@ def archive_witness(deb, expected_files, cohort):
     need(set(found) == set(wanted) and sealed
          and stat.S_IMODE(cohort.lstat().st_mode) == 0o755,
          "Missing sealed archive cohort or configured root-owned cohort is not visible.")
+    phase("installed-package-bytes")
     for name, digest in found.items():
         path = wanted[name]
         trusted_file(path)
@@ -175,10 +179,12 @@ def check_candidate_receipt(args, app, cef, metadata, installed):
     return sha_file(path)
 
 
-def verify_package(args):
+def verify_package(args, *, phase=lambda name: None):
+    phase("package-identity")
     need(re.fullmatch("[a-f0-9]{40}", args.commit) and re.fullmatch("[a-f0-9]{64}", args.sha256)
          and args.deb.is_file() and not args.deb.is_symlink(), "Invalid .deb candidate identity.")
     need(sha_file(args.deb) == args.sha256, "Incorrect candidate .deb SHA-256.")
+    phase("package-metadata")
     metadata = {key: command(["dpkg-deb", "--field", str(args.deb), key]).strip()
                 for key in ("Package", "Version", "Architecture")}
     need(metadata["Package"] == PACKAGE and metadata["Architecture"] == "amd64"
@@ -190,7 +196,9 @@ def verify_package(args):
     app = Path("/usr/lib/symul/versions") / args.commit / "symul"
     cef = app.parent / "cef/libcef.so"
     expect_files = (LAUNCHER, DESKTOP, POLICY_SOURCE, app, cef)
-    installed = archive_witness(args.deb, expect_files, app.parent)
+    phase("package-archive")
+    installed = archive_witness(args.deb, expect_files, app.parent, phase=phase)
+    phase("installed-policy-and-entry")
     # The package configure hook manages /etc; do not use dpkg's ownership
     # report for that generated file. Read it and verify its exact bytes.
     trusted_file(POLICY)
@@ -205,6 +213,7 @@ def verify_package(args):
          and not entry.getboolean("DBusActivatable", fallback=False),
          "The managed .desktop entry must run only the exact launcher as a normal app.")
     need(os.access(LAUNCHER, os.X_OK) and os.access(app, os.X_OK), "Missing ordinary execute access.")
+    phase("producer-receipt")
     receipt_digest = check_candidate_receipt(args, app, cef, metadata, installed)
     return app, cef, metadata, installed, receipt_digest
 
