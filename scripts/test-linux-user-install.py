@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 from queue import Queue
+import re
 import signal
 import shutil
 import subprocess
@@ -162,6 +163,15 @@ def close_window(window, env):
         x11.XCloseDisplay(display)
 
 
+def launcher_os_error(stderr, code, kind):
+    # Rust's Result-returning main prints the final error using Debug.
+    final_line = stderr.rstrip("\n").rsplit("\n", 1)[-1]
+    return re.fullmatch(
+        rf'Error: Os \{{ code: {code:d}, kind: {re.escape(kind)}, message: ".*" \}}',
+        final_line,
+    ) is not None
+
+
 def expect_no_profile_copy_on_pre_spawn_failure(root, env):
     launcher = root / "symul-launcher"
     selection = root / "installed-selection"
@@ -177,24 +187,25 @@ def expect_no_profile_copy_on_pre_spawn_failure(root, env):
     assert not invalid_bundle.exists()
     # The bundle and CEF paths pass validation in the second phase, but
     # Linux rejects the non-executable file at spawn (EACCES, no shell fallback).
-    def retry(error):
+    def retry(code, kind):
         for _ in range(2):
             result = subprocess.run(
                 [str(launcher), "--installed", "trial", invalid],
                 env=env | {"LC_ALL": "C"}, capture_output=True, text=True, timeout=15,
             )
-            assert result.returncode and error in result.stderr, result.stderr
+            assert result.returncode > 0, (result.returncode, result.stderr)
+            assert launcher_os_error(result.stderr, code, kind), result.stderr
             assert selection.read_bytes() == before
             assert sorted(path.name for path in profiles.iterdir()) == names
             assert cookies.read_bytes() == cookie_bytes
-    retry("No such file or directory (os error 2)")
+    retry(2, "NotFound")
     invalid_bundle.mkdir(mode=0o700)
     (invalid_bundle / "cef").mkdir(mode=0o700)
     (invalid_bundle / "cef/libcef.so").touch(mode=0o600)
     binary = invalid_bundle / "symul"
     binary.write_bytes(b"#!/bin/sh\nexit 99\n")
     binary.chmod(0o600)
-    retry("Permission denied (os error 13)")
+    retry(13, "PermissionDenied")
     shutil.rmtree(invalid_bundle)
     print("Repeated pre-spawn failures left no scratch profiles and preserved selection and cookies.", flush=True)
 
