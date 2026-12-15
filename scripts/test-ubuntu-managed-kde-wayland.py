@@ -57,11 +57,11 @@ def read_seat():
     require(os.environ.get("XDG_SESSION_TYPE") == "wayland"
             and "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"),
             "Require the stock KDE Wayland environment.")
-    # Plasma may dispatch XDG autostart from its systemd user manager without
+    # Plasma may start the witness from its systemd user manager without
     # XDG_SESSION_ID. A separately bound active logind seat is required either way.
     active_sid = command(["loginctl", "show-seat", "seat0", "--property=ActiveSession", "--value"])
     sid = os.environ.get("XDG_SESSION_ID") or active_sid
-    require(sid == active_sid, "The autostart session is not the active compositor seat.")
+    require(sid == active_sid, "The witness session is not the active compositor seat.")
     require(re.fullmatch(r"[A-Za-z0-9]+", sid) is not None, "Require the installed active session ID.")
     keys = ("Active", "Remote", "Class", "Type", "Seat", "Service", "Name")
     info = dict(line.split("=", 1) for line in
@@ -204,11 +204,13 @@ def main():
             and args.output.parent == Path.home().resolve() and args.output.name == "wayland-witness"
             and stat.S_IMODE(args.output.stat().st_mode) == 0o700, "Require a private disposable desktop witness directory.")
     require(not any(args.output.iterdir()), "Use a fresh receipt directory.")
+    print("KDE witness phase: seat", flush=True)
     seat, socket = read_seat()
     locator = Path(__file__).resolve().parent
     managed = runpy.run_path(str(locator / "test-ubuntu-managed-install.py"))
     native = runpy.run_path(str(locator / "test-linux-user-install.py"))
     sandbox = runpy.run_path(str(locator / "symul_managed_ubuntu_witness.py"))
+    print("KDE witness phase: package", flush=True)
     policy = managed["read_policy"]("26.04")
     app, cef, metadata, installed, producer = managed["verify_package"](
         SimpleNamespace(distro="26.04", commit=args.commit, sha256=args.sha256, deb=args.deb,
@@ -267,6 +269,7 @@ def main():
             # unconfined path or a backend command-line override.
             # GIO returns after spawn, but its browser child can inherit both
             # fds. A captured PIPE would block communicate() until it exits.
+            print(f"KDE witness phase: launch-{session}", flush=True)
             with tempfile.TemporaryFile(dir=args.output) as launch_output:
                 started = subprocess.run(["/usr/bin/gio", "launch", str(desktop)], timeout=12,
                                          stdout=launch_output, stderr=launch_output)
@@ -278,6 +281,7 @@ def main():
                 require(len(candidates) <= 1, "Ambiguous packaged browser main processes.")
                 return candidates[0] if candidates else None
 
+            print(f"KDE witness phase: browser-pid-{session}", flush=True)
             pid = wait_until(main_pid, "The managed desktop entry did not open a browser process.")
             seen.add(pid)
             view = CompositorWindow(args.output, pid)
@@ -286,7 +290,9 @@ def main():
                     data = view.state or {}
                     return data.get("id") if data.get("active") is True and data.get("native") is True else None
 
+                print(f"KDE witness phase: active-window-{session}", flush=True)
                 window = wait_until(active_window, "No exact active KWin top-level for the managed browser.")
+                print(f"KDE witness phase: socket-{session}", flush=True)
                 wait_until(lambda: connected_wayland_peer(command(["ss", "-xHnp"]), pid, socket, view.compositor_pid),
                            "No direct established native Wayland socket for the owned browser.")
                 write_action(args.output, {"sequence": 2 * session - 1, "action": "navigate-active-browser",

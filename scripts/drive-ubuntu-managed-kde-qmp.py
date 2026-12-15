@@ -21,6 +21,27 @@ for key in Active=yes Remote=no Class=user Type=wayland Seat=seat0 Service=sddm-
 done
 """
 
+# SSH is only the control path: import no SSH environment and synthesize no
+# display values. The transient user service inherits the live Plasma session.
+USER_MANAGER_CHECK = r"""set -eu
+runtime=/run/user/$(id -u)
+test -S "$runtime/bus"
+export XDG_RUNTIME_DIR="$runtime" DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+systemctl --user is-active --quiet graphical-session.target
+env=$(systemctl --user show-environment)
+printf '%s\n' "$env" | grep -Fxq 'XDG_SESSION_TYPE=wayland'
+printf '%s\n' "$env" | grep -Eq '^XDG_CURRENT_DESKTOP=([^:]*:)*KDE(:[^:]*)*$'
+printf '%s\n' "$env" | grep -Eq "^WAYLAND_DISPLAY=($runtime/)?wayland-([0-9]|[12][0-9]|3[0-2])$"
+printf '%s\n' "$env" | grep -Eq '^DISPLAY=:[0-9]+([.][0-9]+)?$'
+printf '%s\n' "$env" | grep -Eq '^XAUTHORITY=/.+$'
+"""
+START_WITNESS = USER_MANAGER_CHECK + r"""
+test ! -e "$HOME/witness/started"
+systemd-run --user --quiet --no-block --unit=symul-native-kde-witness \
+    --property=After=graphical-session.target --property=RuntimeMaxSec=480 \
+    "$HOME/witness/after-login"
+"""
+
 
 def key_sequence(data, sequence):
     if not isinstance(data, dict) or type(data.get("sequence")) is not int or data["sequence"] != sequence:
@@ -119,6 +140,15 @@ def main():
     wait_for("No genuine active ordinary-user Plasma Wayland PAM seat.",
              lambda: True if ssh_ok(args.ssh_config, ACTIVE_SEAT_CHECK) else None,
              240, args.ssh_config)
+    wait_for("The genuine Plasma user manager did not expose a complete Wayland desktop environment.",
+             lambda: True if ssh_ok(args.ssh_config, USER_MANAGER_CHECK) else None,
+             65, args.ssh_config)
+    if not ssh_ok(args.ssh_config, ACTIVE_SEAT_CHECK) or not ssh_ok(args.ssh_config, START_WITNESS):
+        raise RuntimeError("Could not start the witness in the active Plasma user manager.")
+    wait_for("The Plasma user service did not enter the witness runner.",
+             lambda: True if ssh_ok(args.ssh_config, "test -f witness/started") else None,
+             30, args.ssh_config)
+    print("Native witness started in the genuine Plasma session.", flush=True)
     with connect(args.qmp) as client, client.makefile("rb") as reader:
         if "QMP" not in receive(reader):
             raise RuntimeError("Missing private QMP greeting.")

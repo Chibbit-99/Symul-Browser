@@ -110,7 +110,7 @@ done
 
 
 printf 'Signed Ubuntu %s guest confirmed (%s).\n' "$distro" "$image_sha"
-"${user[@]}" 'umask 077; mkdir witness wayland-witness; mkdir -p .config/autostart'
+"${user[@]}" 'umask 077; mkdir witness wayland-witness'
 "${copy[@]}" "$deb" symul-test@symul-ubuntu-managed-guest:witness/candidate.deb
 "${copy[@]}" "$candidate" symul-test@symul-ubuntu-managed-guest:witness/producer.json
 "${copy[@]}" "$fixture"/{test-ubuntu-managed-install.py,symul_managed_ubuntu_witness.py,test-linux-user-install.py,test-ubuntu-managed-kde-wayland.py} \
@@ -125,22 +125,17 @@ cat > after-login <<SCRIPT
 set -euo pipefail
 umask 077
 cd /home/symul-test/witness
+touch started
 if /usr/bin/python3 -BI test-ubuntu-managed-kde-wayland.py --disposable-kde-guest \\
     candidate.deb $1 $2 producer.json /home/symul-test/wayland-witness \\
     >guest-stderr.log 2>&1; then
     touch succeeded
 else
     touch failed
+    exit 1
 fi
 SCRIPT
 chmod 700 after-login
-cat > "$HOME/.config/autostart/symul-native-acceptance.desktop" <<'DESKTOP'
-[Desktop Entry]
-Name=Symul disposable native witness
-Type=Application
-Exec=/home/symul-test/witness/after-login
-Terminal=false
-DESKTOP
 GUEST
 
 "${copy[@]}" "$deb" ubuntu@symul-ubuntu-managed-guest:symul-reviewed-candidate.deb
@@ -207,9 +202,10 @@ ADMIN
 
 if ! python3 -BI "$fixture/drive-ubuntu-managed-kde-qmp.py" "$vm/qmp" "$vm/ssh.conf"; then
   # Stage-specific test errors only; avoid raw desktop logs or environment.
-  timeout 12 "${user[@]}" 'test -f witness/guest-stderr.log && tail -n 1 witness/guest-stderr.log' \
-    | sed -nE '/^(RuntimeError|TimeoutError|FileNotFoundError|PermissionError|gi[.]repository[.]GLib[.]GError): /p' \
-    | cut -c 1-200 >&2 || :
+  timeout 12 "${user[@]}" 'test -f witness/guest-stderr.log && cat witness/guest-stderr.log' \
+    | sed -nE '/^KDE witness phase: (seat|package|launch-[12]|browser-pid-[12]|active-window-[12]|socket-[12])$/p;
+      /^(RuntimeError|TimeoutError|FileNotFoundError|PermissionError|gi[.]repository[.]GLib[.]GError): /p' \
+    | tail -n 10 | cut -c 1-200 >&2 || :
   timeout 12 "${admin[@]}" 'sudo -n journalctl -k -b --no-pager -o cat -n 8 \
     --grep="apparmor=.*DENIED.*symul-managed-" | sed -E "s|/home/symul-test/[^ ]*|[fixture-home]|g"' >&2 || :
   fail "No exact native Wayland acceptance receipt."
