@@ -162,6 +162,43 @@ def close_window(window, env):
         x11.XCloseDisplay(display)
 
 
+def expect_no_profile_copy_on_pre_spawn_failure(root, env):
+    launcher = root / "symul-launcher"
+    selection = root / "installed-selection"
+    before = selection.read_bytes()
+    profiles = root / "profiles"
+    names = sorted(path.name for path in profiles.iterdir())
+    assert names, "expected at least one existing profile"
+    active = profiles / before.decode("utf-8").splitlines()[0].split()[1]
+    cookies = active / "Default/Cookies"
+    cookie_bytes = cookies.read_bytes()
+    invalid = "f" * 40
+    invalid_bundle = root / "versions" / invalid
+    assert not invalid_bundle.exists()
+    # The directory and CEF path pass validation in the second phase; exec
+    # still fails on an executable file with no recognized executable format.
+    def retry(error):
+        for _ in range(2):
+            result = subprocess.run(
+                [str(launcher), "--installed", "trial", invalid],
+                env=env | {"LC_ALL": "C"}, capture_output=True, text=True, timeout=15,
+            )
+            assert result.returncode and error in result.stderr, result.stderr
+            assert selection.read_bytes() == before
+            assert sorted(path.name for path in profiles.iterdir()) == names
+            assert cookies.read_bytes() == cookie_bytes
+    retry("No such file or directory")
+    invalid_bundle.mkdir(mode=0o700)
+    (invalid_bundle / "cef").mkdir(mode=0o700)
+    (invalid_bundle / "cef/libcef.so").touch(mode=0o600)
+    binary = invalid_bundle / "symul"
+    binary.write_bytes(b"not an executable")
+    binary.chmod(0o700)
+    retry("Exec format error")
+    shutil.rmtree(invalid_bundle)
+    print("Repeated pre-spawn failures left no scratch profiles and preserved selection and cookies.", flush=True)
+
+
 def transitions(root, first, candidate, env, navigate, verified_update=None):
     launcher = [str(root / "symul-launcher"), "--installed"]
     selection = root / "installed-selection"
@@ -363,6 +400,12 @@ def main():
                 close_window(window, env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
+            if not args.candidate_assets:
+                # The upgrade path starts with a historical launcher; only
+                # the fresh candidate path is evidence for this behavior.
+                wait_for(lambda: not installed_pids(root / "symul-launcher"),
+                         "installed launcher shutdown")
+                expect_no_profile_copy_on_pre_spawn_failure(root, env)
             if args.candidate_assets:
                 candidate = args.candidate_assets.resolve()
                 install(candidate, args.candidate_commit, env)

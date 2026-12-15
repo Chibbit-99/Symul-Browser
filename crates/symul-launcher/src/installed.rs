@@ -166,7 +166,11 @@ fn snapshot(source: &Path, destination: &Path) -> io::Result<()> {
     sync_directory(destination)
 }
 
-fn create_profile(profiles: &Path, from: Option<&Entry>) -> io::Result<String> {
+fn create_profile(
+    profiles: &Path,
+    build: String,
+    from: Option<&Entry>,
+) -> io::Result<(Entry, tempfile::TempDir)> {
     let mut builder = tempfile::Builder::new();
     builder.prefix("profile-").rand_bytes(12);
     #[cfg(target_os = "linux")]
@@ -181,9 +185,9 @@ fn create_profile(profiles: &Path, from: Option<&Entry>) -> io::Result<String> {
         let _profile_lock = lock(&source)?;
         snapshot(&source, new.path())?;
     }
-    let path = new.keep();
+    let profile = new.path().file_name().unwrap().to_string_lossy().into_owned();
     sync_directory(profiles)?;
-    Ok(path.file_name().unwrap().to_string_lossy().into_owned())
+    Ok((Entry { build, profile }, new))
 }
 
 pub(super) fn run() -> io::Result<()> {
@@ -213,7 +217,7 @@ pub(super) fn run() -> io::Result<()> {
     let _install_lock = lock(&root)?;
     let args: Vec<_> = env::args().skip(2).collect();
     let current = selection(&root)?;
-    let (target, previous, activate) = match (args.as_slice(), current) {
+    let (target, previous, pending_profile) = match (args.as_slice(), current) {
         ([action, build], None) if action == "initialize" && build_id(build) => {
             return super::write_selection(&root, "first-build", build);
         }
@@ -225,24 +229,15 @@ pub(super) fn run() -> io::Result<()> {
             if !build_id(&build) {
                 return Err(invalid_selection());
             }
-            (
-                Entry {
-                    build,
-                    profile: create_profile(&profiles, None)?,
-                },
-                None,
-                true,
-            )
+            let (target, pending) = create_profile(&profiles, build, None)?;
+            (target, None, Some(pending))
         }
-        ([], Some((active, _))) => (active, None, false),
+        ([], Some((active, _))) => (active, None, None),
         ([action, build], Some((active, _)))
             if action == "trial" && build_id(build) && *build != active.build =>
         {
-            let target = Entry {
-                build: build.clone(),
-                profile: create_profile(&profiles, Some(&active))?,
-            };
-            (target, Some(active), true)
+            let (target, pending) = create_profile(&profiles, build.clone(), Some(&active))?;
+            (target, Some(active), Some(pending))
         }
         ([action, confirm], Some((active, Some(previous))))
             if action == "rollback" && confirm == "--restore-profile-copy" =>
@@ -250,11 +245,9 @@ pub(super) fn run() -> io::Result<()> {
             eprintln!(
                 "Opening a copy of the pre-update profile. Newer browser data stays in its original profile."
             );
-            let target = Entry {
-                profile: create_profile(&profiles, Some(&previous))?,
-                build: previous.build,
-            };
-            (target, Some(active), true)
+            let (target, pending) =
+                create_profile(&profiles, previous.build.clone(), Some(&previous))?;
+            (target, Some(active), Some(pending))
         }
         ([action], Some((_, Some(_)))) if action == "rollback" => {
             return Err(io::Error::other(
@@ -267,7 +260,13 @@ pub(super) fn run() -> io::Result<()> {
             ));
         }
     };
-    launch(&root, &profiles, &target, previous.as_ref(), activate)
+    launch(
+        &root,
+        &profiles,
+        &target,
+        previous.as_ref(),
+        pending_profile,
+    )
 }
 
 fn launch(
@@ -275,7 +274,7 @@ fn launch(
     profiles: &Path,
     target: &Entry,
     previous: Option<&Entry>,
-    activate: bool,
+    pending_profile: Option<tempfile::TempDir>,
 ) -> io::Result<()> {
     let versions = root.join("versions");
     private_directory(&versions)?;
@@ -298,6 +297,12 @@ fn launch(
         .stdin(Stdio::null());
     receiver.configure(&mut command);
     let mut child = command.spawn()?;
+    let activate = pending_profile.is_some();
+    // A successfully spawned browser may write profile data before readiness.
+    // Only scratch from a failed pre-spawn attempt can be dropped safely.
+    if let Some(pending) = pending_profile {
+        let _ = pending.keep();
+    }
     let pid = child.id();
     let ready = format!("SYMUL-TRIAL/2 READY {}\n", target.build);
     let result = super::wait_ready(
