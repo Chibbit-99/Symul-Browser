@@ -175,8 +175,8 @@ def expect_no_profile_copy_on_pre_spawn_failure(root, env):
     invalid = "f" * 40
     invalid_bundle = root / "versions" / invalid
     assert not invalid_bundle.exists()
-    # The directory and CEF path pass validation in the second phase; exec
-    # still fails on an executable file with no recognized executable format.
+    # The bundle and CEF paths pass validation in the second phase, but
+    # Linux rejects the non-executable file at spawn (EACCES, no shell fallback).
     def retry(error):
         for _ in range(2):
             result = subprocess.run(
@@ -187,14 +187,14 @@ def expect_no_profile_copy_on_pre_spawn_failure(root, env):
             assert selection.read_bytes() == before
             assert sorted(path.name for path in profiles.iterdir()) == names
             assert cookies.read_bytes() == cookie_bytes
-    retry("No such file or directory")
+    retry("No such file or directory (os error 2)")
     invalid_bundle.mkdir(mode=0o700)
     (invalid_bundle / "cef").mkdir(mode=0o700)
     (invalid_bundle / "cef/libcef.so").touch(mode=0o600)
     binary = invalid_bundle / "symul"
-    binary.write_bytes(b"not an executable")
-    binary.chmod(0o700)
-    retry("Exec format error")
+    binary.write_bytes(b"#!/bin/sh\nexit 99\n")
+    binary.chmod(0o600)
+    retry("Permission denied (os error 13)")
     shutil.rmtree(invalid_bundle)
     print("Repeated pre-spawn failures left no scratch profiles and preserved selection and cookies.", flush=True)
 
