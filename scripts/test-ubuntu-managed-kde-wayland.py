@@ -105,6 +105,95 @@ def connected_wayland_peer(text, pid, socket, compositor_pid):
     return bool(browser & compositor)
 
 
+
+# The launcher's output is private and may contain host paths. Only emit
+# these fixed categories; never pass through text or the environment.
+LAUNCH_CLASSES = (
+    ("launcher-arguments-or-session", b"Open the packaged browser from your normal user session without arguments."),
+    ("launcher-integrity", b"The managed browser files could not be verified."),
+    ("launcher-private-profile", b"Could not open a private Symul profile owned by this user."),
+    ("launcher-prepare-session", b"Could not prepare the browser session."),
+    ("launcher-exec", b"Could not open the installed Symul browser."),
+    ("cef-wayland-denied", b"Failed to connect to Wayland display: Permission denied"),
+    ("cef-wayland-connection", b"Failed to connect to Wayland display"),
+    ("cef-wayland-init", b"Failed to initialize Wayland platform"),
+    ("cef-sandbox", b"No usable sandbox"),
+    ("cef-init", b"Could not initialize CEF with the sandbox enabled"),
+    ("dynamic-loader", b"error while loading shared libraries"),
+)
+
+
+def classify_launch(stream):
+    fd = stream.fileno()
+    size = os.fstat(fd).st_size
+    limit = 16384
+    # pread leaves the shared offset alone while the child is still writing.
+    chunks = [os.pread(fd, min(size, limit), 0)]
+    if size > limit:
+        chunks.append(os.pread(fd, 2 * limit, max(0, size - 2 * limit)))
+    classes = [kind for kind, token in LAUNCH_CLASSES if any(token in chunk for chunk in chunks)]
+    return classes or (["unclassified"] if size else ["empty"])
+
+
+class OwnedBrowserProbe:
+    """Only an exact owned executable with readable argv can satisfy the gate."""
+
+    def __init__(self, app, launcher, excluded, proc=Path("/proc")):
+        self.app = app
+        self.launcher = launcher
+        self.excluded = excluded
+        self.proc = proc
+        self.observed = set()
+
+    def find(self):
+        matches = []
+        for entry in self.proc.iterdir():
+            if not entry.name.isdecimal() or int(entry.name) in self.excluded:
+                continue
+            try:
+                if entry.stat().st_uid != os.getuid():
+                    continue
+                executable = (entry / "exe").readlink()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except PermissionError:
+                try:
+                    with (entry / "cmdline").open("rb") as handle:
+                        argv0 = handle.read(4096).split(b"\0", 1)[0]
+                    if argv0 in (os.fsencode(self.app), os.fsencode(self.launcher)):
+                        self.observed.add("expected-argv-exe-unreadable")
+                except (FileNotFoundError, ProcessLookupError, PermissionError):
+                    pass
+                continue
+            if executable == self.launcher:
+                self.observed.add("launcher-image-seen")
+            if executable != self.app:
+                continue
+            try:
+                argv = (entry / "cmdline").read_bytes().split(b"\0")
+            except (FileNotFoundError, ProcessLookupError):
+                self.observed.add("browser-image-disappeared")
+                continue
+            except PermissionError:
+                self.observed.add("browser-argv-unreadable")
+                continue
+            if not argv[0]:
+                self.observed.add("browser-image-exiting")
+                continue
+            if any(arg.startswith(b"--type=") for arg in argv):
+                self.observed.add("browser-child-only")
+            else:
+                matches.append(int(entry.name))
+        require(len(matches) <= 1, "Ambiguous packaged browser main processes.")
+        return matches[0] if matches else None
+
+    def report(self, stream):
+        for label in classify_launch(stream):
+            print(f"KDE launch output: {label}", flush=True)
+        for label in sorted(self.observed or {"no-matching-image-observed"}):
+            print(f"KDE launch process: {label}", flush=True)
+
+
 class CompositorWindow:
     """Positive KWin-owned surface witness; install nothing on the user's PC."""
 
@@ -278,19 +367,17 @@ def main():
             # GIO returns after spawn, but its browser child can inherit both
             # fds. A captured PIPE would block communicate() until it exits.
             print(f"KDE witness phase: launch-{session}", flush=True)
+            probe = OwnedBrowserProbe(app, managed["LAUNCHER"], seen)
             with tempfile.TemporaryFile(dir=args.output) as launch_output:
-                started = subprocess.run(["/usr/bin/gio", "launch", str(desktop)], timeout=12,
-                                         stdout=launch_output, stderr=launch_output)
-            require(started.returncode == 0, "The exact installed Applications entry failed to launch.")
-
-            def main_pid():
-                candidates = [p for p, argv in native["installed_pids"](app)
-                              if p not in seen and not any(arg.startswith(b"--type=") for arg in argv)]
-                require(len(candidates) <= 1, "Ambiguous packaged browser main processes.")
-                return candidates[0] if candidates else None
-
-            print(f"KDE witness phase: browser-pid-{session}", flush=True)
-            pid = wait_until(main_pid, "The managed desktop entry did not open a browser process.")
+                try:
+                    started = subprocess.run(["/usr/bin/gio", "launch", str(desktop)], timeout=12,
+                                             stdout=launch_output, stderr=launch_output)
+                    require(started.returncode == 0, "The exact installed Applications entry failed to launch.")
+                    print(f"KDE witness phase: browser-pid-{session}", flush=True)
+                    pid = wait_until(probe.find, "The managed desktop entry did not open a browser process.")
+                except (RuntimeError, subprocess.TimeoutExpired):
+                    probe.report(launch_output)
+                    raise
             seen.add(pid)
             view = CompositorWindow(args.output, pid)
             try:
