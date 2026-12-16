@@ -53,16 +53,67 @@ def write_desktop(path, launcher):
             staged.unlink(missing_ok=True)
 
 
+def check_update(root, launcher, candidate, launcher_digest):
+    """Refuse to turn an update of an existing browser into first-use setup."""
+    for path in (root / "installed-selection", launcher):
+        info = path.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == UID
+                and info.st_nlink == 1 and not info.st_mode & 0o022,
+                "Expected an existing private Symul installation.")
+    selection = root / "installed-selection"
+    require(selection.stat().st_size <= 255, "Invalid Symul installed selection.")
+    entries = selection.read_text(encoding="utf-8").splitlines()
+    record = r"[a-f0-9]{40} profile-[A-Za-z0-9]{12}"
+    require(len(entries) == 2 and re.fullmatch(record, entries[0])
+            and (entries[1] == "-" or re.fullmatch(record, entries[1])),
+            "Invalid Symul installed selection.")
+    active, _ = entries[0].split(" ", 1)
+    require(active != candidate,
+            "Choose a different build to update the existing Symul installation.")
+    require(launcher.stat().st_size <= 32 * 1024**2
+            and hashlib.sha256(launcher.read_bytes()).hexdigest() == launcher_digest,
+            "The installed launcher does not match this candidate. Nothing was replaced.")
+
+
+def check_staged_update(existing, verified):
+    """A retry may reuse a staged build only if every byte still matches."""
+    manifest = verified / "MANIFEST.json"
+    digests = {name: item["sha256"] for name, item in load_json(manifest)["files"].items()}
+    digests["MANIFEST.json"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    for folder, dirs, files in os.walk(verified):
+        source = Path(folder)
+        target = existing / source.relative_to(verified)
+        info = target.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == UID and not info.st_mode & 0o022,
+                "Unsafe staged update directory.")
+        with os.scandir(target) as entries:
+            actual = {entry.name for entry in entries}
+        require(actual == set(dirs) | set(files), "Staged update files do not match the candidate.")
+        for name in files:
+            path = target / name
+            origin = source / name
+            info, expected = path.lstat(), origin.stat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == UID and info.st_nlink == 1
+                    and info.st_size == expected.st_size
+                    and stat.S_IMODE(info.st_mode) == stat.S_IMODE(expected.st_mode),
+                    "Unsafe staged update file.")
+            with path.open("rb") as current:
+                require(hashlib.file_digest(current, "sha256").hexdigest()
+                        == digests[origin.relative_to(verified).as_posix()],
+                        "A staged update file does not match the verified candidate.")
+
+
 def install_user(args):
     require((platform.system(), platform.machine()) == ("Linux", "x86_64")
             and UID != 0 and UID == os.geteuid() and os.getgid() == os.getegid(),
             "Install as an ordinary Linux x86-64 user.")
-    if DEBIAN13_ONLY and args.command == "install":
+    if DEBIAN13_ONLY and args.command in ("install", "update"):
         distro = platform.freedesktop_os_release()
         require(distro.get("ID") == "debian" and distro.get("VERSION_ID") == "13",
                 "This installer candidate targets Debian 13 x86-64.")
     root, desktop = install_paths()
     launcher = root / "symul-launcher"
+    updating = args.command == "update"
     if args.command == "uninstall":
         install_directory(root)
         with installer_lock(root):
@@ -75,6 +126,8 @@ def install_user(args):
         return
 
     require(SHA256.fullmatch(args.launcher_sha256), "Supply an independently trusted launcher SHA-256.")
+    if updating:
+        print("Symul update: verifying the downloaded archive and launcher.", flush=True)
     with verified_archive(args) as (bundle, temporary):
         snapshot = temporary / "verified-launcher"
         fd = os.open(args.launcher, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -83,15 +136,25 @@ def install_user(args):
             digest, size = copy_hashed(source, destination, MAX_FILE)
         require(size and digest == args.launcher_sha256, "Launcher SHA-256 mismatch.")
         snapshot.chmod(0o700)
+        if updating:
+            require(root.is_dir() and not root.is_symlink(),
+                    "Install and open Symul before updating it.")
         install_directory(root)
         with installer_lock(root):
+            if updating:
+                check_update(root, launcher, args.source_commit, digest)
             versions = install_directory(root / "versions")
             install_directory(root / "profiles")
             candidate = versions / args.source_commit
-            require(not candidate.exists() or
-                    load_json(candidate / "MANIFEST.json") == load_json(bundle / "MANIFEST.json"),
-                    "The installed build ID already identifies a different bundle.")
-            if not candidate.exists():
+            staged_already = os.path.lexists(candidate)
+            if staged_already:
+                if updating:
+                    print("Symul update: checking the retained build files.", flush=True)
+                    check_staged_update(candidate, bundle)
+                else:
+                    require(load_json(candidate / "MANIFEST.json") == load_json(bundle / "MANIFEST.json"),
+                            "The installed build ID already identifies a different bundle.")
+            else:
                 # Temporary directory lives on the install filesystem, so promotion is a rename.
                 with tempfile.TemporaryDirectory(prefix=".install-", dir=versions) as work:
                     staged = Path(work) / "bundle"
@@ -106,6 +169,12 @@ def install_user(args):
                     shutil.copy2(snapshot, staged)
                     staged.replace(launcher)
 
+    if updating:
+        # The native launcher owns the session lock, profile snapshot, trial
+        # readiness, activation and rollback. Never write selection here.
+        print("Symul update: starting the verified browser trial.", flush=True)
+        os.execv(launcher, [str(launcher), "--installed", "trial", args.source_commit])
+
     if not (root / "installed-selection").exists():
         subprocess.run([str(launcher), "--installed", "initialize", args.source_commit], check=True)
     write_desktop(desktop, launcher)
@@ -115,13 +184,14 @@ def install_user(args):
 def install_main():
     parser = argparse.ArgumentParser(description="Verify and install Symul for the current Linux user.")
     commands = parser.add_subparsers(dest="command", required=True)
-    install = commands.add_parser("install")
-    for name in ("archive", "sha256", "source-commit", "launcher", "launcher-sha256"):
-        install.add_argument("--" + name, required=True)
-    install.add_argument("--scratch-parent")
+    for command in ("install", "update"):
+        action = commands.add_parser(command)
+        for name in ("archive", "sha256", "source-commit", "launcher", "launcher-sha256"):
+            action.add_argument("--" + name, required=True)
+        action.add_argument("--scratch-parent")
     commands.add_parser("uninstall")
     args = parser.parse_args()
-    if args.command == "install" and args.scratch_parent is None:
+    if args.command in ("install", "update") and args.scratch_parent is None:
         args.scratch_parent = str(Path.home().resolve())
     try:
         install_user(args)

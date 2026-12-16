@@ -7,6 +7,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
 from queue import Queue
+import re
 import signal
 import shutil
 import subprocess
@@ -162,20 +163,88 @@ def close_window(window, env):
         x11.XCloseDisplay(display)
 
 
-def transitions(root, first, candidate, env, navigate):
+def launcher_os_error(stderr, code, kind):
+    # Rust's Result-returning main prints the final error using Debug.
+    final_line = stderr.rstrip("\n").rsplit("\n", 1)[-1]
+    return re.fullmatch(
+        rf'Error: Os \{{ code: {code:d}, kind: {re.escape(kind)}, message: ".*" \}}',
+        final_line,
+    ) is not None
+
+
+def expect_no_profile_copy_on_pre_spawn_failure(root, env):
+    launcher = root / "symul-launcher"
+    selection = root / "installed-selection"
+    before = selection.read_bytes()
+    profiles = root / "profiles"
+    names = sorted(path.name for path in profiles.iterdir())
+    assert names, "expected at least one existing profile"
+    active = profiles / before.decode("utf-8").splitlines()[0].split()[1]
+    cookies = active / "Default/Cookies"
+    cookie_bytes = cookies.read_bytes()
+    invalid = "f" * 40
+    invalid_bundle = root / "versions" / invalid
+    assert not invalid_bundle.exists()
+    # The bundle and CEF paths pass validation in the second phase, but
+    # Linux rejects the non-executable file at spawn (EACCES, no shell fallback).
+    def retry(code, kind):
+        for _ in range(2):
+            result = subprocess.run(
+                [str(launcher), "--installed", "trial", invalid],
+                env=env | {"LC_ALL": "C"}, capture_output=True, text=True, timeout=15,
+            )
+            assert result.returncode > 0, (result.returncode, result.stderr)
+            assert launcher_os_error(result.stderr, code, kind), result.stderr
+            assert selection.read_bytes() == before
+            assert sorted(path.name for path in profiles.iterdir()) == names
+            assert cookies.read_bytes() == cookie_bytes
+    retry(2, "NotFound")
+    invalid_bundle.mkdir(mode=0o700)
+    (invalid_bundle / "cef").mkdir(mode=0o700)
+    (invalid_bundle / "cef/libcef.so").touch(mode=0o600)
+    binary = invalid_bundle / "symul"
+    binary.write_bytes(b"#!/bin/sh\nexit 99\n")
+    binary.chmod(0o600)
+    retry(13, "PermissionDenied")
+    shutil.rmtree(invalid_bundle)
+    print("Repeated pre-spawn failures left no scratch profiles and preserved selection and cookies.", flush=True)
+
+
+def transitions(root, first, candidate, env, navigate, verified_update=None):
     launcher = [str(root / "symul-launcher"), "--installed"]
     selection = root / "installed-selection"
     before = selection.read_text()
     original_profile = root / "profiles" / before.splitlines()[0].split()[1]
     marker = original_profile / "fixture-profile-data"
     marker.write_text("earlier profile")
-    log = (root / "transitions.log").open("w+")
+    log_path = root / "transitions.log"
+    log = log_path.open("w+")
 
-    def session(command, build):
-        proc = subprocess.Popen(launcher + command, env=env, stdout=log, stderr=log)
+    def session(command, build, entry=None):
+        # Read phase output through a separate descriptor; seeking the writer
+        # while the child is alive could overwrite its output.
+        offset = log.seek(0, os.SEEK_END)
+        proc = subprocess.Popen(entry or launcher + command, env=env, stdout=log, stderr=log)
         try:
-            _, window = wait_for(lambda: browser_window(root / "versions" / build / "symul", env),
-                                 "trial or recovery window")
+            def alive():
+                result = proc.poll()
+                assert result is None, f"{command} exited with status {result} before starting"
+
+            def verified():
+                alive()
+                with log_path.open("rb") as reader:
+                    reader.seek(offset)
+                    output = reader.read()
+                return b"Symul update: starting the verified browser trial.\n" in output
+
+            def visible():
+                alive()
+                return browser_window(root / "versions" / build / "symul", env)
+
+            if entry:
+                wait_for(verified, "verified update files and native trial handoff", timeout=180)
+                print("Offline update verified candidate files and entered the native trial.", flush=True)
+            _, window = wait_for(visible, "trial or recovery window", timeout=40 if entry else 30)
             wait_for(lambda: selection.read_text().split()[0] == build, "activated build identity")
             navigate(window, "/" + command[0])
             close_window(window, env)
@@ -186,7 +255,7 @@ def transitions(root, first, candidate, env, navigate):
                 proc.wait()
             log.flush()
             log.seek(0)
-            print(log.read(), end="")
+            print(log.read(), end="", flush=True)
 
     # The real compiled A browser cannot authenticate a different build ID.
     foreign = "0" * 40
@@ -218,7 +287,7 @@ def transitions(root, first, candidate, env, navigate):
         interrupted.wait()
     wait_for(lambda: not installed_pids(target), "interrupted browser termination")
 
-    session(["trial", candidate], candidate)
+    session(["trial", candidate], candidate, verified_update)
     newer_profile = root / "profiles" / selection.read_text().splitlines()[0].split()[1]
     assert newer_profile != original_profile
     assert (newer_profile / marker.name).read_text() == "earlier profile"
@@ -257,21 +326,26 @@ def main():
     parser.add_argument("--scratch-parent", type=Path, default=Path.home())
     parser.add_argument("--candidate-assets", type=Path)
     parser.add_argument("--candidate-commit")
+    parser.add_argument("--exercise-installer-update", action="store_true")
     args = parser.parse_args()
     assert os.getuid() != 0
     assert bool(args.candidate_assets) == bool(args.candidate_commit)
+    assert not args.exercise_installer_update or args.candidate_assets
     source = args.assets.resolve(strict=True)
     requests = Queue()
 
-    def install(assets, commit, env):
+    def installer_command(assets, commit, action, env):
         subprocess.run(["sha256sum", "--strict", "--check", "SHA256SUMS"],
                        cwd=assets, check=True)
         sums = dict(line.split("  ", 1)[::-1] for line in (assets / "SHA256SUMS").read_text().splitlines())
         (archive,) = assets.glob("*.tar.gz")
-        print(run([str(assets / "install.sh"), "install", "--archive", str(archive),
-                   "--sha256", sums[archive.name], "--source-commit", commit,
-                   "--launcher", str(assets / "symul-launcher"), "--launcher-sha256", sums["symul-launcher"],
-                   "--scratch-parent", str(args.scratch_parent.resolve())], env), flush=True)
+        return [str(assets / "install.sh"), action, "--archive", str(archive),
+                "--sha256", sums[archive.name], "--source-commit", commit,
+                "--launcher", str(assets / "symul-launcher"), "--launcher-sha256", sums["symul-launcher"],
+                "--scratch-parent", str(args.scratch_parent.resolve())]
+
+    def install(assets, commit, env):
+        print(run(installer_command(assets, commit, "install", env), env), flush=True)
 
     class Fixture(BaseHTTPRequestHandler):
         def do_GET(self):
@@ -337,9 +411,18 @@ def main():
                 close_window(window, env)
                 wait_for(lambda: not installed_pids(app), "normal browser process tree shutdown")
                 print(f"{path} reached loopback from the installed browser, with a JavaScript receipt and a restricted CEF descendant. Cookie: {cookie!r}", flush=True)
+            if not args.candidate_assets:
+                # The upgrade path starts with a historical launcher; only
+                # the fresh candidate path is evidence for this behavior.
+                wait_for(lambda: not installed_pids(root / "symul-launcher"),
+                         "installed launcher shutdown")
+                expect_no_profile_copy_on_pre_spawn_failure(root, env)
             if args.candidate_assets:
-                install(args.candidate_assets.resolve(), args.candidate_commit, env)
-                transitions(root, args.commit, args.candidate_commit, env, navigate)
+                candidate = args.candidate_assets.resolve()
+                install(candidate, args.candidate_commit, env)
+                update = installer_command(candidate, args.candidate_commit, "update", env) \
+                    if args.exercise_installer_update else None
+                transitions(root, args.commit, args.candidate_commit, env, navigate, update)
             print(run([installer, "uninstall"], env))
             assert not app.exists() and not desktop.exists()
             assert any((root / "profiles").glob("profile-*/Default"))
