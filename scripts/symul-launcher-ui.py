@@ -19,6 +19,13 @@ def display_text(value):
                    for c in str(value)[:800]).strip()
 
 
+def progress_text(received, total):
+    unit, scale = ("MiB", 1024**2) if total >= 1024**2 else ("KiB", 1024) if total >= 1024 else ("B", 1)
+    whole = 100 * received // total
+    amounts = f"{received} / {total}" if scale == 1 else f"{received / scale:.1f} / {total / scale:.1f}"
+    return f"{amounts} {unit} · {whole}%"
+
+
 class Controller:
     """Main-thread state; the worker can only publish progress and an outcome."""
 
@@ -32,6 +39,7 @@ class Controller:
         self.cancelled = threading.Event()
         self._lock = threading.Lock()
         self._progress = self._outcome = None
+        self.transfer = None
 
     def allowed(self, prerelease, acknowledgement):
         return self.state in ("idle", "error", "cancelled") and (
@@ -59,6 +67,7 @@ class Controller:
         self.state = "working"
         self.operation = operation
         self.status = message
+        self.transfer = None
         worker = threading.Thread(target=self._work, args=(action, choice, self.cancelled), name="symul-launcher")
         try:
             worker.start()
@@ -67,9 +76,11 @@ class Controller:
             self.status = "Could not start the requested operation. Try again."
         return True
 
-    def _report(self, message):
+    def _report(self, message, *, received=None, total=None):
+        byte_range = ((received, total) if type(received) is int and type(total) is int
+                      and 0 <= received <= total and total > 0 else None)
         with self._lock:
-            self._progress = display_text(message)
+            self._progress = display_text(message), byte_range
 
     def _work(self, action, choice, cancelled):
         try:
@@ -93,6 +104,7 @@ class Controller:
         if self.state == "working":
             self.cancelled.set()
             self.state = "cancelling"
+            self.transfer = None
             self.status = "Cancel requested. Waiting for the current step to finish safely."
 
     def poll(self):
@@ -101,9 +113,40 @@ class Controller:
             self._progress = self._outcome = None
         if outcome is not None:
             self.state, self.status = outcome
+            self.transfer = None
         elif progress and self.state == "working":
-            self.status = progress
+            self.status, self.transfer = progress
         return bool(outcome or progress)
+
+
+STYLE = b"""
+window.symul-launcher .symul-brand {
+  padding: 9px;
+  border-radius: 12px;
+  background-image: linear-gradient(to bottom, #7652ce, #5c3baf);
+  color: #fff;
+}
+window.symul-launcher .symul-title { font-size: 1.6em; font-weight: bold; }
+window.symul-launcher .symul-caption { font-weight: bold; }
+window.symul-launcher .symul-description { opacity: 0.83; }
+window.symul-launcher .symul-card {
+  padding: 12px 14px;
+  border: 1px solid alpha(@theme_fg_color, 0.18);
+  border-radius: 10px;
+}
+window.symul-launcher .symul-alert {
+  padding: 10px;
+  border: 1px solid alpha(@theme_fg_color, 0.22);
+  border-radius: 8px;
+}
+window.symul-launcher progressbar trough { min-height: 8px; border-radius: 4px; }
+window.symul-launcher progressbar progress {
+  min-height: 8px;
+  border-radius: 4px;
+  background-image: none;
+  background-color: #7652ce;
+}
+"""
 
 
 P, I, U, B = C.c_void_p, C.c_int, C.c_uint, C.c_char_p
@@ -127,6 +170,8 @@ class Gtk:
         self.bind("g_signal_connect_data", C.c_ulong, P, B, P, P, P, I, lib=self.gobj)
         self.bind("g_timeout_add", U, U, TIMER, P, lib=self.glib)
         self.bind("g_source_remove", I, U, lib=self.glib)
+        self.bind("g_error_free", None, P, lib=self.glib)
+        self.bind("g_object_unref", None, P, lib=self.gobj)
         signatures = (
             ("gtk_window_new", P, I), ("gtk_window_set_title", None, P, B),
             ("gtk_window_set_default_size", None, P, I, I), ("gtk_window_set_position", None, P, I),
@@ -136,7 +181,7 @@ class Gtk:
             ("gtk_box_pack_end", None, P, P, I, I, U),
             ("gtk_image_new_from_icon_name", P, B, I), ("gtk_label_new", P, B),
             ("gtk_label_new_with_mnemonic", P, B), ("gtk_label_set_mnemonic_widget", None, P, P),
-            ("gtk_label_set_text", None, P, B), ("gtk_label_set_markup", None, P, B),
+            ("gtk_label_set_text", None, P, B),
             ("gtk_label_set_xalign", None, P, C.c_float), ("gtk_label_set_line_wrap", None, P, I),
             ("gtk_label_set_max_width_chars", None, P, I), ("gtk_label_set_selectable", None, P, I),
             ("gtk_label_set_line_wrap_mode", None, P, I),
@@ -146,9 +191,13 @@ class Gtk:
             ("gtk_entry_new", P), ("gtk_entry_get_text", B, P), ("gtk_entry_set_text", None, P, B),
             ("gtk_entry_set_activates_default", None, P, I),
             ("gtk_button_new_with_mnemonic", P, B), ("gtk_button_set_label", None, P, B),
-            ("gtk_button_set_use_underline", None, P, I), ("gtk_spinner_new", P),
-            ("gtk_spinner_start", None, P), ("gtk_spinner_stop", None, P),
+            ("gtk_button_set_use_underline", None, P, I),
+            ("gtk_progress_bar_new", P), ("gtk_progress_bar_set_fraction", None, P, C.c_double),
+            ("gtk_progress_bar_set_text", None, P, B), ("gtk_progress_bar_set_show_text", None, P, I),
+            ("gtk_progress_bar_pulse", None, P), ("gtk_progress_bar_set_pulse_step", None, P, C.c_double),
             ("gtk_widget_get_style_context", P, P), ("gtk_style_context_add_class", None, P, B),
+            ("gtk_css_provider_new", P), ("gtk_css_provider_load_from_data", I, P, B, C.c_ssize_t, C.POINTER(P)),
+            ("gtk_style_context_add_provider_for_screen", None, P, P, U), ("gdk_screen_get_default", P),
             ("gtk_widget_show_all", None, P), ("gtk_widget_set_visible", None, P, I),
             ("gtk_widget_set_sensitive", None, P, I), ("gtk_widget_set_can_default", None, P, I),
             ("gtk_widget_grab_focus", None, P), ("gtk_widget_destroy", None, P),
@@ -156,6 +205,15 @@ class Gtk:
         )
         for name, result, *args in signatures:
             self.bind(name, result, *args)
+        provider, error = self.gtk_css_provider_new(), P()
+        try:
+            screen = self.gdk_screen_get_default()
+            if screen and self.gtk_css_provider_load_from_data(provider, STYLE, len(STYLE), C.byref(error)):
+                self.gtk_style_context_add_provider_for_screen(screen, provider, 600)
+        finally:
+            if error:
+                self.g_error_free(error)
+            self.g_object_unref(provider)
 
     def bind(self, name, result, *args, lib=None):
         method = getattr(self.lib if lib is None else lib, name)
@@ -178,14 +236,19 @@ class Gtk:
     def pack(self, parent, child):
         self.gtk_box_pack_start(parent, child, False, True, 0)
 
+    def decorate(self, widget, name):
+        self.gtk_style_context_add_class(self.gtk_widget_get_style_context(widget), name)
+        return widget
+
     def window(self, title):
         window = self.gtk_window_new(0)  # GTK_WINDOW_TOPLEVEL
         self.gtk_window_set_title(window, title)
-        self.gtk_window_set_default_size(window, 460, -1)
+        self.decorate(window, b"symul-launcher")
+        self.gtk_window_set_default_size(window, 480, -1)
         self.gtk_window_set_position(window, 1)  # GTK_WIN_POS_CENTER
         self.gtk_window_set_icon_name(window, b"web-browser")
-        content = self.gtk_box_new(1, 12)  # GTK_ORIENTATION_VERTICAL
-        self.gtk_container_set_border_width(content, 22)
+        content = self.gtk_box_new(1, 14)  # GTK_ORIENTATION_VERTICAL
+        self.gtk_container_set_border_width(content, 20)
         self.gtk_container_add(window, content)
         return window, content
 
@@ -198,26 +261,31 @@ def _key(g, event, close):
     return False
 
 
-def run(start, *, installed=False, uninstall=None, manage=False):
+def run(start, *, installed=False, uninstall=None, manage=False, managed=False):
     """Open the native launcher. Call on the main thread of the user process."""
     g = Gtk()
     model = Controller(start, installed)
     window, content = g.window(b"Symul Launcher")
     header = g.gtk_box_new(0, 12)
-    g.pack(header, g.gtk_image_new_from_icon_name(b"web-browser-symbolic", 6))
-    title = g.label()
-    g.gtk_label_set_markup(title, b'<span size="x-large" weight="bold">Symul</span>')
-    g.pack(header, title)
+    icon = g.gtk_image_new_from_icon_name(b"web-browser-symbolic", 5)
+    g.pack(header, g.decorate(icon, b"symul-brand"))
+    heading = g.gtk_box_new(1, 2)
+    g.pack(heading, g.decorate(g.label(b"Symul"), b"symul-title"))
+    tagline = b"Desktop browser launcher"
+    g.pack(heading, g.decorate(g.label(tagline), b"symul-description"))
+    g.gtk_box_pack_start(header, heading, True, True, 0)
     g.pack(content, header)
-    g.pack(content, g.label(b"Open your installed browser." if installed else
-                            b"Install the verified browser for this Linux system."))
-    choices = g.gtk_box_new(1, 4)
+    choices = g.decorate(g.gtk_box_new(1, 6), b"symul-card")
+    g.pack(choices, g.decorate(g.label(b"Release channel"), b"symul-caption"))
     stable = g.gtk_radio_button_new_with_mnemonic(None, b"_Stable (recommended)")
     preview = g.gtk_radio_button_new_with_mnemonic_from_widget(stable, b"_Prerelease")
     g.pack(choices, stable)
     g.pack(choices, preview)
-    g.pack(content, choices)
-    warning = g.gtk_box_new(1, 6)
+    if managed:
+        g.pack(choices, g.decorate(g.label(
+            b"Approve browser installation in Ubuntu's system prompt, not in Symul."
+        ), b"symul-description"))
+    warning = g.decorate(g.gtk_box_new(1, 6), b"symul-alert")
     g.pack(warning, g.label(b"Prereleases can fail to launch or lose data. Use a disposable profile."))
     witness = g.gtk_entry_new()
     label = g.gtk_label_new_with_mnemonic(b"Type _PRERELEASE to continue:")
@@ -226,23 +294,31 @@ def run(start, *, installed=False, uninstall=None, manage=False):
     g.gtk_entry_set_activates_default(witness, True)
     g.pack(warning, label)
     g.pack(warning, witness)
-    g.pack(content, warning)
-    review = g.gtk_box_new(1, 8)
+    g.pack(choices, warning)
+    g.pack(content, choices)
+    review = g.decorate(g.gtk_box_new(1, 8), b"symul-card")
     g.pack(review, g.label(b"Choose what to remove. Your browsing profile will be kept."))
+    g.pack(review, g.label(b"Removing only the launcher does not need a password."))
     if installed:
-        g.pack(review, g.label(b"Close Symul first. On Ubuntu, reboot before reinstalling after browser removal."))
+        g.pack(review, g.label(b"Close Symul before removing the browser."))
+    if installed and managed:
+        g.pack(review, g.label(
+            b"Approve browser removal in Ubuntu's system prompt. Reboot before reinstalling."
+        ))
     remove_launcher = g.gtk_button_new_with_mnemonic(b"Remove _launcher only")
     remove_both = g.gtk_button_new_with_mnemonic(b"Remove _browser and launcher")
     back = g.gtk_button_new_with_mnemonic(b"_Back")
     for button in (remove_launcher, remove_both, back):
         g.pack(review, button)
     g.pack(content, review)
-    progress = g.gtk_box_new(0, 8)
-    spinner = g.gtk_spinner_new()
-    status = g.label()
+    progress = g.decorate(g.gtk_box_new(1, 7), b"symul-card")
+    summary = g.decorate(g.label(), b"symul-caption")
+    track = g.gtk_progress_bar_new()
+    g.gtk_progress_bar_set_pulse_step(track, 0.055)
+    status = g.decorate(g.label(), b"symul-description")
     g.gtk_label_set_selectable(status, True)
-    g.pack(progress, spinner)
-    g.gtk_box_pack_start(progress, status, True, True, 0)
+    for child in (summary, status, track):
+        g.pack(progress, child)
     g.pack(content, progress)
     actions = g.gtk_box_new(0, 8)
     primary = g.gtk_button_new_with_mnemonic(b"_Open Symul" if installed else b"_Install Symul")
@@ -258,12 +334,13 @@ def run(start, *, installed=False, uninstall=None, manage=False):
     reviewing = bool(manage and uninstall is not None)
     close_pending = False
     shown_status = None
+    precise = False
 
     def selection():
         return bool(g.gtk_toggle_button_get_active(preview)), (g.gtk_entry_get_text(witness) or b"").decode("utf-8")
 
     def reflect():
-        nonlocal shown_status
+        nonlocal shown_status, precise
         prerelease, word = selection()
         working = model.state in ("working", "cancelling")
         g.gtk_widget_set_visible(choices, not installed and not reviewing)
@@ -283,8 +360,21 @@ def run(start, *, installed=False, uninstall=None, manage=False):
         g.gtk_button_set_label(primary, text)
         g.gtk_button_set_label(dismiss, b"_Cancel" if working else b"_Close")
         g.gtk_widget_set_sensitive(dismiss, model.state != "cancelling")
-        g.gtk_widget_set_visible(spinner, working)
-        (g.gtk_spinner_start if working else g.gtk_spinner_stop)(spinner)
+        title = (b"Downloading" if model.transfer else b"Working" if model.state == "working" else {
+            "cancelling": b"Stopping safely", "error": b"Could not finish", "cancelled": b"Cancelled",
+            "done": b"Operation complete", "idle": b"Ready",
+        }[model.state])
+        g.gtk_label_set_text(summary, title)
+        g.gtk_widget_set_visible(track, working)
+        g.gtk_progress_bar_set_show_text(track, bool(model.transfer))
+        if model.transfer:
+            received, total = model.transfer
+            g.gtk_progress_bar_set_fraction(track, received / total)
+            g.gtk_progress_bar_set_text(track, progress_text(received, total).encode("utf-8"))
+        elif precise:
+            g.gtk_progress_bar_set_fraction(track, 0)
+            g.gtk_progress_bar_set_text(track, None)
+        precise = bool(model.transfer)
         if shown_status != model.status:
             g.gtk_label_set_text(status, model.status.encode("utf-8", "replace"))
             shown_status = model.status
@@ -354,6 +444,8 @@ def run(start, *, installed=False, uninstall=None, manage=False):
                                             witness if prerelease else primary)
                 elif model.state == "done":
                     g.gtk_widget_grab_focus(dismiss)
+        if model.state in ("working", "cancelling") and model.transfer is None:
+            g.gtk_progress_bar_pulse(track)
         return True
 
     g.connect(window, b"delete-event", lambda *args: (close(), True)[1], EVENT)

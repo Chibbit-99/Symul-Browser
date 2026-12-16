@@ -1,7 +1,7 @@
 #!/usr/bin/python3 -I
 """Portable release-selection tests and the real default AppImage PTY smoke."""
 
-from contextlib import redirect_stdout
+from contextlib import nullcontext, redirect_stdout
 from io import BytesIO, StringIO
 import hashlib
 import json
@@ -134,6 +134,71 @@ class LauncherTests(TestCase):
                 self.assertIs(F.choose_channel(), wanted)
                 api.assert_not_called()
 
+
+    def test_browser_byte_counts_follow_stream_and_do_not_replace_verification(self):
+        limit = 1024**2
+        source = b"x" * (2 * limit + 19)
+        good = "sha256:" + hashlib.sha256(source).hexdigest()
+
+        class BufferTarget:
+            name = "browser.deb"
+
+            def __init__(self):
+                self.output = BytesIO()
+
+            def open(self, mode):
+                if mode != "xb":
+                    raise AssertionError("download must create its private file exclusively")
+                return nullcontext(self.output)
+
+        out, events = BufferTarget(), []
+        with patch.dict(F.download.__globals__, {"get": lambda url: BytesIO(source)}):
+            F.download(("fixture", len(source), good), out,
+                       on_bytes=lambda received, total: events.append((received, total, out.output.tell())))
+        self.assertEqual(events, [(count, len(source), count) for count in (0, limit, 2 * limit, len(source))])
+        self.assertEqual(out.output.getvalue(), source)
+
+        with patch.dict(F.download.__globals__, {"get": lambda url: BytesIO(source)}):
+            with self.assertRaisesRegex(ValueError, "SHA-256 mismatch"):
+                F.download(("fixture", len(source), "sha256:" + "0" * 64), BufferTarget(), on_bytes=lambda *_: None)
+            oversized = []
+            with self.assertRaisesRegex(ValueError, "exceeded declared size"):
+                F.download(("fixture", len(source) - 1, good), BufferTarget(), on_bytes=lambda *args: oversized.append(args))
+            self.assertEqual(oversized[-1], (2 * limit, len(source) - 1))
+
+    def test_download_progress_checks_cancellation_before_more_bytes_are_read(self):
+        class Cancelled(Exception):
+            pass
+
+        def checkpoint():
+            raise Cancelled()
+
+        callback = F.transfer_status(lambda *args, **kwargs: self.fail("Reported cancelled progress"), checkpoint)
+        with patch.dict(F.download.__globals__, {"get": lambda url: self.fail("Started a cancelled download")}):
+            with self.assertRaises(Cancelled):
+                F.download(("fixture", 7, "sha256:" + "0" * 64), Path("unused"), on_bytes=callback)
+
+        class ReadOnce(BytesIO):
+            def read(self, size):
+                if self.tell():
+                    raise AssertionError("read again after download cancellation")
+                return super().read(size)
+
+        partial = BytesIO()
+        state = []
+
+        def after_bytes(received, total):
+            state.append((received, total))
+            if received:
+                raise Cancelled()
+
+        target = type("DisposableTarget", (), {"name": "partial.deb", "open": lambda *_: nullcontext(partial)})()
+        block = b"y" * 1024**2
+        with patch.dict(F.download.__globals__, {"get": lambda url: ReadOnce(block + b"!")}):
+            with self.assertRaises(Cancelled):
+                F.download(("fixture", len(block) + 1, "sha256:" + "0" * 64), target, on_bytes=after_bytes)
+        self.assertEqual(state, [(0, len(block) + 1), (len(block), len(block) + 1)])
+        self.assertEqual(partial.getvalue(), block)
 
     def run_ubuntu_first_open(self, distro, prerelease, metadata_version, deb_version,
                               expected_error=None, fetch_package=True, cached=None):

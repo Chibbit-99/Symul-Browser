@@ -8,13 +8,16 @@ import os
 from pathlib import Path
 import platform
 import re
+import socket
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from contextlib import contextmanager
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
@@ -315,19 +318,84 @@ def asset(release, tag, name, limit):
     return url, size, digest
 
 
-def download(info, target):
+class DownloadCancelled(Exception):
+    """A browser payload download stopped at the user's request."""
+
+
+def check_download_cancelled(cancelled):
+    if cancelled is not None and cancelled.is_set():
+        raise DownloadCancelled()
+
+
+@contextmanager
+def interruptible_body(response, cancelled):
+    if cancelled is None:
+        yield
+        return
+
+    # Shut down only this already-established response. Closing the buffered
+    # HTTPResponse in another thread could wait for its reader lock. A
+    # duplicate socket descriptor interrupts a blocked HTTP/TLS body read
+    # without touching urllib internals or waiting for its idle timeout.
+    check_download_cancelled(cancelled)
+    # fromfd owns its own descriptor; the family hint is unused by shutdown.
+    with socket.fromfd(response.fileno(), socket.AF_INET, socket.SOCK_STREAM) as channel:
+        finished = threading.Event()
+
+        def interrupt():
+            while not finished.is_set():
+                if cancelled.wait(0.05):
+                    try:
+                        if not finished.is_set():
+                            channel.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass  # The exact response may already have closed.
+                    return
+
+        watcher = threading.Thread(target=interrupt, name="symul-download-cancel")
+        watcher.start()
+        try:
+            yield
+        finally:
+            finished.set()
+            watcher.join()
+
+
+def download(info, target, *, on_bytes=None, cancelled=None):
     url, size, digest = info
-    print(f"Downloading {target.name} ({(size + 1023) // 1024:,} KiB)…", flush=True)
+    check_download_cancelled(cancelled)
+    if on_bytes is None:
+        print(f"Downloading {target.name} ({(size + 1023) // 1024:,} KiB)…", flush=True)
+    else:
+        on_bytes(0, size)
     sha, total = hashlib.sha256(), 0
     try:
-        with get(url) as response, target.open("xb") as stream:
-            while block := response.read(1024 * 1024):
+        try:
+            response = get(url)
+        except (OSError, HTTPException):
+            check_download_cancelled(cancelled)
+            raise
+        with response, interruptible_body(response, cancelled), target.open("xb") as stream:
+            while True:
+                check_download_cancelled(cancelled)
+                try:
+                    block = response.read(1024 * 1024)
+                except (OSError, HTTPException):
+                    check_download_cancelled(cancelled)
+                    raise
+                check_download_cancelled(cancelled)
+                if not block:
+                    break
                 total += len(block)
                 need(total <= size, f"Download exceeded declared size: {target.name}.")
                 sha.update(block)
                 stream.write(block)
+                if on_bytes is not None:
+                    on_bytes(total, size)
     except HTTPError as error:
+        check_download_cancelled(cancelled)
         raise release_http_error(release_asset_stage(target.name), error) from None
+    check_download_cancelled(cancelled)
     need(total == size and "sha256:" + sha.hexdigest() == digest,
          f"Size or SHA-256 mismatch: {target.name}.")
 
