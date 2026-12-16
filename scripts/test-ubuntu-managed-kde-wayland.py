@@ -135,6 +135,58 @@ def classify_launch(stream):
     return classes or (["unclassified"] if size else ["empty"])
 
 
+def profile_diagnostics(env, uid):
+    """Describe the launcher's logical profile inputs without exposing paths."""
+    home = env.get("HOME", "")
+    data = env.get("XDG_DATA_HOME", "")
+    if data.startswith("/"):
+        default = home.startswith("/") and Path(data) == Path(home) / ".local/share"
+        yield "source", "explicit-default-data" if default else "explicit-custom-data", None
+        data_dir = Path(data)
+        inputs = [("data", data_dir, False)]
+    elif home.startswith("/"):
+        yield "source", "relative-data-ignored" if data else "home-fallback", None
+        home_dir = Path(home)
+        local = home_dir / ".local"
+        data_dir = local / "share"
+        inputs = [("home", home_dir, False), ("local", local, False), ("data", data_dir, False)]
+    else:
+        yield "home", "missing-or-relative", None
+        return
+    root = data_dir / "symul-ubuntu-managed"
+    inputs += [("managed-root", root, True), ("profile", root / "profile", True)]
+    for label, path, private in inputs:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            yield label, "missing-after-launch", None
+            return
+        except PermissionError:
+            yield label, "unreadable", None
+            return
+        except OSError:
+            yield label, "stat-failed", None
+            return
+        mode = stat.S_IMODE(info.st_mode)
+        if stat.S_ISLNK(info.st_mode):
+            result = "symlink"
+        elif not stat.S_ISDIR(info.st_mode):
+            result = "not-directory"
+        elif info.st_uid != uid:
+            result = "wrong-owner"
+        elif mode & stat.S_IWOTH:
+            result = "other-writable"
+        elif mode & stat.S_IWGRP:
+            result = "group-writable"
+        elif private and mode != 0o700:
+            result = "not-private"
+        else:
+            result = "accepted"
+        yield label, result, mode
+        if result != "accepted":
+            return
+
+
 class OwnedBrowserProbe:
     """Only an exact owned executable with readable argv can satisfy the gate."""
 
@@ -188,8 +240,14 @@ class OwnedBrowserProbe:
         return matches[0] if matches else None
 
     def report(self, stream):
-        for label in classify_launch(stream):
+        categories = classify_launch(stream)
+        for label in categories:
             print(f"KDE launch output: {label}", flush=True)
+        if "launcher-private-profile" in categories:
+            # GIO launches the verified entry without HOME or XDG overrides.
+            for stage, result, mode in profile_diagnostics(os.environ, os.getuid()):
+                bits = "unknown" if mode is None else f"{mode:04o}"
+                print(f"KDE profile input: {stage} {result} mode={bits}", flush=True)
         for label in sorted(self.observed or {"no-matching-image-observed"}):
             print(f"KDE launch process: {label}", flush=True)
 
