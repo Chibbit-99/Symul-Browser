@@ -316,11 +316,11 @@ def main():
                     profile_id = actual_profile_id
                 else:
                     require(profile_id == actual_profile_id, "The ordinary profile identity changed on reopen.")
-                phase = "first" if path == page else "reopen"
+                challenge_phase = "first" if path == page else "reopen"
                 witnesses.append(sandbox["capture_process_witness"](
                     pid, app, cef, f"symul-managed-{args.commit}",
-                    lambda step, count: challenge.drive(phase, step, count)))
-                challenge.complete(phase)
+                    lambda step, count: challenge.drive(challenge_phase, step, count)))
+                challenge.complete(challenge_phase)
                 require(active_window() == window, "The active browser changed before normal close.")
                 targets = {child for child, _ in native["descendants"](pid)} | {pid}
                 write_action(args.output, {"sequence": 2 * session, "action": "close-active-browser-normally"})
